@@ -7,6 +7,7 @@
  */
 import {readFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
+import {forbiddenPermissions} from './forbidden-permissions.mjs';
 
 const root = resolve(process.argv[2] ?? process.cwd());
 const read = path => readFileSync(join(root, path), 'utf8');
@@ -19,7 +20,8 @@ try {config = JSON.parse(read('capacitor.config.json'));} catch {fail('capacitor
 if (config) {
   if (config.appId !== PACKAGE) fail('wrong package in capacitor.config.json: ' + config.appId);
   if (config.server?.appStartPath !== '/lemma/') fail('missing launch path /lemma/ in capacitor.config.json');
-  if (config.server?.androidScheme !== 'https') fail('the app must load over https://localhost');
+  if (config.server?.androidScheme !== 'https' || (config.server.hostname ?? 'localhost') !== 'localhost' ||
+      config.server.url !== undefined) fail('the app must load over https://localhost');
   if (config.android?.webContentsDebuggingEnabled === true) fail('WebView debugging must stay off in release builds');
 }
 const gradle = read('android/app/build.gradle');
@@ -39,9 +41,8 @@ const manifest = read('android/app/src/main/AndroidManifest.xml');
 const appLinks = /<intent-filter android:autoVerify="true">[\s\S]*?<data android:scheme="https" android:host="mymayankyadav\.github\.io" android:pathPrefix="\/lemma"\s*\/>[\s\S]*?<\/intent-filter>/;
 if (!appLinks.test(manifest)) fail('missing asset-links (App Links) intent filter for https://mymayankyadav.github.io/lemma');
 if (!manifest.includes(`android:scheme="${PACKAGE}" android:host="auth" android:path="/callback"`)) fail('missing sign-in callback intent filter');
-for (const permission of ['CAMERA', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'READ_CONTACTS', 'RECORD_AUDIO', 'USE_EXACT_ALARM',
-  'PACKAGE_USAGE_STATS', 'FOREGROUND_SERVICE', 'SYSTEM_ALERT_WINDOW', 'READ_EXTERNAL_STORAGE', 'READ_MEDIA_IMAGES']) {
-  if (manifest.includes(`android.permission.${permission}"`)) fail('forbidden permission ' + permission);
+for (const permission of forbiddenPermissions) {
+  if (manifest.includes(`${permission}"`)) fail('forbidden permission ' + permission.split('.').at(-1));
 }
 if (/android:allowBackup="true"/.test(manifest)) fail('backups must stay off (the session must not move devices)');
 

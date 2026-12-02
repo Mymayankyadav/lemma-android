@@ -38,13 +38,17 @@ jobs:
       - name: Install Android SDK 36 and emulator
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            'platforms;android-36' 'build-tools;36.0.0' 'platform-tools' \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools' \
             'emulator' 'system-images;android-36;google_apis;x86_64'
-      - name: Build community debug APK
+      - name: Run tests and lint and build community debug APK
         id: apk
         run: |
-          bash scripts/build-community-android.sh build/lemma-community-debug.apk
+          bash scripts/build-community-android.sh build/lemma-community-debug.apk --checks
           (cd build && sha256sum lemma-community-debug.apk > SHA256SUMS)
+      - name: Check packaged permissions and APK size
+        shell: bash
+        run: |
+          node android/scripts/check-community-apk.mjs build/lemma-community-debug.apk | tee build/apk-checks.json
       - name: Verify installed package and WebView origin
         shell: bash
         run: |
@@ -85,6 +89,8 @@ jobs:
             build/lemma-community-debug.apk
             build/SHA256SUMS
             build/lemma-community-debug.apk.sources.json
+            build/lemma-community-debug.apk.reports/
+            build/apk-checks.json
             build/emulator-smoke.json
           if-no-files-found: error
           retention-days: 7

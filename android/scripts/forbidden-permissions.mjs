@@ -1,0 +1,5 @@
+export const forbiddenPermissions = new Set([
+  'CAMERA', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'READ_CONTACTS', 'RECORD_AUDIO',
+  'USE_EXACT_ALARM', 'PACKAGE_USAGE_STATS', 'FOREGROUND_SERVICE', 'SYSTEM_ALERT_WINDOW',
+  'READ_EXTERNAL_STORAGE', 'READ_MEDIA_IMAGES',
+].map(name => `android.permission.${name}`));
