@@ -32,6 +32,12 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    flavorDimensions "distribution"
+    productFlavors {
+        community {
+            dimension "distribution"
+        }
+    }
     buildFeatures {
         buildConfig = true
     }
