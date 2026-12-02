@@ -17,6 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Read upstream pin
         id: upstream
@@ -38,10 +39,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Verify local navigation
+        run: node --test beta/tests/navigation.test.cjs
       - name: Android SDK 36
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
       - name: Build and verify offline canary
-        run: bash beta/build.sh upstream canary-output
+        run: |
+          bash beta/build.sh upstream canary-output
+          git rev-parse HEAD > canary-output/beta.sha
       - uses: actions/upload-artifact@v4
         with:
           name: Lemma-Canary-Beta1
