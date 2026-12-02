@@ -1,0 +1,43 @@
+name: Join the audited A1 histories
+on:
+  push:
+    branches: [a1/history-preserving-import]
+    paths: [.github/workflows/stage-a1-history.yml]
+
+permissions: {}
+
+jobs:
+  import:
+    if: github.repository == 'Mymayankyadav/lemma-android' && github.event.before == '1c387812cae8f99c52f00504c918f840e78245bd'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Rebuild and compare the local audit
+        run: |
+          set -euo pipefail
+          git clone --single-branch --no-tags --branch a1/history-preserving-import https://github.com/Mymayankyadav/lemma-android.git host
+          test "$(git -C host rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C host rev-parse HEAD^)" = '1c387812cae8f99c52f00504c918f840e78245bd'
+          git clone --bare --single-branch --branch main --no-tags https://github.com/Mymayankyadav/lemma.git source.git
+          python3 -m venv filter-env
+          printf '%s\n' 'git-filter-repo==2.47.0 --hash=sha256:2cd04929b9024e83e65db571cbe36aec65ead0cb5f9ec5abe42158654af5ad83' > filter-requirement.txt
+          filter-env/bin/pip install --no-deps --only-binary=:all: --require-hashes -r filter-requirement.txt
+          PATH="$PWD/filter-env/bin:$PATH" sh host/scripts/filter-a1-history.sh source.git reviewed.git
+          git -C host fetch --no-tags "$PWD/reviewed.git" refs/heads/main
+          test "$(git -C host rev-parse FETCH_HEAD)" = 785171b8a7874d1dcb53a22627121b28c7009374
+          git -C host config user.name 'github-actions[bot]'
+          git -C host config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C host merge --no-ff --no-commit --allow-unrelated-histories FETCH_HEAD
+          git -C host commit -m 'Join the audited Android source history to the bootstrap history'
+          test "$(git -C host rev-parse HEAD^1)" = "$GITHUB_SHA"
+          test "$(git -C host rev-parse HEAD^2)" = 785171b8a7874d1dcb53a22627121b28c7009374
+      - name: Fast-forward the A1 topic
+        working-directory: host
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git push origin HEAD:refs/heads/a1/history-preserving-import
