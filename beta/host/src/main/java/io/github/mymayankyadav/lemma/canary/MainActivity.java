@@ -29,19 +29,20 @@ public final class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // Use the same resource for the system-bar backing and its icon appearance,
-        // regardless of the base AppCompat theme or WebView color-scheme preference.
+        // Keep a dark native status strip in both app themes. The WebView may still
+        // switch independently between its light and dark page palettes.
         var window = getWindow();
         var decor = window.getDecorView();
         int barColor = getColor(R.color.canary_bar_surface);
-        decor.setBackgroundColor(barColor);
+        int statusColor = Color.rgb(48, 48, 48);
+        decor.setBackgroundColor(statusColor);
         // Put an explicit surface behind translucent native status glyphs, not just
         // behind the WebView. Android 15 may ignore a statusBarColor assignment.
-        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setStatusBarColor(statusColor);
         if (Build.VERSION.SDK_INT >= 29) window.setStatusBarContrastEnforced(false);
         if (decor instanceof FrameLayout frame) {
             View statusBacking = new View(this);
-            statusBacking.setBackgroundColor(barColor);
+            statusBacking.setBackgroundColor(statusColor);
             statusBacking.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             frame.addView(statusBacking, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, 0, Gravity.TOP));
@@ -58,7 +59,7 @@ public final class MainActivity extends BridgeActivity {
         findViewById(android.R.id.content).setBackgroundColor(barColor);
         var bars = WindowCompat.getInsetsController(window, decor);
         boolean lightSurface = getResources().getBoolean(R.bool.canary_light_system_bars);
-        bars.setAppearanceLightStatusBars(lightSurface);
+        bars.setAppearanceLightStatusBars(false);
         bars.setAppearanceLightNavigationBars(lightSurface);
         var webView = getBridge().getWebView();
         if (webView.getParent() instanceof View parent) parent.setBackgroundColor(barColor);

@@ -288,10 +288,11 @@ class Smoke:
 
         status = colors(0, 0, width, top)
         background, _ = status.most_common(1)[0]
-        # Require more than a stray pixel, and check the polarity for the selected mode.
+        # The Android status strip is intentionally dark in both app themes.
+        # Require more than a stray bright pixel; CTA colors separately prove theme.
         glyphs = [
             color for color, cnt in status.items() if cnt >= 8
-            and (luminance(color) < luminance(background)) == (mode == "light")
+            and luminance(color) > luminance(background)
         ]
         glyph_ratio = max((contrast(background, c) for c in glyphs), default=1)
         x1, y1, x2, y2 = self.bounds_for(tree, "Open Life", clickable=True)

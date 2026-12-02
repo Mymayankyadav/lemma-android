@@ -2,7 +2,8 @@
 <resources>
     <style name="Theme.LemmaCanary" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="android:windowBackground">@color/canary_bar_surface</item>
-        <item name="android:windowLightStatusBar">@bool/canary_light_system_bars</item>
+        <item name="android:statusBarColor">#303030</item>
+        <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">@bool/canary_light_system_bars</item>
     </style>
 </resources>
