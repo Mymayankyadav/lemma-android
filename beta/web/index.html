@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en" data-v7 data-theme="graph">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Today · Lemma</title>
+  <link rel="stylesheet" href="styles/lemma-palette.css">
+  <link rel="stylesheet" href="styles/lemma-tokens.css">
+  <link rel="stylesheet" href="styles/lemma-components.css">
+  <link rel="stylesheet" href="styles/beta.css">
+  <script src="navigation.js" defer></script>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="app-bar-inner">
+      <span class="wordmark">Lemma</span>
+      <span class="build-label">Beta 1 · Offline demo</span>
+    </div>
+  </header>
+  <main id="content" class="page">
+    <section data-screen="today" aria-labelledby="today-title">
+      <header class="screen-header">
+        <h1 id="today-title" tabindex="-1">Today</h1>
+      </header>
+      <section class="v7-card life-card" aria-labelledby="today-life">
+        <h2 id="today-life">Life</h2>
+        <p class="supporting">One upcoming event in your sample activity.</p>
+        <a class="v7-button v7-primary" href="#life">Open Life
+          <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
+        </a>
+      </section>
+    </section>
+
+    <section data-screen="life" aria-labelledby="life-title" hidden>
+      <a class="back" href="#today" data-back><span aria-hidden="true">←</span> Today</a>
+      <header class="screen-header">
+        <h1 id="life-title" tabindex="-1">Life</h1>
+      </header>
+      <a class="v7-card v7-list-row row" href="#activity">
+        <span class="lead" aria-hidden="true">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg>
+        </span>
+        <span class="row-copy">
+          <span class="row-title">Activity</span>
+          <span class="supporting">One upcoming event</span>
+        </span>
+        <svg viewBox="0 0 24 24" class="icon forward" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
+      </a>
+    </section>
+
+    <section data-screen="activity" aria-labelledby="activity-title" hidden>
+      <a class="back" href="#life" data-back><span aria-hidden="true">←</span> Life</a>
+      <header class="screen-header">
+        <h1 id="activity-title" tabindex="-1">Activity</h1>
+      </header>
+      <section aria-labelledby="upcoming-title" class="activity-list">
+        <h2 id="upcoming-title">Upcoming</h2>
+        <a class="v7-card v7-list-row row" href="#activity/library-workshop">
+          <span class="lead" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="icon"><rect x="3" y="5" width="18" height="16" rx="2"></rect><path d="M16 3v4M8 3v4M3 10h18"></path></svg>
+          </span>
+          <span class="row-copy">
+            <span class="row-title">Evening library workshop</span>
+            <span class="supporting"><time datetime="2026-12-04T18:30:00+05:30">Fri, 4 Dec · 6:30 pm IST</time></span>
+          </span>
+          <svg viewBox="0 0 24 24" class="icon forward" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
+        </a>
+      </section>
+    </section>
+
+    <section data-screen="activity/library-workshop" aria-labelledby="event-title" hidden>
+      <a class="back" href="#activity" data-back><span aria-hidden="true">←</span> Activity</a>
+      <header class="screen-header event-header">
+        <span class="v7-badge v7-tone-info">Sample event</span>
+        <h1 id="event-title" tabindex="-1">Evening library workshop</h1>
+      </header>
+      <div class="v7-card event-card">
+        <dl class="event-facts">
+          <div>
+            <dt>When</dt>
+            <dd><time datetime="2026-12-04T18:30:00+05:30">Friday, 4 December 2026 · 6:30 pm IST</time></dd>
+          </div>
+          <div>
+            <dt>Where</dt>
+            <dd>Northfield Library · Community room</dd>
+          </div>
+        </dl>
+        <p class="supporting">Bring a notebook for a guided session on using the library’s local history collection.</p>
+      </div>
+    </section>
+
+    <noscript><p>This offline demo needs JavaScript to open Life and Activity.</p></noscript>
+  </main>
+  <nav class="dock" aria-label="Main">
+    <div class="dock-inner">
+      <a href="#today" data-tab="today" aria-current="page">
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"></path></svg>
+        <span>Today</span>
+      </a>
+      <a href="#life" data-tab="life">
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M12 21c-3-2-8-6-9-10-1-4 4-7 7-4l2 2 2-2c3-3 8 0 7 4-1 4-6 8-9 10Z"></path></svg>
+        <span>Life</span>
+      </a>
+    </div>
+  </nav>
+</body>
+</html>

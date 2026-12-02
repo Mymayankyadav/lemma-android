@@ -1,0 +1,50 @@
+name: Beta 1 Canary APK
+
+on:
+  pull_request:
+    paths:
+      - 'beta/**'
+      - '.github/workflows/beta-canary.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read upstream pin
+        id: upstream
+        run: |
+          pin=$(cat beta/upstream.sha)
+          [[ "$pin" =~ ^[a-f0-9]{40}$ ]]
+          echo "sha=$pin" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Mymayankyadav/lemma
+          ref: ${{ steps.upstream.outputs.sha }}
+          fetch-depth: 10
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Android SDK 36
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Build and verify offline canary
+        run: bash beta/build.sh upstream canary-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lemma-Canary-Beta1
+          path: canary-output/
+          if-no-files-found: error
+          retention-days: 7
