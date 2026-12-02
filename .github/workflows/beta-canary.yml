@@ -86,15 +86,28 @@ jobs:
       - name: Launch API 35 emulator and smoke-test Canary
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-          mkdir -p emulator-evidence
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lemma-android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p emulator-evidence "$ANDROID_AVD_HOME"
           printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
-            --name lemma-beta --package 'system-images;android-35;google_apis;x86_64'
+            --name lemma-beta --package 'system-images;android-35;google_apis;x86_64' \
+            --path "$ANDROID_AVD_HOME/lemma-beta.avd"
+          emulator -version
+          emulator -list-avds | tee emulator-evidence/avds.txt
+          grep -Fx lemma-beta emulator-evidence/avds.txt
           emulator -avd lemma-beta -no-window -no-snapshot -no-audio -no-boot-anim \
             -gpu swiftshader_indirect > emulator-evidence/emulator.log 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 300 adb wait-for-device
-          timeout 300 bash -c 'until [[ $(adb shell getprop sys.boot_completed) == *1* ]]; do sleep 2; done'
+          boot_deadline=$((SECONDS + 300))
+          while [[ $(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null || true) != 1 ]]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              tail -n 100 emulator-evidence/emulator.log
+              echo 'The emulator exited or failed to finish booting.' >&2
+              exit 1
+            fi
+            sleep 2
+          done
           adb shell input keyevent 82
           python3 beta/tests/device-smoke.py --apk canary-output/Lemma-Canary-Beta1.apk \
             --evidence-dir emulator-evidence
