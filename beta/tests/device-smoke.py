@@ -305,7 +305,16 @@ class Smoke:
             raise SmokeError(f"The expected {mode} action palette was not rendered")
         ratio = contrast(bg, fg)
         if min(glyph_ratio, ratio) < 4.5:
-            raise SmokeError(f"{mode} contrast too low: status {glyph_ratio:.2f}, action {ratio:.2f}")
+            hints = []
+            try:
+                state = self.adb("shell", "dumpsys", "window", "displays")
+                hints = sorted(set(re.findall(r"appearance=[A-Z_|]+", state)))
+            except SmokeError:
+                pass
+            raise SmokeError(
+                f"{mode} contrast too low: status {glyph_ratio:.2f}, action {ratio:.2f}, "
+                f"bar background {background}, appearance flags {hints}"
+            )
         print(f"PASS rendered {mode}: status {glyph_ratio:.2f}:1, action {ratio:.2f}:1", flush=True)
 
     def assert_system_bar_clearance(self, tree, evidence, filename):

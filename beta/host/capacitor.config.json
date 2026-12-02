@@ -13,7 +13,8 @@
   },
   "plugins": {
     "SystemBars": {
-      "insetsHandling": "css"
+      "insetsHandling": "css",
+      "style": "DARK"
     }
   }
 }

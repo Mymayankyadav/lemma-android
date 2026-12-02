@@ -27,6 +27,18 @@ public final class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            var window = getWindow();
+            var bars = WindowCompat.getInsetsController(window, window.getDecorView());
+            // AppCompat and the bridge also apply system UI on activation. Reassert
+            // the fixed dark status strip once this window owns the status bar.
+            bars.setAppearanceLightStatusBars(false);
+        }
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         // Keep a dark native status strip in both app themes. The WebView may still
