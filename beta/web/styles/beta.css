@@ -36,7 +36,7 @@ h1, h2, p, dd, dl {
   margin: 0;
 }
 
-a {
+a:not(.v7-button) {
   color: var(--v7-role-text-primary);
 }
 

@@ -207,9 +207,9 @@ class Smoke:
             raise SmokeError("Could not capture Canary screenshot")
         (evidence / name).write_bytes(result.stdout)
 
-    def assert_system_bar_clearance(self, tree, evidence):
+    def assert_system_bar_clearance(self, tree, evidence, filename):
         self.step = "assert Today clears system bars"
-        self.screenshot(evidence, "today-system-bars.png")
+        self.screenshot(evidence, filename)
         state = self.adb("shell", "dumpsys", "window", "displays")
         frames = {}
         for line in state.splitlines():
@@ -255,6 +255,16 @@ class Smoke:
         self.wait_until(exited, "Android Back did not exit the Canary from Today", seconds=15)
         print("PASS Android Back from dock Today exits Canary", flush=True)
 
+    def launch_in_night_mode(self, mode):
+        self.adb("shell", "cmd", "uimode", "night", mode)
+        self.wait_until(
+            lambda: self.adb("shell", "cmd", "uimode", "night") == f"Night mode: {mode}",
+            f"Could not set emulator night mode to {mode}",
+        )
+        self.adb("shell", "am", "force-stop", PACKAGE)
+        self.launch()
+        return self.screen("Today")
+
     def run(self, apk, evidence):
         self.find_emulator()
         self.install(apk)
@@ -262,10 +272,12 @@ class Smoke:
         self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         self.adb("shell", "wm", "dismiss-keyguard")
         original_scale = self.adb("shell", "settings", "get", "system", "font_scale")
+        original_night = self.adb("shell", "cmd", "uimode", "night").removeprefix("Night mode: ")
         try:
             self.adb("shell", "settings", "put", "system", "font_scale", "1.0")
-            self.launch()
-            self.assert_system_bar_clearance(self.screen("Today"), evidence)
+            for mode, label in (("no", "light"), ("yes", "dark")):
+                today = self.launch_in_night_mode(mode)
+                self.assert_system_bar_clearance(today, evidence, f"today-system-bars-{label}.png")
             event = self.enter_event()
             standard = self.bounds_for(event, EVENT)
             for screen in ("Activity", "Life", "Today"):
@@ -284,6 +296,8 @@ class Smoke:
             print(f"PASS Font scale 1.3: fixture heading grew from {standard[3] - standard[1]} to {scaled[3] - scaled[1]} px", flush=True)
             self.offline()
         finally:
+            if original_night in ("no", "yes", "auto", "custom"):
+                self.adb("shell", "cmd", "uimode", "night", original_night)
             if original_scale == "null":
                 self.adb("shell", "settings", "delete", "system", "font_scale")
             elif re.fullmatch(r"\d+(?:\.\d+)?", original_scale):
