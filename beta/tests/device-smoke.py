@@ -1,10 +1,12 @@
 """Exercise the offline Beta 1 APK on a booted disposable Android emulator."""
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import re
 import secrets
+import struct
 import subprocess
 import sys
 import time
@@ -27,6 +29,17 @@ KNOWN_LABELS = sorted(
     {label for labels in SCREENS.values() for label in labels}
     | {"Lemma", "Beta 1 · Offline demo", "When", "Where"}
 )
+
+
+def luminance(color):
+    values = [c / 255 for c in color]
+    linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in values]
+    return sum(v * k for v, k in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+
+def contrast(first, second):
+    low, high = sorted((luminance(first), luminance(second)))
+    return (high + 0.05) / (low + 0.05)
 
 
 class SmokeError(RuntimeError):
@@ -207,6 +220,49 @@ class Smoke:
             raise SmokeError("Could not capture Canary screenshot")
         (evidence / name).write_bytes(result.stdout)
 
+    def assert_rendered_contrast(self, tree, top, mode):
+        self.step = f"assert rendered {mode} CTA and status contrast"
+        frame = subprocess.run(
+            ["adb", "-s", self.serial, "exec-out", "screencap"],
+            capture_output=True, timeout=15, check=False,
+        )
+        if frame.returncode or len(frame.stdout) < 16:
+            raise SmokeError("Could not read the emulator's raw screenshot")
+        width, height, fmt = struct.unpack_from("<III", frame.stdout)
+        offset = len(frame.stdout) - width * height * 4
+        if fmt not in (1, 2) or offset not in (12, 16) or not width or not height:
+            raise SmokeError("Expected an RGBX/RGBA emulator screenshot")
+
+        def colors(x1, y1, x2, y2):
+            if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+                raise SmokeError("Screenshot does not cover the expected Canary bounds")
+            return Counter(
+                tuple(frame.stdout[k:k + 3])
+                for y in range(y1, y2)
+                for k in range(offset + 4 * (y * width + x1), offset + 4 * (y * width + x2), 4)
+            )
+
+        status = colors(0, 0, width, top)
+        background, _ = status.most_common(1)[0]
+        # Require more than a stray pixel, and check the polarity for the selected mode.
+        glyphs = [
+            color for color, cnt in status.items() if cnt >= 8
+            and (luminance(color) < luminance(background)) == (mode == "light")
+        ]
+        glyph_ratio = max((contrast(background, c) for c in glyphs), default=1)
+        x1, y1, x2, y2 = self.bounds_for(tree, "Open Life", clickable=True)
+        dx = (x2 - x1) // 8
+        dy = (y2 - y1) // 5
+        button = colors(x1 + dx, y1 + dy, x2 - dx, y2 - dy)
+        # Distinct pinned raised-action palettes, measured on native raster, not CSS alone.
+        bg, fg = ((168, 71, 109), (255, 255, 255)) if mode == "light" else ((216, 133, 162), (20, 20, 19))
+        if button.most_common(1)[0][0] != bg or button[fg] < 4:
+            raise SmokeError(f"The expected {mode} action palette was not rendered")
+        ratio = contrast(bg, fg)
+        if min(glyph_ratio, ratio) < 4.5:
+            raise SmokeError(f"{mode} contrast too low: status {glyph_ratio:.2f}, action {ratio:.2f}")
+        print(f"PASS rendered {mode}: status {glyph_ratio:.2f}:1, action {ratio:.2f}:1", flush=True)
+
     def assert_system_bar_clearance(self, tree, evidence, filename):
         self.step = "assert Today clears system bars"
         self.screenshot(evidence, filename)
@@ -230,6 +286,7 @@ class Smoke:
         if not top or not bottom or header[1] < top or dock[3] > bottom:
             raise SmokeError(f"Canary system-bar clearance failed: status={top}, header={header}, dock={dock}, navigation={bottom}")
         print(f"PASS Today system bars: status ends {top}, header starts {header[1]}, dock ends {dock[3]}, navigation starts {bottom}", flush=True)
+        return top
 
     def enter_event(self):
         self.tap(self.screen("Today"), "Open Life")
@@ -277,7 +334,8 @@ class Smoke:
             self.adb("shell", "settings", "put", "system", "font_scale", "1.0")
             for mode, label in (("no", "light"), ("yes", "dark")):
                 today = self.launch_in_night_mode(mode)
-                self.assert_system_bar_clearance(today, evidence, f"today-system-bars-{label}.png")
+                top = self.assert_system_bar_clearance(today, evidence, f"today-system-bars-{label}.png")
+                self.assert_rendered_contrast(today, top, label)
             event = self.enter_event()
             standard = self.bounds_for(event, EVENT)
             for screen in ("Activity", "Life", "Today"):

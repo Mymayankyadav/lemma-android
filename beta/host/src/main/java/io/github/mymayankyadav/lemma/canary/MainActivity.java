@@ -1,9 +1,12 @@
 package io.github.mymayankyadav.lemma.canary;
 
 import android.os.Bundle;
+import android.view.View;
+import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.view.WindowCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.WebViewListener;
 
 public final class MainActivity extends BridgeActivity {
     private boolean backPending;
@@ -15,12 +18,27 @@ public final class MainActivity extends BridgeActivity {
         // regardless of the base AppCompat theme or WebView color-scheme preference.
         var window = getWindow();
         var decor = window.getDecorView();
-        decor.setBackgroundColor(getColor(R.color.canary_bar_surface));
+        int barColor = getColor(R.color.canary_bar_surface);
+        decor.setBackgroundColor(barColor);
+        findViewById(android.R.id.content).setBackgroundColor(barColor);
         var bars = WindowCompat.getInsetsController(window, decor);
         boolean lightSurface = getResources().getBoolean(R.bool.canary_light_system_bars);
         bars.setAppearanceLightStatusBars(lightSurface);
         bars.setAppearanceLightNavigationBars(lightSurface);
         var webView = getBridge().getWebView();
+        if (webView.getParent() instanceof View parent) parent.setBackgroundColor(barColor);
+        webView.setBackgroundColor(barColor);
+        // WebView can report a different preferred scheme than the platform theme.
+        // Supply a constant, one-way hint to the offline page; no native bridge is added.
+        String themeScript = lightSurface
+            ? "window.lemmaCanarySetTheme?.('light')"
+            : "window.lemmaCanarySetTheme?.('dark')";
+        getBridge().addWebViewListener(new WebViewListener() {
+            @Override
+            public void onPageLoaded(WebView loaded) {
+                loaded.evaluateJavascript(themeScript, null);
+            }
+        });
         webView.getSettings().setBlockNetworkLoads(true);
         webView.getSettings().setAllowFileAccess(false);
         webView.getSettings().setAllowContentAccess(false);

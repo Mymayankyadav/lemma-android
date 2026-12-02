@@ -33,7 +33,7 @@ function load(fragment = '') {
   let index = 0;
   const location = { hash: fragment };
   const document = {
-    documentElement: { dataset: {} },
+    documentElement: { dataset: {}, style: {} },
     querySelectorAll(selector) { return selector === '[data-screen]' ? sections : tabs; },
     addEventListener(event, handler) { docEvents[event] = handler; },
   };
@@ -91,7 +91,7 @@ function load(fragment = '') {
     docEvents.click(event);
     return event.defaultPrevented;
   }
-  return { document, sections, tabs, history, location, media, click, androidBack: window.lemmaCanaryBack };
+  return { document, sections, tabs, history, location, media, click, androidBack: window.lemmaCanaryBack, setNativeTheme: window.lemmaCanarySetTheme };
 }
 
 function visible(app, route, title) {
@@ -200,4 +200,23 @@ test('native Back does not reopen details after jumping to the Life dock', () =>
   assert.equal(app.androidBack(), true);
   visible(app, 'today', 'Today');
   assert.equal(app.androidBack(), false);
+});
+
+
+test('the Android theme hint overrides a stale WebView preference without changing contrast settings', () => {
+  const app = load();
+  const root = app.document.documentElement;
+  const dark = app.media['(prefers-color-scheme: dark)'];
+  dark.matches = true;
+  dark.change();
+  assert.equal(root.dataset.theme, 'graph-night');
+  app.setNativeTheme('light');
+  assert.equal(root.dataset.theme, 'graph');
+  assert.equal(root.style.colorScheme, 'light');
+  dark.change();
+  assert.equal(root.dataset.theme, 'graph');
+  app.setNativeTheme('dark');
+  assert.equal(root.dataset.theme, 'graph-night');
+  app.setNativeTheme('unsupported');
+  assert.equal(root.style.colorScheme, 'dark');
 });

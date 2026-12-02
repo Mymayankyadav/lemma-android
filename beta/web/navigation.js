@@ -8,6 +8,7 @@ const darkTheme = window.matchMedia('(prefers-color-scheme: dark)');
 const highContrast = window.matchMedia('(prefers-contrast: more)');
 let currentRoute;
 let traversingBack = false;
+let nativeScheme;
 const parents = new Map([
   ['life', 'today'],
   ['activity', 'life'],
@@ -15,7 +16,9 @@ const parents = new Map([
 ]);
 
 function applyPreference() {
-  document.documentElement.dataset.theme = darkTheme.matches ? 'graph-night' : 'graph';
+  const dark = nativeScheme === undefined ? darkTheme.matches : nativeScheme === 'dark';
+  document.documentElement.dataset.theme = dark ? 'graph-night' : 'graph';
+  if (nativeScheme !== undefined) document.documentElement.style.colorScheme = nativeScheme;
   if (highContrast.matches) {
     document.documentElement.dataset.contrast = 'high';
   } else {
@@ -103,6 +106,11 @@ window.addEventListener('popstate', () => {
   updateFromLocation(true);
 });
 window.addEventListener('hashchange', () => updateFromLocation(true));
+window.lemmaCanarySetTheme = (scheme) => {
+  if (scheme !== 'light' && scheme !== 'dark') return;
+  nativeScheme = scheme;
+  applyPreference();
+};
 darkTheme.addEventListener('change', applyPreference);
 highContrast.addEventListener('change', applyPreference);
 applyPreference();
