@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Match the corresponding v7 raised surface behind the transparent system bars. -->
+    <color name="canary_bar_surface">#FFFFFF</color>
+    <bool name="canary_light_system_bars">true</bool>
+</resources>

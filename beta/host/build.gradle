@@ -1,0 +1,24 @@
+// Reuse the pinned upstream Gradle wrapper, plugin, repositories and SDK variables.
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'io.github.mymayankyadav.lemma.canary'
+    compileSdk rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId 'io.github.mymayankyadav.lemma.canary'
+        minSdk rootProject.ext.minSdkVersion
+        targetSdk rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName '1.0-beta.1'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+}
+
+dependencies {
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.activity:activity:$androidxActivityVersion"
+    implementation project(':capacitor-android')
+}

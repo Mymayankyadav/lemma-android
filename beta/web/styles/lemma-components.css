@@ -1,0 +1,12 @@
+/* Selected declarations from Lemma src/ui/v7/components.css and kit-system.css at d20d82f1e46a0c71b95feb1695bf604894ff211a. */
+@layer v7-components {
+ :where(html[data-v7]) .v7-button {display:inline-flex;align-items:center;justify-content:center;gap:var(--v7-space-2);min-height:var(--v7-button);padding:var(--v7-space-1) var(--v7-space-4);border:var(--v7-hairline) solid var(--v7-role-border-default);border-radius:var(--v7-radius-2);background:var(--v7-role-surface-raised);color:var(--v7-role-text-primary);font-weight:600;}
+ :where(html[data-v7]) .v7-button > span {display:inline-flex;align-items:center;justify-content:center;gap:var(--v7-space-2);}
+ :where(html[data-v7]) .v7-primary {border-color:transparent;background:var(--v7-role-action-bg);color:var(--v7-role-text-on-action);}
+ :where(html[data-v7]) .v7-button svg {width:var(--v7-space-5);height:var(--v7-space-5);}
+ :where(html[data-v7]) .v7-card, :where(html[data-v7]) .v7-hero {padding:var(--v7-space-5);border:var(--v7-hairline) solid var(--v7-role-border-subtle);border-radius:var(--v7-radius-3);background:var(--v7-role-surface-raised);box-shadow:var(--v7-shadow-1);}
+ :where(html[data-v7]) .v7-list-row {display:flex;align-items:center;gap:var(--v7-space-3);min-height:var(--v7-row);}
+:where(html[data-v7]) .v7-badge {border-radius:var(--v7-radius-1);display:inline-flex;align-items:center;gap:var(--v7-helper-gap);min-height:var(--v7-space-6);padding:var(--v7-space-1) var(--v7-space-2);font:600 var(--v7-type-caption)/var(--v7-leading-caption) var(--v7-sans);max-width:100%;width:fit-content;}
+:where(html[data-v7]) .v7-tone-info {--v7-tone:var(--v7-role-status-info);--v7-tone-bg:var(--v7-role-status-info-subtle);}
+:where(html[data-v7]) .v7-badge[class*="v7-tone-"] {background:var(--v7-tone-bg);color:var(--v7-tone);}
+}
