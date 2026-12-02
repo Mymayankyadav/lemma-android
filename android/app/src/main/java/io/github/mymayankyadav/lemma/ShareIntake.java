@@ -36,6 +36,17 @@ public final class ShareIntake {
             || n.endsWith(".md") || n.endsWith(".markdown");
     }
 
+    /** Money receipts are a separate destination from study sources. No SVG or executable image formats. */
+    public static boolean acceptedMoneyFile(String name, String mime) {
+        String n = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+        String m = mime == null ? "" : mime.toLowerCase(java.util.Locale.ROOT);
+        return m.equals("image/jpeg") || m.equals("image/png") || m.equals("image/webp") || m.equals("text/tab-separated-values")
+            || m.equals("text/csv") || m.equals("text/comma-separated-values") || m.equals("application/csv")
+            || m.equals("application/vnd.ms-excel") || m.equals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            || n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp") || n.endsWith(".tsv")
+            || n.endsWith(".csv") || n.endsWith(".xls") || n.endsWith(".xlsx");
+    }
+
     /** A safe file name: no path separators or control characters, at most 120 characters. Pure. */
     public static String safeName(String name) {
         String base = name == null || name.trim().isEmpty() ? "shared" : name.trim();
@@ -107,7 +118,7 @@ public final class ShareIntake {
                 }
             }
             if (mime == null) mime = type;
-            if (!acceptedFile(name, mime) || size > MAX_BYTES) continue;
+            if ((!acceptedFile(name, mime) && !acceptedMoneyFile(name, mime)) || size > MAX_BYTES) continue;
             File target = new File(dir, UUID.randomUUID() + "-" + safeName(name));
             long written = 0;
             try (InputStream in = resolver.openInputStream(uri); OutputStream out = new FileOutputStream(target)) {

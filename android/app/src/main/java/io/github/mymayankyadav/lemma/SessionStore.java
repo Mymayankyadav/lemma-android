@@ -31,6 +31,14 @@ public final class SessionStore {
         public Session(String url,String key,String accessToken,long expiresAt,String ownerId,String device) {
             this.url = url; this.key = key; this.accessToken = accessToken; this.expiresAt = expiresAt; this.ownerId=ownerId;this.device=device;
         }
+
+        String authSessionId() {
+            try {
+                String payload=accessToken.split("\\.")[1];
+                JSONObject claims=new JSONObject(new String(Base64.decode(payload,Base64.URL_SAFE),StandardCharsets.UTF_8));
+                return ownerId.equals(claims.optString("sub")) ? claims.optString("session_id", "") : "";
+            } catch(Exception unreadable) { return ""; }
+        }
     }
 
     private SessionStore() {}
