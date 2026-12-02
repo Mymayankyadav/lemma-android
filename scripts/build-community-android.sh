@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 ]]; then
+  echo "Usage: bash scripts/build-community-android.sh <output.apk>" >&2
+  exit 2
+fi
+
+repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+android_source=$(git -C "$repo" rev-parse HEAD)
+upstream=8df847d5040d87ec4f8d7ce4cb77a10b8f888c2e
+firebase_blob=40fa0092da0e3107953b8b7531ad1755fcc8d545
+output=$(realpath -m "$1")
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+
+# Use the locked public web source and the Android files from the tested commit.
+git -C "$stage" init -q
+git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma.git "$upstream"
+test "$(git -C "$stage" rev-parse FETCH_HEAD)" = "$upstream"
+git -C "$stage" checkout --detach --quiet "$upstream"
+git -C "$stage" rm -r --quiet android
+git -C "$repo" archive "$android_source" android capacitor.config.json package.json package-lock.json \
+  scripts/android-icons.mjs scripts/android-web.mjs scripts/generate-icons.mjs \
+  scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
+
+# Supply the upstream public Firebase client config only to the disposable build.
+firebase_path=android/app/firebase.properties
+test "$(git -C "$stage" rev-parse "$upstream:$firebase_path")" = "$firebase_blob"
+git -C "$stage" cat-file blob "$firebase_blob" > "$stage/$firebase_path"
+
+(
+  cd "$stage"
+  npm ci
+  npm run build:android
+  cd android
+  GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon :app:assembleCommunityDebug
+)
+
+mkdir -p "$(dirname "$output")"
+cp "$stage/android/app/build/outputs/apk/community/debug/app-community-debug.apk" "$output"
+printf '{\n  "android": "%s",\n  "upstreamWeb": "%s"\n}\n' "$android_source" "$upstream" > "$output.sources.json"
+printf 'Android source %s\nWeb source %s\n' "$android_source" "$upstream"
+sha256sum "$output"

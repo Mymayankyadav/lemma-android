@@ -1,15 +1,21 @@
 # Lemma Android
 
-The initial app comes from an import of Lemma's `android/` tree and companion build sources with history. A1 in the personal OS plan requires the upstream N296 merge and owner decision D3 on retaining Capacitor.
+Lemma's public Android host uses Capacitor. The community debug build packages the public web application at the N296 source pin and opens it at `https://localhost/lemma/`. Its application ID is `io.github.mymayankyadav.lemma`.
 
-Run the read-only source inventory against a local checkout and the agreed upstream commit:
+## Build and run
+
+Use Linux with Git, Node 22.12 or newer in the Node 22 line, npm, JDK 21, and the Android SDK. Set `ANDROID_HOME` and install Android platform 36, build-tools 36.0.0, and platform-tools. Run from the checkout to build its committed Android sources against the pinned web sources and npm lockfile.
 
 ```sh
-./scripts/inspect-import-source.sh /path/to/lemma <commit>
+bash scripts/build-community-android.sh build/lemma-community-debug.apk
 ```
 
-The inventory checks that the commit resolves and contains an `android/` tree, then lists candidate companion files to review before filtering history. Confirm the N296 merge separately against the upstream record. Inspect the Android workflow, package scripts and Capacitor configuration for additional files needed to restore the build.
+For the runtime check, start a fresh Android emulator and pass its serial from `adb devices`. The check installs the APK, starts Lemma, and reads the secure document URL and rendered app root inside its WebView. The build places the two source revisions in a JSON file beside the APK for the verifier.
 
-Perform the eventual history import in a fresh clone using `git filter-repo`. Build and smoke-test the `community` flavour against the pinned web assets. Keep the production application ID and the WebView origin `https://localhost/lemma/` for upgrade compatibility. The side-by-side community canary uses the `.canary` suffix. The plan calls for a JDK 21 and Android SDK 36 CI environment, with artifact hash and provenance verification after A3 supplies the pin file and verifier.
+```sh
+node scripts/verify-community-android.mjs build/lemma-community-debug.apk emulator-5554
+```
 
-The application source, Gradle tasks and CI will come from A1–A3.
+Use a disposable emulator with this debug APK. Its application ID matches the installed production app and the debug build uses the local Android debug signer.
+
+The [A1 import record](docs/current/A1.md) covers the public source, history mapping, audit and exact-head validation. See [NEXT.md](NEXT.md) for the development queue.

@@ -1,0 +1,10 @@
+android/
+capacitor.config.json
+package.json
+package-lock.json
+scripts/android-icons.mjs
+scripts/android-web.mjs
+scripts/generate-icons.mjs
+scripts/brand/android-colors.mjs
+scripts/brand/lemma-mark.mjs
+tests/unit/android/

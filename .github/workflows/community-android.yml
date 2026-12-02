@@ -1,0 +1,90 @@
+name: Community Android smoke
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/community-android.yml'
+      - 'android/**'
+      - 'capacitor.config.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'scripts/android-*.mjs'
+      - 'scripts/brand/android-colors.mjs'
+      - 'scripts/brand/lemma-mark.mjs'
+      - 'scripts/generate-icons.mjs'
+      - 'scripts/build-community-android.sh'
+      - 'scripts/verify-community-android.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  community-android:
+    if: github.event.pull_request.number != 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK 36 and emulator
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;36.0.0' 'platform-tools' \
+            'emulator' 'system-images;android-36;google_apis;x86_64'
+      - name: Build community debug APK
+        id: apk
+        run: |
+          bash scripts/build-community-android.sh build/lemma-community-debug.apk
+          (cd build && sha256sum lemma-community-debug.apk > SHA256SUMS)
+      - name: Verify installed package and WebView origin
+        shell: bash
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lemma-android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name lemma-community-smoke --package 'system-images;android-36;google_apis;x86_64' \
+            --path "$ANDROID_AVD_HOME/lemma-community-smoke.avd"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          "$emulator" -list-avds | grep -Fx lemma-community-smoke
+          adb="$ANDROID_HOME/platform-tools/adb"
+          serial=emulator-5554
+          emulator_log="$RUNNER_TEMP/lemma-community-emulator.log"
+          "$adb" start-server
+          "$emulator" -avd lemma-community-smoke -port 5554 \
+            -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader >"$emulator_log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 300))
+          until [[ $(timeout 5 "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              tail -n 100 "$emulator_log"
+              exit 1
+            fi
+            sleep 2
+          done
+          "$adb" -s "$serial" shell wm dismiss-keyguard
+          node scripts/verify-community-android.mjs build/lemma-community-debug.apk "$serial" | tee "$RUNNER_TEMP/lemma-emulator-smoke.json"
+          cp "$RUNNER_TEMP/lemma-emulator-smoke.json" build/emulator-smoke.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
+        with:
+          name: lemma-community-android-smoke
+          path: |
+            build/lemma-community-debug.apk
+            build/SHA256SUMS
+            build/lemma-community-debug.apk.sources.json
+            build/emulator-smoke.json
+          if-no-files-found: error
+          retention-days: 7
