@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sys
 import xml.etree.ElementTree as ET
+from zipfile import BadZipFile, ZipFile
 
 
 class DocumentPolicy(HTMLParser):
@@ -35,6 +36,16 @@ def web(root):
             continue
         if path.suffix.lower() not in {".html", ".css", ".js", ".woff", ".woff2", ".svg", ".png", ".json", ".txt"}:
             raise ValueError(f"unexpected web payload file: {path}")
+
+
+def assets(path):
+    with ZipFile(path) as archive:
+        root = archive.read("assets/public/index.html")
+        entry = archive.read("assets/public/lemma/index.html")
+        if root != entry:
+            raise ValueError("the root and /lemma/ entry pages differ")
+        for asset in ("navigation.js", "styles/beta.css"):
+            archive.getinfo(f"assets/public/lemma/{asset}")
 
 
 def apk(path):
@@ -78,9 +89,9 @@ def manifest(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in {"web", "apk", "manifest"}:
-        raise SystemExit("usage: verify.py {web|apk|manifest} PATH")
+    if len(sys.argv) != 3 or sys.argv[1] not in {"web", "assets", "apk", "manifest"}:
+        raise SystemExit("usage: verify.py {web|assets|apk|manifest} PATH")
     try:
-        {"web": web, "apk": apk, "manifest": manifest}[sys.argv[1]](Path(sys.argv[2]))
-    except (OSError, ValueError, ET.ParseError) as exc:
+        {"web": web, "assets": assets, "apk": apk, "manifest": manifest}[sys.argv[1]](Path(sys.argv[2]))
+    except (OSError, ValueError, ET.ParseError, BadZipFile, KeyError) as exc:
         raise SystemExit(f"Beta 1 validation failed: {exc}") from None

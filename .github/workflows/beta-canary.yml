@@ -112,7 +112,13 @@ jobs:
           done
           adb shell input keyevent 82
           python3 beta/tests/device-smoke.py --apk canary-output/Lemma-Canary-Beta1.apk \
-            --evidence-dir emulator-evidence
+            --evidence-dir emulator-evidence || {
+              adb logcat -d -t 250 -s AndroidRuntime Capacitor chromium \
+                > emulator-evidence/android-runtime.log 2>&1 || true
+              adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' \
+                > emulator-evidence/foreground-activity.txt || true
+              exit 1
+            }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

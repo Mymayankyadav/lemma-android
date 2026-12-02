@@ -33,9 +33,12 @@ cp -R "$beta/host/src/." "$app/src/"
 cp "$beta/host/capacitor.config.json" "$assets/capacitor.config.json"
 printf '[]\n' > "$assets/capacitor.plugins.json"
 cp -R "$beta/web/." "$assets/public/lemma/"
+# Capacitor's extensionless /lemma/ request serves public/index.html.
+cp "$beta/web/index.html" "$assets/public/index.html"
 (cd "$build/android" && ./gradlew --no-daemon :app:assembleDebug)
 
 apk="$app/build/outputs/apk/debug/app-debug.apk"
+python3 "$beta/verify.py" assets "$apk"
 "$tools/aapt" dump badging "$apk" > "$build/badging.txt"
 python3 "$beta/verify.py" apk "$build/badging.txt"
 "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$build/manifest.xml"
