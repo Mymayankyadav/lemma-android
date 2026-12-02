@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 
 
 PACKAGE = "io.github.mymayankyadav.lemma.canary"
@@ -29,6 +30,58 @@ KNOWN_LABELS = sorted(
     {label for labels in SCREENS.values() for label in labels}
     | {"Lemma", "Beta 1 · Offline demo", "When", "Where"}
 )
+
+
+def decode_screenshot(path):
+    """Read the unmodified 8-bit RGB/RGBA PNG emitted by Android screencap."""
+    blob = path.read_bytes()
+    scan = bytearray()
+    offset = 8
+    while offset + 12 <= len(blob):
+        length, name = struct.unpack_from(">I4s", blob, offset)
+        data = blob[offset + 8:offset + 8 + length]
+        if name == b"IHDR":
+            width, height, depth, kind, _, _, interlace = struct.unpack(">IIBBBBB", data)
+            if depth != 8 or kind not in (2, 6) or interlace:
+                raise SmokeError("Unexpected Android screenshot PNG format")
+        elif name == b"IDAT":
+            scan.extend(data)
+        elif name == b"IEND":
+            break
+        offset += length + 12
+    stride = 3 if kind == 2 else 4
+    pitch = width * stride + 1
+    pixels = zlib.decompress(scan)
+    if len(pixels) != pitch * height:
+        raise SmokeError("Screenshot PNG was truncated")
+    prev = bytearray(pitch - 1)
+    rows = []
+    for y in range(height):
+        begin = y * pitch
+        kind = pixels[begin]
+        row = bytearray(pixels[begin + 1:begin + pitch])
+        for k in range(len(row)):
+            a = row[k - stride] if k >= stride else 0
+            b = prev[k]
+            c = prev[k - stride] if k >= stride else 0
+            if kind == 1:
+                add = a
+            elif kind == 2:
+                add = b
+            elif kind == 3:
+                add = (a + b) // 2
+            elif kind == 4:
+                q = a + b - c
+                pa, pb, pc = abs(q - a), abs(q - b), abs(q - c)
+                add = a if pa <= min(pb, pc) else b if pb <= pc else c
+            elif kind == 0:
+                add = 0
+            else:
+                raise SmokeError("Unknown screenshot PNG filter")
+            row[k] = (row[k] + add) & 255
+        rows.append(row)
+        prev = row
+    return width, height, stride, rows
 
 
 def luminance(color):
@@ -220,26 +273,17 @@ class Smoke:
             raise SmokeError("Could not capture Canary screenshot")
         (evidence / name).write_bytes(result.stdout)
 
-    def assert_rendered_contrast(self, tree, top, mode):
+    def assert_rendered_contrast(self, tree, top, mode, screenshot):
         self.step = f"assert rendered {mode} CTA and status contrast"
-        frame = subprocess.run(
-            ["adb", "-s", self.serial, "exec-out", "screencap"],
-            capture_output=True, timeout=15, check=False,
-        )
-        if frame.returncode or len(frame.stdout) < 16:
-            raise SmokeError("Could not read the emulator's raw screenshot")
-        width, height, fmt = struct.unpack_from("<III", frame.stdout)
-        offset = len(frame.stdout) - width * height * 4
-        if fmt not in (1, 2) or offset not in (12, 16) or not width or not height:
-            raise SmokeError("Expected an RGBX/RGBA emulator screenshot")
+        width, height, stride, raster = decode_screenshot(screenshot)
 
         def colors(x1, y1, x2, y2):
             if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
                 raise SmokeError("Screenshot does not cover the expected Canary bounds")
             return Counter(
-                tuple(frame.stdout[k:k + 3])
+                tuple(raster[y][k:k + 3])
                 for y in range(y1, y2)
-                for k in range(offset + 4 * (y * width + x1), offset + 4 * (y * width + x2), 4)
+                for k in range(stride * x1, stride * x2, stride)
             )
 
         status = colors(0, 0, width, top)
@@ -335,7 +379,7 @@ class Smoke:
             for mode, label in (("no", "light"), ("yes", "dark")):
                 today = self.launch_in_night_mode(mode)
                 top = self.assert_system_bar_clearance(today, evidence, f"today-system-bars-{label}.png")
-                self.assert_rendered_contrast(today, top, label)
+                self.assert_rendered_contrast(today, top, label, evidence / f"today-system-bars-{label}.png")
             event = self.enter_event()
             standard = self.bounds_for(event, EVENT)
             for screen in ("Activity", "Life", "Today"):
@@ -354,12 +398,20 @@ class Smoke:
             print(f"PASS Font scale 1.3: fixture heading grew from {standard[3] - standard[1]} to {scaled[3] - scaled[1]} px", flush=True)
             self.offline()
         finally:
-            if original_night in ("no", "yes", "auto", "custom"):
-                self.adb("shell", "cmd", "uimode", "night", original_night)
-            if original_scale == "null":
-                self.adb("shell", "settings", "delete", "system", "font_scale")
-            elif re.fullmatch(r"\d+(?:\.\d+)?", original_scale):
-                self.adb("shell", "settings", "put", "system", "font_scale", original_scale)
+            failed = sys.exc_info()[0] is not None
+            try:
+                self.restore_settings(original_night, original_scale)
+            except SmokeError:
+                if not failed:
+                    raise
+
+    def restore_settings(self, original_night, original_scale):
+        if original_night in ("no", "yes", "auto", "custom"):
+            self.adb("shell", "cmd", "uimode", "night", original_night)
+        if original_scale == "null":
+            self.adb("shell", "settings", "delete", "system", "font_scale")
+        elif re.fullmatch(r"\d+(?:\.\d+)?", original_scale):
+            self.adb("shell", "settings", "put", "system", "font_scale", original_scale)
 
     def failure_evidence(self, directory, reason):
         directory.mkdir(parents=True, exist_ok=True)
