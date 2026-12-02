@@ -35,7 +35,10 @@ KNOWN_LABELS = sorted(
 def decode_screenshot(path):
     """Read the unmodified 8-bit RGB/RGBA PNG emitted by Android screencap."""
     blob = path.read_bytes()
+    if not blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise SmokeError("Unexpected Android screenshot signature")
     scan = bytearray()
+    width = height = None
     offset = 8
     while offset + 12 <= len(blob):
         length, name = struct.unpack_from(">I4s", blob, offset)
@@ -49,6 +52,8 @@ def decode_screenshot(path):
         elif name == b"IEND":
             break
         offset += length + 12
+    if not width or not height:
+        raise SmokeError("Screenshot PNG has no dimensions")
     stride = 3 if kind == 2 else 4
     pitch = width * stride + 1
     pixels = zlib.decompress(scan)
@@ -277,45 +282,87 @@ class Smoke:
         self.step = f"assert rendered {mode} CTA and status contrast"
         width, height, stride, raster = decode_screenshot(screenshot)
 
-        def colors(x1, y1, x2, y2):
+        def pixels(frame, box):
+            x1, y1, x2, y2 = box
             if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
                 raise SmokeError("Screenshot does not cover the expected Canary bounds")
-            return Counter(
-                tuple(raster[y][k:k + 3])
-                for y in range(y1, y2)
-                for k in range(stride * x1, stride * x2, stride)
+            for y in range(y1, y2):
+                for x in range(x1, x2):
+                    k = x * stride
+                    yield x, y, tuple(frame[y][k:k + 3])
+
+        def colors(frame, box):
+            return Counter(color for _, _, color in pixels(frame, box))
+
+        status = (0, 0, width, top)
+        # API 35 portrait fixture: clock at left; system indicators at right.
+        # The unoccupied middle isn't evidence for either cluster.
+        clock = (0, 0, width // 4, top)
+        indicators = (width * 7 // 10, 0, width, top)
+        background, _ = colors(raster, status).most_common(1)[0]
+        x1, y1, x2, y2 = self.bounds_for(tree, "Open Life", clickable=True)
+        span = x2 - x1
+        dx = span // 8
+        dy = (y2 - y1) // 5
+        # The fixture is LTR; trim the right-most quarter containing the chevron.
+        label = (x1 + dx, y1 + dy, x1 + span * 3 // 4, y2 - dy)
+        bg, fg = ((168, 71, 109), (255, 255, 255)) if mode == "light" else ((216, 133, 162), (20, 20, 19))
+        label_ratio = contrast(bg, fg)
+
+        def dispersed(points, min_count, min_columns, min_rows):
+            return (
+                len(points) >= min_count
+                and len({x for x, _, _ in points}) >= min_columns
+                and len({y for _, y, _ in points}) >= min_rows
             )
 
-        status = colors(0, 0, width, top)
-        background, _ = status.most_common(1)[0]
-        # The Android status strip is intentionally dark in both app themes.
-        # Require more than a stray bright pixel; CTA colors separately prove theme.
-        glyphs = [
-            color for color, cnt in status.items() if cnt >= 8
-            and luminance(color) > luminance(background)
-        ]
-        glyph_ratio = max((contrast(background, c) for c in glyphs), default=1)
-        x1, y1, x2, y2 = self.bounds_for(tree, "Open Life", clickable=True)
-        dx = (x2 - x1) // 8
-        dy = (y2 - y1) // 5
-        button = colors(x1 + dx, y1 + dy, x2 - dx, y2 - dy)
-        # Distinct pinned raised-action palettes, measured on native raster, not CSS alone.
-        bg, fg = ((168, 71, 109), (255, 255, 255)) if mode == "light" else ((216, 133, 162), (20, 20, 19))
-        if button.most_common(1)[0][0] != bg or button[fg] < 4:
-            raise SmokeError(f"The expected {mode} action palette was not rendered")
-        ratio = contrast(bg, fg)
-        if min(glyph_ratio, ratio) < 4.5:
-            hints = []
+        def check(frame):
+            ratios = {}
+            for name, box in (("clock", clock), ("right indicators", indicators)):
+                points = [
+                    (x, y, color) for x, y, color in pixels(frame, box)
+                    if luminance(color) > luminance(background) and contrast(color, background) >= 4.5
+                ]
+                if not dispersed(points, 10, 7, 4):
+                    raise SmokeError(f"{mode} status {name} lacks readable glyph coverage")
+                ratios[name] = max(contrast(color, background) for _, _, color in points)
+            ink = [p for p in pixels(frame, label) if p[2] == fg]
+            if colors(frame, label).most_common(1)[0][0] != bg or not dispersed(ink, 12, 10, 5) or label_ratio < 4.5:
+                raise SmokeError(f"{mode} Open Life label lacks readable ink")
+            return ratios
+
+        def painted(frame, box, color):
+            x1, y1, x2, y2 = box
+            for y in range(y1, y2):
+                for x in range(x1, x2):
+                    k = x * stride
+                    frame[y][k:k + 3] = bytes(color)
+
+        def must_reject(edits, expected):
+            changed = [row.copy() for row in raster]
+            for box, color in edits:
+                painted(changed, box, color)
             try:
-                state = self.adb("shell", "dumpsys", "window", "displays")
-                hints = sorted(set(re.findall(r"appearance=[A-Z_|]+", state)))
-            except SmokeError:
-                pass
-            raise SmokeError(
-                f"{mode} contrast too low: status {glyph_ratio:.2f}, action {ratio:.2f}, "
-                f"bar background {background}, appearance flags {hints}"
-            )
-        print(f"PASS rendered {mode}: status {glyph_ratio:.2f}:1, action {ratio:.2f}:1", flush=True)
+                check(changed)
+            except SmokeError as exc:
+                if expected not in str(exc):
+                    raise
+            else:
+                raise SmokeError(f"{mode} rendered negative control incorrectly passed: {expected}")
+
+        ratios = check(raster)
+        # Exercise the same gate without changing the saved screenshot.
+        must_reject([(clock, background)], "status clock")
+        must_reject([(indicators, background)], "status right indicators")
+        mid = width // 2
+        must_reject([(status, background), ((mid, 2, mid + 4, 4), (255, 255, 255))], "status clock")
+        must_reject([(label, bg)], "Open Life label")
+        print(
+            f"PASS rendered {mode}: clock {ratios['clock']:.2f}:1, "
+            f"right indicators {ratios['right indicators']:.2f}:1, action label {label_ratio:.2f}:1; "
+            "all four negative controls rejected",
+            flush=True,
+        )
 
     def assert_system_bar_clearance(self, tree, evidence, filename):
         self.step = "assert Today clears system bars"
@@ -411,7 +458,7 @@ class Smoke:
             failed = sys.exc_info()[0] is not None
             try:
                 self.restore_settings(original_night, original_scale)
-            except SmokeError:
+            except (SmokeError, OSError):
                 if not failed:
                     raise
 
