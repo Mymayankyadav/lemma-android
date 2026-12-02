@@ -172,11 +172,16 @@ class Smoke:
         self.adb("shell", "input", "keyevent", "KEYCODE_BACK")
         self.screen(screen)
 
-    def bounds_for(self, tree, label, clickable=False):
+    def bounds_for(self, tree, label, clickable=False, also_contains=None):
         parents = {child: parent for parent in tree.iter() for child in parent} if clickable else {}
         boxes = []
         for node in self.app_nodes(tree):
-            if self.labels(node) != label:
+            text = self.labels(node)
+            # WebView may expose a landmark's adjacent labels as one accessibility node.
+            if also_contains is not None:
+                if label not in text or also_contains not in text:
+                    continue
+            elif text != label:
                 continue
             if clickable:
                 while node is not None and node.get("package") == PACKAGE and node.get("clickable") != "true":
@@ -204,6 +209,7 @@ class Smoke:
 
     def assert_system_bar_clearance(self, tree, evidence):
         self.step = "assert Today clears system bars"
+        self.screenshot(evidence, "today-system-bars.png")
         state = self.adb("shell", "dumpsys", "window", "displays")
         frames = {}
         for line in state.splitlines():
@@ -216,12 +222,11 @@ class Smoke:
                 box = tuple(map(int, coords))
                 if box[2] > box[0] and box[3] > box[1]:
                     frames.setdefault(side, set()).add(box)
-        header = self.bounds_for(tree, "Lemma")
+        header = self.bounds_for(tree, "Lemma", also_contains="Beta 1 · Offline demo")
         # The Today heading and the Today dock may have identical labels; select the Life dock.
         dock = self.bounds_for(tree, "Life", clickable=True)
         top = max((b[3] for b in frames.get("statusBars", ())), default=0)
         bottom = min((b[1] for b in frames.get("navigationBars", ()) if b[1] > top), default=0)
-        self.screenshot(evidence, "today-system-bars.png")
         if not top or not bottom or header[1] < top or dock[3] > bottom:
             raise SmokeError(f"Canary system-bar clearance failed: status={top}, header={header}, dock={dock}, navigation={bottom}")
         print(f"PASS Today system bars: status ends {top}, header starts {header[1]}, dock ends {dock[3]}, navigation starts {bottom}", flush=True)
@@ -272,8 +277,8 @@ class Smoke:
             self.adb("shell", "am", "force-stop", PACKAGE)
             self.launch()
             big_event = self.enter_event()
-            scaled = self.bounds_for(big_event, EVENT)
             self.screenshot(evidence, "event-font-scale-1.3.png")
+            scaled = self.bounds_for(big_event, EVENT)
             if scaled[3] - scaled[1] <= standard[3] - standard[1]:
                 raise SmokeError("The event heading did not grow at system font scale 1.3")
             print(f"PASS Font scale 1.3: fixture heading grew from {standard[3] - standard[1]} to {scaled[3] - scaled[1]} px", flush=True)
