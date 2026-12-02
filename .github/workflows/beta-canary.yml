@@ -29,7 +29,7 @@ jobs:
         with:
           repository: Mymayankyadav/lemma
           ref: ${{ steps.upstream.outputs.sha }}
-          fetch-depth: 10
+          fetch-depth: 0
           path: upstream
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -47,9 +47,61 @@ jobs:
         run: |
           bash beta/build.sh upstream canary-output
           git rev-parse HEAD > canary-output/beta.sha
+          printf 'Beta head: %s\n' "$(cat canary-output/beta.sha)"
+          printf 'Upstream pin: %s\n' "$(cat canary-output/upstream.sha)"
+          cat canary-output/SHA256SUMS
+          grep 'certificate SHA-256 digest:' canary-output/signer.txt
       - uses: actions/upload-artifact@v4
         with:
           name: Lemma-Canary-Beta1
           path: canary-output/
           if-no-files-found: error
+          retention-days: 7
+
+  emulator:
+    needs: canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Lemma-Canary-Beta1
+          path: canary-output
+      - name: Verify downloaded build identity
+        run: |
+          test "$(cat canary-output/beta.sha)" = "$(git rev-parse HEAD)"
+          test "$(cat canary-output/upstream.sha)" = "$(cat beta/upstream.sha)"
+          cd canary-output
+          sha256sum -c SHA256SUMS
+      - name: Install stock emulator tools
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+      - name: Launch API 35 emulator and smoke-test Canary
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          mkdir -p emulator-evidence
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name lemma-beta --package 'system-images;android-35;google_apis;x86_64'
+          emulator -avd lemma-beta -no-window -no-snapshot -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect > emulator-evidence/emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 300 adb wait-for-device
+          timeout 300 bash -c 'until [[ $(adb shell getprop sys.boot_completed) == *1* ]]; do sleep 2; done'
+          adb shell input keyevent 82
+          python3 beta/tests/device-smoke.py --apk canary-output/Lemma-Canary-Beta1.apk \
+            --evidence-dir emulator-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Lemma-Canary-Beta1-emulator
+          path: emulator-evidence/
+          if-no-files-found: ignore
           retention-days: 7
