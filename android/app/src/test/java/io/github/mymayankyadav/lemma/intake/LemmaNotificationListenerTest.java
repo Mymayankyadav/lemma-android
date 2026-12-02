@@ -86,6 +86,22 @@ public final class LemmaNotificationListenerTest {
         assertNull(life(ZEPTO, new Content("Password reset", "Order confirmed", null)));
     }
 
+    @Test public void vetoesSignAndLogIntoWordingInEveryField() {
+        for (String phrase : List.of(
+                "You signed into your account.", "You logged into your account.",
+                "Sign into your account.", "Log into your account.",
+                "Someone is signing into your account.", "Someone is logging into your account.")) {
+            assertNull(phrase, life(ZEPTO, new Content(phrase, "Order confirmed", null)));
+            assertNull(phrase, life(ZEPTO, new Content("Order confirmed", phrase, "Synthetic update")));
+            assertNull(phrase, life(ZEPTO, new Content("Order confirmed", "Synthetic update", phrase)));
+        }
+        assertNull(life(ZEPTO, new Content("You signed", "into your account", "Order confirmed")));
+        assertEvent(ZEPTO, Provider.ZEPTO, Kind.ORDER_CONFIRMED,
+            new Content("Synthetic shop", "Order confirmed", "Synthetic update"));
+        assertEvent(ZEPTO, Provider.ZEPTO, Kind.ORDER_CONFIRMED,
+            new Content("Synthetic shop", "Synthetic update", "Order confirmed"));
+    }
+
     @Test public void rejectsPromotionsAmbiguousStatesAndOversizeContent() {
         assertNull(life(ZEPTO, new Content("Order now", "Discount on deliveries", null)));
         assertNull(life(ZEPTO, new Content("Your order has not been delivered", null, null)));

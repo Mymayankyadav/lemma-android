@@ -14,8 +14,8 @@ public final class LemmaNotificationListener {
     private static final Pattern DASH = Pattern.compile("\\p{Pd}");
     private static final Pattern SPACE = Pattern.compile("[\\s\\p{Z}\\p{Cc}]+");
     private static final Pattern AUTH = Pattern.compile(
-        "\\b(?:o[. _-]*t[. _-]*p|one[ -]?time|verif(?:y|ication)|sign(?:ed|ing)?[ -]?(?:in|on|up)|"
-        + "log(?:g(?:ed|ing))?[ -]?(?:in|on)|password|pass[ -]?code|pin|cvv|[2m]fa|authentication|authenticate|"
+        "\\b(?:o[. _-]*t[. _-]*p|one[ -]?time|verif(?:y|ication)|sign(?:ed|ing)?[ -]?(?:in(?:to)?|on|up)|"
+        + "log(?:g(?:ed|ing))?[ -]?(?:in(?:to)?|on)|password|pass[ -]?code|pin|cvv|[2m]fa|authentication|authenticate|"
         + "code|magic link|security (?:alert|check)|new (?:device|browser)|account recovery|two[ -]?factor|do not share|"
         + "never share|use [\\p{Nd} -]{4,20} to continue)\\b"
         + "|ओटीपी|पासवर्ड|सत्यापन कोड|साइन इन|पिन|सीवीवी",
