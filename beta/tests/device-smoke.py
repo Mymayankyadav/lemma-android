@@ -295,9 +295,10 @@ class Smoke:
             return Counter(color for _, _, color in pixels(frame, box))
 
         status = (0, 0, width, top)
-        # API 35 portrait fixture: clock at left; system indicators at right.
-        # The unoccupied middle isn't evidence for either cluster.
-        clock = (0, 0, width // 4, top)
+        # API 35 stock portrait fixture: 0..52 at 320px holds the clock
+        # digits; the neighboring notification icon starts farther right.
+        # Require multi-digit width even if a future single icon shifts left.
+        clock = (0, 0, width * 53 // 320, top)
         indicators = (width * 7 // 10, 0, width, top)
         background, _ = colors(raster, status).most_common(1)[0]
         x1, y1, x2, y2 = self.bounds_for(tree, "Open Life", clickable=True)
@@ -323,7 +324,7 @@ class Smoke:
                     (x, y, color) for x, y, color in pixels(frame, box)
                     if luminance(color) > luminance(background) and contrast(color, background) >= 4.5
                 ]
-                if not dispersed(points, 10, 7, 4):
+                if not dispersed(points, 10, 14 if name == "clock" else 7, 4):
                     raise SmokeError(f"{mode} status {name} lacks readable glyph coverage")
                 ratios[name] = max(contrast(color, background) for _, _, color in points)
             ink = [p for p in pixels(frame, label) if p[2] == fg]
@@ -352,6 +353,7 @@ class Smoke:
 
         ratios = check(raster)
         # Exercise the same gate without changing the saved screenshot.
+        # Erase only the clock digits. The adjacent notification stays intact.
         must_reject([(clock, background)], "status clock")
         must_reject([(indicators, background)], "status right indicators")
         mid = width // 2
@@ -493,7 +495,7 @@ class Smoke:
             return
         try:
             self.adb("shell", "rm", "-f", self.remote_xml, timeout=5)
-        except SmokeError:
+        except (SmokeError, OSError):
             pass
 
 
