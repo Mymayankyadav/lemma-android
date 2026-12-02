@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 1 ]]; then
-  echo "Usage: bash scripts/build-community-android.sh <output.apk>" >&2
+if [[ $# -lt 1 || $# -gt 2 || ($# == 2 && $2 != --checks) ]]; then
+  echo "Usage: bash scripts/build-community-android.sh <output.apk> [--checks]" >&2
   exit 2
 fi
 
@@ -11,6 +11,7 @@ android_source=$(git -C "$repo" rev-parse HEAD)
 upstream=8df847d5040d87ec4f8d7ce4cb77a10b8f888c2e
 firebase_blob=40fa0092da0e3107953b8b7531ad1755fcc8d545
 output=$(realpath -m "$1")
+checks=${2:-}
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 
@@ -32,12 +33,24 @@ git -C "$stage" cat-file blob "$firebase_blob" > "$stage/$firebase_path"
 (
   cd "$stage"
   npm ci
+  if [[ $checks == --checks ]]; then
+    ./node_modules/.bin/vitest run tests/unit/android --exclude tests/unit/android/android-shell.test.ts
+  fi
   npm run build:android
   cd android
-  GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon :app:assembleCommunityDebug
+  tasks=()
+  if [[ $checks == --checks ]]; then
+    tasks+=(:app:testCommunityDebugUnitTest :app:lintCommunityDebug)
+  fi
+  GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon "${tasks[@]}" :app:assembleCommunityDebug
 )
 
 mkdir -p "$(dirname "$output")"
+if [[ $checks == --checks ]]; then
+  mkdir -p "$output.reports/junit"
+  cp "$stage/android/app/build/test-results/testCommunityDebugUnitTest/"TEST-*.xml "$output.reports/junit/"
+  cp "$stage/android/app/build/reports/lint-results-communityDebug.html" "$output.reports/"
+fi
 cp "$stage/android/app/build/outputs/apk/community/debug/app-community-debug.apk" "$output"
 printf '{\n  "android": "%s",\n  "upstreamWeb": "%s"\n}\n' "$android_source" "$upstream" > "$output.sources.json"
 printf 'Android source %s\nWeb source %s\n' "$android_source" "$upstream"
