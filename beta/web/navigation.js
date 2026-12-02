@@ -7,6 +7,12 @@ const tabs = document.querySelectorAll('[data-tab]');
 const darkTheme = window.matchMedia('(prefers-color-scheme: dark)');
 const highContrast = window.matchMedia('(prefers-contrast: more)');
 let currentRoute;
+let traversingBack = false;
+const parents = new Map([
+  ['life', 'today'],
+  ['activity', 'life'],
+  ['activity/library-workshop', 'activity'],
+]);
 
 function applyPreference() {
   document.documentElement.dataset.theme = darkTheme.matches ? 'graph-night' : 'graph';
@@ -58,24 +64,44 @@ document.addEventListener('click', (event) => {
   const route = link.hash.slice(1);
   if (!screens.has(route)) return;
   event.preventDefault();
-  if (route === currentRoute) return;
+  if (route === currentRoute || traversingBack) return;
 
-  // Use the actual history entry when the back target led to this screen.
-  if (link.hasAttribute('data-back') && history.state?.from === route) {
-    history.back();
+  if (link.hasAttribute('data-back')) {
+    backTo(route);
     return;
   }
 
   const previousRoute = currentRoute;
-  if (link.hasAttribute('data-back')) {
-    history.replaceState({ route }, '', '#' + route);
-  } else {
-    history.pushState({ route, from: previousRoute }, '', '#' + route);
-  }
+  // Today is the native exit root, even if WebView has older nested entries.
+  history.pushState({ route, from: previousRoute }, '', '#' + route);
   render(route, previousRoute);
 });
 
-window.addEventListener('popstate', () => updateFromLocation(true));
+function backTo(route) {
+  if (traversingBack) return;
+  if (history.state?.from === route) {
+    traversingBack = true;
+    history.back();
+    return;
+  }
+  // Direct links and dock jumps may have no matching predecessor.
+  const previousRoute = currentRoute;
+  history.replaceState({ route }, '', '#' + route);
+  render(route, previousRoute);
+}
+
+// Called by the Canary's native Back handler. Do not ask WebView to pop blindly.
+window.lemmaCanaryBack = () => {
+  const parent = parents.get(currentRoute);
+  if (!parent) return false;
+  backTo(parent);
+  return true;
+};
+
+window.addEventListener('popstate', () => {
+  traversingBack = false;
+  updateFromLocation(true);
+});
 window.addEventListener('hashchange', () => updateFromLocation(true));
 darkTheme.addEventListener('change', applyPreference);
 highContrast.addEventListener('change', applyPreference);

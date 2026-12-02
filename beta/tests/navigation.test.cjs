@@ -91,7 +91,7 @@ function load(fragment = '') {
     docEvents.click(event);
     return event.defaultPrevented;
   }
-  return { document, sections, tabs, history, location, media, click };
+  return { document, sections, tabs, history, location, media, click, androidBack: window.lemmaCanaryBack };
 }
 
 function visible(app, route, title) {
@@ -170,4 +170,34 @@ test('each fixture route has an href, and the shell declares the offline CSP', (
   assert.match(html, /http-equiv="Content-Security-Policy" content="[^"]*connect-src 'none'/);
   assert.doesNotMatch(html, /<script(?! src="navigation\.js" defer><\/script>)/);
   assert.doesNotMatch(html, /(?:src|href)="(?:https?:)?\/\//);
+});
+
+
+test('native Back exits Today after a dock jump from details', () => {
+  const app = load();
+  for (const route of ['life', 'activity', 'activity/library-workshop', 'today']) app.click('#' + route);
+  visible(app, 'today', 'Today');
+  assert.equal(app.history.length, 5);
+  assert.equal(app.androidBack(), false);
+  visible(app, 'today', 'Today');
+});
+
+test('native Back follows the exact parent chain from nested and direct entry', () => {
+  for (const from of ['', '#activity/library-workshop']) {
+    const app = load(from);
+    if (!from) for (const route of ['life', 'activity', 'activity/library-workshop']) app.click('#' + route);
+    for (const [route, title] of [['activity', 'Activity'], ['life', 'Life'], ['today', 'Today']]) {
+      assert.equal(app.androidBack(), true);
+      visible(app, route, title);
+    }
+    assert.equal(app.androidBack(), false);
+  }
+});
+
+test('native Back does not reopen details after jumping to the Life dock', () => {
+  const app = load('#activity/library-workshop');
+  app.click('#life');
+  assert.equal(app.androidBack(), true);
+  visible(app, 'today', 'Today');
+  assert.equal(app.androidBack(), false);
 });

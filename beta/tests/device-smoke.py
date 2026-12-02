@@ -172,23 +172,117 @@ class Smoke:
         self.adb("shell", "input", "keyevent", "KEYCODE_BACK")
         self.screen(screen)
 
-    def run(self, apk):
-        self.find_emulator()
-        self.install(apk)
-        self.offline()
-        self.step = "launch Canary offline"
-        self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
-        self.adb("shell", "wm", "dismiss-keyguard")
-        launch = self.adb("shell", "am", "start", "-W", "-n", ACTIVITY, timeout=30)
-        if not re.search(r"^Status: ok\s*$", launch, re.M):
-            raise SmokeError("Android did not report a successful launch of Canary")
+    def bounds_for(self, tree, label, clickable=False):
+        parents = {child: parent for parent in tree.iter() for child in parent} if clickable else {}
+        boxes = []
+        for node in self.app_nodes(tree):
+            if self.labels(node) != label:
+                continue
+            if clickable:
+                while node is not None and node.get("package") == PACKAGE and node.get("clickable") != "true":
+                    node = parents.get(node)
+                if node is None or node.get("package") != PACKAGE or node.get("enabled") != "true":
+                    continue
+            match = BOUNDS.fullmatch(node.get("bounds", ""))
+            if match:
+                x1, y1, x2, y2 = map(int, match.groups())
+                if x1 < x2 and y1 < y2:
+                    boxes.append((x1, y1, x2, y2))
+        if not boxes:
+            raise SmokeError(f"No visible bounds for {label}")
+        return min(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+
+    def screenshot(self, evidence, name):
+        evidence.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["adb", "-s", self.serial, "exec-out", "screencap", "-p"],
+            capture_output=True, timeout=15, check=False,
+        )
+        if result.returncode or not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SmokeError("Could not capture Canary screenshot")
+        (evidence / name).write_bytes(result.stdout)
+
+    def assert_system_bar_clearance(self, tree, evidence):
+        self.step = "assert Today clears system bars"
+        state = self.adb("shell", "dumpsys", "window", "displays")
+        frames = {}
+        for line in state.splitlines():
+            match = re.search(
+                r"type=(statusBars|navigationBars).*?frame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\].*?visible=true",
+                line,
+            )
+            if match:
+                side, *coords = match.groups()
+                box = tuple(map(int, coords))
+                if box[2] > box[0] and box[3] > box[1]:
+                    frames.setdefault(side, set()).add(box)
+        header = self.bounds_for(tree, "Lemma")
+        # The Today heading and the Today dock may have identical labels; select the Life dock.
+        dock = self.bounds_for(tree, "Life", clickable=True)
+        top = max((b[3] for b in frames.get("statusBars", ())), default=0)
+        bottom = min((b[1] for b in frames.get("navigationBars", ()) if b[1] > top), default=0)
+        self.screenshot(evidence, "today-system-bars.png")
+        if not top or not bottom or header[1] < top or dock[3] > bottom:
+            raise SmokeError(f"Canary system-bar clearance failed: status={top}, header={header}, dock={dock}, navigation={bottom}")
+        print(f"PASS Today system bars: status ends {top}, header starts {header[1]}, dock ends {dock[3]}, navigation starts {bottom}", flush=True)
+
+    def enter_event(self):
         self.tap(self.screen("Today"), "Open Life")
         self.tap(self.screen("Life"), "Activity")
         self.tap(self.screen("Activity"), EVENT)
-        self.screen("Event")
-        for screen in ("Activity", "Life", "Today"):
-            self.back(screen)
+        return self.screen("Event")
+
+    def launch(self):
+        self.step = "launch Canary offline"
+        launch = self.adb("shell", "am", "start", "-W", "-n", ACTIVITY, timeout=30)
+        if not re.search(r"^Status: ok\s*$", launch, re.M):
+            raise SmokeError("Android did not report a successful launch of Canary")
+
+    def assert_leaves_canary(self):
+        self.step = "Android Back exits the Today root"
+        self.adb("shell", "input", "keyevent", "KEYCODE_BACK")
+
+        def exited():
+            state = self.adb("shell", "dumpsys", "activity", "activities")
+            resumed = [line for line in state.splitlines() if "mResumedActivity" in line or "topResumedActivity" in line]
+            return any("ActivityRecord{" in line for line in resumed) and all(PACKAGE not in line for line in resumed)
+
+        self.wait_until(exited, "Android Back did not exit the Canary from Today", seconds=15)
+        print("PASS Android Back from dock Today exits Canary", flush=True)
+
+    def run(self, apk, evidence):
+        self.find_emulator()
+        self.install(apk)
         self.offline()
+        self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        self.adb("shell", "wm", "dismiss-keyguard")
+        original_scale = self.adb("shell", "settings", "get", "system", "font_scale")
+        try:
+            self.adb("shell", "settings", "put", "system", "font_scale", "1.0")
+            self.launch()
+            self.assert_system_bar_clearance(self.screen("Today"), evidence)
+            event = self.enter_event()
+            standard = self.bounds_for(event, EVENT)
+            for screen in ("Activity", "Life", "Today"):
+                self.back(screen)
+            self.tap(self.enter_event(), "Today")
+            self.screen("Today")
+            self.assert_leaves_canary()
+            self.adb("shell", "settings", "put", "system", "font_scale", "1.3")
+            self.adb("shell", "am", "force-stop", PACKAGE)
+            self.launch()
+            big_event = self.enter_event()
+            scaled = self.bounds_for(big_event, EVENT)
+            self.screenshot(evidence, "event-font-scale-1.3.png")
+            if scaled[3] - scaled[1] <= standard[3] - standard[1]:
+                raise SmokeError("The event heading did not grow at system font scale 1.3")
+            print(f"PASS Font scale 1.3: fixture heading grew from {standard[3] - standard[1]} to {scaled[3] - scaled[1]} px", flush=True)
+            self.offline()
+        finally:
+            if original_scale == "null":
+                self.adb("shell", "settings", "delete", "system", "font_scale")
+            elif re.fullmatch(r"\d+(?:\.\d+)?", original_scale):
+                self.adb("shell", "settings", "put", "system", "font_scale", original_scale)
 
     def failure_evidence(self, directory, reason):
         directory.mkdir(parents=True, exist_ok=True)
@@ -227,8 +321,8 @@ def main():
     try:
         if not args.apk.is_file():
             raise SmokeError("The APK file does not exist")
-        smoke.run(args.apk.resolve())
-    except (SmokeError, OSError) as exc:
+        smoke.run(args.apk.resolve(), args.evidence_dir)
+    except (SmokeError, OSError, subprocess.TimeoutExpired) as exc:
         reason = str(exc) if isinstance(exc, SmokeError) else "ADB or the filesystem was unavailable"
         smoke.failure_evidence(args.evidence_dir, reason)
         print(f"FAIL {smoke.step}: {reason}", file=sys.stderr)
