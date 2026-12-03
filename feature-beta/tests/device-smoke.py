@@ -29,6 +29,8 @@ class Device:
         self.package = PACKAGE + ".preflight" if appearance else PACKAGE
         launcher = "AppearanceActivity" if appearance else "MainActivity"
         self.activity = f"{self.package}/{PACKAGE}.{launcher}"
+        runner = "AppearanceInstrumentation" if appearance else "RecoveryInstrumentation"
+        self.runner = f"{self.package}.test/{PACKAGE}.{runner}"
 
     def run(self, *args):
         return subprocess.check_output(self.adb + list(args), text=True, timeout=150).strip()
@@ -125,7 +127,6 @@ class Device:
     def check_back_scenarios(self, apk):
         if "Success" not in self.run("install", "-r", "-t", str(apk)):
             raise AssertionError("Recovery test APK installation failed.")
-        runner = f"{self.package}.test/{PACKAGE}.RecoveryInstrumentation"
         failures = []
         for scenario, expected in {
             "missing": "PASS recovery Back with missing handler",
@@ -133,7 +134,7 @@ class Device:
             "dirty-pad": "PASS Android Back preserves a dirty Pad on Keep editing and discards on confirmation",
         }.items():
             self.shell(f"am force-stop {self.package}")
-            result = self.shell(f"am instrument -w -r -e scenario {scenario} {runner}")
+            result = self.shell(f"am instrument -w -r -e scenario {scenario} {self.runner}")
             if expected not in result or "INSTRUMENTATION_CODE: -1" not in result:
                 failures.append(f"{scenario}: {result}")
             else:

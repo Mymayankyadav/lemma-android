@@ -97,14 +97,6 @@ def host(android, theme):
     inputs = app / "src/androidTest/assets"
     inputs.mkdir(exist_ok=True)
     shutil.copyfile(theme / "fixture/src/main/assets/core-palettes.json", inputs / "core-palettes.json")
-    configure.replace_source(app / "src/androidTest/java" / JAVA_PACKAGE / "RecoveryInstrumentation.java",
-                             ".setClass(getTargetContext(), MainActivity.class)",
-                             ".setClass(getTargetContext(), AppearanceActivity.class)")
-    (app / "src/androidTest/AndroidManifest.xml").write_text(
-        f'<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
-        f'    <instrumentation android:name="{configure.PACKAGE}.RecoveryInstrumentation"\n'
-        f'        android:targetPackage="{PACKAGE}" />\n'
-        f'</manifest>\n')
     shutil.copyfile(KIT / "host/appearance.gradle", app / "appearance.gradle")
     with (app / "build.gradle").open("a") as output:
         output.write("\napply from: 'appearance.gradle'\n")

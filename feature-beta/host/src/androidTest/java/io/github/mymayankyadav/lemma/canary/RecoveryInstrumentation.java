@@ -17,14 +17,18 @@ import java.util.function.BooleanSupplier;
 import org.json.JSONObject;
 
 /** Installed only with the companion test APK. The canary exposes no recovery-test hook. */
-public final class RecoveryInstrumentation extends Instrumentation {
-    private String scenario;
+public class RecoveryInstrumentation extends Instrumentation {
+    protected String scenario;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
-        scenario = arguments.getString("scenario", "");
+        scenario = arguments.getString("scenario", defaultScenario());
         start();
     }
+
+    protected String defaultScenario() { return ""; }
+
+    protected Class<? extends MainActivity> launcher() { return MainActivity.class; }
 
     @Override public void onStart() {
         var report = new Bundle();
@@ -51,7 +55,7 @@ public final class RecoveryInstrumentation extends Instrumentation {
     private MainActivity launchCanary() throws InterruptedException {
         var intent = new Intent(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
-            .setClass(getTargetContext(), MainActivity.class)
+            .setClass(getTargetContext(), launcher())
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         var activity = (MainActivity) startActivitySync(intent);
         var view = activity.getBridge().getWebView();

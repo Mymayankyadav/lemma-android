@@ -2,7 +2,6 @@ package io.github.mymayankyadav.lemma.canary;
 
 import android.app.Activity;
 import android.app.Application;
-import android.app.Instrumentation;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -36,7 +35,7 @@ import java.util.stream.Collectors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-public final class AppearanceInstrumentation extends Instrumentation {
+public final class AppearanceInstrumentation extends RecoveryInstrumentation {
     private static final String PACKAGE = "io.github.mymayankyadav.lemma.canary.preflight";
     private static final String SETTINGS = "#/settings?section=appearance";
     private static final String PREVIEW = "Open native appearance preview";
@@ -44,15 +43,16 @@ public final class AppearanceInstrumentation extends Instrumentation {
     private static final String AUTO = "button:has([data-preview='auto'])";
     private JSONObject palettes;
     private AppearanceActivity activity;
-    private String scenario;
 
-    @Override public void onCreate(Bundle arguments) {
-        super.onCreate(arguments);
-        scenario = arguments.getString("scenario", "regression");
-        start();
-    }
+    @Override protected String defaultScenario() { return "regression"; }
+
+    @Override protected Class<AppearanceActivity> launcher() { return AppearanceActivity.class; }
 
     @Override public void onStart() {
+        if (List.of("missing", "failed", "dirty-pad").contains(scenario)) {
+            super.onStart();
+            return;
+        }
         var result = new Bundle();
         int status = Activity.RESULT_CANCELED;
         String original = null;

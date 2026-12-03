@@ -16,6 +16,7 @@ import android.provider.DocumentsContract;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -69,6 +70,8 @@ final class PadSaveInstrumentation {
             """.formatted(JSONObject.quote(backup), JSONObject.quote(html))), "Could not invoke Core's importer");
         waitFor("strict Core JSON import and inert HTML", () -> test.truthUnchecked("window.padRoundtrip === true"));
         test.report("PAD_SAVE system_create_document exact_utf8 json_core_roundtrip inert_html synthetic_notes_ink");
+        test.report("PAD_SAVE_BYTES json=" + recordedDigest(BACKUP, expected.getString("backup"))
+            + " html=" + recordedDigest(HTML, expected.getString("html")));
 
         // Use two requests in a single page turn: only the real export control may open a picker.
         require(test.truth("""
@@ -234,6 +237,16 @@ final class PadSaveInstrumentation {
 
     private String read(String name) throws Exception {
         return test.shell("cat " + DIRECTORY + "/" + name);
+    }
+
+    private String recordedDigest(String name, String expected) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(expected.getBytes(StandardCharsets.UTF_8));
+        var hex = new StringBuilder();
+        for (byte value : digest) hex.append(Character.forDigit((value & 0xff) >>> 4, 16))
+            .append(Character.forDigit(value & 0x0f, 16));
+        String witness = test.shell("sha256sum " + DIRECTORY + "/" + name);
+        require(witness.startsWith(hex + " "), "Raw file digest differs from the pinned Core exporter");
+        return hex.toString();
     }
 
     private void unchangedDraft() throws Exception {
