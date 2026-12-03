@@ -204,7 +204,8 @@ public final class AppearanceInstrumentation extends Instrumentation {
               const left=Math.max(r.left,0), right=Math.min(r.right,v.width);
               const top=Math.max(r.top,0), bottom=Math.min(r.bottom,v.height);
               const geometry={rect:[r.left,r.top,r.right,r.bottom],
-                viewport:[v.width,v.height,v.offsetLeft,v.offsetTop,v.scale], dpr:devicePixelRatio};
+                viewport:[v.width,v.height,v.offsetLeft,v.offsetTop,v.scale],
+                layoutWidth:innerWidth,dpr:devicePixelRatio};
               if (right<=left || bottom<=top) return geometry;
               for (const fx of [.5,.25,.75]) for (const fy of [.5,.25,.75]) {
                 const x=left+(right-left)*fx,y=top+(bottom-top)*fy;
@@ -231,12 +232,12 @@ public final class AppearanceInstrumentation extends Instrumentation {
         var viewport = geometry.getJSONArray("viewport");
         double pixelRatio = geometry.getDouble("dpr");
         require(viewport.getDouble(2) == 0 && viewport.getDouble(3) == 0 && viewport.getDouble(4) == 1
-                && Math.abs(viewport.getDouble(0) * pixelRatio - area.width()) <= 3,
+                && Math.abs(geometry.getDouble("layoutWidth") * pixelRatio - area.width()) <= 3,
             "Unexpected viewport mapping for " + name + " geometry=" + geometry + " WebView=" + area);
         var point = geometry.getJSONArray("point");
-        float x = (float) (area.x() + point.getDouble(0) * pixelRatio);
-        float y = (float) (area.y() + point.getDouble(1) * pixelRatio);
-        require(area.visible().contains((int) x, (int) y), "Mapped point falls outside the visible WebView: " + area);
+        int x = (int) Math.round(area.x() + point.getDouble(0) * pixelRatio);
+        int y = (int) Math.round(area.y() + point.getDouble(1) * pixelRatio);
+        require(area.visible().contains(x, y), "Mapped point falls outside the visible WebView: " + area);
 
         require(truth("""
             (() => {
@@ -254,7 +255,8 @@ public final class AppearanceInstrumentation extends Instrumentation {
             })()
             """.formatted(query)), "Could not observe the owned touch on " + name);
         try {
-            touch(x, y);
+            // Android's touchscreen tap supplies a finger tool type to the WebView.
+            shell("input touchscreen tap " + x + " " + y);
             waitFor("trusted Android touch and activation of " + name, () -> truthUnchecked("""
                 (() => {
                   const {pointerdown:down,click}=window.appearanceTouchHits||{};
