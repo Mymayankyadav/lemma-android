@@ -139,7 +139,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
         if ("catppuccin".equals(family)) verifyContrastVariants("day", family, day);
         else rendered("day", family, day, false);
         backToSettings();
-        chooseCoreAppearance("button:has([data-preview='auto'])", "auto", family);
+        chooseCoreAuto(family);
         openPreview();
         rendered("auto", family, night, false);
         systemNight(false);
@@ -412,8 +412,16 @@ public final class AppearanceInstrumentation extends Instrumentation {
                       const control=document.querySelector(%s);
                       if(!control || control.disabled) return null;
                       const rect=control.getBoundingClientRect();
-                      const x=rect.left+rect.width/2, y=rect.top+rect.height/2;
-                      return control.contains(document.elementFromPoint(x,y)) ? [x,y,innerWidth] : null;
+                      const left=Math.max(0,rect.left), right=Math.min(innerWidth,rect.right);
+                      const top=Math.max(0,rect.top), bottom=Math.min(innerHeight,rect.bottom);
+                      if(right>left && bottom>top){
+                        for(const horizontal of [.5,.25,.75]) for(const vertical of [.5,.25,.75]){
+                          const x=left+(right-left)*horizontal, y=top+(bottom-top)*vertical;
+                          if(control.contains(document.elementFromPoint(x,y)))return [x,y,innerWidth];
+                        }
+                      }
+                      control.scrollIntoView({block:'center',behavior:'instant'});
+                      return null;
                     })()
                     """.formatted(query)));
                 return point.get() != null && point.get().startsWith("[");
@@ -430,6 +438,25 @@ public final class AppearanceInstrumentation extends Instrumentation {
         });
         double scale = width / coords.getDouble(2);
         touch((float) (origin[0] + coords.getDouble(0) * scale), (float) (origin[1] + coords.getDouble(1) * scale));
+        expectCoreChoice(mode, family);
+    }
+
+    private void chooseCoreAuto(String family) throws Exception {
+        runOnMainSync(() -> activity.getBridge().getWebView().requestFocus());
+        waitFor("selected Day radio keyboard focus", () -> truthUnchecked("""
+            (() => {
+              const control=document.querySelector("button[aria-checked=true]:has([data-preview=day])");
+              if(!control || control.disabled) return false;
+              control.focus();
+              return document.activeElement === control;
+            })()
+            """));
+        // Core's roving radio keyboard action moves from Day to Auto and applies the choice.
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        expectCoreChoice("auto", family);
+    }
+
+    private void expectCoreChoice(String mode, String family) throws Exception {
         String preference = """
             (() => {
               const choice=JSON.parse(localStorage.getItem('lemma.ui')||'{}');
