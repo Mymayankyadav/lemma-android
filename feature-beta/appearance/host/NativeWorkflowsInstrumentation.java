@@ -354,7 +354,8 @@ final class NativeWorkflowsInstrumentation {
 
     private void type(String value) throws Exception {
         require(value.matches("[A-Za-z0-9 :.#+-]+"), "Unsupported synthetic input for Android shell text");
-        test.shell("input text '" + value.replace(" ", "%s") + "'");
+        // UiAutomation passes this single encoded token directly to the Android command.
+        test.shell("input text " + value.replace(" ", "%s"));
     }
 
     private void waitForEditor(String selector, String original) {

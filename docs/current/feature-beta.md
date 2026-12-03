@@ -114,8 +114,10 @@ after reopening.
 ## Installed offline workflows
 
 The appearance companion runs five isolated scenarios after the existing
-launcher, Back, rotation, appearance and Pad checks. Each scenario starts
-the same installed APK from its launcher with fresh app data. Android touch
+launcher, Back, rotation, appearance and Pad Save As checks. Each scenario
+starts the same installed APK from its launcher with fresh app data. The
+runner retains all five results before starting the required Pad restore and
+cold-reopen checks. Android touch
 targets the visible controls. Text is entered once through Android after
 both Android and the intended WebView editor have focus.
 

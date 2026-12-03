@@ -12,6 +12,27 @@ guest() {
   timeout 25 "${device[@]}" shell "$@" | tr -d '\r'
 }
 
+# Confirm the installed target and its test package are idle before starting the next instrumentation.
+settle_package() {
+  local check
+  guest am force-stop "$package" || return 1
+  [[ $(guest pm path "$package") == package:* ]] || return 1
+  [[ $(guest pm path "$package.test") == package:* ]] || return 1
+  for ((check=0; check<20; check++)); do
+    if [[ $(guest "if pidof '$package' '$package.test' >/dev/null; then echo running; else echo stopped; fi") == stopped ]]; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+instrumentation_diagnostics() {
+  printf 'Disposable launcher or instrumentation failure while running %s\n' "$1" >&2
+  guest dumpsys activity processes | grep -F "$package" || true
+  guest logcat -d -t 200 -s ActivityManager AndroidRuntime | grep -F "$package" || true
+}
+
 [[ $(guest getprop ro.boot.qemu) == 1 ]]
 [[ $(guest getprop ro.build.version.sdk) == 36 ]]
 [[ $(guest am get-started-user-state 0) == RUNNING_UNLOCKED ]]
@@ -130,7 +151,31 @@ for assertion in \
   grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/pad-save-instrumentation.log"
 done
 
-[[ $(guest pm clear "$package") == Success ]]
+# The independent clean-data cases run before restore setup so a restore failure still retains all five workflow results.
+workflow_status=0
+for flow in study calendar inbox money quick; do
+  if [[ $(guest pm clear "$package") != Success ]] || ! settle_package; then
+    instrumentation_diagnostics "workflow-$flow setup"
+    workflow_status=1
+    continue
+  fi
+  log="$output/native-workflow-$flow.log"
+  if timeout 240 "${device[@]}" shell am instrument -w -r -e scenario "workflow-$flow" "$component" \
+       | tr -d '\r' | tee "$log"; then
+    if grep -Fx 'INSTRUMENTATION_CODE: -1' "$log" \
+      && grep -Fx 'APPEARANCE_PASS' "$log" \
+      && grep -Fx "INSTRUMENTATION_STATUS: stream=NATIVE_WORKFLOW_PASS $flow" "$log"; then
+      continue
+    fi
+  fi
+  instrumentation_diagnostics "workflow-$flow"
+  workflow_status=1
+done
+
+if [[ $(guest pm clear "$package") != Success ]] || ! settle_package; then
+  instrumentation_diagnostics pad-restore-setup
+  exit 1
+fi
 guest mkdir "$restore"
 restore_created=true
 restore_inputs=$(mktemp -d)
@@ -152,10 +197,13 @@ PY
 for file in "${restore_files[@]}"; do
   timeout 25 "${device[@]}" push "$restore_inputs/$file" "$restore/$file"
 done
-timeout 240 "${device[@]}" shell am instrument -w -r -e scenario pad-restore "$component" \
-  | tr -d '\r' | tee "$output/pad-restore-instrumentation.log"
-grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-restore-instrumentation.log"
-grep -Fx 'APPEARANCE_PASS' "$output/pad-restore-instrumentation.log"
+if ! timeout 240 "${device[@]}" shell am instrument -w -r -e scenario pad-restore "$component" \
+    | tr -d '\r' | tee "$output/pad-restore-instrumentation.log" \
+  || ! grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-restore-instrumentation.log" \
+  || ! grep -Fx 'APPEARANCE_PASS' "$output/pad-restore-instrumentation.log"; then
+  instrumentation_diagnostics pad-restore
+  exit 1
+fi
 for assertion in \
   'PAD_RESTORE_KEEP real_export_real_open preview_unchanged keep_unchanged saved_unchanged' \
   'PAD_RESTORE_REPLACE working_copy_only saved_revision_unchanged_until_save' \
@@ -166,27 +214,14 @@ for assertion in \
   grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/pad-restore-instrumentation.log"
 done
 
-guest am force-stop "$package"
-[[ -z $(guest "pidof '$package' || true") ]]
-timeout 120 "${device[@]}" shell am instrument -w -r -e scenario pad-restore-reopen "$component" \
-  | tr -d '\r' | tee "$output/pad-restore-reopen.log"
-grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-restore-reopen.log"
-grep -Fx 'APPEARANCE_PASS' "$output/pad-restore-reopen.log"
+if ! settle_package \
+  || ! timeout 120 "${device[@]}" shell am instrument -w -r -e scenario pad-restore-reopen "$component" \
+    | tr -d '\r' | tee "$output/pad-restore-reopen.log" \
+  || ! grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-restore-reopen.log" \
+  || ! grep -Fx 'APPEARANCE_PASS' "$output/pad-restore-reopen.log"; then
+  instrumentation_diagnostics pad-restore-reopen
+  exit 1
+fi
 grep -Fx 'INSTRUMENTATION_STATUS: stream=PAD_RESTORE_REOPEN explicit_save cold_reopen exact_text_ink previous_revision other_checkpoint_unchanged' "$output/pad-restore-reopen.log"
 
-workflow_status=0
-for flow in study calendar inbox money quick; do
-  [[ $(guest pm clear "$package") == Success ]]
-  log="$output/native-workflow-$flow.log"
-  if timeout 240 "${device[@]}" shell am instrument -w -r -e scenario "workflow-$flow" "$component" \
-       | tr -d '\r' | tee "$log"; then
-    if grep -Fx 'INSTRUMENTATION_CODE: -1' "$log" \
-      && grep -Fx 'APPEARANCE_PASS' "$log" \
-      && grep -Fx "INSTRUMENTATION_STATUS: stream=NATIVE_WORKFLOW_PASS $flow" "$log"; then
-      continue
-    fi
-  fi
-  printf 'Installed native workflow failed: %s\n' "$flow" >&2
-  workflow_status=1
-done
 exit "$workflow_status"
