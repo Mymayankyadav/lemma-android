@@ -4,6 +4,9 @@ import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.req
 import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.waitFor;
 
 import android.graphics.Point;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.WindowInsets;
 
 import java.util.HashSet;
@@ -30,6 +33,8 @@ final class NativeWorkflowsInstrumentation {
     private static final String PRACTICE_STORE = snapshot("lemma.v6.demo.practice-topics.v1", "{}");
     private static final String TASK_STORE = snapshot("lemma.v6.demo.tasks.v1", "{}");
     private static final String MONEY_STORE = snapshot("lemma.money-demo.v1:default", "{}");
+
+    private enum Touch { REGULAR, DISABLED_CONTROL, SYNCHRONIZED }
 
     private final AppearanceInstrumentation test;
     private final AppearanceActivity activity;
@@ -66,7 +71,7 @@ final class NativeWorkflowsInstrumentation {
         disabledSave();
         check("no preselected rating or receipt", "!document.querySelector(" + quote(selected) + ") && "
             + events + ".length === " + initial);
-        tap(SHEET_BUTTON, "Save", false);
+        tap(SHEET_BUTTON, "Save", Touch.DISABLED_CONTROL);
         check("blank rating tap left the sheet and receipts intact",
             exists(DIALOG) + " && !document.querySelector(" + quote(selected) + ") && " + events + ".length === " + initial);
         tap(DIALOG + " [role='radiogroup'] [role='radio']", "Good");
@@ -250,26 +255,56 @@ final class NativeWorkflowsInstrumentation {
         String saved = entries + ".filter(entry => entry.merchantText === " + quote(merchant) + ")";
         String receipt = MONEY_STORE + ".state?.mode === 'demo' && "
             + saved + ".length === 1 && " + saved + "[0].amountMinor === -12000 && "
-            + saved + "[0].kind === 'expense' && " + saved + "[0].status === 'posted' && " + ledger + ".length === 1 && "
-            + ledger + "[0].querySelector('.money-entry-amount')?.textContent.includes('₹120')";
-        await("one synthetic ₹120 expense in the actual ledger", receipt);
+            + saved + "[0].kind === 'expense' && " + saved + "[0].status === 'posted'";
+        String value = ledger + "[0]?.querySelector('.money-entry-amount')";
+        String rowReceipt = receipt + " && " + ledger + ".length === 1";
+        String masked = rowReceipt + " && !!" + value + "?.querySelector('.money-mask')";
+        String unmasked = rowReceipt + " && " + value + "?.textContent.trim() === '₹120'";
+        try {
+            await("trusted submit navigated from Log money to Spend", "location.hash === '#/money/spend'");
+            await("one posted demo receipt with exact merchant and amount", receipt);
+            await("initially masked matching row in the Spend ledger", masked);
+        } catch (AssertionError failure) {
+            String state = test.evaluate("({route:location.hash, mode:" + MONEY_STORE + ".state?.mode, matching:"
+                + saved + ".map(row => ({amountMinor:row.amountMinor,kind:row.kind,status:row.status})), visibleRows:"
+                + ledger + ".length, displayedAmount:" + value + "?.textContent.trim()})");
+            throw new AssertionError(failure.getMessage() + " evidence=" + state, failure);
+        }
         String id = string(saved + "[0].id");
+        setDemoMoneyBlur(false);
+        await("the same one-time expense visibly shows exactly ₹120", unmasked);
         reload();
-        await("same single ledger entry after WebView reload", receipt + " && " + saved + "[0].id === " + quote(id)
+        await("same single ledger entry after WebView reload", unmasked + " && " + saved + "[0].id === " + quote(id)
             + " && " + entries + ".every(entry => entry.merchantText !== " + quote(cancelled) + ")");
+        setDemoMoneyBlur(true);
+        await("the original demo privacy setting masks the same ledger row again", masked);
         setBeta(false);
         tap(CAPTURE);
         dialog("Capture");
         check("ordinary Capture provides no Beta menu or Money controls",
             "!document.querySelector('[role=menu][aria-label=Add], [aria-label=\"Money capture\"]')");
-        test.report("NATIVE_MONEY opt_in draft_cancel one_demo_expense_12000 merchant ledger_reload opt_out");
+        test.report("NATIVE_MONEY opt_in draft_cancel one_demo_expense_12000 merchant ledger_reload demo_blur_restored opt_out");
+    }
+
+    private void setDemoMoneyBlur(boolean enabled) throws Exception {
+        require(test.truth(MONEY_STORE + ".state?.mode === 'demo'"), "Expected only the local synthetic Money store");
+        String label = "Blur amounts on open";
+        String control = target("label:has(input[role='switch'])", label) + "?.querySelector('input')";
+        tap("button[aria-label='Money options']");
+        tap(DIALOG + " a[href='#/money/settings']", "Money settings");
+        await("existing demo blur switch before change", control + "?.checked === " + !enabled);
+        tap("label:has(input[role='switch'])", label);
+        await("existing demo blur switch and receipt agree", control + "?.checked === " + enabled
+            + " && " + MONEY_STORE + ".state?.settings.blurAmounts === " + enabled);
+        tap("main.money-page button[aria-label='Back']");
+        await("returned to the same Spend ledger", "location.hash === '#/money/spend'");
     }
 
     private void quickCapture() throws Exception {
         setBeta(true);
         openQuick();
         disabledSave();
-        tap(SHEET_BUTTON, "Save", false);
+        tap(SHEET_BUTTON, "Save", Touch.DISABLED_CONTROL);
         check("blank Quick Capture was not saved", exists(QUICK_TEXT) + " && " + QUICK_STORE + ".length === 0");
         enter(QUICK_TEXT, "Synthetic cancelled quick capture");
         tap(DIALOG + " button[aria-label='Close']");
@@ -280,7 +315,7 @@ final class NativeWorkflowsInstrumentation {
         String body = "Synthetic Android quick capture";
         openQuick();
         enter(QUICK_TEXT, body);
-        tap(SHEET_BUTTON, "Save");
+        tap(SHEET_BUTTON, "Save", Touch.SYNCHRONIZED);
         await("one text-only Quick Capture saved", "!" + exists(DIALOG) + " && " + QUICK_STORE + ".length === 1 && "
             + QUICK_STORE + "[0].body === " + quote(body) + " && " + QUICK_STORE + "[0].status === 'open' && "
             + QUICK_STORE + "[0].attachments.length === 0 && document.querySelector('.v7-app-toast')?.textContent.includes('Saved for sorting')");
@@ -382,9 +417,10 @@ final class NativeWorkflowsInstrumentation {
 
     private void tap(String selector) throws Exception { tap(selector, null); }
 
-    private void tap(String selector, String name) throws Exception { tap(selector, name, true); }
+    private void tap(String selector, String name) throws Exception { tap(selector, name, Touch.REGULAR); }
 
-    private void tap(String selector, String name, boolean expectOwnedTouch) throws Exception {
+    private void tap(String selector, String name, Touch touch) throws Exception {
+        boolean expectOwnedTouch = touch != Touch.DISABLED_CONTROL;
         String element = target(selector, name);
         String subject = name == null ? selector : name;
         await("find and scroll the visible control " + subject, """
@@ -489,7 +525,13 @@ final class NativeWorkflowsInstrumentation {
                 }
             });
             before = test.evaluate("window.nativeWorkflowStateAfterTap?.()");
-            injection = test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
+            if (touch == Touch.SYNCHRONIZED) {
+                // Inject a single finger gesture through Android's window dispatcher after the IME transition.
+                dispatchFingerTap(point[0]);
+                injection = "one synchronous Android finger gesture";
+            } else {
+                injection = test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
+            }
             if (expectOwnedTouch) {
                 await("trusted native touch reached " + subject, """
                     (() => {
@@ -502,7 +544,8 @@ final class NativeWorkflowsInstrumentation {
             throw new AssertionError(failure.getMessage() + " WebView=" + screen[0] + " geometry=" + measurement[0]
                 + " pixels=" + point[0] + " before=" + before + " input=" + injection
                 + " events=" + test.evaluate("window.nativeWorkflowTouchEvents")
-                + " after=" + test.evaluate("window.nativeWorkflowStateAfterTap?.()"), failure);
+                + " after=" + test.evaluate("window.nativeWorkflowStateAfterTap?.()")
+                + " Android=" + androidTouchState(), failure);
         } finally {
             test.evaluate("""
                 window.nativeWorkflowTouch?.abort();
@@ -510,6 +553,52 @@ final class NativeWorkflowsInstrumentation {
                 delete window.nativeWorkflowTouchEvents;
                 delete window.nativeWorkflowStateAfterTap;
                 """);
+        }
+    }
+
+    private String androidTouchState() throws Exception {
+        String insets = test.onMain(() -> {
+            var decor = activity.getWindow().getDecorView();
+            var view = activity.getBridge().getWebView();
+            var root = decor.getRootWindowInsets();
+            return "windowFocus=" + decor.hasWindowFocus() + ", webViewFocus=" + view.hasFocus()
+                + ", imeVisible=" + (root != null && root.isVisible(WindowInsets.Type.ime()))
+                + ", imeBottom=" + (root == null ? -1 : root.getInsets(WindowInsets.Type.ime()).bottom);
+        });
+        var state = new StringBuilder(insets);
+        for (String line : test.shell("dumpsys window windows").split("\R")) {
+            String detail = line.trim();
+            if (detail.startsWith("mCurrentFocus=") || detail.startsWith("mImeInputTarget=")
+                || detail.startsWith("mImeLayeringTarget=") || detail.startsWith("mImeControlTarget=")) {
+                state.append(", ").append(detail);
+            }
+        }
+        return state.toString();
+    }
+
+    private void dispatchFingerTap(Point point) {
+        var finger = new MotionEvent.PointerProperties();
+        finger.id = 0;
+        finger.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        var coords = new MotionEvent.PointerCoords();
+        coords.x = point.x;
+        coords.y = point.y;
+        coords.pressure = 1;
+        coords.size = 1;
+        long downTime = SystemClock.uptimeMillis();
+        for (int action : new int[] { MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP }) {
+            var event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1,
+                new MotionEvent.PointerProperties[] {finger}, new MotionEvent.PointerCoords[] {coords},
+                0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            try {
+                require(test.getUiAutomation().injectInputEvent(event, true), "Android refused the touchscreen event " + action);
+            } finally {
+                event.recycle();
+            }
+            if (action == MotionEvent.ACTION_DOWN) {
+                SystemClock.sleep(50);
+                coords.pressure = 0;
+            }
         }
     }
 
