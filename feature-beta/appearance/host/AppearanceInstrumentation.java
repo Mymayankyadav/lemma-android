@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class AppearanceInstrumentation extends Instrumentation {
@@ -78,7 +79,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
             verifyFamily("Catppuccin Latte Dark OLED", "catppuccin-oled", "catppuccin-latte-dark-oled", "catppuccin-latte");
             report("APPEARANCE_PALETTES four_auto_families six_palettes twelve_variants 96_contrast_pairs");
 
-            selectFamily("Catppuccin Latte Dark OLED");
+            selectFamily("Catppuccin Latte Dark OLED", "catppuccin-oled");
             assertRecreation();
             settings();
             openPreview();
@@ -123,22 +124,22 @@ public final class AppearanceInstrumentation extends Instrumentation {
             && truthUnchecked("location.hash === " + JSONObject.quote(SETTINGS)));
     }
 
-    private void selectFamily(String title) throws Exception {
-        click("button[aria-label=" + JSONObject.quote(title) + "]", null);
+    private void selectFamily(String title, String family) throws Exception {
+        chooseCoreAppearance("button[aria-label=" + JSONObject.quote(title) + "]", "night", family);
     }
 
     private void verifyFamily(String title, String family, String night, String day) throws Exception {
-        selectFamily(title);
+        selectFamily(title, family);
         openPreview();
         verifyContrastVariants("night", family, night);
         backToSettings();
         systemNight(true);
-        click("button:has([data-preview='day'])", null);
+        chooseCoreAppearance("button:has([data-preview='day'])", "day", family);
         openPreview();
         if ("catppuccin".equals(family)) verifyContrastVariants("day", family, day);
         else rendered("day", family, day, false);
         backToSettings();
-        click("button:has([data-preview='auto'])", null);
+        chooseCoreAppearance("button:has([data-preview='auto'])", "auto", family);
         openPreview();
         rendered("auto", family, night, false);
         systemNight(false);
@@ -157,12 +158,20 @@ public final class AppearanceInstrumentation extends Instrumentation {
     private CanaryAppearanceView.Rendered rendered(String mode, String family, String palette, boolean high)
             throws Exception {
         final String id = palette + (high ? "-high" : "");
-        waitFor("native " + mode + "/" + family + "/" + id, () -> {
+        try {
+            waitFor("native " + mode + "/" + family + "/" + id, () -> {
+                var current = preview();
+                var state = current == null ? null : onMain(current::getRendered);
+                return state != null && mode.equals(state.getMode()) && family.equals(state.getFamily())
+                    && id.equals(state.getPalette());
+            });
+        } catch (AssertionError failure) {
             var current = preview();
             var state = current == null ? null : onMain(current::getRendered);
-            return state != null && mode.equals(state.getMode()) && family.equals(state.getFamily())
-                && id.equals(state.getPalette());
-        });
+            String observed = state == null ? "no native preview" :
+                state.getMode() + "/" + state.getFamily() + "/" + state.getPalette();
+            throw new AssertionError(failure.getMessage() + ". Native preview rendered " + observed, failure);
+        }
         var state = onMain(preview()::getRendered);
         var expected = palettes.getJSONObject(id);
         for (var entry : colors(state.getColors()).entrySet()) {
@@ -220,7 +229,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
     }
 
     private void denyMalformedAndStale() throws Exception {
-        String before = new org.json.JSONArray("[" + evaluate("window.lemmaAppearanceGeneration") + "]").getString(0);
+        String before = new JSONArray("[" + evaluate("window.lemmaAppearanceGeneration") + "]").getString(0);
         String valid = "1|" + before + "|day|warm";
         String page = "https://localhost/lemma/?demo=1" + SETTINGS;
         String document = AppearanceRequest.document(page);
@@ -369,16 +378,70 @@ public final class AppearanceInstrumentation extends Instrumentation {
         var area = onMain(() -> view.sampleRegion(role));
         int[] origin = new int[2];
         runOnMainSync(() -> activity.getWindow().getDecorView().getLocationOnScreen(origin));
+        touch(area.centerX() + origin[0], area.centerY() + origin[1]);
+    }
+
+    private void touch(float x, float y) {
         long start = SystemClock.uptimeMillis();
         for (int action : new int[]{MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
-            var event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
-                area.centerX() + origin[0], area.centerY() + origin[1], 0);
+            var event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0);
             try {
                 event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
                 sendPointerSync(event);
             } finally {
                 event.recycle();
             }
+        }
+    }
+
+    private void chooseCoreAppearance(String selector, String mode, String family) throws Exception {
+        String query = JSONObject.quote(selector);
+        require(truth("""
+            (() => {
+              const control=document.querySelector(%s);
+              if(!control || control.disabled) return false;
+              control.scrollIntoView({block:'center',behavior:'instant'});
+              return true;
+            })()
+            """.formatted(query)), "Could not locate the Core appearance radio " + selector);
+        var point = new AtomicReference<String>();
+        waitFor("visible Core appearance radio " + selector, () -> {
+            try {
+                point.set(evaluate("""
+                    (() => {
+                      const control=document.querySelector(%s);
+                      if(!control || control.disabled) return null;
+                      const rect=control.getBoundingClientRect();
+                      const x=rect.left+rect.width/2, y=rect.top+rect.height/2;
+                      return control.contains(document.elementFromPoint(x,y)) ? [x,y,innerWidth] : null;
+                    })()
+                    """.formatted(query)));
+                return point.get() != null && point.get().startsWith("[");
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+        var coords = new JSONArray(point.get());
+        int[] origin = new int[2];
+        int width = onMain(() -> {
+            WebView view = activity.getBridge().getWebView();
+            view.getLocationOnScreen(origin);
+            return view.getWidth();
+        });
+        double scale = width / coords.getDouble(2);
+        touch((float) (origin[0] + coords.getDouble(0) * scale), (float) (origin[1] + coords.getDouble(1) * scale));
+        String preference = """
+            (() => {
+              const choice=JSON.parse(localStorage.getItem('lemma.ui')||'{}');
+              return [choice.mode||'auto',choice.family||'warm'];
+            })()
+            """;
+        String expected = new JSONArray(List.of(mode, family)).toString();
+        try {
+            waitFor("Core stored " + mode + "/" + family,
+                () -> truthUnchecked("JSON.stringify(" + preference + ") === " + JSONObject.quote(expected)));
+        } catch (AssertionError failure) {
+            throw new AssertionError(failure.getMessage() + ". Core stored " + evaluate(preference), failure);
         }
     }
 

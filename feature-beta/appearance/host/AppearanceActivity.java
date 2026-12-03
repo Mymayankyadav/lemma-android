@@ -107,6 +107,7 @@ public final class AppearanceActivity extends MainActivity {
         if (preview == null) return false;
         if (preview.getParent() instanceof FrameLayout parent) parent.removeView(preview);
         webView.setVisibility(View.VISIBLE);
+        if (active) webView.requestFocus();
         preview = null;
         return true;
     }
