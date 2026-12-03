@@ -33,6 +33,8 @@ canary requires the same signing certificate.
 
 Run the actual launcher on a disposable API 36 emulator with no account or private data.
 The test enables airplane mode and clears the canary package on that emulator.
+Keep the generated `Lemma-Feature-Canary-Test.apk` beside the app APK. Its
+instrumentation runs the synthetic Back recovery cases on the installed app.
 
 ```sh
 python3 feature-beta/tests/device-smoke.py /tmp/lemma-feature-canary/Lemma-Feature-Canary.apk emulator-5554

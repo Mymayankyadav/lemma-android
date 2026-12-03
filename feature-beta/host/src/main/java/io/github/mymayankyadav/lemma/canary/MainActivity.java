@@ -50,12 +50,23 @@ public final class MainActivity extends BridgeActivity {
         });
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                webView.evaluateJavascript("window.lemmaCanaryBack?.(" + webView.canGoBack() + ") === true",
-                    result -> {
-                        if ("true".equals(result)) moveTaskToBack(true);
-                    });
+                String dispatch = "(() => { try { return typeof window.lemmaCanaryBack === 'function'"
+                    + " ? window.lemmaCanaryBack(" + webView.canGoBack() + ") : 'unavailable';"
+                    + " } catch { return 'unavailable'; } })()";
+                webView.evaluateJavascript(dispatch, result -> {
+                    switch (result == null ? "" : result) {
+                        case "\"handled\"" -> { }
+                        case "\"background\"" -> moveTaskToBack(true);
+                        default -> backgroundForRecovery();
+                    }
+                });
             }
         });
+    }
+
+    private void backgroundForRecovery() {
+        // A missing or failed page handler cannot tell us whether navigation would discard edits.
+        moveTaskToBack(true);
     }
 
     @Override public void onConfigurationChanged(Configuration configuration) {

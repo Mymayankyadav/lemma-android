@@ -1,7 +1,7 @@
 import { backStep, closeTopLayer, hasOpenLayer } from './links';
 import { topLayerOwnsHistory } from '../ui/v7/layers';
 
-/** Return true only when Android should background the task. Navigation stays inside Core's router. */
+/** Return the native outcome. Navigation stays inside Core's router. */
 export function installCanaryBack(readRoute: () => string, goBack: () => void, openToday: () => void) {
   Object.assign(window, {
     lemmaCanaryBack(canGoBack: boolean) {
@@ -10,7 +10,7 @@ export function installCanaryBack(readRoute: () => string, goBack: () => void, o
       if (step === 'close-layer') closeTopLayer();
       else if (step === 'history-back') goBack();
       else if (step === 'home') openToday();
-      return step === 'minimise';
+      return step === 'minimise' ? 'background' : 'handled';
     },
   });
 }

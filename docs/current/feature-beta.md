@@ -18,6 +18,9 @@ Core can keep an unsaved editor open, go back in the app, or ask Android to
 background the task from Today. The activity handles rotation and size changes
 with the same WebView. The offline startup uses this Back handler with Core's
 production native services disabled.
+If Core cannot handle Back during startup or recovery, Android backgrounds the
+task and preserves its current route. The companion instrumentation APK tests
+an absent handler and a throwing handler without adding a hook to the app APK.
 
 ## Local checks
 
@@ -34,6 +37,8 @@ production native services disabled.
   viewport change, guarded an unsaved Pad, returned through app history, and
   requested backgrounding at Today. The device test separately exercises
   the Android Back button, activity identity, rotation and screen resizing.
+  It also keeps an unsaved Pad value, discards after explicit confirmation,
+  and exercises the recovery fallback on the installed app.
 - The historical Canary's local navigation regression passed 9 of 9 tests.
 
 ## Boundaries and remaining gates

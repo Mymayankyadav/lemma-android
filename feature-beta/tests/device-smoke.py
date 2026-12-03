@@ -12,6 +12,8 @@ PACKAGE = "io.github.mymayankyadav.lemma.canary"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 LAYOUT = "/data/local/tmp/lemma-feature-beta.xml"
 DRAFT = "Synthetic canary draft"
+PAD_DRAFT = "Synthetic Pad Back draft"
+EDITOR = "android.widget.EditText"
 
 
 def wait_for(condition, description, seconds=90):
@@ -37,7 +39,7 @@ class Device:
         value = self.shell(f"rm -f {LAYOUT} && uiautomator dump {LAYOUT} >/dev/null && cat {LAYOUT}")
         return list(ET.fromstring(value[value.index("<?xml"):]).iter("node"))
 
-    def find(self, label, timeout=55):
+    def find(self, label=None, timeout=55, *, widget=None):
         deadline = time.monotonic() + timeout
         names = []
         while time.monotonic() < deadline:
@@ -50,17 +52,29 @@ class Device:
                 if node.get("package") != PACKAGE:
                     continue
                 labels = [node.get("text", ""), node.get("content-desc", "")]
-                if any(re.fullmatch(label, name, re.IGNORECASE) for name in labels):
+                class_name = node.get("class", "")
+                if ((widget is None or class_name == widget)
+                        and (label is None or any(re.fullmatch(label, name, re.IGNORECASE) for name in labels))):
                     return node
                 names.extend(name for name in labels if name)
-        raise AssertionError(f"Missing {label!r} in the canary WebView. Visible labels: {names}")
+        raise AssertionError(f"Missing {label or widget!r} in the canary WebView. Visible labels: {names}")
 
-    def tap(self, label):
-        node = self.find(label)
+    def tap(self, label=None, timeout=55, *, widget=None):
+        node = self.find(label, timeout, widget=widget)
         left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds", "")))
         if right <= left or bottom <= top:
             raise AssertionError(f"No tappable area for {label!r}")
         self.shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+
+    def tap_scrolling(self, label, *, widget=None):
+        width, height = map(int, re.findall(r"(\d+)x(\d+)", self.shell("wm size"))[-1])
+        for _ in range(4):
+            try:
+                self.tap(label, timeout=4, widget=widget)
+                return
+            except AssertionError:
+                self.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 3} 300")
+        self.tap(label, widget=widget)
 
     def launch(self):
         result = self.shell(
@@ -116,6 +130,40 @@ class Device:
         finally:
             self.shell(f"wm size {original_size}; wm user-rotation {rotation}")
 
+    def check_dirty_pad(self):
+        self.tap("Settings")
+        self.tap_scrolling(r"Data and account(?: .*)?")
+        self.tap("Open saved notes")
+        self.find("Lemma Pad")
+        self.tap(r"Path: .*")
+        self.tap("Real Analysis")
+        self.tap(r"Checkpoint: .*")
+        self.tap(r"CP4 .*Compactness")
+        self.tap_scrolling(None, widget=EDITOR)
+        self.shell("input text Synthetic%sPad%sBack%sdraft")
+        self.find(PAD_DRAFT, widget=EDITOR)
+        self.close_keyboard()
+        self.back()
+        self.find(r"Save your Pad before leaving\?")
+        self.tap("Keep editing")
+        self.find(PAD_DRAFT, widget=EDITOR)
+        self.close_keyboard()
+        self.back()
+        self.tap("Discard and leave")
+        self.find(r"Checkpoint: Choose a checkpoint")
+        print("PASS Android Back preserves a dirty Pad on Keep editing and discards on confirmation", flush=True)
+
+    def check_recovery(self, apk):
+        if "Success" not in self.run("install", "-r", "-t", str(apk)):
+            raise AssertionError("Recovery test APK installation failed.")
+        runner = f"{PACKAGE}.test/{PACKAGE}.RecoveryInstrumentation"
+        for scenario in ("missing", "failed"):
+            result = self.shell(f"am instrument -w -e scenario {scenario} {runner}")
+            expected = f"PASS recovery Back with {scenario} handler"
+            if expected not in result or "INSTRUMENTATION_CODE: -1" not in result:
+                raise AssertionError(result)
+            print(expected, flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -144,6 +192,9 @@ def main():
     device.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
     if "Success" not in device.run("install", "-r", str(args.apk.resolve())):
         raise AssertionError("Canary APK installation failed.")
+    recovery_apk = args.apk.resolve().with_name("Lemma-Feature-Canary-Test.apk")
+    if not recovery_apk.is_file():
+        raise SystemExit("Build the companion recovery test APK in the same directory.")
     if device.shell(f"pm clear {PACKAGE}") != "Success":
         raise AssertionError("Could not begin with fresh canary state.")
     device.launch()
@@ -162,7 +213,7 @@ def main():
     print("PASS Calendar and its Tasks view in Android WebView", flush=True)
 
     device.tap("Capture")
-    device.tap(r"What do you want to add\?")
+    device.tap(widget=EDITOR)
     device.shell("input text Synthetic%scanary%sdraft")
     device.find(DRAFT)
     device.close_keyboard()
@@ -191,6 +242,8 @@ def main():
         raise AssertionError("Canary returned in a different activity after Back from Today.")
     device.find("Today")
     print("PASS Back from Today backgrounds and retains the same task", flush=True)
+    device.check_dirty_pad()
+    device.check_recovery(recovery_apk)
 
 
 if __name__ == "__main__":

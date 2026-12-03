@@ -9,6 +9,7 @@ android {
         targetSdk rootProject.ext.targetSdkVersion
         versionCode 2
         versionName '1.0-feature-beta'
+        testInstrumentationRunner 'io.github.mymayankyadav.lemma.canary.RecoveryInstrumentation'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_21

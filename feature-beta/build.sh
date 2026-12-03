@@ -53,27 +53,31 @@ cp -R "$stage/packaging/android/gradle" "$app/android/"
 cp "$stage/packaging/android/gradlew" "$app/android/gradlew"
 cp "$base_host/settings.gradle" "$app/android/settings.gradle"
 cp "$kit/host/build.gradle" "$host/build.gradle"
-cp -R "$kit/host/src/main/." "$host/src/main/"
+cp -R "$kit/host/src/." "$host/src/"
 cp "$kit/host/capacitor.config.json" "$assets/"
 printf '[]\n' > "$assets/capacitor.plugins.json"
 mv "$app/dist-android" "$assets/public"
-if ! (cd "$app/android" && ./gradlew --no-daemon :app:lintDebug :app:assembleDebug); then
+if ! (cd "$app/android" && ./gradlew --no-daemon :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest); then
   lint="$host/build/reports/lint-results-debug.html"
   if [[ -f "$lint" ]]; then cp "$lint" "$output/lint-results-debug.html"; fi
   exit 1
 fi
 
 apk="$host/build/outputs/apk/debug/app-debug.apk"
+test_apk="$host/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
 python3 "$kit/configure.py" apk "$apk"
 "$tools/aapt" dump badging "$apk" > "$stage/badging.txt"
 python3 "$verify" apk "$stage/badging.txt"
 "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$stage/manifest.xml"
 python3 "$verify" manifest "$stage/manifest.xml"
 "$tools/apksigner" verify --print-certs "$apk" > "$stage/signer.txt"
+"$tools/apksigner" verify --print-certs "$test_apk" > "$stage/test-signer.txt"
+cmp "$stage/signer.txt" "$stage/test-signer.txt"
 
 cp "$apk" "$output/Lemma-Feature-Canary.apk"
+cp "$test_apk" "$output/Lemma-Feature-Canary-Test.apk"
 cp "$stage/manifest.xml" "$stage/signer.txt" "$output/"
 cp "$host/build/reports/lint-results-debug.html" "$output/"
 printf '{\n  "android": "%s",\n  "androidBase": "%s",\n  "core": "%s"\n}\n' \
   "$android" "$base" "$core" > "$output/sources.json"
-(cd "$output" && sha256sum Lemma-Feature-Canary.apk > SHA256SUMS && cat SHA256SUMS)
+(cd "$output" && sha256sum Lemma-Feature-Canary.apk Lemma-Feature-Canary-Test.apk > SHA256SUMS && cat SHA256SUMS)
