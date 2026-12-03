@@ -28,6 +28,18 @@ def source(root):
                              "function Appearance({settings}")
     configure.replace_source(settings, '  {isFlagOn(\'v7Paper\')&&<PaperChoice/>}',
                              '  <NativeAppearancePreview/>\n  {isFlagOn(\'v7Paper\')&&<PaperChoice/>}')
+    shutil.copyfile(KIT / "web/localPadSave.ts", root / "platform/localPadSave.ts")
+    pad = root / "features/pad/LocalPadWorkspace.tsx"
+    configure.replace_source(pad, "import {isNative} from '../../platform/native';",
+                             "import {isNative} from '../../platform/native';\n"
+                             "import {saveLocalPad} from '../../platform/localPadSave';")
+    configure.replace_source(pad, """        const {shareFile} = await import('../../platform/files');
+        const blob = new Blob([file.contents], {type: file.type.split(';')[0]});
+        if (!await shareFile(blob, file.filename, 'Save your Local Pad', canExport)) throw new Error('Share sheet unavailable');
+        setResult('Choose where to save your Pad.');""", """        setResult('');
+        const outcome = await saveLocalPad(format, file.contents);
+        setResult(outcome === 'saved' ? 'Pad copy saved.' : outcome === 'cancelled'
+          ? 'Save As cancelled. Your Pad is unchanged.' : 'Could not save a Pad copy. Your Pad is unchanged.');""")
 
 
 def merge_pins(host, qualified, allowed):
@@ -76,17 +88,46 @@ def host(android, theme):
     for src_path, name in [
         ("src/main/java", "AppearanceActivity.java"),
         ("src/main/java", "AppearanceRequest.java"),
+        ("src/main/java", "PadDocumentSave.java"),
+        ("src/main/java", "PadSavePayload.java"),
         ("src/androidTest/java", "AppearanceInstrumentation.java"),
+        ("src/androidTest/java", "PadSaveInstrumentation.java"),
     ]:
         shutil.copyfile(KIT / "host" / name, app / src_path / JAVA_PACKAGE / name)
     inputs = app / "src/androidTest/assets"
     inputs.mkdir(exist_ok=True)
     shutil.copyfile(theme / "fixture/src/main/assets/core-palettes.json", inputs / "core-palettes.json")
+    configure.replace_source(app / "src/androidTest/java" / JAVA_PACKAGE / "RecoveryInstrumentation.java",
+                             ".setClass(getTargetContext(), MainActivity.class)",
+                             ".setClass(getTargetContext(), AppearanceActivity.class)")
+    (app / "src/androidTest/AndroidManifest.xml").write_text(
+        f'<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        f'    <instrumentation android:name="{configure.PACKAGE}.RecoveryInstrumentation"\n'
+        f'        android:targetPackage="{PACKAGE}" />\n'
+        f'</manifest>\n')
     shutil.copyfile(KIT / "host/appearance.gradle", app / "appearance.gradle")
     with (app / "build.gradle").open("a") as output:
         output.write("\napply from: 'appearance.gradle'\n")
     configure.replace_source(app / "src/main/AndroidManifest.xml", 'android:name=".MainActivity"',
                              'android:name=".AppearanceActivity"')
+    configure.replace_source(app / "src/main/AndroidManifest.xml", "    <application",
+                             """    <queries>
+        <package android:name="com.android.documentsui" />
+        <package android:name="com.google.android.documentsui" />
+        <provider android:authorities="com.android.externalstorage.documents" />
+    </queries>
+    <application""")
+    main = app / "src/main/java" / JAVA_PACKAGE / "MainActivity.java"
+    configure.replace_source(main, "        bridge.setWebViewClient(new BridgeWebViewClient(bridge) {",
+                             """        bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
+            @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+                super.doUpdateVisitedHistory(view, url, reload);
+                bundledHistoryChanged(url);
+            }
+""")
+    configure.replace_source(main, "    protected boolean closeLocalSurface() { return false; }",
+                             "    protected void bundledHistoryChanged(String url) {}\n\n"
+                             "    protected boolean closeLocalSurface() { return false; }")
     configure.replace_source(app / "src/main/res/values/canary.xml", '>Lemma Canary<',
                              '>Lemma Appearance Canary<')
     cap = app / "src/main/assets/capacitor.config.json"
@@ -113,6 +154,13 @@ def apk(path, badging, manifest, theme):
         raise ValueError(f"Unexpected permissions: {permissions}")
 
     root = ET.parse(manifest).getroot()
+    queries = root.find("queries")
+    if queries is None or {(node.tag, tuple(node.attrib.items())) for node in queries} != {
+        ("package", ((ANDROID + "name", "com.android.documentsui"),)),
+        ("package", ((ANDROID + "name", "com.google.android.documentsui"),)),
+        ("provider", ((ANDROID + "authorities", "com.android.externalstorage.documents"),)),
+    }:
+        raise ValueError("Unexpected document picker visibility")
     application = root.find("application")
     if (application is None or application.get(ANDROID + "allowBackup") != "false"
             or application.get(ANDROID + "usesCleartextTraffic") != "false"):
@@ -131,6 +179,8 @@ def apk(path, badging, manifest, theme):
 
     with ZipFile(path) as artifact:
         names = artifact.namelist()
+        if any(name.endswith("/pad-fixture.js") for name in names):
+            raise ValueError("Pad importer test fixture entered the application APK")
         packaged = sorted(name for name in names if name.startswith("lib/"))
         expected = [f"lib/{abi}/libandroidx.graphics.path.so"
                     for abi in ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")]

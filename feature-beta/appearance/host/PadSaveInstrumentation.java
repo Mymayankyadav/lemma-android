@@ -1,0 +1,326 @@
+package io.github.mymayankyadav.lemma.canary;
+
+import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.require;
+import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.waitFor;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Process;
+import android.provider.DocumentsContract;
+import android.view.KeyEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import java.nio.charset.StandardCharsets;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Exercises the launcher's existing Pad controls and the Android system chooser on a wiped AVD. */
+final class PadSaveInstrumentation {
+    private static final String FIXTURE = "LemmaPadSaveAsFixture";
+    private static final String DIRECTORY = "/sdcard/Download/" + FIXTURE;
+    private static final String BACKUP = "lemma-pad.json";
+    private static final String HTML = "lemma-pad.html";
+    private static final String ROUTE = "#/pad?path=real-analysis&checkpoint=CP4";
+    private static final String NOTES = "Synthetic Pad ∑ & <script>window.padExecuted=true</script>\nkeep this draft";
+    private static final Set<String> PICKERS = Set.of("com.android.documentsui", "com.google.android.documentsui");
+    private final AppearanceInstrumentation test;
+    private final AppearanceActivity activity;
+
+    PadSaveInstrumentation(AppearanceInstrumentation test, AppearanceActivity activity) {
+        this.test = test;
+        this.activity = activity;
+    }
+
+    void run() throws Exception {
+        openPad();
+        waitFor("owned Pad save generation", () -> test.truthUnchecked("!!window.lemmaPadSaveGeneration"));
+        enterNotesAndInk();
+        try (var asset = test.getContext().getAssets().open("pad-fixture.js")) {
+            test.evaluate(new String(asset.readAllBytes(), StandardCharsets.UTF_8));
+        }
+        JSONObject expected = new JSONObject(test.evaluate("window.padExpected = PadSaveFixture.snapshot()"));
+        require(expected.getJSONObject("edit").getString("text").equals(NOTES),
+            "The installed Pad snapshot lost the synthetic text");
+
+        attempt(true);
+        chooseFixture();
+        save();
+        status("Pad copy saved.");
+        String backup = read(BACKUP);
+        require(backup.equals(expected.getString("backup")), "Saved JSON differs from the pinned export bytes");
+
+        attempt(false);
+        chooseFixture();
+        save();
+        status("Pad copy saved.");
+        String html = read(HTML);
+        require(html.equals(expected.getString("html")), "Saved HTML differs from the pinned export bytes");
+        require(test.truth("""
+            PadSaveFixture.verify(%s, %s, window.padExpected)
+              .then(result => window.padRoundtrip = result)
+              .catch(() => window.padRoundtrip = false);
+            true
+            """.formatted(JSONObject.quote(backup), JSONObject.quote(html))), "Could not invoke Core's importer");
+        waitFor("strict Core JSON import and inert HTML", () -> test.truthUnchecked("window.padRoundtrip === true"));
+        test.report("PAD_SAVE system_create_document exact_utf8 json_core_roundtrip inert_html synthetic_notes_ink");
+
+        // Use two requests in a single page turn: only the real export control may open a picker.
+        require(test.truth("""
+            (() => {
+              const button = [...document.querySelectorAll('[aria-label="Pad export"] button')]
+                .find(control => control.textContent.trim() === 'Export Pad backup');
+              const bridge = window.lemmaPadSave, generation = window.lemmaPadSaveGeneration;
+              const id = '11111111111111111111111111111111';
+              button.click();
+              const original = bridge.onmessage;
+              bridge.onmessage = event => {
+                if (event.data === id + '|refused') window.padRepeatRefused = true;
+                else original(event);
+              };
+              bridge.postMessage('1|' + generation + '|' + id + '|b|' + window.padExpected.backup);
+              return true;
+            })()
+            """), "Could not exercise an overlapping save request");
+        waitFor("system picker for cancellation", () -> picker() != null);
+        if (test.shell("dumpsys input_method").contains("mInputShown=true")) {
+            test.shell("input keyevent KEYCODE_BACK");
+            waitFor("picker keyboard dismissed", () -> !test.onMain(activity::hasWindowFocus) && picker() != null);
+        }
+        test.shell("input keyevent KEYCODE_BACK");
+        status("Save As cancelled. Your Pad is unchanged.");
+        require(test.truth("window.padRepeatRefused === true"), "A repeated request did not return an explicit refusal");
+        require(read(BACKUP).equals(backup) && read(HTML).equals(html), "Cancel or repeat changed an existing fixture");
+        require(test.shell("find " + DIRECTORY + " -type f | wc -l").trim().equals("2"),
+            "Cancel or repeat created an extra synthetic document");
+        unchangedDraft();
+        test.report("PAD_SAVE_CANCEL real_picker_cancel no_success no_new_file repeated_request_refused");
+
+        failWrite();
+        unchangedDraft();
+        test.report("PAD_SAVE_ERROR authorized_local_open_failed no_success draft_preserved");
+
+        denyInvalidRequests(backup, html);
+        test.report("PAD_SAVE_DENIAL wrong_route stale_generation foreign_frame bad_format bad_payload oversized invalid_destination");
+
+        attempt(true);
+        chooseFixture();
+        editPickerFilename("lemma-stale.json");
+        require(test.truth("history.pushState(history.state, '', '#/settings'); true"),
+            "Could not retire the Pad route while the picker was showing");
+        waitFor("native host observed navigation with the picker still open", () -> test.onMain(() ->
+            activity.getBridge().getWebView().getUrl().endsWith("#/settings")) && picker() != null);
+        save();
+        waitFor("host regained focus after stale selection", () -> test.onMain(activity::hasWindowFocus));
+        require(test.shell("test -f " + DIRECTORY + "/lemma-stale.json && test ! -s " + DIRECTORY
+            + "/lemma-stale.json && echo unwritten").trim().equals("unwritten"),
+            "The picker wrote a payload after its owning Pad route was retired");
+        require(test.truth("document.querySelector('[aria-label=\"Local Pad workspace\"]')?.textContent.includes('Pad copy saved.') !== true"),
+            "A retired route received a false success");
+        test.report("PAD_SAVE_LIFECYCLE picker_return_after_navigation payload_discarded");
+    }
+
+    private void openPad() throws Exception {
+        test.click("a[href='#/settings']", null);
+        test.click("a[href='#/settings?section=data']", null);
+        test.click("a[href='#/pad']", "Open saved notes");
+        test.click("button[aria-label^='Path:']", null);
+        test.click("label.v7-radio-row, button[role=option]", "Real Analysis");
+        test.click("button[aria-label^='Checkpoint:']", null);
+        test.click("label.v7-radio-row, button[role=option]", "CP4 · Compactness");
+        waitFor("Local Pad editor from launcher", () -> test.truthUnchecked(
+            "location.hash === " + JSONObject.quote(ROUTE) + " && !!document.querySelector('textarea.local-pad-paper')"));
+    }
+
+    private void enterNotesAndInk() throws Exception {
+        require(test.truth("""
+            (() => {
+              const field = document.querySelector('textarea.local-pad-paper');
+              const text = %s;
+              Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, text);
+              field.setSelectionRange(text.length, text.length);
+              field.dispatchEvent(new Event('input', {bubbles:true}));
+              return true;
+            })()
+            """.formatted(JSONObject.quote(NOTES))), "Could not enter synthetic Pad notes");
+        require(test.truth("document.querySelector('svg.local-pad-ink').scrollIntoView({block:'center'}); true"),
+            "Could not bring the actual Pad paper into view");
+        var display = test.visibleWebView();
+        require(display != null, "Pad WebView is not in the foreground");
+        String point = """
+            (() => {
+              const svg = document.querySelector('svg.local-pad-ink');
+              const r = svg.getBoundingClientRect(), v = visualViewport;
+              const x = (Math.max(0,r.left)+Math.min(v.width,r.right))/2;
+              const y = (Math.max(0,r.top)+Math.min(v.height,r.bottom))/2;
+              return svg.contains(document.elementFromPoint(x,y)) ? [x/v.width,y/v.height] : null;
+            })()
+            """;
+        waitFor("visible hit on Pad SVG", () -> test.truthUnchecked("(" + point + ") !== null"));
+        var touch = new JSONArray(test.evaluate(point));
+        float x = (float) (display.x() + touch.getDouble(0) * display.width());
+        float y = (float) (display.y() + touch.getDouble(1) * display.height());
+        require(display.visible().contains(Math.round(x), Math.round(y)), "Pad ink touch missed the WebView");
+        test.touch(x, y);
+        waitFor("completed Pad ink from Android MotionEvent", () -> test.truthUnchecked(
+            "/^M\\d+ \\d+h\\.01$/.test(document.querySelector('svg.local-pad-ink path:not([opacity])')?.getAttribute('d')||'')"));
+    }
+
+    private void attempt(boolean json) throws Exception {
+        test.click("[aria-label='Pad export'] button", json ? "Export Pad backup" : "Export readable Pad");
+        waitFor("Android system create-document chooser", () -> picker() != null);
+    }
+
+    private AccessibilityNodeInfo picker() {
+        var root = test.getUiAutomation().getRootInActiveWindow();
+        return root != null && root.getPackageName() != null && PICKERS.contains(root.getPackageName().toString()) ? root : null;
+    }
+
+    private AccessibilityNodeInfo namedPickerControl(String label) {
+        var root = picker();
+        if (root == null) return null;
+        for (var node : root.findAccessibilityNodeInfosByText(label)) {
+            if (node.getText() != null && label.equalsIgnoreCase(node.getText().toString())) {
+                for (var target = node; target != null; target = target.getParent()) {
+                    if (target.isClickable() && target.isEnabled() && target.isVisibleToUser()) return target;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void chooseFixture() {
+        // The production start location is primary:Download. The test selects its own subfolder.
+        waitFor("owned Download subfolder " + FIXTURE, () -> namedPickerControl(FIXTURE) != null);
+        require(namedPickerControl(FIXTURE).performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            "Could not open the owned local fixture directory");
+        waitFor("Save control in the owned folder", () -> namedPickerControl("Save") != null);
+    }
+
+    private void editPickerFilename(String name) {
+        waitFor("system file name field", () -> nameField(picker()) != null);
+        var value = new Bundle();
+        value.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, name);
+        require(nameField(picker()).performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, value),
+            "Could not name the synthetic stale selection");
+    }
+
+    private static AccessibilityNodeInfo nameField(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        if ("android.widget.EditText".contentEquals(node.getClassName()) && node.isEditable()) return node;
+        for (int index = 0; index < node.getChildCount(); index++) {
+            var child = nameField(node.getChild(index));
+            if (child != null) return child;
+        }
+        return null;
+    }
+
+    private void save() {
+        waitFor("system Save button", () -> namedPickerControl("Save") != null);
+        require(namedPickerControl("Save").performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            "Could not explicitly confirm the system destination");
+    }
+
+    private void status(String text) {
+        waitFor(text, () -> test.onMain(activity::hasWindowFocus) && test.truthUnchecked(
+            "document.querySelector('[aria-label=\"Local Pad workspace\"] > p[role=status]')?.textContent === "
+                + JSONObject.quote(text)));
+    }
+
+    private String read(String name) throws Exception {
+        return test.shell("cat " + DIRECTORY + "/" + name);
+    }
+
+    private void unchangedDraft() throws Exception {
+        require(test.truth("""
+            document.querySelector('textarea.local-pad-paper')?.value === %s &&
+            !!document.querySelector('svg.local-pad-ink path:not([opacity])')
+            """.formatted(JSONObject.quote(NOTES))), "Save As altered the current Pad");
+    }
+
+    private void failWrite() throws Exception {
+        Uri owned = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download/" + FIXTURE + "/" + HTML);
+        int access = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        require(activity.checkUriPermission(owned, Process.myPid(), Process.myUid(), access) == PackageManager.PERMISSION_GRANTED,
+            "The real chooser did not grant the exact local fixture URI");
+        String original = read(HTML);
+        sendTestResult(owned, access);
+        require(read(HTML).equals(original), "The canary accepted replacement of an existing document");
+        String file = DIRECTORY + "/" + HTML;
+        require(test.shell("mv " + file + " " + file + ".original && mkdir " + file + " && echo prepared")
+            .trim().equals("prepared"), "Could not make the owned fixture URI unwritable");
+        try {
+            require(!PadDocumentSave.write(activity.getContentResolver(), owned, new byte[]{1}, new CancellationSignal()),
+                "The platform unexpectedly opened the fixture directory for writing");
+            sendTestResult(owned, access);
+        } finally {
+            require(test.shell("rmdir " + file + " && mv " + file + ".original " + file + " && echo restored")
+                .trim().equals("restored"), "Could not restore the disposable HTML fixture");
+        }
+    }
+
+    private void sendTestResult(Uri owned, int access) throws Exception {
+        var intercepted = test.addMonitor(new IntentFilter(Intent.ACTION_CREATE_DOCUMENT),
+            new Instrumentation.ActivityResult(Activity.RESULT_OK, new Intent().setData(owned).addFlags(access)), true);
+        try {
+            test.click("[aria-label='Pad export'] button", "Export readable Pad");
+            status("Could not save a Pad copy. Your Pad is unchanged.");
+            require(intercepted.getHits() == 1, "Fixture did not drive the same document-result handler");
+        } finally {
+            test.removeMonitor(intercepted);
+        }
+    }
+
+    private void denyInvalidRequests(String backup, String html) throws Exception {
+        expectRefused("x", JSONObject.quote(backup), "window.lemmaPadSaveGeneration");
+        expectRefused("b", JSONObject.quote(backup.replace("\"version\":1", "\"version\":1,\"uri\":\"content://foreign/file\"")),
+            "window.lemmaPadSaveGeneration");
+        expectRefused("h", JSONObject.quote(html.replace("</pre>", "<script>window.padExecuted=true</script></pre>")),
+            "window.lemmaPadSaveGeneration");
+        expectRefused("b", "'x'.repeat(1_000_001)", "window.lemmaPadSaveGeneration");
+        require(test.truth("window.retiredPadSave = window.lemmaPadSaveGeneration;"
+            + "history.pushState(history.state, '', '#/settings'); true"), "Could not leave the Pad route");
+        waitFor("wrong-route generation cleared", () -> test.truthUnchecked("window.lemmaPadSaveGeneration === null"));
+        expectRefused("b", JSONObject.quote(backup), "window.retiredPadSave");
+        require(test.truth("history.pushState(history.state, '', " + JSONObject.quote(ROUTE) + "); true"),
+            "Could not return to the owned route");
+        waitFor("new Pad route generation", () -> test.truthUnchecked(
+            "!!window.lemmaPadSaveGeneration && window.lemmaPadSaveGeneration !== window.retiredPadSave"));
+        expectRefused("b", JSONObject.quote(backup), "window.retiredPadSave");
+        require(test.truth("""
+            (() => {
+              const frame = document.createElement('iframe');
+              document.body.append(frame);
+              const port = frame.contentWindow?.lemmaPadSave;
+              if (port) port.postMessage('1|' + window.lemmaPadSaveGeneration +
+                '|22222222222222222222222222222222|b|' + window.padExpected.backup);
+              return true;
+            })()
+            """), "Could not probe the subframe boundary");
+        // A later accepted main-frame request must still open its own picker.
+        require(picker() == null, "A subframe opened a system picker");
+        require(!PadDocumentSave.localDocument(Uri.parse("content://com.android.providers.downloads.documents/document/3"))
+            && !PadDocumentSave.localDocument(Uri.parse("content://cloud.example/document/primary%3ADownload%2Fx"))
+            && !PadDocumentSave.localDocument(Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload")),
+            "A foreign provider or a directory tree qualified as the destination");
+    }
+
+    private void expectRefused(String format, String body, String generation) throws Exception {
+        require(test.truth("""
+            (() => {
+              const id = '33333333333333333333333333333333', bridge = window.lemmaPadSave;
+              window.padDenied = false;
+              bridge.onmessage = event => {window.padDenied = event.data === id + '|refused';};
+              bridge.postMessage('1|' + %s + '|' + id + '|%s|' + %s);
+              return true;
+            })()
+            """.formatted(generation, format, body)), "Malformed fixture request was not submitted");
+        waitFor("explicit native refusal", () -> test.truthUnchecked("window.padDenied === true"));
+        require(picker() == null, "A refused request opened a system picker");
+    }
+}

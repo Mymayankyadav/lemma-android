@@ -67,7 +67,9 @@ public final class AppearanceInstrumentation extends Instrumentation {
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setClassName(PACKAGE, AppearanceActivity.class.getName())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            if ("split-touch".equals(scenario)) {
+            if ("pad-save".equals(scenario)) {
+                new PadSaveInstrumentation(this, activity).run();
+            } else if ("split-touch".equals(scenario)) {
                 splitEntryAndTouches();
             } else {
                 require("regression".equals(scenario), "Unknown appearance test scenario");
@@ -162,9 +164,9 @@ public final class AppearanceInstrumentation extends Instrumentation {
         backToSettings();
     }
 
-    private record WebGeometry(Rect visible, int x, int y, int width, int height) {}
+    record WebGeometry(Rect visible, int x, int y, int width, int height) {}
 
-    private WebGeometry visibleWebView() {
+    WebGeometry visibleWebView() {
         return onMain(() -> {
             WebView view = activity.getBridge().getWebView();
             if (!activity.hasWindowFocus() || !view.isShown()) return null;
@@ -554,7 +556,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
         touch(area.centerX() + origin[0], area.centerY() + origin[1]);
     }
 
-    private void touch(float x, float y) {
+    void touch(float x, float y) {
         long start = SystemClock.uptimeMillis();
         for (int action : new int[]{MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
             var event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0);
@@ -601,7 +603,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
         }
     }
 
-    private void click(String selector, String text) throws Exception {
+    void click(String selector, String text) throws Exception {
         String script = """
             (() => {
               const label = %s;
@@ -627,7 +629,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
         });
     }
 
-    private String evaluate(String script) throws Exception {
+    String evaluate(String script) throws Exception {
         var result = new AtomicReference<String>();
         var ready = new CountDownLatch(1);
         runOnMainSync(() -> {
@@ -641,11 +643,11 @@ public final class AppearanceInstrumentation extends Instrumentation {
         return result.get();
     }
 
-    private boolean truth(String script) throws Exception {
+    boolean truth(String script) throws Exception {
         return "true".equals(evaluate(script));
     }
 
-    private boolean truthUnchecked(String script) {
+    boolean truthUnchecked(String script) {
         try {
             return truth(script);
         } catch (Exception failure) {
@@ -653,13 +655,13 @@ public final class AppearanceInstrumentation extends Instrumentation {
         }
     }
 
-    private <T> T onMain(Supplier<T> read) {
+    <T> T onMain(Supplier<T> read) {
         var result = new AtomicReference<T>();
         runOnMainSync(() -> result.set(read.get()));
         return result.get();
     }
 
-    private String shell(String command) throws Exception {
+    String shell(String command) throws Exception {
         try (var input = new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(command))) {
             return new String(input.readAllBytes(), StandardCharsets.UTF_8);
         }
@@ -676,7 +678,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
         }
     }
 
-    private static void waitFor(String label, java.util.function.BooleanSupplier condition) {
+    static void waitFor(String label, java.util.function.BooleanSupplier condition) {
         long limit = SystemClock.elapsedRealtime() + 25_000;
         do {
             if (condition.getAsBoolean()) return;
@@ -685,11 +687,11 @@ public final class AppearanceInstrumentation extends Instrumentation {
         throw new AssertionError("Timed out waiting for " + label);
     }
 
-    private static void require(boolean valid, String why) {
+    static void require(boolean valid, String why) {
         if (!valid) throw new AssertionError(why);
     }
 
-    private void report(String value) {
+    void report(String value) {
         var state = new Bundle();
         state.putString("stream", value + "\n");
         sendStatus(0, state);

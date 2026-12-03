@@ -9,7 +9,6 @@ import xml.etree.ElementTree as ET
 
 
 PACKAGE = "io.github.mymayankyadav.lemma.canary"
-ACTIVITY = f"{PACKAGE}/.MainActivity"
 LAYOUT = "/data/local/tmp/lemma-feature-beta.xml"
 DRAFT = "Synthetic canary draft"
 EDITOR = "android.widget.EditText"
@@ -25,8 +24,11 @@ def wait_for(condition, description, seconds=90):
 
 
 class Device:
-    def __init__(self, adb, serial):
+    def __init__(self, adb, serial, appearance):
         self.adb = [adb, "-s", serial]
+        self.package = PACKAGE + ".preflight" if appearance else PACKAGE
+        launcher = "AppearanceActivity" if appearance else "MainActivity"
+        self.activity = f"{self.package}/{PACKAGE}.{launcher}"
 
     def run(self, *args):
         return subprocess.check_output(self.adb + list(args), text=True, timeout=150).strip()
@@ -48,7 +50,7 @@ class Device:
                 continue
             names = []
             for node in nodes:
-                if node.get("package") != PACKAGE:
+                if node.get("package") != self.package:
                     continue
                 labels = [node.get("text", ""), node.get("content-desc", "")]
                 class_name = node.get("class", "")
@@ -67,16 +69,17 @@ class Device:
 
     def launch(self):
         result = self.shell(
-            f"am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {ACTIVITY}"
+            f"am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {self.activity}"
         )
-        if PACKAGE not in result or not ("Status: ok" in result or "Status: timeout" in result):
+        if self.package not in result or not ("Status: ok" in result or "Status: timeout" in result):
             raise AssertionError(result)
         wait_for(self.resumed_activity, "Canary activity did not reach the foreground.")
 
     def resumed_activity(self):
         activities = self.shell("dumpsys activity activities")
-        match = re.search(r"topResumedActivity=ActivityRecord\{([0-9a-f]+)\s+u\d+ "
-                          + re.escape(ACTIVITY), activities)
+        components = {self.activity, self.activity.replace(f"/{PACKAGE}.", "/.")}
+        match = re.search(r"topResumedActivity=ActivityRecord\{([0-9a-f]+)\s+u\d+ (?:"
+                          + "|".join(map(re.escape, sorted(components))) + r")(?:\s|\})", activities)
         return match.group(1) if match else None
 
     def back(self):
@@ -122,14 +125,14 @@ class Device:
     def check_back_scenarios(self, apk):
         if "Success" not in self.run("install", "-r", "-t", str(apk)):
             raise AssertionError("Recovery test APK installation failed.")
-        runner = f"{PACKAGE}.test/{PACKAGE}.RecoveryInstrumentation"
+        runner = f"{self.package}.test/{PACKAGE}.RecoveryInstrumentation"
         failures = []
         for scenario, expected in {
             "missing": "PASS recovery Back with missing handler",
             "failed": "PASS recovery Back with failed handler",
             "dirty-pad": "PASS Android Back preserves a dirty Pad on Keep editing and discards on confirmation",
         }.items():
-            self.shell(f"am force-stop {PACKAGE}")
+            self.shell(f"am force-stop {self.package}")
             result = self.shell(f"am instrument -w -r -e scenario {scenario} {runner}")
             if expected not in result or "INSTRUMENTATION_CODE: -1" not in result:
                 failures.append(f"{scenario}: {result}")
@@ -144,8 +147,9 @@ def main():
     parser.add_argument("apk", type=Path)
     parser.add_argument("serial")
     parser.add_argument("--adb", default="adb")
+    parser.add_argument("--appearance", action="store_true")
     args = parser.parse_args()
-    device = Device(args.adb, args.serial)
+    device = Device(args.adb, args.serial, args.appearance)
     if not args.serial.startswith("emulator-") or device.shell("getprop ro.boot.qemu") != "1":
         raise SystemExit("Use a disposable Android emulator with no accounts or private data.")
     if device.shell("getprop sys.boot_completed") != "1":
@@ -164,12 +168,12 @@ def main():
     else:
         raise AssertionError("Expected airplane mode with no default network before opening the APK.")
     device.shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
-    if "Success" not in device.run("install", "-r", str(args.apk.resolve())):
+    if not args.appearance and "Success" not in device.run("install", "-r", str(args.apk.resolve())):
         raise AssertionError("Canary APK installation failed.")
-    recovery_apk = args.apk.resolve().with_name("Lemma-Feature-Canary-Test.apk")
+    recovery_apk = args.apk.resolve().with_name(args.apk.stem + "-Test.apk")
     if not recovery_apk.is_file():
         raise SystemExit("Build the companion recovery test APK in the same directory.")
-    if device.shell(f"pm clear {PACKAGE}") != "Success":
+    if device.shell(f"pm clear {device.package}") != "Success":
         raise AssertionError("Could not begin with fresh canary state.")
     device.launch()
     device.find("Today")

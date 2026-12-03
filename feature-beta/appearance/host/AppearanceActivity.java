@@ -20,6 +20,7 @@ public final class AppearanceActivity extends MainActivity {
     private String document;
     private String generation;
     private CanaryAppearanceView preview;
+    private PadDocumentSave padSave;
 
     @Override protected void load() {
         // Register before Bridge.load makes the first navigation.
@@ -27,11 +28,13 @@ public final class AppearanceActivity extends MainActivity {
         if (view != null) {
             view.getSettings().setBlockNetworkLoads(true);
             prepareLocalSurface(view);
+            padSave = new PadDocumentSave(this, view);
             bridgeBuilder.addWebViewListener(new WebViewListener() {
                 @Override public void onPageStarted(WebView sender) {
                     if (sender == webView) {
                         document = null;
                         revokeGeneration();
+                        padSave.pageStarted();
                     }
                 }
 
@@ -40,6 +43,7 @@ public final class AppearanceActivity extends MainActivity {
                         document = AppearanceRequest.document(url);
                         revokeGeneration();
                         publishGeneration();
+                        padSave.committed(url);
                     }
                 }
             });
@@ -68,12 +72,28 @@ public final class AppearanceActivity extends MainActivity {
         super.onResume();
         active = true;
         publishGeneration();
+        if (padSave != null) padSave.resume();
     }
 
     @Override public void onPause() {
         active = false;
         revokeGeneration();
+        if (padSave != null) padSave.pause();
         super.onPause();
+    }
+
+    @Override protected void bundledHistoryChanged(String url) {
+        if (padSave != null) padSave.navigation(url);
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused && padSave != null) padSave.focus();
+    }
+
+    @Override public void onDestroy() {
+        if (padSave != null) padSave.destroy();
+        super.onDestroy();
     }
 
     private void revokeGeneration() {

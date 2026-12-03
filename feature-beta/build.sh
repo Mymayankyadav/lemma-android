@@ -65,6 +65,11 @@ app="$stage/app"
   node_modules/.bin/vite build --mode android --outDir dist-android/lemma --emptyOutDir
   python3 "$kit/configure.py" bundle dist-android/lemma/index.html
   node scripts/android-web.mjs
+  if "$appearance"; then
+    # Compile the pinned exporter/importer into the companion APK only.
+    cp "$kit/appearance/test/"pad-fixture.{ts,config.mjs} .
+    node_modules/.bin/vite build --config pad-fixture.config.mjs --outDir "$stage/pad-tests" --emptyOutDir
+  fi
 )
 
 host="$app/android/app"
@@ -80,6 +85,7 @@ printf '[]\n' > "$assets/capacitor.plugins.json"
 mv "$app/dist-android" "$assets/public"
 if "$appearance"; then
   python3 "$kit/appearance/variant.py" host "$app/android" "$theme"
+  cp "$stage/pad-tests/pad-fixture.js" "$host/src/androidTest/assets/"
   mkdir -p "$host/libs"
   cp "$aar" "$host/libs/appearance.aar"
   printf '%s  %s\n' "$digest" "$host/libs/appearance.aar" | sha256sum --check

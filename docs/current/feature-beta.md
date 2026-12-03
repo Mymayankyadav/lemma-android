@@ -53,6 +53,35 @@ The installed checks use the
 disposable API 36 x86_64 runner. Physical arm64 behavior and later production
 or Browser appearance integration remain separate.
 
+## Offline Pad Save As
+
+In the appearance build, open **Settings → Data → Open saved notes**, then choose
+a path and checkpoint. **Export Pad backup** opens Android Save As for
+`lemma-pad.json`. **Export readable Pad** opens the same picker for
+`lemma-pad.html`. Choose a folder on the device's primary internal shared
+storage and confirm **Save**. The picker starts in Download. The app reports
+success after the local write closes. Cancel and save errors keep the working
+notes and ink available. If Android created a document before a failed write
+or route change, the selected location can contain an empty or incomplete file.
+
+The canary sends the pinned Core export bytes, capped at 1 MB. Native code
+validates the portable JSON structure or the inert HTML template and SVG geometry.
+It accepts a single operation from the foreground Pad checkpoint route in the
+current bundled main document. The picker owns the destination and gives Android
+a temporary grant for that document. The canary uses the system local-only
+create picker and checks the platform primary-storage provider and its temporary
+grant. It checks that the selected document is a new, empty regular file
+before writing, so a picker replacement option cannot overwrite existing content.
+Leaving the route or recreating the activity retires the pending data.
+
+The installed verification reuses the launcher/navigation, native Back, resize
+and recovery cases on this same APK before the appearance and Pad checks. The
+companion uses synthetic text and touchscreen ink, confirms both formats through
+the real system picker, compares the local bytes with the pinned exporter and
+round-trips the JSON through Core's strict importer. It checks inert markup,
+picker cancellation, a controlled local write failure and rejected inputs.
+The importer fixture is packaged in the companion APK only.
+
 ## Entry points
 
 Android's sole launcher opens the pinned Core bundle in the local Capacitor host.

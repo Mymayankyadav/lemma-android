@@ -28,10 +28,15 @@ guest wm dismiss-keyguard
 (cd "$output" && sha256sum -c SHA256SUMS)
 timeout 120 "${device[@]}" install "$output/Lemma-Appearance-Canary.apk"
 display_changed=false
+fixture_created=false
+fixture=/sdcard/Download/LemmaPadSaveAsFixture
 cleanup() {
   if "$display_changed"; then
     guest wm size "$original_size" >/dev/null || true
     guest wm density "$original_density" >/dev/null || true
+  fi
+  if "$fixture_created"; then
+    guest "rmdir '$fixture/lemma-pad.html' 2>/dev/null || true; rm -f '$fixture/lemma-pad.json' '$fixture/lemma-pad.html' '$fixture/lemma-pad.html.original' '$fixture/lemma-stale.json'; rmdir '$fixture'" >/dev/null || true
   fi
   timeout 25 "${device[@]}" shell pm uninstall "$package.test" >/dev/null 2>&1 || true
   timeout 25 "${device[@]}" shell pm uninstall "$package" >/dev/null 2>&1 || true
@@ -43,6 +48,8 @@ installed=$(guest pm path "$package")
 actual=$(guest sha256sum "${installed#package:}" | cut -d' ' -f1)
 [[ "$actual" == "$(sha256sum "$output/Lemma-Appearance-Canary.apk" | cut -d' ' -f1)" ]]
 printf 'Installed appearance APK %s on %s\n' "$actual" "$(guest getprop ro.product.cpu.abi)"
+python3 "$(dirname "$0")/../tests/device-smoke.py" "$output/Lemma-Appearance-Canary.apk" "$2" --adb "$3" --appearance
+[[ $(guest pm clear "$package") == Success ]]
 timeout 240 "${device[@]}" shell am instrument -w -r "$component" \
   | tr -d '\r' | tee "$output/appearance-instrumentation.log"
 
@@ -87,4 +94,23 @@ for assertion in \
   'APPEARANCE_TOUCH warm_graphite trusted_touch persisted_night_warm native_warm_graphite' \
   'APPEARANCE_TOUCH auto trusted_touch persisted_auto_warm native_follows_system'; do
   grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/appearance-split-touch.log"
+done
+
+guest wm size "$original_size"
+guest wm density "$original_density"
+display_changed=false
+[[ $(guest pm clear "$package") == Success ]]
+[[ $(guest "test ! -e '$fixture' && mkdir '$fixture' && echo created") == created ]]
+fixture_created=true
+timeout 240 "${device[@]}" shell am instrument -w -r -e scenario pad-save "$component" \
+  | tr -d '\r' | tee "$output/pad-save-instrumentation.log"
+grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-save-instrumentation.log"
+grep -Fx 'APPEARANCE_PASS' "$output/pad-save-instrumentation.log"
+for assertion in \
+  'PAD_SAVE system_create_document exact_utf8 json_core_roundtrip inert_html synthetic_notes_ink' \
+  'PAD_SAVE_CANCEL real_picker_cancel no_success no_new_file repeated_request_refused' \
+  'PAD_SAVE_ERROR authorized_local_open_failed no_success draft_preserved' \
+  'PAD_SAVE_DENIAL wrong_route stale_generation foreign_frame bad_format bad_payload oversized invalid_destination' \
+  'PAD_SAVE_LIFECYCLE picker_return_after_navigation payload_discarded'; do
+  grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/pad-save-instrumentation.log"
 done
