@@ -63,11 +63,69 @@ class Device:
         raise AssertionError(f"Missing {label or widget!r} in the canary WebView. Visible labels: {names}")
 
     def tap(self, label=None, timeout=55, *, widget=None):
-        node = self.find(label, timeout, widget=widget)
+        self.tap_node(self.find(label, timeout, widget=widget), label or widget)
+
+    def tap_node(self, node, label):
         left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds", "")))
         if right <= left or bottom <= top:
             raise AssertionError(f"No tappable area for {label!r}")
         self.shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
+
+    def capture_editor(self):
+        try:
+            editors = [
+                node for node in self.snapshot()
+                if node.get("package") == self.package
+                and node.get("class") == EDITOR
+                and node.get("enabled") == "true"
+                and node.get("focusable") == "true"
+            ]
+        except (ET.ParseError, ValueError, subprocess.SubprocessError):
+            return None
+        if len(editors) != 1:
+            return None
+        editor = editors[0]
+        bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", editor.get("bounds", ""))
+        if not bounds:
+            return None
+        left, top, right, bottom = map(int, bounds.groups())
+        return editor.attrib if right > left and bottom > top else None
+
+    def enter_capture_draft(self):
+        self.find("Add task")
+
+        def focused_editor():
+            try:
+                if not self.resumed_activity() or not self.keyboard_shown():
+                    return None
+                editor = self.capture_editor()
+                if (editor is not None and editor.get("focused") == "true"
+                        and editor.get("text") in (None, "", "What do you want to add?")):
+                    return editor
+            except subprocess.SubprocessError:
+                return None
+            return None
+
+        for _ in range(3):
+            editor = wait_for(self.capture_editor, "Capture did not show one enabled editor.", seconds=12)
+            self.tap_node(editor, "Capture editor")
+            try:
+                wait_for(focused_editor, "Capture editor did not own the foreground input focus.", seconds=8)
+                break
+            except AssertionError:
+                continue
+        else:
+            raise AssertionError("The visible Capture editor never acquired Android/WebView input focus.")
+
+        self.shell("input text Synthetic%scanary%sdraft")
+
+        def correct_value():
+            editor = self.capture_editor()
+            return editor is not None and editor.get("text") == DRAFT
+
+        wait_for(correct_value, "One Android text entry did not fill the focused Capture editor with the exact fixture.",
+                 seconds=55)
+        print("PASS visible Capture editor owns Android/WebView focus and receives one exact text entry", flush=True)
 
     def launch(self):
         result = self.shell(
@@ -87,13 +145,13 @@ class Device:
     def back(self):
         self.shell("input keyevent KEYCODE_BACK")
 
-    def close_keyboard(self):
-        def keyboard_shown():
-            return "mInputShown=true" in self.shell("dumpsys input_method")
+    def keyboard_shown(self):
+        return "mInputShown=true" in self.shell("dumpsys input_method")
 
-        if keyboard_shown():
+    def close_keyboard(self):
+        if self.keyboard_shown():
             self.back()
-            wait_for(lambda: not keyboard_shown(), "The software keyboard did not hide.")
+            wait_for(lambda: not self.keyboard_shown(), "The software keyboard did not hide.")
 
     def check_resize(self):
         rotation = self.shell("wm user-rotation")
@@ -192,9 +250,7 @@ def main():
     print("PASS Calendar and its Tasks view in Android WebView", flush=True)
 
     device.tap("Capture")
-    device.tap(widget=EDITOR)
-    device.shell("input text Synthetic%scanary%sdraft")
-    device.find(DRAFT)
+    device.enter_capture_draft()
     device.close_keyboard()
     device.back()
     device.find(r"Discard changes\?")
