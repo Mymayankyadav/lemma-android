@@ -96,7 +96,7 @@ test_apk="$host/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
 "$tools/aapt" dump badging "$apk" > "$stage/badging.txt"
 "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$stage/manifest.xml"
 if "$appearance"; then
-  python3 "$kit/appearance/variant.py" apk "$apk" "$stage/badging.txt" "$stage/manifest.xml"
+  python3 "$kit/appearance/variant.py" apk "$apk" "$stage/badging.txt" "$stage/manifest.xml" "$theme"
   (cd "$app/android" && ./gradlew --no-daemon --dependency-verification strict \
      :app:dependencies --configuration debugRuntimeClasspath) > "$output/runtime.txt"
 else

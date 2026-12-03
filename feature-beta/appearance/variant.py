@@ -98,7 +98,7 @@ def host(android, theme):
     merge_pins(pins, KIT / "host-runtime-verification.xml", runtime_family)
 
 
-def apk(path, badging, manifest):
+def apk(path, badging, manifest, theme):
     configure.apk(path, PACKAGE)
     rows = badging.read_text().splitlines()
     for prefix in (f"package: name='{PACKAGE}'", f"launchable-activity: name='{LAUNCHER}'",
@@ -136,8 +136,10 @@ def apk(path, badging, manifest):
             raise ValueError(f"Unexpected APK native ABI entries: {packaged}")
         for name in packaged:
             print(f"{hashlib.sha256(artifact.read(name)).hexdigest()}  {name}")
-        for license in ("instrument-sans-OFL.txt", "newsreader-OFL.txt", "stix-two-text-OFL.txt", "ibmplexmono-OFL.txt"):
-            artifact.getinfo(f"assets/{license}")
+        for filename in ("instrumentsans-OFL.txt", "newsreader-OFL.txt", "stixtwotext-OFL.txt",
+                         "ibmplexmono-OFL.txt", "font-provenance.json"):
+            if artifact.read(f"assets/{filename}") != (theme / "licenses" / filename).read_bytes():
+                raise ValueError(f"Packaged font provenance differs from A15: {filename}")
     print("Appearance APK verified: offline assets, sole launcher, scoped graphics-path ABI entries, four OFL files")
 
 
