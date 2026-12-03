@@ -27,8 +27,16 @@ guest wm dismiss-keyguard
 
 (cd "$output" && sha256sum -c SHA256SUMS)
 timeout 120 "${device[@]}" install "$output/Lemma-Appearance-Canary.apk"
-trap 'timeout 25 "${device[@]}" shell pm uninstall "$package.test" >/dev/null 2>&1 || true
-      timeout 25 "${device[@]}" shell pm uninstall "$package" >/dev/null 2>&1 || true' EXIT
+display_changed=false
+cleanup() {
+  if "$display_changed"; then
+    guest wm size "$original_size" >/dev/null || true
+    guest wm density "$original_density" >/dev/null || true
+  fi
+  timeout 25 "${device[@]}" shell pm uninstall "$package.test" >/dev/null 2>&1 || true
+  timeout 25 "${device[@]}" shell pm uninstall "$package" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 timeout 120 "${device[@]}" install -t "$output/Lemma-Appearance-Canary-Test.apk"
 installed=$(guest pm path "$package")
 [[ "$installed" =~ ^package:/data/app/[^[:space:]]+/base\.apk$ ]]
@@ -47,6 +55,7 @@ for assertion in \
   'APPEARANCE_DENIAL malformed oversized unknown wrong_route foreign_origin foreign_frame stale_generation unavailable'; do
   grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/appearance-instrumentation.log"
 done
+
 for palette in warm-paper warm-graphite; do
   grep -Fx "INSTRUMENTATION_STATUS: stream=APPEARANCE_SCREENSHOT $palette page_panel_action_match" \
     "$output/appearance-instrumentation.log"
@@ -59,4 +68,23 @@ data = Path(sys.argv[1]).read_bytes()
 assert data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB\x60\x82")
 PY
   sha256sum "$output/$palette.png"
+done
+
+[[ $(guest pm clear "$package") == Success ]]
+original_size=$(guest wm size | sed -n 's/^Override size: \([0-9]*x[0-9]*\)$/\1/p')
+original_density=$(guest wm density | sed -n 's/^Override density: \([0-9]*\)$/\1/p')
+original_size="${original_size:-reset}"
+original_density="${original_density:-reset}"
+display_changed=true
+guest wm size 1200x1280
+guest wm density 160
+timeout 240 "${device[@]}" shell am instrument -w -r -e scenario split-touch "$component" \
+  | tr -d '\r' | tee "$output/appearance-split-touch.log"
+grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/appearance-split-touch.log"
+grep -Fx 'APPEARANCE_PASS' "$output/appearance-split-touch.log"
+for assertion in \
+  'APPEARANCE_SPLIT bare_settings_link canonical_preview bare_route_denied' \
+  'APPEARANCE_TOUCH warm_graphite trusted_touch persisted_night_warm native_warm_graphite' \
+  'APPEARANCE_TOUCH auto trusted_touch persisted_auto_warm native_follows_system'; do
+  grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/appearance-split-touch.log"
 done

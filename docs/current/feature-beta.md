@@ -14,6 +14,12 @@ The preview uses the current Core mode and family from the screen's local
 preferences. Auto follows Android's live Day/Night setting. The native contrast
 toggle affects only the current preview.
 
+At split width, bare Settings shows the first pane. Its **Open Appearance**
+link navigates to the canonical Appearance route before offering the native
+preview. The installed split-width test checks the link and bare-route denial.
+It also checks trusted Android touchscreen input on Warm Graphite and Auto,
+the resulting saved choices and their corresponding native palettes.
+
 ```sh
 bash feature-beta/build.sh ../lemma-core /tmp/lemma-appearance \
   --appearance ../lemma-a15 /path/to/gradle-8.13/bin/gradle

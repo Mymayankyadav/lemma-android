@@ -8,6 +8,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -39,11 +40,15 @@ public final class AppearanceInstrumentation extends Instrumentation {
     private static final String PACKAGE = "io.github.mymayankyadav.lemma.canary.preflight";
     private static final String SETTINGS = "#/settings?section=appearance";
     private static final String PREVIEW = "Open native appearance preview";
+    private static final String WARM_GRAPHITE = "button[aria-label='Warm Graphite']";
+    private static final String AUTO = "button:has([data-preview='auto'])";
     private JSONObject palettes;
     private AppearanceActivity activity;
+    private String scenario;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        scenario = arguments.getString("scenario", "regression");
         start();
     }
 
@@ -62,31 +67,12 @@ public final class AppearanceInstrumentation extends Instrumentation {
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setClassName(PACKAGE, AppearanceActivity.class.getName())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            settings();
-            verifyFonts();
-            openPreview();
-            rendered("auto", "warm", "warm-graphite", false);
-            screenshot("warm-graphite");
-            systemNight(false);
-            rendered("auto", "warm", "warm-paper", false);
-            screenshot("warm-paper");
-            verifyContrastVariants("auto", "warm", "warm-paper");
-            backToSettings();
-
-            verifyFamily("Warm Graphite", "warm", "warm-graphite", "warm-paper");
-            verifyFamily("Warm Graphite OLED", "warm-oled", "warm-graphite-oled", "warm-paper");
-            verifyFamily("Catppuccin Latte Dark", "catppuccin", "catppuccin-latte-dark", "catppuccin-latte");
-            verifyFamily("Catppuccin Latte Dark OLED", "catppuccin-oled", "catppuccin-latte-dark-oled", "catppuccin-latte");
-            report("APPEARANCE_PALETTES four_auto_families six_palettes twelve_variants 96_contrast_pairs");
-
-            selectFamily("Catppuccin Latte Dark OLED", "catppuccin-oled");
-            assertRecreation();
-            settings();
-            openPreview();
-            rendered("night", "catppuccin-oled", "catppuccin-latte-dark-oled", false);
-            backToSettings();
-            denyMalformedAndStale();
-            report("APPEARANCE_LAUNCHER fresh_auto_warm_night settings_to_native explicit_modes recreation_restore");
+            if ("split-touch".equals(scenario)) {
+                splitEntryAndTouches();
+            } else {
+                require("regression".equals(scenario), "Unknown appearance test scenario");
+                regression();
+            }
             result.putString("stream", "\nAPPEARANCE_PASS\n");
             status = Activity.RESULT_OK;
         } catch (Exception | AssertionError failure) {
@@ -103,6 +89,187 @@ public final class AppearanceInstrumentation extends Instrumentation {
             }
         }
         finish(status, result);
+    }
+
+    private void regression() throws Exception {
+        settings();
+        verifyFonts();
+        openPreview();
+        rendered("auto", "warm", "warm-graphite", false);
+        screenshot("warm-graphite");
+        systemNight(false);
+        rendered("auto", "warm", "warm-paper", false);
+        screenshot("warm-paper");
+        verifyContrastVariants("auto", "warm", "warm-paper");
+        backToSettings();
+
+        verifyFamily("Warm Graphite", "warm", "warm-graphite", "warm-paper");
+        verifyFamily("Warm Graphite OLED", "warm-oled", "warm-graphite-oled", "warm-paper");
+        verifyFamily("Catppuccin Latte Dark", "catppuccin", "catppuccin-latte-dark", "catppuccin-latte");
+        verifyFamily("Catppuccin Latte Dark OLED", "catppuccin-oled", "catppuccin-latte-dark-oled", "catppuccin-latte");
+        report("APPEARANCE_PALETTES four_auto_families six_palettes twelve_variants 96_contrast_pairs");
+
+        selectFamily("Catppuccin Latte Dark OLED", "catppuccin-oled");
+        assertRecreation();
+        settings();
+        openPreview();
+        rendered("night", "catppuccin-oled", "catppuccin-latte-dark-oled", false);
+        backToSettings();
+        denyMalformedAndStale();
+        report("APPEARANCE_LAUNCHER fresh_auto_warm_night settings_to_native explicit_modes recreation_restore");
+    }
+
+    private void splitEntryAndTouches() throws Exception {
+        waitFor("foreground launcher", () -> onMain(activity::hasWindowFocus));
+        click("a[href='#/settings']", null);
+        waitFor("bare split Settings with an Appearance entry", () -> truthUnchecked("""
+            location.hash === '#/settings' && innerWidth >= 840 &&
+            !!document.querySelector('main.v7-settings[data-split] .v7-settings-pane') &&
+            [...document.querySelectorAll(".v7-settings-pane a[href='#/settings?section=appearance']")]
+              .some(link => link.textContent.trim() === 'Open Appearance')
+            """));
+        require(truth("""
+            ![...document.querySelectorAll('.v7-settings-pane button')]
+              .some(button => !button.disabled && button.textContent.trim() === 'Open native appearance preview')
+            """), "Bare Settings offered an enabled native preview");
+        waitFor("native-owned bare Settings document", () -> truthUnchecked("!!window.lemmaAppearanceGeneration"));
+        require(truth("""
+            window.lemmaAppearance.postMessage('1|' + window.lemmaAppearanceGeneration + '|day|warm'); true
+            """), "Could not exercise the bare-route native gate");
+        assertClosed("a valid appearance payload on the bare Settings route");
+        click(".v7-settings-pane a[href='#/settings?section=appearance']", "Open Appearance");
+        waitFor("split-pane link reached canonical Appearance", () -> truthUnchecked(
+            "location.hash === " + JSONObject.quote(SETTINGS)));
+        openPreview();
+        rendered("auto", "warm", "warm-graphite", false);
+        report("APPEARANCE_SPLIT bare_settings_link canonical_preview bare_route_denied");
+
+        systemNight(false);
+        rendered("auto", "warm", "warm-paper", false);
+        backToSettings();
+        touchCoreRadio(WARM_GRAPHITE, "warm-graphite", "night");
+        openPreview();
+        rendered("night", "warm", "warm-graphite", false);
+        report("APPEARANCE_TOUCH warm_graphite trusted_touch persisted_night_warm native_warm_graphite");
+        backToSettings();
+
+        touchCoreRadio(AUTO, "auto", "auto");
+        openPreview();
+        rendered("auto", "warm", "warm-paper", false);
+        systemNight(true);
+        rendered("auto", "warm", "warm-graphite", false);
+        report("APPEARANCE_TOUCH auto trusted_touch persisted_auto_warm native_follows_system");
+        backToSettings();
+    }
+
+    private record WebGeometry(Rect visible, int x, int y, int width, int height) {}
+
+    private WebGeometry visibleWebView() {
+        return onMain(() -> {
+            WebView view = activity.getBridge().getWebView();
+            if (!activity.hasWindowFocus() || !view.isShown()) return null;
+            var area = new Rect();
+            if (!view.getLocalVisibleRect(area)) return null;
+            var origin = new int[2];
+            view.getLocationOnScreen(origin);
+            area.offset(origin[0], origin[1]);
+            return new WebGeometry(area, origin[0], origin[1], view.getWidth(), view.getHeight());
+        });
+    }
+
+    private void touchCoreRadio(String selector, String name, String expectedMode) throws Exception {
+        String query = JSONObject.quote(selector);
+        waitFor("scroll the named " + name + " radio", () -> truthUnchecked("""
+            (() => {
+              const button=document.querySelector(%s);
+              if (!button || button.disabled || button.closest('[inert]')) return false;
+              button.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+              return true;
+            })()
+            """.formatted(query)));
+        waitFor("visible foreground WebView for " + name, () -> visibleWebView() != null);
+        var drawn = new CountDownLatch(1);
+        runOnMainSync(() -> activity.getBridge().getWebView().postVisualStateCallback(0,
+            new WebView.VisualStateCallback() {
+                @Override public void onComplete(long requestId) { drawn.countDown(); }
+            }));
+        require(drawn.await(10, TimeUnit.SECONDS), "No drawn WebView frame for " + name);
+        var area = visibleWebView();
+        require(area != null, "WebView lost its visible bounds for " + name);
+        String probe = """
+            (() => {
+              const button=document.querySelector(%s), v=window.visualViewport;
+              if (!button || !v) return {available:false};
+              const r=button.getBoundingClientRect();
+              const left=Math.max(r.left,0), right=Math.min(r.right,v.width);
+              const top=Math.max(r.top,0), bottom=Math.min(r.bottom,v.height);
+              const geometry={rect:[r.left,r.top,r.right,r.bottom],
+                viewport:[v.width,v.height,v.offsetLeft,v.offsetTop,v.scale], dpr:devicePixelRatio};
+              if (right<=left || bottom<=top) return geometry;
+              for (const fx of [.5,.25,.75]) for (const fy of [.5,.25,.75]) {
+                const x=left+(right-left)*fx,y=top+(bottom-top)*fy;
+                const hit=document.elementFromPoint(x,y);
+                if (button.contains(hit)) return {...geometry, point:[x,y], hit:hit.tagName};
+              }
+              return geometry;
+            })()
+            """.formatted(query);
+        var sample = new AtomicReference<JSONObject>();
+        try {
+            waitFor("owned visible hit on " + name, () -> {
+                try {
+                    sample.set(new JSONObject(evaluate(probe)));
+                    return sample.get().has("point");
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            });
+        } catch (AssertionError failure) {
+            throw new AssertionError(failure.getMessage() + " geometry=" + sample.get() + " WebView=" + area, failure);
+        }
+        var geometry = sample.get();
+        var viewport = geometry.getJSONArray("viewport");
+        double pixelRatio = geometry.getDouble("dpr");
+        require(viewport.getDouble(2) == 0 && viewport.getDouble(3) == 0 && viewport.getDouble(4) == 1
+                && Math.abs(viewport.getDouble(0) * pixelRatio - area.width()) <= 3,
+            "Unexpected viewport mapping for " + name + " geometry=" + geometry + " WebView=" + area);
+        var point = geometry.getJSONArray("point");
+        float x = (float) (area.x() + point.getDouble(0) * pixelRatio);
+        float y = (float) (area.y() + point.getDouble(1) * pixelRatio);
+        require(area.visible().contains((int) x, (int) y), "Mapped point falls outside the visible WebView: " + area);
+
+        require(truth("""
+            (() => {
+              const button=document.querySelector(%s);
+              if (!button) return false;
+              window.appearanceTouchProbe?.abort();
+              const observer=new AbortController(), hits={};
+              window.appearanceTouchProbe=observer;
+              window.appearanceTouchHits=hits;
+              for (const kind of ['pointerdown','click']) document.addEventListener(kind,event=>{
+                hits[kind]={owned:button.contains(event.target), trusted:event.isTrusted,
+                  type:event.pointerType||'', tag:event.target.tagName, point:[event.clientX,event.clientY]};
+              },{capture:true,signal:observer.signal});
+              return true;
+            })()
+            """.formatted(query)), "Could not observe the owned touch on " + name);
+        try {
+            touch(x, y);
+            waitFor("trusted Android touch and activation of " + name, () -> truthUnchecked("""
+                (() => {
+                  const {pointerdown:down,click}=window.appearanceTouchHits||{};
+                  return down?.owned===true && down.trusted && down.type==='touch' && click?.owned===true && click.trusted;
+                })()
+                """));
+            expectCoreChoice(expectedMode, "warm");
+            report("APPEARANCE_HIT " + name + " webview=" + area + " geometry=" + geometry
+                + " pixels=[" + x + "," + y + "] events=" + evaluate("window.appearanceTouchHits"));
+        } catch (AssertionError failure) {
+            throw new AssertionError(failure.getMessage() + " WebView=" + area + " geometry=" + geometry
+                + " pixels=[" + x + "," + y + "] events=" + evaluate("window.appearanceTouchHits"), failure);
+        } finally {
+            evaluate("window.appearanceTouchProbe?.abort(); delete window.appearanceTouchProbe; delete window.appearanceTouchHits");
+        }
     }
 
     private void settings() throws Exception {
@@ -417,7 +584,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
         String preference = """
             (() => {
               const choice=JSON.parse(localStorage.getItem('lemma.ui')||'{}');
-              return [choice.mode||'auto',choice.family||'warm'];
+              return [choice.mode||null,choice.family||'warm'];
             })()
             """;
         String expected = new JSONArray(List.of(mode, family)).toString();

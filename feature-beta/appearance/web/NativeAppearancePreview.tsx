@@ -1,4 +1,5 @@
 import {useSyncExternalStore} from 'react';
+import {Link,useLocation} from 'react-router';
 import {readAppearance} from '../styles/appearance';
 
 type AppearanceWindow = Window & {
@@ -21,6 +22,9 @@ function generation() {
 
 export function NativeAppearancePreview() {
  const token=useSyncExternalStore(subscribe,generation);
+ const {pathname,search,hash}=useLocation();
+ if(pathname!=='/settings')return null;
+ if(search!=='?section=appearance'||hash)return <Link to="/settings?section=appearance">Open Appearance</Link>;
  return <button type="button" disabled={!token} onClick={()=>{
   const current=generation();
   if(!current || current!==token)return;
