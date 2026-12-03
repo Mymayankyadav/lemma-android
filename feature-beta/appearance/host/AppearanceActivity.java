@@ -37,13 +37,13 @@ public final class AppearanceActivity extends MainActivity {
         }
     }
 
-    @Override protected void onResume() {
+    @Override public void onResume() {
         super.onResume();
         active = true;
         publishGeneration();
     }
 
-    @Override protected void onPause() {
+    @Override public void onPause() {
         active = false;
         revokeGeneration();
         super.onPause();
