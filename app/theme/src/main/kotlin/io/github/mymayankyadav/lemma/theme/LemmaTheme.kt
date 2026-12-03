@@ -32,7 +32,11 @@ data class LemmaAppearance(
             val legacy = LemmaPalette.entries.firstOrNull { it.id == legacyTheme }
             val resolvedMode = AppearanceMode.entries.firstOrNull { it.value == mode }
                 ?: legacy?.let { if (it.night) AppearanceMode.Night else AppearanceMode.Day }
-                ?: if (legacyTheme == "graph") AppearanceMode.Day else AppearanceMode.Auto
+                ?: when (legacyTheme) {
+                    "graph" -> AppearanceMode.Day
+                    "graph-night" -> AppearanceMode.Night
+                    else -> AppearanceMode.Auto
+                }
             val resolvedFamily = ColourFamily.entries.firstOrNull {
                 it != ColourFamily.Warm && it.value == family
             } ?: legacy?.family ?: ColourFamily.Warm

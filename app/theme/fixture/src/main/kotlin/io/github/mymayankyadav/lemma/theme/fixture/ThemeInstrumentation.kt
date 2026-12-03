@@ -119,8 +119,15 @@ class ThemeInstrumentation : Instrumentation() {
     }
 
     private fun verifyLegacyChoice() {
-        check(LemmaAppearance.fromApp(null, null, "graph").resolvePalette(true) == LemmaPalette.WarmPaper)
-        check(LemmaAppearance.fromApp(null, null, "graph-night").resolvePalette(false) == LemmaPalette.WarmGraphite)
+        check(LemmaAppearance.fromApp(null, null, "graph").resolvePalette(true) == LemmaPalette.WarmPaper) {
+            "Legacy graph must stay in Day when Android is in Night"
+        }
+        check(LemmaAppearance.fromApp(null, null, "graph-night").resolvePalette(false) == LemmaPalette.WarmGraphite) {
+            "Legacy graph-night must stay in Night when Android is in Day"
+        }
+        check(LemmaAppearance.fromApp("day", null, "graph-night").resolvePalette(true) == LemmaPalette.WarmPaper) {
+            "The current app setting must override the legacy palette's mode"
+        }
         check(LemmaAppearance.fromApp(null, null, "catppuccin-latte-dark-oled").resolvePalette(false) ==
             LemmaPalette.CatppuccinLatteDarkOled)
         check(LemmaAppearance.fromApp("unknown", "unknown").resolvePalette(true) == LemmaPalette.WarmGraphite)
