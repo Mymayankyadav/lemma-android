@@ -55,6 +55,77 @@ def source(root):
         if (outcome === 'detached') return;
         setResult(outcome === 'saved' ? 'Pad copy saved.' : outcome === 'cancelled'
           ? 'Save As cancelled. Your Pad is unchanged.' : 'Could not save a Pad copy. Your Pad is unchanged.');""")
+    stage_pad_restore(root / "features/pad/LocalPadDraftPanel.tsx")
+
+
+def stage_pad_restore(panel):
+    configure.replace_source(panel, "import {useEffect, useId, useRef, useState, type ChangeEvent} from 'react';",
+                             "import {useEffect, useRef, useState} from 'react';\n"
+                             "import {readLocalPad} from '../../platform/localPadSave';")
+    configure.replace_source(panel, """  const inputId = useId();
+  useEffect(() => () => {version.current++;}, []);""", """  const [importing, setImporting] = useState(false);
+  const importLifetime = useRef<AbortController>(null);
+  useEffect(() => {
+    const lifetime = new AbortController();
+    importLifetime.current = lifetime;
+    setImporting(false);
+    setCandidate(null);
+    setFileStatus('');
+    return () => {
+      version.current++;
+      lifetime.abort();
+      importLifetime.current = null;
+    };
+  }, [session]);""")
+    configure.replace_source(panel, """  async function chooseFile(event: ChangeEvent<HTMLInputElement>) {
+    const token = ++version.current, file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    setCandidate(null);
+    if (!file) {setFileStatus(''); return;}
+    if (file.size > PAD_BACKUP_MAX_BYTES) {setFileStatus('Choose a Pad JSON backup no larger than 1 MB.'); return;}
+    setFileStatus('Reading the backup…');
+    try {
+      const draft = await readPadBackup(file);
+      if (token !== version.current || session.snapshot().status === 'scope-changed') return;
+      setCandidate({source: 'backup', draft});
+      setFileStatus('');
+    } catch {
+      if (token === version.current) setFileStatus('Could not read that Pad backup. Your current work is unchanged.');
+    }
+  }""", """  async function chooseFile() {
+    const lifetime = importLifetime.current;
+    if (!lifetime || importing || session.snapshot().status === 'scope-changed') return;
+    const token = ++version.current;
+    const active = () => token === version.current && !lifetime.signal.aborted
+      && session.snapshot().status !== 'scope-changed';
+    setImporting(true);
+    setCandidate(null);
+    setFileStatus('');
+    try {
+      const result = await readLocalPad(lifetime.signal);
+      if (!active() || result.status === 'detached') return;
+      if (result.status === 'cancelled') {
+        setFileStatus('Import cancelled. Your current work is unchanged.');
+        return;
+      }
+      if (result.status !== 'read') throw new Error('No local Pad backup available');
+      if (result.file.size > PAD_BACKUP_MAX_BYTES) {
+        setFileStatus('Choose a Pad JSON backup no larger than 1 MB.');
+        return;
+      }
+      const draft = await readPadBackup(result.file);
+      if (!active()) return;
+      setCandidate({source: 'backup', draft});
+    } catch {
+      if (active()) setFileStatus('Could not read that Pad backup. Your current work is unchanged.');
+    } finally {
+      if (!lifetime.signal.aborted) setImporting(false);
+    }
+  }""")
+    configure.replace_source(panel, """    <label htmlFor={inputId}>Import a Pad JSON backup</label>
+    <input id={inputId} type="file" accept="application/json,.json" onChange={event => {void chooseFile(event);}}/>""",
+                             """    <Button disabled={importing || state.status === 'saving'}
+      onClick={event => {if (event.nativeEvent.isTrusted) void chooseFile();}}>Import a Pad JSON backup</Button>""")
 
 
 def merge_pins(host, qualified, allowed):
@@ -103,10 +174,12 @@ def host(android, theme):
     for src_path, name in [
         ("src/main/java", "AppearanceActivity.java"),
         ("src/main/java", "AppearanceRequest.java"),
-        ("src/main/java", "PadDocumentSave.java"),
+        ("src/main/java", "PadDocuments.java"),
+        ("src/main/java", "PadBackupRead.java"),
         ("src/main/java", "PadSavePayload.java"),
         ("src/androidTest/java", "AppearanceInstrumentation.java"),
         ("src/androidTest/java", "PadSaveInstrumentation.java"),
+        ("src/androidTest/java", "PadRestoreInstrumentation.java"),
     ]:
         shutil.copyfile(KIT / "host" / name, app / src_path / JAVA_PACKAGE / name)
     inputs = app / "src/androidTest/assets"

@@ -31,8 +31,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
-/** One foreground export to a single newly created on-device document. */
-final class PadDocumentSave {
+/** One foreground operation on an explicitly selected local Pad document. */
+final class PadDocuments {
     private static final String STORAGE = "com.android.externalstorage.documents";
     private static final Set<String> PICKERS = Set.of("com.android.documentsui", "com.google.android.documentsui");
     private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{32}");
@@ -41,7 +41,7 @@ final class PadDocumentSave {
     private final AppearanceActivity activity;
     private final WebView view;
     private final ActivityResultLauncher<Intent> picker;
-    private final ExecutorService writer = Executors.newSingleThreadExecutor();
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
     private boolean listening;
     private boolean resumed;
     private String document;
@@ -49,11 +49,11 @@ final class PadDocumentSave {
     private String generation;
     private Pending pending;
 
-    enum Receipt { SAVED, FAILED, CANCELLED }
+    enum Receipt { SAVED, READ, FAILED, CANCELLED }
 
     /** The first byte and cancellation compete for one decision. Retirement also ends delivery. */
     static final class WriteLease {
-        private enum State { OPEN, WRITING, SAVED, FAILED, CANCELLED }
+        private enum State { OPEN, WRITING, SAVED, READ, FAILED, CANCELLED }
         private final AtomicReference<State> state = new AtomicReference<>(State.OPEN);
         private final CancellationSignal opening = new CancellationSignal();
         private boolean retired;
@@ -74,8 +74,18 @@ final class PadDocumentSave {
         Receipt finish(boolean saved) {
             state.compareAndSet(State.OPEN, State.FAILED);
             state.compareAndSet(State.WRITING, saved ? State.SAVED : State.FAILED);
+            return receipt();
+        }
+
+        Receipt finishRead(boolean read) {
+            state.compareAndSet(State.OPEN, read ? State.READ : State.FAILED);
+            return receipt();
+        }
+
+        private Receipt receipt() {
             return switch (state.get()) {
                 case SAVED -> Receipt.SAVED;
+                case READ -> Receipt.READ;
                 case CANCELLED -> Receipt.CANCELLED;
                 default -> Receipt.FAILED;
             };
@@ -90,26 +100,29 @@ final class PadDocumentSave {
         final JavaScriptReplyProxy reply;
         final long openedAt = System.currentTimeMillis();
         final WriteLease lease = new WriteLease();
+        final boolean restore;
         PadSavePayload payload;
         Intent selection;
         boolean returned;
         boolean workerStarted;
         Receipt receipt;
+        String backup;
         int result;
 
-        Pending(String address, String id, JavaScriptReplyProxy reply, PadSavePayload payload) {
+        Pending(String address, String id, JavaScriptReplyProxy reply, boolean restore, PadSavePayload payload) {
             this.address = address;
             this.id = id;
             this.reply = reply;
+            this.restore = restore;
             this.payload = payload;
         }
     }
 
-    PadDocumentSave(AppearanceActivity activity, WebView view) {
+    PadDocuments(AppearanceActivity activity, WebView view) {
         this.activity = activity;
         this.view = view;
         // A restored/recreated Activity must never adopt an old chooser result.
-        picker = activity.getActivityResultRegistry().register("lemma-pad-save-" + UUID.randomUUID(),
+        picker = activity.getActivityResultRegistry().register("lemma-pad-document-" + UUID.randomUUID(),
             new ActivityResultContracts.StartActivityForResult(),
             result -> acceptResult(result.getResultCode(), result.getData()));
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
@@ -150,15 +163,15 @@ final class PadDocumentSave {
         resumed = false;
         generation = null;
         if (listening && document != null) sendGeneration("null");
-        cancelOpenWrite();
+        cancelUncommittedWork();
     }
 
     void focusChanged(boolean focused) {
         if (focused) advance();
-        else cancelOpenWrite();
+        else cancelUncommittedWork();
     }
 
-    private void cancelOpenWrite() {
+    private void cancelUncommittedWork() {
         if (pending != null && pending.workerStarted) pending.lease.cancelBeforeWrite();
     }
 
@@ -166,7 +179,7 @@ final class PadDocumentSave {
         pageStarted();
         pending = null;
         picker.unregister();
-        writer.shutdown();
+        io.shutdown();
     }
 
     private boolean owns(String url) {
@@ -202,25 +215,27 @@ final class PadDocumentSave {
             send(reply, id, "refused");
             return;
         }
-        PadSavePayload payload = PadSavePayload.read(data.charAt(68), data.substring(70));
-        if (payload == null) {
+        char kind = data.charAt(68);
+        boolean restore = kind == 'r';
+        PadSavePayload payload = restore ? null : PadSavePayload.read(kind, data.substring(70));
+        if (restore ? data.length() != 70 : payload == null) {
             send(reply, id, "refused");
             return;
         }
 
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+        Intent intent = new Intent(restore ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType(payload.mime())
-            .putExtra(Intent.EXTRA_TITLE, payload.title())
+            .setType(restore ? PadBackupRead.MIME : payload.mime())
             .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
             .putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(STORAGE, "primary:Download"));
+        if (!restore) intent.putExtra(Intent.EXTRA_TITLE, payload.title());
         PackageManager packages = activity.getPackageManager();
         for (String picker : PICKERS) {
             intent.setPackage(picker);
             var receiver = packages.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY | PackageManager.MATCH_SYSTEM_ONLY);
             if (receiver == null || !picker.equals(receiver.activityInfo.packageName)) continue;
             intent.setClassName(picker, receiver.activityInfo.name);
-            pending = new Pending(address, id, reply, payload);
+            pending = new Pending(address, id, reply, restore, payload);
             generation = null; // This admission token is single-use, including if the launch fails.
             try {
                 this.picker.launch(intent);
@@ -261,39 +276,50 @@ final class PadDocumentSave {
         }
         if (operation.receipt != null) {
             pending = null;
-            send(operation.reply, operation.id, operation.lease.delivery(operation.receipt).name().toLowerCase(Locale.ROOT));
+            var receipt = operation.lease.delivery(operation.receipt);
+            String result = receipt == Receipt.READ ? "read|" + operation.backup : receipt.name().toLowerCase(Locale.ROOT);
+            operation.backup = null;
+            send(operation.reply, operation.id, result);
             if (generation == null) publish();
             return;
         }
         if (operation.workerStarted) return;
         if (operation.result != Activity.RESULT_OK) {
             operation.lease.cancelBeforeWrite();
-            receiveReceipt(operation, operation.lease.finish(false));
+            receiveReceipt(operation, operation.lease.finish(false), null);
             return;
         }
-        Uri uri = localDestination(operation.selection);
+        Uri uri = selectedLocalDocument(operation.selection, operation.restore);
         if (uri == null) {
-            receiveReceipt(operation, operation.lease.finish(false));
+            receiveReceipt(operation, operation.lease.finish(false), null);
             return;
         }
-        byte[] bytes = operation.payload.bytes();
+        PadSavePayload payload = operation.payload;
         operation.payload = null;
         operation.selection = null;
         operation.workerStarted = true;
-        writer.execute(() -> {
+        io.execute(() -> {
             var resolver = activity.getContentResolver();
-            boolean saved = freshEmptyDocument(resolver, uri, operation.openedAt, operation.lease.opening)
-                && write(resolver, uri, bytes, operation.lease);
-            Receipt receipt = operation.lease.finish(saved);
-            activity.runOnUiThread(() -> receiveReceipt(operation, receipt));
+            if (operation.restore) {
+                String backup = PadBackupRead.read(resolver, uri, operation.lease.opening);
+                Receipt receipt = operation.lease.finishRead(backup != null);
+                activity.runOnUiThread(() -> receiveReceipt(operation, receipt, backup));
+            } else {
+                boolean saved = freshEmptyDocument(resolver, uri, operation.openedAt, operation.lease.opening)
+                    && write(resolver, uri, payload.bytes(), operation.lease);
+                Receipt receipt = operation.lease.finish(saved);
+                activity.runOnUiThread(() -> receiveReceipt(operation, receipt, null));
+            }
         });
     }
 
-    private Uri localDestination(Intent selection) {
+    private Uri selectedLocalDocument(Intent selection, boolean restore) {
         if (selection == null || selection.getClipData() != null) return null;
         Uri uri = selection.getData();
-        int access = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        int access = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        if (!restore) access |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
         if (!localDocument(uri) || (selection.getFlags() & access) != access
+                || (selection.getFlags() & Intent.FLAG_GRANT_PREFIX_URI_PERMISSION) != 0
                 || activity.checkUriPermission(uri, Process.myPid(), Process.myUid(), access) != PackageManager.PERMISSION_GRANTED
                 || activity.getPackageManager().resolveContentProvider(STORAGE, PackageManager.MATCH_SYSTEM_ONLY) == null
                 || !DocumentsContract.isDocumentUri(activity, uri)) return null;
@@ -344,13 +370,15 @@ final class PadDocumentSave {
         if (pending == null) return;
         pending.payload = null;
         pending.selection = null;
+        pending.backup = null;
         pending.lease.retire();
         advance();
     }
 
-    private void receiveReceipt(Pending operation, Receipt receipt) {
+    private void receiveReceipt(Pending operation, Receipt receipt, String backup) {
         if (pending != operation) return;
         operation.receipt = receipt;
+        if (receipt == Receipt.READ && !operation.lease.retired()) operation.backup = backup;
         advance();
     }
 

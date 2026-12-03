@@ -1,17 +1,20 @@
 package io.github.mymayankyadav.lemma.canary;
 
+import android.net.Uri;
 import android.view.View;
+import android.webkit.ValueCallback;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
 import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
+import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.WebViewListener;
 import io.github.mymayankyadav.lemma.theme.CanaryAppearanceView;
 import java.util.Set;
 import java.util.UUID;
 
-/** The test host owns the appearance surface. The WebView can request only that surface. */
+/** Owns the offline appearance and Pad document surfaces. */
 public final class AppearanceActivity extends MainActivity {
     static final String ORIGIN = "https://localhost";
     private WebView webView;
@@ -20,7 +23,7 @@ public final class AppearanceActivity extends MainActivity {
     private String document;
     private String generation;
     private CanaryAppearanceView preview;
-    private PadDocumentSave padSave;
+    private PadDocuments padSave;
 
     @Override protected void load() {
         // Register before Bridge.load makes the first navigation.
@@ -28,7 +31,7 @@ public final class AppearanceActivity extends MainActivity {
         if (view != null) {
             view.getSettings().setBlockNetworkLoads(true);
             prepareLocalSurface(view);
-            padSave = new PadDocumentSave(this, view);
+            padSave = new PadDocuments(this, view);
             bridgeBuilder.addWebViewListener(new WebViewListener() {
                 @Override public void onPageStarted(WebView sender) {
                     if (sender == webView) {
@@ -49,6 +52,16 @@ public final class AppearanceActivity extends MainActivity {
             });
         }
         super.load();
+        if (view != null && getBridge() != null) {
+            view.setWebChromeClient(new BridgeWebChromeClient(getBridge()) {
+                @Override public boolean onShowFileChooser(WebView sender, ValueCallback<Uri[]> result,
+                                                           FileChooserParams request) {
+                    // Only the owned Pad import can receive a selected file, via the bounded native reader.
+                    result.onReceiveValue(null);
+                    return true;
+                }
+            });
+        }
     }
 
     private void prepareLocalSurface(WebView view) {

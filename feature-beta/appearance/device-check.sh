@@ -30,6 +30,10 @@ timeout 120 "${device[@]}" install "$output/Lemma-Appearance-Canary.apk"
 display_changed=false
 fixture_created=false
 fixture=/sdcard/Download/LemmaPadSaveAsFixture
+restore_created=false
+restore=/sdcard/Download/LemmaPadRestoreFixture
+restore_inputs=
+restore_files=(malformed.json unknown-shape.json invalid-utf8.json oversize.json)
 cleanup() {
   if "$display_changed"; then
     guest wm size "$original_size" >/dev/null || true
@@ -37,6 +41,16 @@ cleanup() {
   fi
   if "$fixture_created"; then
     guest "rmdir '$fixture/lemma-pad.html' 2>/dev/null || true; rm -f '$fixture/lemma-pad.json' '$fixture/lemma-pad.html' '$fixture/lemma-pad.html.original' '$fixture/lemma-stale.json'; rmdir '$fixture'" >/dev/null || true
+  fi
+  if "$restore_created"; then
+    for file in "${restore_files[@]}" lemma-pad.json lemma-pad.json.parked; do
+      guest rm -f "$restore/$file" >/dev/null || true
+    done
+    guest rmdir "$restore" >/dev/null || true
+  fi
+  if [[ -n "$restore_inputs" ]]; then
+    for file in "${restore_files[@]}"; do rm -f -- "$restore_inputs/$file"; done
+    rmdir -- "$restore_inputs"
   fi
   timeout 25 "${device[@]}" shell pm uninstall "$package.test" >/dev/null 2>&1 || true
   timeout 25 "${device[@]}" shell pm uninstall "$package" >/dev/null 2>&1 || true
@@ -48,10 +62,6 @@ installed=$(guest pm path "$package")
 actual=$(guest sha256sum "${installed#package:}" | cut -d' ' -f1)
 [[ "$actual" == "$(sha256sum "$output/Lemma-Appearance-Canary.apk" | cut -d' ' -f1)" ]]
 printf 'Installed appearance APK %s on %s\n' "$actual" "$(guest getprop ro.product.cpu.abi)"
-timeout 120 "${device[@]}" shell am instrument -w -r -e scenario pad-chooser-probe "$component" \
-  | tr -d '\r' | tee "$output/pad-chooser-probe.log"
-grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-chooser-probe.log"
-grep -E '^INSTRUMENTATION_STATUS: stream=PAD_RESTORE_INHERITED action=android.intent.action.(GET_CONTENT|OPEN_DOCUMENT) local_only=false pinned_picker=false fixture_cancelled=true$' "$output/pad-chooser-probe.log"
 python3 "$(dirname "$0")/../tests/device-smoke.py" "$output/Lemma-Appearance-Canary.apk" "$2" --adb "$3" --appearance
 [[ $(guest pm clear "$package") == Success ]]
 timeout 240 "${device[@]}" shell am instrument -w -r "$component" \
@@ -119,3 +129,47 @@ for assertion in \
   'PAD_SAVE_LIFECYCLE picker_return_after_navigation payload_discarded'; do
   grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/pad-save-instrumentation.log"
 done
+
+[[ $(guest pm clear "$package") == Success ]]
+guest mkdir "$restore"
+restore_created=true
+restore_inputs=$(mktemp -d)
+python3 - "$restore_inputs" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+valid = {"format": "lemma-pad", "version": 1,
+         "notes": {"text": "X", "start": 1, "end": 1, "direction": "none"},
+         "ink": {"width": 640, "height": 400, "strokes": []}}
+raw = json.dumps(valid).encode("ascii")
+(root / "malformed.json").write_bytes(b'{"format":')
+(root / "unknown-shape.json").write_bytes(json.dumps({**valid, "ownerId": "synthetic"}).encode("ascii"))
+(root / "invalid-utf8.json").write_bytes(raw.replace(b'"X"', b'"\xff"'))
+(root / "oversize.json").write_bytes(raw.ljust(1_000_001, b" "))
+PY
+for file in "${restore_files[@]}"; do
+  timeout 25 "${device[@]}" push "$restore_inputs/$file" "$restore/$file"
+done
+timeout 240 "${device[@]}" shell am instrument -w -r -e scenario pad-restore "$component" \
+  | tr -d '\r' | tee "$output/pad-restore-instrumentation.log"
+grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-restore-instrumentation.log"
+grep -Fx 'APPEARANCE_PASS' "$output/pad-restore-instrumentation.log"
+for assertion in \
+  'PAD_RESTORE_KEEP real_export_real_open preview_unchanged keep_unchanged saved_unchanged' \
+  'PAD_RESTORE_REPLACE working_copy_only saved_revision_unchanged_until_save' \
+  'PAD_RESTORE_DENIAL malformed unknown_fields oversized invalid_utf8 inaccessible single_document' \
+  'PAD_RESTORE_CANCEL real_picker_closed one_cancel_one_refusal draft_unchanged' \
+  'PAD_RESTORE_BOUNDARY generic_web_file_chooser_closed page_uri_refused' \
+  'PAD_RESTORE_LIFECYCLE result_after_route_retirement no_receipt no_preview'; do
+  grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/pad-restore-instrumentation.log"
+done
+
+guest am force-stop "$package"
+[[ -z $(guest "pidof '$package' || true") ]]
+timeout 120 "${device[@]}" shell am instrument -w -r -e scenario pad-restore-reopen "$component" \
+  | tr -d '\r' | tee "$output/pad-restore-reopen.log"
+grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-restore-reopen.log"
+grep -Fx 'APPEARANCE_PASS' "$output/pad-restore-reopen.log"
+grep -Fx 'INSTRUMENTATION_STATUS: stream=PAD_RESTORE_REOPEN explicit_save cold_reopen exact_text_ink previous_revision other_checkpoint_unchanged' "$output/pad-restore-reopen.log"

@@ -86,6 +86,31 @@ picker closure and its single cancellation receipt, a controlled local write
 failure, retirement on either side of the write boundary and a blocked frame.
 The importer fixture is packaged in the companion APK only.
 
+## Offline Pad restore
+
+On the appearance build's Pad screen, choose **Import a Pad JSON backup**,
+then select one JSON backup from primary device storage. The preview shows
+the saved notes and ink without changing the working Pad or the saved draft.
+**Keep current work** dismisses the preview. **Replace working Pad** loads it
+into the current editor. **Save draft** explicitly saves it to the checkpoint
+you already opened. The existing **Review previous draft** flow remains
+available after saving a replacement.
+
+The native Pad document channel uses Android's local-only system open picker
+and a temporary read grant for the selected document. It accepts a single
+regular JSON file up to 1 MB from the platform's primary storage provider.
+It checks the bytes and UTF-8 before forwarding the selected JSON to the
+owned Pad. Core's strict importer validates the v1 schema in the actual app.
+The WebView's generic file chooser is disabled in this appearance build.
+The page never specifies or receives the selected path or URI.
+
+The installed companion exports a synthetic backup using the real Save As
+control, selects it in Android's opener and verifies the working and saved
+revisions separately. It tests cancellation, malformed and inaccessible
+files, retired requests and the actual launcher after a process stop.
+The test verifies both the previous saved draft and an independent checkpoint
+after reopening.
+
 ## Entry points
 
 Android's sole launcher opens the pinned Core bundle in the local Capacitor host.
