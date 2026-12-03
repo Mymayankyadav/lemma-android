@@ -566,7 +566,7 @@ final class NativeWorkflowsInstrumentation {
                 + ", imeBottom=" + (root == null ? -1 : root.getInsets(WindowInsets.Type.ime()).bottom);
         });
         var state = new StringBuilder(insets);
-        for (String line : test.shell("dumpsys window windows").split("\R")) {
+        for (String line : test.shell("dumpsys window windows").split("\n")) {
             String detail = line.trim();
             if (detail.startsWith("mCurrentFocus=") || detail.startsWith("mImeInputTarget=")
                 || detail.startsWith("mImeLayeringTarget=") || detail.startsWith("mImeControlTarget=")) {
