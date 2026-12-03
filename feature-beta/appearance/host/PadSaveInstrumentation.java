@@ -14,11 +14,11 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.view.KeyEvent;
+import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityNodeInfo;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Set;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Exercises the launcher's existing Pad controls and the Android system chooser on a wiped AVD. */
@@ -198,27 +198,81 @@ final class PadSaveInstrumentation {
     }
 
     private void drawInkDot() throws Exception {
-        require(test.truth("document.querySelector('svg.local-pad-ink').scrollIntoView({block:'center'}); true"),
-            "Could not bring the actual Pad paper into view");
-        var display = test.visibleWebView();
-        require(display != null, "Pad WebView is not in the foreground");
+        test.runOnMainSync(() -> {
+            var insets = activity.getWindow().getInsetsController();
+            if (insets != null) insets.hide(WindowInsets.Type.ime());
+        });
+        waitFor("Android IME hidden in the foreground Pad", () -> test.onMain(() -> {
+            var decor = activity.getWindow().getDecorView();
+            var insets = decor.getRootWindowInsets();
+            return decor.hasWindowFocus() && insets != null && !insets.isVisible(WindowInsets.Type.ime());
+        }));
+        require(test.truth("""
+            (() => {
+              const paper = document.querySelector('svg.local-pad-ink');
+              paper.scrollIntoView({block:'center',behavior:'instant'});
+              const sample = () => {
+                const v = visualViewport, r = paper.getBoundingClientRect();
+                return [v.width,v.height,v.offsetLeft,v.offsetTop,v.scale,r.x,r.y,r.width,r.height].join(',');
+              };
+              window.padInkViewportStable = false;
+              let previous = sample(), stableFrames = 0;
+              const settle = () => {
+                const current = sample();
+                stableFrames = current === previous ? stableFrames + 1 : 0;
+                previous = current;
+                if (stableFrames >= 2) window.padInkViewportStable = true;
+                else requestAnimationFrame(settle);
+              };
+              requestAnimationFrame(settle);
+              return true;
+            })()
+            """), "Could not bring the actual Pad paper into view");
+        waitFor("settled Pad drawing bounds and visual viewport", () -> test.truthUnchecked("window.padInkViewportStable === true"));
+        test.waitForDrawnWebView("Pad ink");
         String point = """
             (() => {
               const svg = document.querySelector('svg.local-pad-ink');
               const r = svg.getBoundingClientRect(), v = visualViewport;
-              const x = (Math.max(0,r.left)+Math.min(v.width,r.right))/2;
-              const y = (Math.max(0,r.top)+Math.min(v.height,r.bottom))/2;
-              return svg.contains(document.elementFromPoint(x,y)) ? [x/v.width,y/v.height] : null;
+              const left = Math.max(0,r.left), right = Math.min(v.width,r.right);
+              const top = Math.max(0,r.top), bottom = Math.min(v.height,r.bottom);
+              if (right <= left || bottom <= top) return null;
+              for (const fx of [.5,.25,.75]) for (const fy of [.5,.25,.75]) {
+                const x = left+(right-left)*fx, y = top+(bottom-top)*fy;
+                if (svg.contains(document.elementFromPoint(x,y))) return {x,y,dpr:devicePixelRatio,
+                  layoutWidth:innerWidth, viewport:[v.width,v.height,v.offsetLeft,v.offsetTop,v.scale]};
+              }
+              return null;
             })()
             """;
         waitFor("visible hit on Pad SVG", () -> test.truthUnchecked("(" + point + ") !== null"));
-        var touch = new JSONArray(test.evaluate(point));
-        float x = (float) (display.x() + touch.getDouble(0) * display.width());
-        float y = (float) (display.y() + touch.getDouble(1) * display.height());
-        require(display.visible().contains(Math.round(x), Math.round(y)), "Pad ink touch missed the WebView");
-        test.touch(x, y);
-        waitFor("completed Pad ink from Android MotionEvent", () -> test.truthUnchecked(
-            "/^M\\d+ \\d+h\\.01$/.test(document.querySelector('svg.local-pad-ink path:not([opacity])')?.getAttribute('d')||'')"));
+        var hit = new JSONObject(test.evaluate(point));
+        var display = test.visibleWebView();
+        require(display != null, "Pad WebView is not in the foreground");
+        var viewport = hit.getJSONArray("viewport");
+        double dpr = hit.getDouble("dpr");
+        require(viewport.getDouble(2) == 0 && viewport.getDouble(3) == 0 && viewport.getDouble(4) == 1
+                && Math.abs(hit.getDouble("layoutWidth") * dpr - display.width()) <= 3,
+            "Could not map Pad ink viewport to Android pixels: " + hit + " WebView=" + display);
+        int x = (int) Math.round(display.x() + hit.getDouble("x") * dpr);
+        int y = (int) Math.round(display.y() + hit.getDouble("y") * dpr);
+        require(display.visible().contains(x, y), "Pad ink touch missed the WebView: " + hit + " WebView=" + display);
+        require(test.truth("""
+            (() => {
+              window.padInkTouch = null;
+              const paper = document.querySelector('svg.local-pad-ink');
+              paper.addEventListener('pointerdown', event => {
+                window.padInkTouch = {trusted:event.isTrusted,type:event.pointerType,owned:paper.contains(event.target)};
+              }, {once:true,capture:true});
+              return true;
+            })()
+            """), "Could not observe the real pointer on the Pad drawing surface");
+        test.shell("input touchscreen tap " + x + " " + y);
+        waitFor("completed Pad ink from trusted Android touch", () -> test.truthUnchecked("""
+            window.padInkTouch?.trusted === true && window.padInkTouch.type === 'touch' && window.padInkTouch.owned &&
+            /^M\\d+ \\d+h\\.01$/.test(document.querySelector('svg.local-pad-ink path:not([opacity])')?.getAttribute('d')||'')
+            """));
+        test.report("PAD_INK_TOUCH ime_hidden viewport_settled trusted_touch svg_owned screen_pixels=" + x + "," + y);
     }
 
     void attempt(boolean json) throws Exception {

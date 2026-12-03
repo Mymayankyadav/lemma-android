@@ -175,12 +175,24 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
             WebView view = activity.getBridge().getWebView();
             if (!activity.hasWindowFocus() || !view.isShown()) return null;
             var area = new Rect();
-            if (!view.getLocalVisibleRect(area)) return null;
+            if (!view.getGlobalVisibleRect(area)) return null;
+            var rootOrigin = new int[2];
+            view.getRootView().getLocationOnScreen(rootOrigin);
+            area.offset(rootOrigin[0], rootOrigin[1]);
             var origin = new int[2];
             view.getLocationOnScreen(origin);
-            area.offset(origin[0], origin[1]);
             return new WebGeometry(area, origin[0], origin[1], view.getWidth(), view.getHeight());
         });
+    }
+
+    void waitForDrawnWebView(String subject) throws InterruptedException {
+        waitFor("visible foreground WebView for " + subject, () -> visibleWebView() != null);
+        var drawn = new CountDownLatch(1);
+        runOnMainSync(() -> activity.getBridge().getWebView().postVisualStateCallback(0,
+            new WebView.VisualStateCallback() {
+                @Override public void onComplete(long requestId) { drawn.countDown(); }
+            }));
+        require(drawn.await(10, TimeUnit.SECONDS), "No drawn WebView frame for " + subject);
     }
 
     private void touchCoreRadio(String selector, String name, String expectedMode) throws Exception {
@@ -193,13 +205,7 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
               return true;
             })()
             """.formatted(query)));
-        waitFor("visible foreground WebView for " + name, () -> visibleWebView() != null);
-        var drawn = new CountDownLatch(1);
-        runOnMainSync(() -> activity.getBridge().getWebView().postVisualStateCallback(0,
-            new WebView.VisualStateCallback() {
-                @Override public void onComplete(long requestId) { drawn.countDown(); }
-            }));
-        require(drawn.await(10, TimeUnit.SECONDS), "No drawn WebView frame for " + name);
+        waitForDrawnWebView(name);
         var area = visibleWebView();
         require(area != null, "WebView lost its visible bounds for " + name);
         String probe = """
