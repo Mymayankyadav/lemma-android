@@ -7,7 +7,6 @@ pluginManagement {
                 includeGroupByRegex 'androidx[.].*'
             }
         }
-        maven { url = uri('https://maven-central.storage-download.googleapis.com/maven2') }
         mavenCentral()
     }
 }
@@ -22,7 +21,6 @@ dependencyResolutionManagement {
                 includeGroupByRegex 'com[.]google[.]testing.*'
             }
         }
-        maven { url = uri('https://maven-central.storage-download.googleapis.com/maven2') }
         mavenCentral()
     }
 }

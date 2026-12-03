@@ -52,6 +52,7 @@ grep -Fx 'INSTRUMENTATION_CODE: -1' "$evidence/instrumentation.log"
 grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_PASS' "$evidence/instrumentation.log"
 grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FONTS distinct_metrics=7 monospaced_numbers=true' "$evidence/instrumentation.log"
 grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_CONTRAST 12_variants 8_pairs_each' "$evidence/instrumentation.log"
+grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FIXTURE_CONTROLS fresh_auto_warm_system_night mode_family_contrast_recreated reset' "$evidence/instrumentation.log"
 grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_APPEARANCE all_palette_variants auto_night explicit_day app_action legacy' "$evidence/instrumentation.log"
 for id in warm-paper warm-graphite; do
     grep -Fx "INSTRUMENTATION_STATUS: stream=A15_SCREENSHOT $id page_panel_action_match_core_reference" "$evidence/instrumentation.log"

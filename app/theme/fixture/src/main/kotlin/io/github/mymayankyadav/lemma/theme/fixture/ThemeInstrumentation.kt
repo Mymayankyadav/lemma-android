@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.theme.fixture
 
 import android.app.Activity
+import android.app.Application
 import android.app.Instrumentation
 import android.content.Intent
 import android.graphics.Bitmap
@@ -15,6 +16,8 @@ import android.view.MotionEvent
 import android.view.PixelCopy
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import io.github.mymayankyadav.lemma.theme.AppearanceMode
+import io.github.mymayankyadav.lemma.theme.ColourFamily
 import io.github.mymayankyadav.lemma.theme.LemmaAppearance
 import io.github.mymayankyadav.lemma.theme.LemmaPalette
 import io.github.mymayankyadav.lemma.theme.resolvePalette
@@ -22,6 +25,7 @@ import io.github.mymayankyadav.lemma.tokens.LemmaColors
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.pow
 import org.json.JSONObject
 
@@ -36,30 +40,44 @@ class ThemeInstrumentation : Instrumentation() {
             check(targetContext.packageName == "io.github.mymayankyadav.lemma.a15fixture")
             val expected = targetContext.assets.open("core-palettes.json").bufferedReader()
                 .use { JSONObject(it.readText()).getJSONObject("palettes") }
-            val activity = startActivitySync(
-                Intent(targetContext, ThemeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            ) as ThemeActivity
+            val originalMode = shell("cmd uimode night").substringAfterLast(' ').trim()
+            var activity: ThemeActivity? = null
             try {
-                checkFontResources(activity)
-                val originalMode = shell("cmd uimode night").substringAfterLast(' ').trim()
-                try {
-                    shell("cmd uimode night no")
-                    validateRendered(activity, expected, "warm-paper")
-                    screenshot(activity, expected.getJSONObject("warm-paper"), "warm-paper")
-                    tapRenderedAction(activity)
-                    validateRendered(activity, expected, "warm-graphite")
-                    screenshot(activity, expected.getJSONObject("warm-graphite"), "warm-graphite")
-                    checkMatrix(activity, expected)
-                    checkSystemMode(activity, expected)
-                    verifyLegacyChoice()
-                    report("A15_APPEARANCE all_palette_variants auto_night explicit_day app_action legacy")
-                } finally {
-                    if (originalMode in setOf("yes", "no", "auto", "custom")) {
-                        shell("cmd uimode night $originalMode")
-                    }
-                }
+                shell("cmd uimode night yes")
+                val fresh = startActivitySync(
+                    Intent(targetContext, ThemeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                ) as ThemeActivity
+                activity = fresh
+                checkFontResources(fresh)
+                checkRenderedChoice(fresh, LemmaAppearance())
+                validateRendered(fresh, expected, "warm-graphite")
+                screenshot(fresh, expected.getJSONObject("warm-graphite"), "warm-graphite")
+
+                shell("cmd uimode night no")
+                validateRendered(fresh, expected, "warm-paper")
+                screenshot(fresh, expected.getJSONObject("warm-paper"), "warm-paper")
+
+                val persisted = LemmaAppearance(AppearanceMode.Night, ColourFamily.CatppuccinOled, highContrast = true)
+                select(fresh, persisted)
+                validateRendered(fresh, expected, "catppuccin-latte-dark-oled-high")
+                val recreated = recreate(fresh)
+                activity = recreated
+                checkRenderedChoice(recreated, persisted)
+                validateRendered(recreated, expected, "catppuccin-latte-dark-oled-high")
+                tapControl(recreated, "action")
+                checkRenderedChoice(recreated, LemmaAppearance())
+                validateRendered(recreated, expected, "warm-paper")
+                report("A15_FIXTURE_CONTROLS fresh_auto_warm_system_night mode_family_contrast_recreated reset")
+
+                checkMatrix(recreated, expected)
+                checkSystemMode(recreated, expected)
+                verifyLegacyChoice()
+                report("A15_APPEARANCE all_palette_variants auto_night explicit_day app_action legacy")
             } finally {
-                runOnMainSync { activity.finish() }
+                activity?.let { runOnMainSync { it.finish() } }
+                if (originalMode in setOf("yes", "no", "auto", "custom")) {
+                    shell("cmd uimode night $originalMode")
+                }
             }
             report("A15_PASS")
             finish(Activity.RESULT_OK, Bundle())
@@ -73,8 +91,8 @@ class ThemeInstrumentation : Instrumentation() {
         for (palette in LemmaPalette.entries) {
             for (contrast in listOf(false, true)) {
                 val id = palette.id + if (contrast) "-high" else ""
-                val mode = if (palette.night) "night" else "day"
-                runOnMainSync { activity.applyAppChoice(mode, palette.familyValue(), contrast) }
+                val mode = if (palette.night) AppearanceMode.Night else AppearanceMode.Day
+                select(activity, LemmaAppearance(mode, palette.fixtureFamily(), contrast))
                 val colors = validateRendered(activity, expected, id)
                 contrast(colors.textPrimary, colors.surfacePage, 4.5, "$id primary/page")
                 contrast(colors.textSecondary, colors.surfaceRaised, 4.5, "$id secondary/panel")
@@ -91,31 +109,78 @@ class ThemeInstrumentation : Instrumentation() {
 
     private fun checkSystemMode(activity: ThemeActivity, expected: JSONObject) {
         val families = listOf(
-            Triple("warm", "warm-paper", "warm-graphite"),
-            Triple("warm-oled", "warm-paper", "warm-graphite-oled"),
-            Triple("catppuccin", "catppuccin-latte", "catppuccin-latte-dark"),
-            Triple("catppuccin-oled", "catppuccin-latte", "catppuccin-latte-dark-oled"),
+            Triple(ColourFamily.Warm, "warm-paper", "warm-graphite"),
+            Triple(ColourFamily.WarmOled, "warm-paper", "warm-graphite-oled"),
+            Triple(ColourFamily.Catppuccin, "catppuccin-latte", "catppuccin-latte-dark"),
+            Triple(ColourFamily.CatppuccinOled, "catppuccin-latte", "catppuccin-latte-dark-oled"),
         )
         for ((family, day) in families) {
-            runOnMainSync { activity.applyAppChoice("auto", family, true) }
+            select(activity, LemmaAppearance(AppearanceMode.Auto, family, highContrast = true))
             validateRendered(activity, expected, "$day-high")
         }
         shell("cmd uimode night yes")
         validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
         for ((family, _, night) in families) {
-            runOnMainSync { activity.applyAppChoice("auto", family, true) }
+            select(activity, LemmaAppearance(AppearanceMode.Auto, family, highContrast = true))
             validateRendered(activity, expected, "$night-high")
         }
-        runOnMainSync { activity.applyAppChoice("day", "warm-oled", false) }
+        select(activity, LemmaAppearance(AppearanceMode.Day, ColourFamily.WarmOled))
         validateRendered(activity, expected, "warm-paper")
         shell("cmd uimode night no")
     }
 
-    private fun LemmaPalette.familyValue(): String = when (this) {
-        LemmaPalette.WarmPaper, LemmaPalette.WarmGraphite -> "warm"
-        LemmaPalette.WarmGraphiteOled -> "warm-oled"
-        LemmaPalette.CatppuccinLatte, LemmaPalette.CatppuccinLatteDark -> "catppuccin"
-        LemmaPalette.CatppuccinLatteDarkOled -> "catppuccin-oled"
+    private fun LemmaPalette.fixtureFamily(): ColourFamily = when (this) {
+        LemmaPalette.WarmPaper, LemmaPalette.WarmGraphite -> ColourFamily.Warm
+        LemmaPalette.WarmGraphiteOled -> ColourFamily.WarmOled
+        LemmaPalette.CatppuccinLatte, LemmaPalette.CatppuccinLatteDark -> ColourFamily.Catppuccin
+        LemmaPalette.CatppuccinLatteDarkOled -> ColourFamily.CatppuccinOled
+    }
+
+    private fun recreate(activity: ThemeActivity): ThemeActivity {
+        val replacement = AtomicReference<ThemeActivity>()
+        val callbacks = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityResumed(candidate: Activity) {
+                if (candidate is ThemeActivity && candidate !== activity) replacement.set(candidate)
+            }
+            override fun onActivityCreated(candidate: Activity, state: Bundle?) = Unit
+            override fun onActivityStarted(candidate: Activity) = Unit
+            override fun onActivityPaused(candidate: Activity) = Unit
+            override fun onActivityStopped(candidate: Activity) = Unit
+            override fun onActivitySaveInstanceState(candidate: Activity, state: Bundle) = Unit
+            override fun onActivityDestroyed(candidate: Activity) = Unit
+        }
+        val application = activity.application
+        runOnMainSync {
+            application.registerActivityLifecycleCallbacks(callbacks)
+            activity.recreate()
+        }
+        return try {
+            await("recreated theme activity") { replacement.get() }
+        } finally {
+            runOnMainSync { application.unregisterActivityLifecycleCallbacks(callbacks) }
+        }
+    }
+
+    private fun checkRenderedChoice(activity: ThemeActivity, choice: LemmaAppearance) {
+        await("rendered appearance $choice") { activity.rendered?.takeIf { it.appearance == choice } }
+    }
+
+    private fun select(activity: ThemeActivity, choice: LemmaAppearance) {
+        var selected = requireNotNull(activity.rendered).appearance
+        if (selected.mode != choice.mode) {
+            tapControl(activity, "mode:${choice.mode.value}")
+            selected = selected.copy(mode = choice.mode)
+            checkRenderedChoice(activity, selected)
+        }
+        if (selected.family != choice.family) {
+            tapControl(activity, "family:${choice.family.value}")
+            selected = selected.copy(family = choice.family)
+            checkRenderedChoice(activity, selected)
+        }
+        if (selected.highContrast != choice.highContrast) {
+            tapControl(activity, "contrast")
+            checkRenderedChoice(activity, choice)
+        }
     }
 
     private fun verifyLegacyChoice() {
@@ -170,7 +235,7 @@ class ThemeInstrumentation : Instrumentation() {
         val samples = listOf(
             Triple("surface.page", regions.getValue("page"), 0.02f),
             Triple("surface.raised", regions.getValue("panel"), 0.92f),
-            Triple("action.bg", regions.getValue("action"), 0.85f),
+            Triple("action.bg", regions.getValue("action"), 0.90f),
         )
         for ((role, rect, xFraction) in samples) {
             val x = (rect.left + rect.width * xFraction).toInt()
@@ -222,12 +287,12 @@ class ThemeInstrumentation : Instrumentation() {
         check((maxOf(a, b) + 0.05) / (minOf(a, b) + 0.05) >= minimum) { "Contrast failed for $pair" }
     }
 
-    private fun tapRenderedAction(activity: ThemeActivity) {
-        val point = await("the focused fixture action") {
+    private fun tapControl(activity: ThemeActivity, control: String) {
+        val point = await("fixture focus and the $control control") {
             var pointOnScreen: Offset? = null
             runOnMainSync {
                 if (activity.hasWindowFocus()) {
-                    activity.bounds["action"]?.let { rect ->
+                    activity.bounds[control]?.let { rect ->
                         val origin = IntArray(2)
                         activity.window.decorView.getLocationOnScreen(origin)
                         pointOnScreen = rect.center + Offset(origin[0].toFloat(), origin[1].toFloat())

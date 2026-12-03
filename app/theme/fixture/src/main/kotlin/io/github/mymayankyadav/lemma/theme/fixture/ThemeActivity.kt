@@ -3,51 +3,90 @@ package io.github.mymayankyadav.lemma.theme.fixture
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.mymayankyadav.lemma.theme.AppearanceMode
+import io.github.mymayankyadav.lemma.theme.ColourFamily
 import io.github.mymayankyadav.lemma.theme.LemmaAction
 import io.github.mymayankyadav.lemma.theme.LemmaAppearance
+import io.github.mymayankyadav.lemma.theme.LemmaFonts
 import io.github.mymayankyadav.lemma.theme.LemmaPage
 import io.github.mymayankyadav.lemma.theme.LemmaPanel
 import io.github.mymayankyadav.lemma.theme.LemmaText
 import io.github.mymayankyadav.lemma.theme.LemmaTextRole
 import io.github.mymayankyadav.lemma.theme.LemmaTheme
 import io.github.mymayankyadav.lemma.tokens.LemmaColors
+import io.github.mymayankyadav.lemma.tokens.LemmaTokens
 
 class ThemeActivity : ComponentActivity() {
-    private var appearance by mutableStateOf(LemmaAppearance.fromApp("day", "warm"))
+    private val preferences by lazy { getSharedPreferences("fixture-appearance", MODE_PRIVATE) }
+    private var appearance by mutableStateOf(LemmaAppearance())
 
     @Volatile internal var rendered: Rendered? = null
         private set
     internal val bounds = mutableMapOf<String, Rect>()
 
-    internal data class Rendered(val label: String, val colors: LemmaColors)
+    internal data class Rendered(val label: String, val colors: LemmaColors, val appearance: LemmaAppearance)
 
-    internal fun applyAppChoice(mode: String?, family: String?, highContrast: Boolean) {
-        appearance = LemmaAppearance.fromApp(mode, family, highContrast = highContrast)
+    private fun select(choice: LemmaAppearance) {
+        preferences.edit()
+            .putString("mode", choice.mode.value)
+            .putString("family", choice.family.value)
+            .putBoolean("highContrast", choice.highContrast)
+            .apply()
+        appearance = choice
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appearance = LemmaAppearance.fromApp(
+            preferences.getString("mode", null),
+            preferences.getString("family", null),
+            highContrast = preferences.getBoolean("highContrast", false),
+        )
         setContent {
-            LemmaTheme(appearance) {
+            val choice = appearance
+            LemmaTheme(choice) {
                 val palette = LemmaTheme.palette
                 val colors = LemmaTheme.colors
-                val contrast = appearance.highContrast
                 SideEffect {
-                    rendered = Rendered(palette.id + if (contrast) "-high" else "", colors)
+                    val label = palette.id + if (choice.highContrast) "-high" else ""
+                    rendered = Rendered(label, colors, choice)
                 }
-                LemmaPage(Modifier.fillMaxSize().sample("page")) {
+                LemmaPage(Modifier.fillMaxSize().sample("page").verticalScroll(rememberScrollState())) {
                     LemmaText("Study review", LemmaTextRole.Title)
                     LemmaPanel(Modifier.fillMaxWidth().sample("panel")) {
                         LemmaText("Proof practice", LemmaTextRole.Body)
@@ -55,12 +94,69 @@ class ThemeActivity : ComponentActivity() {
                         LemmaText("12:40", LemmaTextRole.Numbers)
                         LemmaText("f(x) = x + 1", LemmaTextRole.Math)
                     }
-                    val next = if (palette.night) "Day" else "Night"
-                    LemmaAction("Switch to $next", {
-                        applyAppChoice(next.lowercase(), appearance.family.value, contrast)
-                    }, Modifier.width(220.dp).sample("action"))
+                    AppearanceControls(choice)
+                    LemmaAction("Reset appearance", { select(LemmaAppearance()) }, Modifier.width(220.dp).sample("action"))
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun AppearanceControls(choice: LemmaAppearance) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LemmaText("Mode", LemmaTextRole.Supporting)
+            Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (mode in AppearanceMode.entries) {
+                    val selected = choice.mode == mode
+                    ChoiceChip(
+                        mode.name, selected, Modifier.weight(1f).sample("mode:${mode.value}")
+                            .selectable(selected, role = Role.RadioButton, onClick = { select(choice.copy(mode = mode)) }),
+                    )
+                }
+            }
+            LemmaText("Colour family", LemmaTextRole.Supporting)
+            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (families in ColourFamily.entries.chunked(2)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (family in families) {
+                            val selected = choice.family == family
+                            val name = family.name.replace("Oled", " OLED")
+                            ChoiceChip(
+                                name, selected, Modifier.weight(1f).sample("family:${family.value}")
+                                    .selectable(
+                                        selected, role = Role.RadioButton, onClick = { select(choice.copy(family = family)) },
+                                    ),
+                            )
+                        }
+                    }
+                }
+            }
+            ChoiceChip(
+                "High contrast", choice.highContrast,
+                Modifier.fillMaxWidth().sample("contrast").toggleable(
+                    choice.highContrast, role = Role.Switch, onValueChange = { select(choice.copy(highContrast = it)) },
+                ),
+            )
+        }
+    }
+
+    @Composable
+    private fun ChoiceChip(label: String, selected: Boolean, modifier: Modifier) {
+        val colors = LemmaTheme.colors
+        val shape = RoundedCornerShape(LemmaTokens.Shape.radius1.dp)
+        Box(
+            modifier.heightIn(min = 48.dp).clip(shape)
+                .background(Color(if (selected) colors.actionBg else colors.surfaceRaised))
+                .border(1.dp, Color(if (selected) colors.actionBg else colors.borderDefault), shape)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            BasicText(
+                label, style = TextStyle(
+                    color = Color(if (selected) colors.textOnAction else colors.textPrimary),
+                    fontFamily = LemmaFonts.body, fontSize = LemmaTokens.Type.body.sp, textAlign = TextAlign.Center,
+                ),
+            )
         }
     }
 
