@@ -67,7 +67,9 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setClassName(PACKAGE, AppearanceActivity.class.getName())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            if ("pad-restore".equals(scenario)) {
+            if (scenario.startsWith("workflow-")) {
+                new NativeWorkflowsInstrumentation(this, activity).run(scenario.substring("workflow-".length()));
+            } else if ("pad-restore".equals(scenario)) {
                 new PadRestoreInstrumentation(this, activity).run();
             } else if ("pad-restore-reopen".equals(scenario)) {
                 new PadRestoreInstrumentation(this, activity).reopen();

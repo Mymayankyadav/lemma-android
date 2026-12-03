@@ -1,0 +1,462 @@
+package io.github.mymayankyadav.lemma.canary;
+
+import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.require;
+import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.waitFor;
+
+import android.graphics.Point;
+import android.view.WindowInsets;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Exercises bundled Core through the installed offline launcher's real touch controls. */
+final class NativeWorkflowsInstrumentation {
+    private static final String DIALOG = "dialog[open]";
+    private static final String SHEET_BUTTON = DIALOG + " button";
+    private static final String NAV = "nav[aria-label='Main navigation'] ";
+    private static final String ACTIONS = "nav[aria-label='Page actions'] ";
+    private static final String CAPTURE = "button.v7-capture[aria-label='Capture']";
+    private static final String TODAY = "main[aria-label='Today']";
+    private static final String ADD_MENU = "[role='menu'][aria-label='Add'] [role='menuitem']";
+    private static final String BETA = "label.v7-switch-choice";
+    private static final String BETA_STATE = "Array.from(document.querySelectorAll('label.v7-switch-choice'))"
+        + ".find(label => label.textContent.trim() === 'Beta testing')?.querySelector('input[role=switch]')?.checked";
+    private static final String QUICK_TEXT = DIALOG + " textarea[aria-label='Quick capture text']";
+    private static final String QUICK_STORE = snapshot("lemma.v7.demo.quick-captures.v1", "[]");
+    private static final String PRACTICE_STORE = snapshot("lemma.v6.demo.practice-topics.v1", "{}");
+    private static final String TASK_STORE = snapshot("lemma.v6.demo.tasks.v1", "{}");
+    private static final String MONEY_STORE = snapshot("lemma.money-demo.v1:default", "{}");
+
+    private final AppearanceInstrumentation test;
+    private final AppearanceActivity activity;
+
+    NativeWorkflowsInstrumentation(AppearanceInstrumentation test, AppearanceActivity activity) {
+        this.test = test;
+        this.activity = activity;
+    }
+
+    void run(String flow) throws Exception {
+        waitFor("bundled Today with Beta off", () -> test.truthUnchecked(
+            "location.origin === " + quote(AppearanceActivity.ORIGIN) + " && " + exists(TODAY) + " && "
+                + exists(CAPTURE + "[aria-haspopup='dialog']")));
+        switch (flow) {
+            case "study" -> study();
+            case "calendar" -> calendar();
+            case "inbox" -> inbox();
+            case "money" -> money();
+            case "quick" -> quickCapture();
+            default -> throw new IllegalArgumentException("Unknown installed workflow " + flow);
+        }
+        test.report("NATIVE_WORKFLOW_PASS " + flow);
+    }
+
+    private void study() throws Exception {
+        tap(NAV + "a[href='#/review']");
+        tap("nav[aria-label='Review sections'] a[href='#/practice']");
+        tap("button[aria-label='Practice Proof techniques']");
+        dialog("Practice: Proof techniques");
+        String events = "(" + PRACTICE_STORE + ".events ?? []).filter(row => row.topicId === 'demo-practice-1')";
+        int initial = new JSONArray(test.evaluate(events)).length();
+        require(initial == 0, "Expected a fresh seeded practice topic");
+        String selected = DIALOG + " [role='radiogroup'] [role='radio'][aria-checked='true']";
+        disabledSave();
+        check("no preselected rating or receipt", "!document.querySelector(" + quote(selected) + ") && "
+            + events + ".length === " + initial);
+        tap(SHEET_BUTTON, "Save", false);
+        check("blank rating tap left the sheet and receipts intact",
+            exists(DIALOG) + " && !document.querySelector(" + quote(selected) + ") && " + events + ".length === " + initial);
+        tap(DIALOG + " [role='radiogroup'] [role='radio']", "Good");
+        await("explicit Good enabled Save", "document.querySelector(" + quote(selected)
+            + ")?.textContent.trim() === 'Good' && !" + target(SHEET_BUTTON, "Save") + "?.disabled");
+        tap(SHEET_BUTTON, "Save");
+        await("exactly one Good practice rating", events + ".length === " + (initial + 1)
+            + " && " + events + ".filter(event => event.rating === 3 && event.voidedAt === null).length === 1");
+        await("practice rating sheet closed", "!" + exists(DIALOG));
+        tap("button[aria-label='Manage Proof techniques']");
+        await("Good in visible practice history",
+            "[...document.querySelectorAll('[aria-label=\"Practice history\"] li')].filter(row => row.textContent.includes('Good')).length === 1");
+        test.report("NATIVE_STUDY explicit_good blank_refused one_rating visible_history");
+    }
+
+    private void calendar() throws Exception {
+        tap(NAV + "a[href='#/calendar']");
+        String viewMenu = "button[aria-label^='Calendar view:']";
+        String viewChoice = "[role='menu'][aria-label='Calendar view'] [role='menuitemradio']";
+        for (String view : List.of("Week", "Month", "Day")) {
+            tap(viewMenu);
+            tap(viewChoice, view);
+            await("Calendar " + view + " view", exists("main[aria-label='Calendar'][data-calendar-view='"
+                + view.toLowerCase(Locale.ROOT) + "']"));
+        }
+        String fullActions = "button[aria-label='Calendar actions']";
+        if (test.truth(exists(fullActions))) tap(fullActions);
+        else tap(viewMenu);
+        tap("[role='menuitem']", "Plan study tasks");
+        dialog("Plan study tasks");
+        await("real planner preview and days control",
+            exists(DIALOG + " [aria-label='Planner preview']") + " && "
+                + exists(DIALOG + " button[aria-label^='Days to plan:']"));
+        tap(DIALOG + " button[aria-label^='Days to plan:']");
+        tap(DIALOG + " label.v7-radio-row,[role='listbox'] [role='option']", "3 days");
+        await("planner accepted three days", exists(DIALOG + " button[aria-label='Days to plan: 3 days']"));
+        tap(SHEET_BUTTON, "Cancel");
+        await("planner dismissed without applying", "!" + exists(DIALOG) + " && !location.hash.includes('plan=')");
+        test.report("NATIVE_CALENDAR_VIEWS week month day planner_three_days preview_cancel");
+
+        tap("nav[aria-label='Calendar sections'] a[href='#/tasks']");
+        String title = "Synthetic lemma task";
+        String draft = title + " tomorrow 4:17pm 45m #real";
+        String field = DIALOG + " textarea[aria-label='What do you want to add?']";
+        String rows = "(" + TASK_STORE + ".tasks ?? []).filter(row => row.title === " + quote(title) + ")";
+        String taskRows = "Array.from(document.querySelectorAll('li[data-task-id]')).filter(row => "
+            + "row.querySelector('.v7-tk-title')?.textContent.trim() === " + quote(title) + ")";
+        String due = """
+            (() => {
+              const tomorrow = new Date();
+              tomorrow.setDate(tomorrow.getDate() + 1);
+              tomorrow.setHours(16, 17, 0, 0);
+              return tomorrow.toISOString();
+            })()
+            """;
+        String time = string(due);
+        String zone = string("Intl.DateTimeFormat().resolvedOptions().timeZone");
+        check("clean synthetic task state", rows + ".length === 0 && " + taskRows + ".length === 0");
+        tap(CAPTURE);
+        enter(field, draft);
+        tap(DIALOG + " [role='radio']", "Task");
+        tap(SHEET_BUTTON, "Add details");
+        assertTaskDetails(title);
+        tap(SHEET_BUTTON, "Cancel");
+        await("cancel retained only the Capture draft",
+            "document.querySelector(" + quote(field) + ")?.value === " + quote(draft) + " && " + rows + ".length === 0");
+        tap(SHEET_BUTTON, "Add details");
+        assertTaskDetails(title);
+        tap(SHEET_BUTTON, "Save task");
+        await("one saved scheduled task in the visible group and store",
+            rows + ".length === 1 && " + rows + "[0].due.kind === 'instant' && "
+            + rows + "[0].due.at === " + quote(time) + " && " + rows + "[0].estimateMinutes === 45 && "
+            + rows + "[0].projectId === 'project-analysis' && " + rows + "[0].subjectId === 'subject-analysis' && "
+            + taskRows + ".length === 1 && " + taskRows
+            + "[0].closest('section[aria-label=\"This week\"]') !== null && "
+            + taskRows + "[0].querySelector('.v7-tk-meta')?.textContent.includes('45 min')");
+        tap(".v7-app-toast-action", "Undo");
+        await("Undo removed task from the visible group and store", rows + ".length === 0 && " + taskRows + ".length === 0");
+        reload();
+        await("Undo survived document reload", "location.hash === '#/tasks' && "
+            + exists("main[aria-label='Tasks'] li[data-task-id]") + " && " + rows + ".length === 0 && " + taskRows + ".length === 0");
+        test.report("NATIVE_CALENDAR_TASK task_cancel one_save zone=" + zone + " due_1617 estimate_45 grouped undo_reload");
+    }
+
+    private void assertTaskDetails(String title) throws Exception {
+        dialog("New task");
+        await("prepopulated title, due time and estimate", "document.querySelector('dialog[open] form input')?.value === "
+            + quote(title) + " && document.querySelector('dialog[open] input[aria-label=\"Due time\"]')?.value === '977'"
+            + " && document.querySelector('dialog[open] input[aria-label=Estimate]')?.value === '45'");
+    }
+
+    private void inbox() throws Exception {
+        String card = "article.v7-inbox-card[data-proposal]";
+        String tab = "[aria-label='Proposal types']";
+        String position = "document.querySelector('.v7-inbox-position')?.textContent.trim()";
+        tap(ACTIONS + "a[href='#/proposals']");
+        await("initial five cards and one separate plan", position + " === '1 of 5' && "
+            + target(tab + " [role='tab']", "Plans 1") + " !== undefined");
+        String first = string("document.querySelector(" + quote(card) + ").dataset.proposal");
+        tap("[aria-label='Decide on this card'] button[aria-label='Edit']");
+        dialog("Edit proposed card");
+        await("existing editor offers Save and approve", target(SHEET_BUTTON, "Save and approve") + " !== undefined");
+        String front = DIALOG + " textarea[placeholder='The question, definition or statement']";
+        String original = string("document.querySelector(" + quote(front) + ").value");
+        tap(front);
+        waitForEditor(front, original);
+        test.shell("input keyevent KEYCODE_MOVE_END");
+        await("text cursor at the end of the selected card line",
+            "document.activeElement.matches(" + quote(front) + ") && document.activeElement.selectionStart === document.activeElement.selectionEnd");
+        String before = test.evaluate("({start:document.activeElement.selectionStart})");
+        int at = new JSONObject(before).getInt("start");
+        String insertion = " Synthetic";
+        type(insertion);
+        await("one exact unsaved edit in the actual card editor",
+            "document.querySelector(" + quote(front) + ").value === " + quote(original.substring(0, at) + insertion + original.substring(at)));
+        hideIme();
+        tap(DIALOG + " button[aria-label='Close']");
+        dialog("Discard changes?");
+        tap(SHEET_BUTTON, "Discard changes");
+        await("editor cancellation kept the same first card and all five cards",
+            "!" + exists(DIALOG) + " && " + position + " === '1 of 5' && document.querySelector("
+            + quote(card) + ")?.dataset.proposal === " + quote(first));
+
+        tap("[aria-label='Decide on this card'] button[aria-label='Edit']");
+        await("reopening the original editor showed the unmodified front",
+            "document.querySelector(" + quote(front) + ")?.value === " + quote(original));
+        tap(DIALOG + " button[aria-label='Close']");
+        await("closed the unchanged proposal editor", "!" + exists(DIALOG));
+
+        var reviewed = new HashSet<String>();
+        for (int remaining = 5; remaining > 0; remaining--) {
+            require(reviewed.add(string("document.querySelector(" + quote(card) + ").dataset.proposal")),
+                "Inbox exposed the same card twice after a decision");
+            boolean approve = remaining % 2 == 1;
+            String choice = approve ? "Approve" : "Reject";
+            String receipt = approve ? "Approved" : "Rejected";
+            tap("[aria-label='Decide on this card'] button[aria-label=" + quote(choice) + "]");
+            String toast = ".v7-app-toast:not([inert]):has(.v7-app-toast-action)";
+            await("one " + receipt + " receipt", target(toast + " .v7-app-toast-text", receipt) + " !== undefined");
+            tap(toast + " .v7-app-toast-close");
+            await("decision settled", "!" + exists(toast));
+            await("Inbox advanced after " + receipt,
+                remaining == 1 ? "!" + exists(card) : position + " === '1 of " + (remaining - 1) + "'");
+        }
+        await("five cards reviewed and the separate plan retained",
+            target("main[aria-label='Inbox'] h2", "All card proposals reviewed") + " !== undefined && "
+            + target(tab + " [role='tab']", "Cards 0") + " !== undefined && "
+            + target(tab + " [role='tab']", "Plans 1") + " !== undefined");
+        tap("main[aria-label='Inbox'] a", "Review 1 plan");
+        await("untouched plan is separately shown",
+            "document.querySelectorAll('[role=tabpanel][aria-label=Plans] li.v7-inbox-plan').length === 1 && "
+                + exists("[role='tabpanel'][aria-label='Plans'] a[href*='/proposals/']"));
+        test.report("NATIVE_INBOX five_distinct_cards editor_cancel three_approved two_rejected one_plan_untouched");
+    }
+
+    private void money() throws Exception {
+        setBeta(true);
+        String cancelled = "Synthetic cancelled shop";
+        String merchant = "Synthetic Lemma shop";
+        String entries = "(" + MONEY_STORE + ".state?.entries ?? [])";
+        String row = "a[href^='#/money/spend/e/']";
+        String amount = "form.money-task-form input[name='amount']";
+        String merchantField = "form.money-task-form input[name='merchantText']";
+
+        tap(CAPTURE);
+        tap(ADD_MENU, "Open Money");
+        tap("button.v7-capture[aria-label='Log money']");
+        enter(amount, "71");
+        tap("form.money-task-form summary", "Add merchant or note");
+        enter(merchantField, cancelled);
+        tap("a[aria-label='Back'],button[aria-label='Back']");
+        await("Money cancel returns without a ledger entry", "!document.querySelector(" + quote(amount) + ") && "
+            + entries + ".every(entry => entry.merchantText !== " + quote(cancelled) + ")");
+        tap("button.v7-capture[aria-label='Log money']");
+        enter(amount, "120");
+        tap("form.money-task-form summary", "Add merchant or note");
+        enter(merchantField, merchant);
+        tap("form.money-task-form button[type='submit']", "Add ₹120 spend");
+        String ledger = "Array.from(document.querySelectorAll(" + quote(row) + ")).filter(row => row.textContent.includes("
+            + quote(merchant) + "))";
+        String saved = entries + ".filter(entry => entry.merchantText === " + quote(merchant) + ")";
+        String receipt = MONEY_STORE + ".state?.mode === 'demo' && "
+            + saved + ".length === 1 && " + saved + "[0].amountMinor === -12000 && "
+            + saved + "[0].kind === 'expense' && " + saved + "[0].status === 'posted' && " + ledger + ".length === 1 && "
+            + ledger + "[0].querySelector('.money-entry-amount')?.textContent.includes('₹120')";
+        await("one synthetic ₹120 expense in the actual ledger", receipt);
+        String id = string(saved + "[0].id");
+        reload();
+        await("same single ledger entry after WebView reload", receipt + " && " + saved + "[0].id === " + quote(id)
+            + " && " + entries + ".every(entry => entry.merchantText !== " + quote(cancelled) + ")");
+        setBeta(false);
+        tap(CAPTURE);
+        dialog("Capture");
+        check("ordinary Capture provides no Beta menu or Money controls",
+            "!document.querySelector('[role=menu][aria-label=Add], [aria-label=\"Money capture\"]')");
+        test.report("NATIVE_MONEY opt_in draft_cancel one_demo_expense_12000 merchant ledger_reload opt_out");
+    }
+
+    private void quickCapture() throws Exception {
+        setBeta(true);
+        openQuick();
+        disabledSave();
+        tap(SHEET_BUTTON, "Save", false);
+        check("blank Quick Capture was not saved", exists(QUICK_TEXT) + " && " + QUICK_STORE + ".length === 0");
+        enter(QUICK_TEXT, "Synthetic cancelled quick capture");
+        tap(DIALOG + " button[aria-label='Close']");
+        dialog("Discard changes?");
+        tap(SHEET_BUTTON, "Discard changes");
+        await("closed dirty Quick Capture without creating a row", "!" + exists(DIALOG) + " && " + QUICK_STORE + ".length === 0");
+
+        String body = "Synthetic Android quick capture";
+        openQuick();
+        enter(QUICK_TEXT, body);
+        tap(SHEET_BUTTON, "Save");
+        await("one text-only Quick Capture saved", "!" + exists(DIALOG) + " && " + QUICK_STORE + ".length === 1 && "
+            + QUICK_STORE + "[0].body === " + quote(body) + " && " + QUICK_STORE + "[0].status === 'open' && "
+            + QUICK_STORE + "[0].attachments.length === 0 && document.querySelector('.v7-app-toast')?.textContent.includes('Saved for sorting')");
+        String id = string(QUICK_STORE + "[0].id");
+        openQuick();
+        waiting(body, id);
+        reload();
+        openQuick();
+        waiting(body, id);
+        tap("section[aria-label='Waiting to be sorted'] button[aria-label='Remove this quick capture']");
+        await("removed the original capture", "!" + exists("section[aria-label='Waiting to be sorted']")
+            + " && " + QUICK_STORE + ".length === 0");
+        reload();
+        openQuick();
+        check("removed capture stayed absent on reload",
+            "!" + exists("section[aria-label='Waiting to be sorted']") + " && " + QUICK_STORE + ".length === 0");
+        test.report("NATIVE_QUICK_CAPTURE blank_refused dirty_cancel one_waiting_text no_attachments reload remove");
+    }
+
+    private void waiting(String body, String id) {
+        String section = "document.querySelector('section[aria-label=\"Waiting to be sorted\"]')";
+        await("visible one-item waiting queue with original exact text",
+            section + "?.querySelector('p').textContent.trim() === 'Waiting to be sorted · 1' && "
+            + section + "?.querySelector('li span').textContent === " + quote(body) + " && "
+            + QUICK_STORE + ".length === 1 && " + QUICK_STORE + "[0].id === " + quote(id));
+    }
+
+    private void setBeta(boolean enabled) throws Exception {
+        if (!test.truth(exists(TODAY))) tap(NAV + "a[href='#/']");
+        tap(ACTIONS + "a[href='#/settings']");
+        tap("a[href='#/settings?section=advanced']");
+        await("read original Beta switch", BETA_STATE + " === " + !enabled);
+        tap(BETA, "Beta testing");
+        await("visible Beta switch changed", BETA_STATE + " === " + enabled);
+        tap(NAV + "a[href='#/']");
+        await("expected Capture affordance on Today", exists(TODAY) + " && "
+            + exists(CAPTURE + "[aria-haspopup='" + (enabled ? "menu" : "dialog") + "']"));
+    }
+
+    private void openQuick() throws Exception {
+        tap(CAPTURE);
+        tap(ADD_MENU, "Quick capture");
+        dialog("Quick capture");
+        await("visible Quick Capture text control", target(QUICK_TEXT, null) + " !== undefined");
+    }
+
+    private void disabledSave() {
+        await("visible Save disabled before any explicit input", target(SHEET_BUTTON, "Save") + "?.disabled === true");
+    }
+
+    private void reload() throws Exception {
+        require(test.truth("window.nativeWorkflowBeforeReload = true"), "Could not mark the old document");
+        test.runOnMainSync(() -> activity.getBridge().getWebView().reload());
+        await("fresh bundled document after native WebView reload",
+            "window.nativeWorkflowBeforeReload === undefined && document.readyState !== 'loading' && !!document.querySelector('main')");
+    }
+
+    private void dialog(String title) {
+        await("visible dialog " + title, target(DIALOG + " .v7-sheet-header h2," + DIALOG + " .v7-sheet-header h1", title)
+            + " !== undefined");
+    }
+
+    private void enter(String selector, String value) throws Exception {
+        tap(selector);
+        waitForEditor(selector, "");
+        type(value);
+        await("exact synthetic editor value after one Android input action",
+            "document.activeElement.matches(" + quote(selector) + ") && document.activeElement.value === " + quote(value));
+        hideIme();
+    }
+
+    private void type(String value) throws Exception {
+        require(value.matches("[A-Za-z0-9 :.#+-]+"), "Unsupported synthetic input for Android shell text");
+        test.shell("input text '" + value.replace(" ", "%s") + "'");
+    }
+
+    private void waitForEditor(String selector, String original) {
+        waitFor("native and WebView focus on the requested editor", () ->
+            test.onMain(() -> activity.hasWindowFocus() && activity.getBridge().getWebView().hasFocus() && imeVisible())
+                && test.truthUnchecked("document.hasFocus() && document.activeElement.matches(" + quote(selector)
+                    + ") && document.activeElement.value === " + quote(original)));
+    }
+
+    private void hideIme() {
+        test.runOnMainSync(() -> activity.getWindow().getInsetsController().hide(WindowInsets.Type.ime()));
+        waitFor("Android keyboard hidden before the next tap", () -> test.onMain(() -> !imeVisible()));
+    }
+
+    private boolean imeVisible() {
+        var insets = activity.getWindow().getDecorView().getRootWindowInsets();
+        return insets != null && insets.isVisible(WindowInsets.Type.ime());
+    }
+
+    private void tap(String selector) throws Exception { tap(selector, null); }
+
+    private void tap(String selector, String name) throws Exception { tap(selector, name, true); }
+
+    private void tap(String selector, String name, boolean expectOwnedTouch) throws Exception {
+        String element = target(selector, name);
+        String subject = name == null ? selector : name;
+        await("find and scroll the visible control " + subject, """
+            (() => {
+              const node = %s;
+              if (!node) return false;
+              node.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+              return true;
+            })()
+            """.formatted(element));
+        test.waitForDrawnWebView(subject);
+        String probe = """
+            (() => {
+              const node = %s, viewport = window.visualViewport;
+              if (!node || !viewport || viewport.scale !== 1) return null;
+              const bounds = node.getBoundingClientRect();
+              const left = Math.max(0,bounds.left), top = Math.max(0,bounds.top);
+              const right = Math.min(viewport.width,bounds.right), bottom = Math.min(viewport.height,bounds.bottom);
+              if (right-left < 2 || bottom-top < 2) return null;
+              const x = (left+right)/2, y = (top+bottom)/2;
+              if (%s && !node.contains(document.elementFromPoint(x,y))) return null;
+              window.nativeWorkflowTouch?.abort();
+              window.nativeWorkflowTouch = new AbortController();
+              window.nativeWorkflowTouchSeen = false;
+              document.addEventListener('pointerdown', event => {
+                if (event.isTrusted && event.pointerType === 'touch' && node.contains(event.target)) {
+                  window.nativeWorkflowTouchSeen = true;
+                }
+              }, {capture:true,signal:window.nativeWorkflowTouch.signal});
+              return {x,y,dpr:devicePixelRatio,width:viewport.width};
+            })()
+            """.formatted(element, expectOwnedTouch);
+        var point = new Point[1];
+        waitFor("owned hit point within the visible WebView for " + subject, () -> {
+            try {
+                String observation = test.evaluate(probe);
+                if (observation == null || observation.equals("null")) return false;
+                var sample = new JSONObject(observation);
+                var area = test.visibleWebView();
+                if (area == null) return false;
+                double scale = sample.getDouble("dpr");
+                int x = area.x() + (int) Math.round(sample.getDouble("x") * scale);
+                int y = area.y() + (int) Math.round(sample.getDouble("y") * scale);
+                if (Math.abs(sample.getDouble("width") * scale - area.width()) > 3 || !area.visible().contains(x, y)) {
+                    return false;
+                }
+                point[0] = new Point(x, y);
+                return true;
+            } catch (Exception failure) {
+                throw new AssertionError("Could not measure " + subject, failure);
+            }
+        });
+        test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
+        if (expectOwnedTouch) await("trusted native touch reached " + subject, "window.nativeWorkflowTouchSeen === true");
+        test.evaluate("window.nativeWorkflowTouch?.abort()");
+    }
+
+    private static String target(String selector, String name) {
+        return "Array.from(document.querySelectorAll(" + quote(selector) + ")).find(node => "
+            + "node.getClientRects().length && getComputedStyle(node).visibility === 'visible' && !node.closest('[inert]')"
+            + (name == null ? "" : " && node.textContent.trim() === " + quote(name)) + ")";
+    }
+
+    private static String exists(String selector) {
+        return "!!document.querySelector(" + quote(selector) + ")";
+    }
+
+    private static String snapshot(String key, String empty) {
+        return "JSON.parse(sessionStorage.getItem(" + quote(key) + ") ?? " + quote(empty) + ")";
+    }
+
+    private static String quote(String value) { return JSONObject.quote(value); }
+
+    private String string(String expression) throws Exception {
+        return new JSONArray("[" + test.evaluate(expression) + "]").getString(0);
+    }
+
+    private void check(String label, String assertion) throws Exception { require(test.truth(assertion), label); }
+
+    private void await(String label, String assertion) { waitFor(label, () -> test.truthUnchecked(assertion)); }
+}

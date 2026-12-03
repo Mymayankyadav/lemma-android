@@ -180,6 +180,7 @@ def host(android, theme):
         ("src/androidTest/java", "AppearanceInstrumentation.java"),
         ("src/androidTest/java", "PadSaveInstrumentation.java"),
         ("src/androidTest/java", "PadRestoreInstrumentation.java"),
+        ("src/androidTest/java", "NativeWorkflowsInstrumentation.java"),
     ]:
         shutil.copyfile(KIT / "host" / name, app / src_path / JAVA_PACKAGE / name)
     inputs = app / "src/androidTest/assets"

@@ -111,6 +111,32 @@ files, retired requests and the actual launcher after a process stop.
 The test verifies both the previous saved draft and an independent checkpoint
 after reopening.
 
+## Installed offline workflows
+
+The appearance companion runs five isolated scenarios after the existing
+launcher, Back, rotation, appearance and Pad checks. Each scenario starts
+the same installed APK from its launcher with fresh app data. Android touch
+targets the visible controls. Text is entered once through Android after
+both Android and the intended WebView editor have focus.
+
+- Study opens Review and Practice, refuses a blank rating, and records one
+  explicit Good rating in the visible history.
+- Calendar opens Week, Month and Day, chooses a planner period and cancels
+  its preview. Tasks checks the scheduled draft's zone and estimate, cancels
+  its editor, saves once, then undoes the grouped task and reloads.
+- Inbox discards a real unsaved edit and acts on five seeded cards, leaving
+  the separate plan pending.
+- With Beta enabled through Settings, Money cancels one synthetic draft
+  and posts one ₹120 expense to the local demo ledger. It checks the same
+  row after reloading, then verifies the default Capture path after opt-out.
+- With Beta enabled, text-only Quick Capture checks blank and dirty-cancel
+  behavior, saves one waiting item, then reloads, removes and checks it.
+
+The device runner reports each case independently and requires successful
+instrumentation and its named marker for all five. Session checks use an
+in-place WebView reload and the demo's existing stores. They cover synthetic
+offline behavior within that tab session.
+
 ## Entry points
 
 Android's sole launcher opens the pinned Core bundle in the local Capacitor host.

@@ -173,3 +173,20 @@ timeout 120 "${device[@]}" shell am instrument -w -r -e scenario pad-restore-reo
 grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-restore-reopen.log"
 grep -Fx 'APPEARANCE_PASS' "$output/pad-restore-reopen.log"
 grep -Fx 'INSTRUMENTATION_STATUS: stream=PAD_RESTORE_REOPEN explicit_save cold_reopen exact_text_ink previous_revision other_checkpoint_unchanged' "$output/pad-restore-reopen.log"
+
+workflow_status=0
+for flow in study calendar inbox money quick; do
+  [[ $(guest pm clear "$package") == Success ]]
+  log="$output/native-workflow-$flow.log"
+  if timeout 240 "${device[@]}" shell am instrument -w -r -e scenario "workflow-$flow" "$component" \
+       | tr -d '\r' | tee "$log"; then
+    if grep -Fx 'INSTRUMENTATION_CODE: -1' "$log" \
+      && grep -Fx 'APPEARANCE_PASS' "$log" \
+      && grep -Fx "INSTRUMENTATION_STATUS: stream=NATIVE_WORKFLOW_PASS $flow" "$log"; then
+      continue
+    fi
+  fi
+  printf 'Installed native workflow failed: %s\n' "$flow" >&2
+  workflow_status=1
+done
+exit "$workflow_status"
