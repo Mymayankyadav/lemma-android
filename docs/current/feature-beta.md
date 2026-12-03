@@ -24,8 +24,8 @@ The build archives A15 `3cdfd5b9da92d9853deea37f5ff40b05b7245240` and compiles
 the preview adapter with the same A15 toolchain. The exact Browser B2/B5
 verification metadata at `09a2c5ae455b83daf88f73f25a5c868e75327e9b` supplies
 the 27 existing annotation extraction entries needed to assemble an AAR.
-It also supplies the nine existing AndroidX artifact entries selected when
-the host resolves Capacitor and the A15 Compose runtime together.
+It also supplies the existing AndroidX artifact entries selected by the
+combined host runtime and its companion test classpath.
 Its source SHA-256 is
 `f5d385d67e9d8a3f352dc75d731002b1cf22ce8454bc90f9abc2ec4f0aa2211a`.
 The host verifies the qualified runtime with its existing strict Gradle mode,

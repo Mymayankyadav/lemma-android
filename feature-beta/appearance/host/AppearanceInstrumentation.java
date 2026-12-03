@@ -31,6 +31,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.json.JSONObject;
 
 public final class AppearanceInstrumentation extends Instrumentation {
@@ -230,7 +231,8 @@ public final class AppearanceInstrumentation extends Instrumentation {
                 && AppearanceRequest.read(valid, Uri.parse(AppearanceActivity.ORIGIN), true, page, document, null) == null,
             "Foreign origin, iframe or unavailable transport passed the installed admission check");
         for (String input : List.of("", valid + "|extra", "2" + valid.substring(1), valid + "\n",
-                "1|" + before + "|bogus|warm", "1|" + before + "|day|bogus", "x".repeat(65))) {
+                "1|" + before + "|bogus|warm", "1|" + before + "|day|bogus",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx")) {
             send(input);
         }
         require(truth("""
@@ -311,10 +313,10 @@ public final class AppearanceInstrumentation extends Instrumentation {
         var paint = new Paint();
         paint.setTextSize(36);
         var metrics = new HashSet<List<Float>>();
-        var fallback = probes.stream().map(paint::measureText).toList();
+        var fallback = probes.stream().map(paint::measureText).collect(Collectors.toList());
         for (int id : ids) {
             paint.setTypeface(activity.getResources().getFont(id));
-            var found = probes.stream().map(paint::measureText).toList();
+            var found = probes.stream().map(paint::measureText).collect(Collectors.toList());
             require(!fallback.equals(found) && metrics.add(found), "Font missing or duplicate");
         }
         require(paint.measureText("iii") == paint.measureText("WWW"), "Numbers font was not monospaced");
