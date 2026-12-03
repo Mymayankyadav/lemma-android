@@ -30,20 +30,17 @@ def source(root):
                              '  <NativeAppearancePreview/>\n  {isFlagOn(\'v7Paper\')&&<PaperChoice/>}')
 
 
-def merge_runtime_pins(host, theme):
-    """Copy the qualified runtime families, keeping unrelated plugin/test pins out."""
+def merge_pins(host, qualified, allowed):
     ET.register_namespace("", VERIFICATION)
     target = ET.parse(host)
     existing = target.find(f"{NS}components")
     components = {
         tuple(component.attrib[key] for key in ("group", "name", "version")): component for component in existing
     }
-    approved = ET.parse(theme).find(f"{NS}components")
+    approved = ET.parse(qualified).find(f"{NS}components")
     for component in approved:
         group, name, version = (component.attrib[key] for key in ("group", "name", "version"))
-        if not (group.startswith("androidx.") or group == "org.jetbrains.kotlinx"
-                or (group == "org.jetbrains.kotlin" and name.startswith("kotlin-stdlib"))
-                or (group, name) == ("org.jetbrains", "annotations")):
+        if not allowed(group, name):
             continue
         previous = components.get((group, name, version))
         if previous is None:
@@ -59,6 +56,19 @@ def merge_runtime_pins(host, theme):
                 raise ValueError(f"Conflicting SHA-256 sets for {group}:{name}:{version}:{filename}")
     ET.indent(target, space="  ")
     target.write(host, encoding="utf-8", xml_declaration=True)
+
+
+def runtime_family(group, name):
+    return (group.startswith("androidx.") or group == "org.jetbrains.kotlinx"
+            or (group == "org.jetbrains.kotlin" and name.startswith("kotlin-stdlib"))
+            or (group, name) == ("org.jetbrains", "annotations"))
+
+
+def aar(theme):
+    # Exact 27 artifacts used by AGP 8.11.1 AAR annotation extraction, retained
+    # from Browser B2/B5 at 09a2c5ae455b83daf88f73f25a5c868e75327e9b.
+    merge_pins(theme / "gradle/verification-metadata.xml", KIT / "aar-build-verification.xml",
+               lambda group, name: True)
 
 
 def host(android, theme):
@@ -83,7 +93,7 @@ def host(android, theme):
     config = json.loads(cap.read_text())
     config.update(appId=PACKAGE, appName="Lemma Appearance Canary")
     cap.write_text(json.dumps(config, indent=2) + "\n")
-    merge_runtime_pins(android / "gradle/verification-metadata.xml", theme / "gradle/verification-metadata.xml")
+    merge_pins(android / "gradle/verification-metadata.xml", theme / "gradle/verification-metadata.xml", runtime_family)
 
 
 def apk(path, badging, manifest):
@@ -125,4 +135,4 @@ def apk(path, badging, manifest):
 
 
 if __name__ == "__main__":
-    {"source": source, "host": host, "apk": apk}[sys.argv[1]](*(Path(arg) for arg in sys.argv[2:]))
+    {"source": source, "aar": aar, "host": host, "apk": apk}[sys.argv[1]](*(Path(arg) for arg in sys.argv[2:]))

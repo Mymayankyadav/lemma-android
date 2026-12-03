@@ -18,6 +18,7 @@ jobs:
       ANDROID_SHA: ${{ github.event.pull_request.head.sha }}
       ANDROID_BASE: 9068b54f82451843c454a6e5bdba966010bd7511
       CORE_SHA: 5bde5337f1ca630fde9111eda5820cddeceee9cd
+      A15_SHA: 3cdfd5b9da92d9853deea37f5ff40b05b7245240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,6 +41,12 @@ jobs:
           git -C "$RUNNER_TEMP/lemma-core" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma.git "$CORE_SHA"
           git -C "$RUNNER_TEMP/lemma-core" checkout --detach FETCH_HEAD
           test "$(git -C "$RUNNER_TEMP/lemma-core" rev-parse HEAD)" = "$CORE_SHA"
+          test "$(cat feature-beta/appearance/a15.sha)" = "$A15_SHA"
+          git init "$RUNNER_TEMP/lemma-a15"
+          git -C "$RUNNER_TEMP/lemma-a15" fetch --no-tags --depth=1 \
+            https://github.com/Mymayankyadav/lemma-android.git "$A15_SHA"
+          git -C "$RUNNER_TEMP/lemma-a15" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/lemma-a15" rev-parse HEAD)" = "$A15_SHA"
       - name: Install SDK 36 and enable hardware-accelerated emulation
         run: |
           test -c /dev/kvm
@@ -58,6 +65,23 @@ jobs:
           test "$bytes" -le "$((70 * 1024 * 1024))"
           printf 'APK bytes: %s\n' "$bytes"
           cat "$output"/{sources.json,SHA256SUMS,signer.txt}
+      - name: Build and identify the separate offline appearance APK
+        id: appearance
+        run: |
+          output="$RUNNER_TEMP/appearance-canary"
+          archive="$RUNNER_TEMP/gradle-8.13-bin.zip"
+          curl --fail --location --silent --show-error --retry 2 \
+            https://downloads.gradle.org/distributions/gradle-8.13-bin.zip -o "$archive"
+          printf '%s  %s\n' 20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78 "$archive" \
+            | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          bash feature-beta/build.sh "$RUNNER_TEMP/lemma-core" "$output" --appearance \
+            "$RUNNER_TEMP/lemma-a15" "$RUNNER_TEMP/gradle-8.13/bin/gradle"
+          (cd "$output" && sha256sum -c SHA256SUMS)
+          bytes=$(stat -c %s "$output/Lemma-Appearance-Canary.apk")
+          test "$bytes" -le "$((70 * 1024 * 1024))"
+          printf 'Appearance APK bytes: %s\n' "$bytes"
+          cat "$output"/{sources.json,SHA256SUMS,signer.txt,runtime.txt}
       - name: Run existing navigation regression and the built app in Chromium
         run: |
           node --test beta/tests/navigation.test.cjs
@@ -89,3 +113,6 @@ jobs:
           done
           python3 -u feature-beta/tests/device-smoke.py \
             "$RUNNER_TEMP/feature-canary/Lemma-Feature-Canary.apk" emulator-5554 --adb "$adb"
+          if [[ "${{ steps.appearance.outcome }}" == "success" ]]; then
+            bash feature-beta/appearance/device-check.sh "$RUNNER_TEMP/appearance-canary" emulator-5554 "$adb"
+          fi

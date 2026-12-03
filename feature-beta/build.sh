@@ -39,6 +39,8 @@ if [[ $# == 5 ]]; then
   theme="$stage/a15/app/theme"
   cp "$kit/appearance/theme/CanaryAppearanceView.kt" \
     "$theme/src/main/kotlin/io/github/mymayankyadav/lemma/theme/"
+  "$5" --version | grep -Fx 'Gradle 8.13'
+  python3 "$kit/appearance/variant.py" aar "$theme"
   "$5" -p "$theme" --no-daemon --dependency-verification strict :assembleDebug
   aar="$theme/build/outputs/aar/lemma-native-theme-debug.aar"
   digest=$(sha256sum "$aar" | cut -d' ' -f1)
