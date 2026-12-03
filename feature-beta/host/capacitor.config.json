@@ -1,0 +1,19 @@
+{
+  "appId": "io.github.mymayankyadav.lemma.canary",
+  "appName": "Lemma Canary",
+  "webDir": "dist-android",
+  "server": {
+    "hostname": "localhost",
+    "androidScheme": "https",
+    "appStartPath": "/lemma/?demo=1"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "css"
+    }
+  }
+}

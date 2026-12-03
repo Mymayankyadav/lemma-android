@@ -1,0 +1,28 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'io.github.mymayankyadav.lemma.canary'
+    compileSdk rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId 'io.github.mymayankyadav.lemma.canary'
+        minSdk rootProject.ext.minSdkVersion
+        targetSdk rootProject.ext.targetSdkVersion
+        versionCode 2
+        versionName '1.0-feature-beta'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+}
+
+dependencies {
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.activity:activity:$androidxActivityVersion"
+    implementation project(':capacitor-android')
+    constraints {
+        // Align the legacy AndroidX bridges with the already verified Kotlin stdlib.
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.2.0'
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.2.0'
+    }
+}
