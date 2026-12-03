@@ -32,6 +32,7 @@ final class PadSaveInstrumentation {
     private static final Set<String> PICKERS = Set.of("com.android.documentsui", "com.google.android.documentsui");
     private final AppearanceInstrumentation test;
     private final AppearanceActivity activity;
+    private String padRoute;
 
     PadSaveInstrumentation(AppearanceInstrumentation test, AppearanceActivity activity) {
         this.test = test;
@@ -170,13 +171,57 @@ final class PadSaveInstrumentation {
     }
 
     void chooseCheckpoint(String label) throws Exception {
+        test.evaluate("window.padFixturePreviousEditor = {route:location.hash, field:document.querySelector('textarea.local-pad-paper')}");
         test.click("button[aria-label^='Checkpoint:']", null);
         test.click("label.v7-radio-row, button[role=option]", label);
     }
 
-    void awaitPad(String route) {
-        waitFor("Local Pad editor for " + route, () -> test.truthUnchecked(
-            "location.hash === " + JSONObject.quote(route) + " && !!document.querySelector('textarea.local-pad-paper')"));
+    void awaitPad(String route) throws Exception {
+        padRoute = route;
+        awaitStableEditor();
+        test.evaluate("delete window.padFixturePreviousEditor");
+    }
+
+    private void awaitStableEditor() throws Exception {
+        require(padRoute != null, "Pad fixture must open a checkpoint first");
+        require(test.truth("""
+            (() => {
+              const route = %s;
+              const code = new URLSearchParams(route.split('?')[1]).get('checkpoint');
+              const transition = window.padFixturePreviousEditor;
+              const editor = () => {
+                const section = document.querySelector('section[aria-label="Selected checkpoint Pad"]');
+                const heading = section?.querySelector('h2')?.textContent;
+                const field = section?.querySelector('textarea.local-pad-paper');
+                return location.hash === route && window.lemmaPadSaveGeneration && field?.getClientRects().length
+                  && heading?.split(' · ')[0] === code
+                  && !field.closest('[inert]') && (transition?.route === route || field !== transition?.field) ? field : null;
+              };
+              const readiness = {field:null};
+              window.padFixtureEditor = readiness;
+              let previous, drawn = 0;
+              const frame = () => {
+                const field = editor();
+                drawn = field && field === previous ? drawn + 1 : 0;
+                previous = field;
+                if (drawn >= 2) readiness.field = field;
+                else requestAnimationFrame(frame);
+              };
+              requestAnimationFrame(frame);
+              return true;
+            })()
+            """.formatted(JSONObject.quote(padRoute))), "Could not observe the actual Pad editor");
+        try {
+            waitFor("settled Local Pad editor for " + padRoute, () ->
+                test.onMain(activity::hasWindowFocus) && test.truthUnchecked("""
+                    (() => {
+                      const field = window.padFixtureEditor?.field;
+                      return location.hash === %s && !!field?.isConnected && field === document.querySelector('textarea.local-pad-paper');
+                    })()
+                    """.formatted(JSONObject.quote(padRoute))));
+        } catch (AssertionError failure) {
+            throw new AssertionError(failure.getMessage() + " state=" + padEditorState(), failure);
+        }
     }
 
     void enterNotesAndInk() throws Exception {
@@ -185,16 +230,48 @@ final class PadSaveInstrumentation {
     }
 
     void setNotes(String notes) throws Exception {
-        require(test.truth("""
+        awaitStableEditor();
+        String result = test.evaluate("""
             (() => {
-              const field = document.querySelector('textarea.local-pad-paper');
+              const field = window.padFixtureEditor?.field;
               const text = %s;
-              Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, text);
-              field.setSelectionRange(text.length, text.length);
-              field.dispatchEvent(new Event('input', {bubbles:true}));
-              return true;
+              if (location.hash !== %s || !field?.isConnected || field !== document.querySelector('textarea.local-pad-paper'))
+                return 'Selected editor retired before entry';
+              try {
+                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, text);
+                field.setSelectionRange(text.length, text.length);
+                field.dispatchEvent(new Event('input', {bubbles:true}));
+                return true;
+              } catch (failure) {
+                return {name:failure.name,message:failure.message};
+              }
             })()
-            """.formatted(JSONObject.quote(notes))), "Could not enter synthetic Pad notes");
+            """.formatted(JSONObject.quote(notes), JSONObject.quote(padRoute)));
+        if (!"true".equals(result)) {
+            throw new AssertionError("Could not enter synthetic Pad notes on " + padRoute + " result=" + result + " state=" + padEditorState());
+        }
+        try {
+            waitFor("exact notes on the same live Pad editor", () -> test.truthUnchecked("""
+                (() => {
+                  const field = window.padFixtureEditor?.field;
+                  return location.hash === %s && !!field?.isConnected && field === document.querySelector('textarea.local-pad-paper')
+                    && field.value === %s;
+                })()
+                """.formatted(JSONObject.quote(padRoute), JSONObject.quote(notes))));
+        } catch (AssertionError failure) {
+            throw new AssertionError(failure.getMessage() + " state=" + padEditorState(), failure);
+        }
+    }
+
+    private String padEditorState() throws Exception {
+        return test.evaluate("""
+            (() => {
+              const field = document.querySelector('textarea.local-pad-paper'), observed = window.padFixtureEditor?.field;
+              return {route:location.hash, checkpoint:document.querySelector('section[aria-label="Selected checkpoint Pad"] h2')?.textContent,
+                generation:!!window.lemmaPadSaveGeneration, field:!!field, visible:!!field?.getClientRects().length,
+                observedConnected:!!observed?.isConnected, sameField:field === observed};
+            })()
+            """);
     }
 
     private void drawInkDot() throws Exception {
