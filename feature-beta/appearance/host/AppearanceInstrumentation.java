@@ -67,7 +67,9 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setClassName(PACKAGE, AppearanceActivity.class.getName())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            if ("pad-save".equals(scenario)) {
+            if ("pad-chooser-probe".equals(scenario)) {
+                new PadSaveInstrumentation(this, activity).probeInheritedImport();
+            } else if ("pad-save".equals(scenario)) {
                 new PadSaveInstrumentation(this, activity).run();
             } else if ("split-touch".equals(scenario)) {
                 splitEntryAndTouches();

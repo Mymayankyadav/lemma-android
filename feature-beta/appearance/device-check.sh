@@ -48,6 +48,10 @@ installed=$(guest pm path "$package")
 actual=$(guest sha256sum "${installed#package:}" | cut -d' ' -f1)
 [[ "$actual" == "$(sha256sum "$output/Lemma-Appearance-Canary.apk" | cut -d' ' -f1)" ]]
 printf 'Installed appearance APK %s on %s\n' "$actual" "$(guest getprop ro.product.cpu.abi)"
+timeout 120 "${device[@]}" shell am instrument -w -r -e scenario pad-chooser-probe "$component" \
+  | tr -d '\r' | tee "$output/pad-chooser-probe.log"
+grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-chooser-probe.log"
+grep -E '^INSTRUMENTATION_STATUS: stream=PAD_RESTORE_INHERITED action=android.intent.action.(GET_CONTENT|OPEN_DOCUMENT) local_only=false pinned_picker=false fixture_cancelled=true$' "$output/pad-chooser-probe.log"
 python3 "$(dirname "$0")/../tests/device-smoke.py" "$output/Lemma-Appearance-Canary.apk" "$2" --adb "$3" --appearance
 [[ $(guest pm clear "$package") == Success ]]
 timeout 240 "${device[@]}" shell am instrument -w -r "$component" \

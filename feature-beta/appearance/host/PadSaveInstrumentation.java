@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -36,6 +37,33 @@ final class PadSaveInstrumentation {
     PadSaveInstrumentation(AppearanceInstrumentation test, AppearanceActivity activity) {
         this.test = test;
         this.activity = activity;
+    }
+
+    void probeInheritedImport() throws Exception {
+        openPad();
+        var sent = new AtomicReference<Intent>();
+        var monitor = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent request) {
+                if (!Intent.ACTION_GET_CONTENT.equals(request.getAction())
+                        && !Intent.ACTION_OPEN_DOCUMENT.equals(request.getAction())) return null;
+                sent.set(new Intent(request));
+                // Never show an unconstrained chooser or read from a provider during the probe.
+                return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
+            }
+        };
+        test.addMonitor(monitor);
+        try {
+            test.click("input[type=file][accept='application/json,.json']", null);
+            waitFor("Android intent issued by the original Pad input", () -> sent.get() != null);
+            Intent intent = sent.get();
+            require(intent.getPackage() == null && intent.getComponent() == null
+                && !intent.getBooleanExtra(Intent.EXTRA_LOCAL_ONLY, false),
+                "The inherited chooser was unexpectedly constrained");
+            test.report("PAD_RESTORE_INHERITED action=" + intent.getAction()
+                + " local_only=false pinned_picker=false fixture_cancelled=true");
+        } finally {
+            test.removeMonitor(monitor);
+        }
     }
 
     void run() throws Exception {
