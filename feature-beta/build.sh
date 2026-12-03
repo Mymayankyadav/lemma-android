@@ -36,7 +36,8 @@ app="$stage/app"
 (
   cd "$app"
   for variable in "${!VITE_@}"; do unset "$variable"; done
-  python3 "$kit/configure.py" source src/data/mode.ts
+  cp "$kit/web/canary-back.ts" src/platform/
+  python3 "$kit/configure.py" source src
   npm ci --no-audit --no-fund
   node scripts/generate-icons.mjs
   node_modules/.bin/tsc -b

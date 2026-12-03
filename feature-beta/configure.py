@@ -31,12 +31,27 @@ class Entry(HTMLParser):
             self.policies.append(fields.get("content"))
 
 
-def source(path):
+def replace_source(path, expected, replacement):
     original = path.read_text()
-    expected = "export function getMode():DataMode{return selectedDemo()?'demo':'live'}"
     if original.count(expected) != 1:
-        raise ValueError("Core demo mode seam changed")
-    path.write_text(original.replace(expected, "export function getMode():DataMode{return 'demo'}"))
+        raise ValueError(f"Pinned Core source seam changed in {path.name}")
+    path.write_text(original.replace(expected, replacement))
+
+
+def source(root):
+    replace_source(root / "data/mode.ts",
+                   "export function getMode():DataMode{return selectedDemo()?'demo':'live'}",
+                   "export function getMode():DataMode{return 'demo'}")
+    replace_source(root / "main.tsx",
+                   " // N123: the Android app's system surfaces load only inside the app, after the first render.\n"
+                   " if(nativeApp)void import('./platform/start').then(platform=>platform.startNative()).catch(()=>undefined)\n",
+                   "")
+    replace_source(root / "app/App.tsx", "import {trackPendingInbox}",
+                   "import {installCanaryBack} from '../platform/canary-back'\nimport {trackPendingInbox}")
+    replace_source(root / "app/App.tsx", "export default function App(){",
+                   "installCanaryBack(() => router.state.location.pathname, () => void router.navigate(-1),\n"
+                   " () => void router.navigate('/', {replace:true}));\n"
+                   "export default function App(){")
 
 
 def bundle(path):

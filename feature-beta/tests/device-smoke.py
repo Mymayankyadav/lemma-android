@@ -11,6 +11,16 @@ import xml.etree.ElementTree as ET
 PACKAGE = "io.github.mymayankyadav.lemma.canary"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 LAYOUT = "/data/local/tmp/lemma-feature-beta.xml"
+DRAFT = "Synthetic canary draft"
+
+
+def wait_for(condition, description, seconds=90):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if value := condition():
+            return value
+        time.sleep(1)
+    raise AssertionError(description)
 
 
 class Device:
@@ -56,8 +66,55 @@ class Device:
         result = self.shell(
             f"am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {ACTIVITY}"
         )
-        if "Status: ok" not in result or PACKAGE not in result:
+        if PACKAGE not in result or not ("Status: ok" in result or "Status: timeout" in result):
             raise AssertionError(result)
+        wait_for(self.resumed_activity, "Canary activity did not reach the foreground.")
+
+    def resumed_activity(self):
+        activities = self.shell("dumpsys activity activities")
+        match = re.search(r"topResumedActivity=ActivityRecord\{([0-9a-f]+)\s+u\d+ "
+                          + re.escape(ACTIVITY), activities)
+        return match.group(1) if match else None
+
+    def back(self):
+        self.shell("input keyevent KEYCODE_BACK")
+
+    def close_keyboard(self):
+        def keyboard_shown():
+            return "mInputShown=true" in self.shell("dumpsys input_method")
+
+        if keyboard_shown():
+            self.back()
+            wait_for(lambda: not keyboard_shown(), "The software keyboard did not hide.")
+
+    def check_resize(self):
+        rotation = self.shell("wm user-rotation")
+        if not re.fullmatch(r"free|lock [0-3]", rotation):
+            raise AssertionError(f"Unknown emulator rotation: {rotation!r}")
+        size = re.search(r"Override size: (\d+x\d+)", self.shell("wm size"))
+        original_size = size.group(1) if size else "reset"
+        activity = self.resumed_activity()
+
+        def display_config():
+            return self.shell("am get-config").splitlines()[0]
+
+        def landscape_config():
+            configuration = display_config()
+            return configuration if "-land-" in configuration else None
+
+        try:
+            self.shell("wm user-rotation lock 0")
+            wait_for(lambda: "-port-" in display_config(), "Display did not reach portrait.")
+            self.shell("wm user-rotation lock 1")
+            landscape = wait_for(landscape_config, "Display did not rotate to landscape.")
+            self.find(DRAFT)
+            self.shell("wm size 800x1200")
+            wait_for(lambda: display_config() != landscape, "Display dimensions did not change.")
+            self.find(DRAFT)
+            if not activity or self.resumed_activity() != activity:
+                raise AssertionError("Rotation or resize recreated the Canary activity.")
+        finally:
+            self.shell(f"wm size {original_size}; wm user-rotation {rotation}")
 
 
 def main():
@@ -104,11 +161,36 @@ def main():
     device.find("Filter")
     print("PASS Calendar and its Tasks view in Android WebView", flush=True)
 
-    device.shell(f"am force-stop {PACKAGE}")
-    device.launch()
-    device.find("Today")
+    device.tap("Capture")
+    device.tap(r"What do you want to add\?")
+    device.shell("input text Synthetic%scanary%sdraft")
+    device.find(DRAFT)
+    device.close_keyboard()
+    device.back()
+    device.find(r"Discard changes\?")
+    device.tap("Keep editing")
+    device.find(DRAFT)
+    device.close_keyboard()
+    device.check_resize()
+    device.back()
+    device.tap("Discard changes")
+    device.find("Filter")
+    print("PASS dirty Back guard and unsaved draft on the same route after rotation and resize", flush=True)
+
+    device.back()
+    device.find(r"Choose date: .*|Next (day|week|month)")
+    print("PASS Android Back navigates from Tasks to Calendar", flush=True)
+
+    device.tap("Today")
     device.find("Capture")
-    print("PASS Android app cold relaunch while offline", flush=True)
+    activity = device.resumed_activity()
+    device.back()
+    wait_for(lambda: device.resumed_activity() is None, "Today did not background the Canary task.")
+    device.launch()
+    if not activity or device.resumed_activity() != activity:
+        raise AssertionError("Canary returned in a different activity after Back from Today.")
+    device.find("Today")
+    print("PASS Back from Today backgrounds and retains the same task", flush=True)
 
 
 if __name__ == "__main__":

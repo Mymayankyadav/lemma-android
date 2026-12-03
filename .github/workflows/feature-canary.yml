@@ -1,0 +1,89 @@
+name: Feature Canary verification
+on:
+  pull_request:
+    paths:
+      - 'feature-beta/**'
+      - '.github/workflows/feature-canary.yml'
+permissions:
+  contents: read
+concurrency:
+  group: feature-canary-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  feature-canary:
+    if: github.event.pull_request.number == 6 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ANDROID_SHA: ${{ github.event.pull_request.head.sha }}
+      ANDROID_BASE: 9068b54f82451843c454a6e5bdba966010bd7511
+      CORE_SHA: 5bde5337f1ca630fde9111eda5820cddeceee9cd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify exact public Android and Core sources
+        run: |
+          test "$(git rev-parse HEAD)" = "$ANDROID_SHA"
+          git merge-base --is-ancestor "$ANDROID_BASE" "$ANDROID_SHA"
+          test "$(cat feature-beta/core.sha)" = "$CORE_SHA"
+          git init "$RUNNER_TEMP/lemma-core"
+          git -C "$RUNNER_TEMP/lemma-core" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma.git "$CORE_SHA"
+          git -C "$RUNNER_TEMP/lemma-core" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/lemma-core" rev-parse HEAD)" = "$CORE_SHA"
+      - name: Install SDK 36 and enable hardware-accelerated emulation
+        run: |
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' \
+            'platform-tools' 'emulator' 'system-images;android-36;google_apis;x86_64'
+      - name: Build, check and identify the local verification APK
+        run: |
+          output="$RUNNER_TEMP/feature-canary"
+          bash feature-beta/build.sh "$RUNNER_TEMP/lemma-core" "$output"
+          (cd "$output" && sha256sum -c SHA256SUMS)
+          bytes=$(stat -c %s "$output/Lemma-Feature-Canary.apk")
+          test "$bytes" -le "$((70 * 1024 * 1024))"
+          printf 'APK bytes: %s\n' "$bytes"
+          cat "$output"/{sources.json,SHA256SUMS,signer.txt}
+      - name: Run existing navigation regression and the built app in Chromium
+        run: |
+          node --test beta/tests/navigation.test.cjs
+          core="$RUNNER_TEMP/lemma-core"
+          (cd "$core" && npm ci --no-audit --no-fund && node_modules/.bin/playwright install --with-deps chromium)
+          node feature-beta/tests/web-entry.mjs "$RUNNER_TEMP/feature-canary/Lemma-Feature-Canary.apk" "$core"
+      - name: Run the same APK from the offline Android launcher
+        run: |
+          export ANDROID_USER_HOME="$RUNNER_TEMP/feature-android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name lemma-feature --package 'system-images;android-36;google_apis;x86_64'
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" start-server
+          "$ANDROID_HOME/emulator/emulator" -avd lemma-feature -port 5554 \
+            -accel on -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader \
+            > "$RUNNER_TEMP/feature-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 300))
+          until [[ $(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              tail -40 "$RUNNER_TEMP/feature-emulator.log"
+              exit 1
+            fi
+            sleep 2
+          done
+          python3 -u feature-beta/tests/device-smoke.py \
+            "$RUNNER_TEMP/feature-canary/Lemma-Feature-Canary.apk" emulator-5554 --adb "$adb"

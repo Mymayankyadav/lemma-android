@@ -69,6 +69,7 @@ try {
   const heading = name => page.getByRole('heading', { name, exact: true, level: 1 });
   const today = page.getByRole('main', { name: 'Today', exact: true });
   const capture = page.getByRole('button', { name: 'Capture', exact: true });
+  const back = canGoBack => page.evaluate(canGoBack => window.lemmaCanaryBack(canGoBack), canGoBack);
   const settings = page.getByRole('navigation', { name: 'Page actions' })
     .getByRole('link', { name: 'Settings', exact: true });
 
@@ -89,6 +90,30 @@ try {
     .getByRole('link', { name: /^Tasks\b/ }).click();
   await expect(page.getByRole('main', { name: 'Tasks', exact: true })).toBeVisible();
   console.log('PASS Calendar and its Tasks view');
+
+  await capture.click();
+  const draft = page.getByRole('textbox', { name: 'What do you want to add?' });
+  await draft.fill('Synthetic back and resize check');
+  expect(await back(true)).toBe(false);
+  const discard = page.getByRole('dialog', { name: 'Discard changes?', exact: true });
+  await discard.getByRole('button', { name: 'Keep editing', exact: true }).click();
+  await page.setViewportSize({ width: 844, height: 390 });
+  await expect(draft).toHaveValue('Synthetic back and resize check');
+  await expect(page).toHaveURL(/#\/tasks$/);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await back(true)).toBe(false);
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).click();
+  await expect(draft).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/tasks$/);
+  expect(await back(true)).toBe(false);
+  await expect(page.getByRole('main', { name: 'Calendar', exact: true })).toBeVisible();
+  await page.goto(entry + '#/projects');
+  await expect(heading('Paths')).toBeVisible();
+  expect(await back(false)).toBe(false);
+  await expect(today).toBeVisible();
+  expect(await back(true)).toBe(true);
+  await expect(today).toBeVisible();
+  console.log('PASS Core Back dispatch preserves dirty edits, handles navigation, and requests background at Today');
 
   await page.goto(entry);
   await settings.click();
@@ -116,7 +141,15 @@ try {
   await expect(notes).toHaveValue(syntheticNote);
   await choose('Checkpoint', /^CP2 · /);
   await expect(notes).toHaveValue('');
-  console.log('PASS Pad write, reload and checkpoint scoping');
+  await notes.fill('Unsaved synthetic Pad draft');
+  expect(await back(false)).toBe(false);
+  const padGuard = page.getByRole('dialog', { name: 'Save your Pad before leaving?', exact: true });
+  await padGuard.getByRole('button', { name: 'Keep editing', exact: true }).click();
+  await expect(notes).toHaveValue('Unsaved synthetic Pad draft');
+  expect(await back(false)).toBe(false);
+  await padGuard.getByRole('button', { name: 'Discard and leave', exact: true }).click();
+  await expect(today).toBeVisible();
+  console.log('PASS Pad write, reload, checkpoint scoping and dirty-route Back');
 
   await page.goto(entry);
   await settings.click();

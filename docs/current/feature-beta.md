@@ -13,6 +13,12 @@ adapter before opening its navigation. Study paths, Calendar and Pad use the
 same screens as Core. Money and the Quick Capture menu are off by default and
 are available after turning on Core's existing Settings toggle.
 
+Android Back enters Core's layer and router logic through the local document.
+Core can keep an unsaved editor open, go back in the app, or ask Android to
+background the task from Today. The activity handles rotation and size changes
+with the same WebView. The offline startup uses this Back handler with Core's
+production native services disabled.
+
 ## Local checks
 
 - Core typecheck and Android web bundle, then strict Gradle lint and debug
@@ -24,6 +30,10 @@ are available after turning on Core's existing Settings toggle.
   and kept a synthetic ledger entry after reload. Quick Capture kept a synthetic
   text entry after reload. A live-mode query did not change the demo adapter,
   and the run observed no external requests.
+- The bundled app's Back handler kept an unsaved Capture draft through a
+  viewport change, guarded an unsaved Pad, returned through app history, and
+  requested backgrounding at Today. The device test separately exercises
+  the Android Back button, activity identity, rotation and screen resizing.
 - The historical Canary's local navigation regression passed 9 of 9 tests.
 
 ## Boundaries and remaining gates
@@ -34,9 +44,12 @@ are available after turning on Core's existing Settings toggle.
   handoffs, camera and native share are outside this build.
 - Life remains default-off. The feature canary has no notification listener,
   Life data sink, browser kit, browser-agent controls, device authorization or upload transport.
-- The existing hosted jobs build either the historical static Canary or the
-  community APK. A hosted test for this candidate needs an owner-approved private
-  build-and-test workflow for the pinned source and emulator recipe, with restricted
-  artifact access and no release publishing.
+- The software-emulated API 36 guest installed the earlier candidate. Its
+  system WebView trapped during initialization, including in a minimal
+  offline WebView control. Android UI acceptance needs a working API 36 runner.
+- The PR-scoped Feature Canary verification job builds the pinned public sources
+  and tests the same debug APK in Chromium and on an API 36 emulator. It prints
+  synthetic results and package provenance. Signed owner delivery has a separate
+  approval and evidence requirement.
 - Independent review of the candidate and the owner-authorized physical phone
   and distribution gates remain separate.

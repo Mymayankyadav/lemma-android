@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.canary;
 
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.WebResourceRequest;
@@ -24,8 +25,7 @@ public final class MainActivity extends BridgeActivity {
         settings.setAllowContentAccess(false);
         settings.setSupportMultipleWindows(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
-        var fontScale = getResources().getConfiguration().fontScale;
-        settings.setTextZoom(Math.max(100, Math.min(200, Math.round(fontScale * 100f))));
+        applyTextZoom(getResources().getConfiguration());
 
         bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -50,10 +50,24 @@ public final class MainActivity extends BridgeActivity {
         });
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                if (webView.canGoBack()) webView.goBack();
-                else finish();
+                webView.evaluateJavascript("window.lemmaCanaryBack?.(" + webView.canGoBack() + ") === true",
+                    result -> {
+                        if ("true".equals(result)) moveTaskToBack(true);
+                    });
             }
         });
+    }
+
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        applyTextZoom(configuration);
+    }
+
+    private void applyTextZoom(Configuration configuration) {
+        var bridge = getBridge();
+        if (bridge == null) return;
+        var zoom = Math.max(100, Math.min(200, Math.round(configuration.fontScale * 100f)));
+        bridge.getWebView().getSettings().setTextZoom(zoom);
     }
 
     private static boolean canLoadDocument(Uri uri) {
