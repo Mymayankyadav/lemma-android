@@ -299,6 +299,7 @@ final class NativeWorkflowsInstrumentation {
 
     private void quickCapture() throws Exception {
         setBeta(true);
+        test.report("NATIVE_QUICK_PROGRESS beta_opt_in");
         openQuick();
         disabledSave();
         tap(SHEET_BUTTON, "Save", Touch.DISABLED_CONTROL);
@@ -308,20 +309,24 @@ final class NativeWorkflowsInstrumentation {
         dialog("Discard changes?");
         tap(SHEET_BUTTON, "Discard changes");
         await("closed dirty Quick Capture without creating a row", "!" + exists(DIALOG) + " && " + QUICK_STORE + ".length === 0");
+        test.report("NATIVE_QUICK_PROGRESS blank_and_dirty_cancel");
 
         String body = "Synthetic Android quick capture";
         openQuick();
         enter(QUICK_TEXT, body);
+        test.report("NATIVE_QUICK_PROGRESS exact_text_entered");
         tap(SHEET_BUTTON, "Save", Touch.SYNCHRONIZED);
         await("one text-only Quick Capture saved", "!" + exists(DIALOG) + " && " + QUICK_STORE + ".length === 1 && "
             + QUICK_STORE + "[0].body === " + quote(body) + " && " + QUICK_STORE + "[0].status === 'open' && "
             + QUICK_STORE + "[0].attachments.length === 0 && document.querySelector('.v7-app-toast')?.textContent.includes('Saved for sorting')");
+        test.report("NATIVE_QUICK_PROGRESS one_saved_row");
         String id = string(QUICK_STORE + "[0].id");
         openQuick();
         waiting(body, id);
         reload();
         openQuick();
         waiting(body, id);
+        test.report("NATIVE_QUICK_PROGRESS same_waiting_row_after_reload");
         tap("section[aria-label='Waiting to be sorted'] button[aria-label='Remove this quick capture']");
         await("removed the original capture", "!" + exists("section[aria-label='Waiting to be sorted']")
             + " && " + QUICK_STORE + ".length === 0");

@@ -38,6 +38,15 @@ settle_package() {
 
 instrumentation_diagnostics() {
   printf 'Disposable launcher or instrumentation failure while running %s\n' "$1" >&2
+  local state emulator_log="$output/../feature-emulator.log"
+  state=$(timeout 5 "${device[@]}" get-state 2>&1) || true
+  if [[ "$state" != device ]]; then
+    printf 'Android device state: %s\n' "$state" >&2
+    if [[ -s "$emulator_log" ]]; then
+      printf 'Last lines from the existing disposable emulator log:\n' >&2
+      tail -n 50 "$emulator_log" >&2
+    fi
+  fi
   guest dumpsys activity activities | grep -F "$package" || true
   guest dumpsys activity processes | grep -F "$package" || true
   guest logcat -d -t 200 -s ActivityManager AndroidRuntime | grep -F "$package" || true
