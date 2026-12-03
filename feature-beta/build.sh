@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 2 ]]; then
-  printf 'Usage: bash feature-beta/build.sh PINNED_CORE_CHECKOUT OUTPUT_DIRECTORY\n' >&2
+if [[ $# != 2 ]] && [[ $# != 5 || "$3" != --appearance ]]; then
+  printf 'Usage: bash feature-beta/build.sh PINNED_CORE_CHECKOUT OUTPUT_DIRECTORY [--appearance A15_CHECKOUT GRADLE_8_13]\n' >&2
   exit 2
 fi
 
@@ -27,6 +27,22 @@ verify="$stage/packaging/beta/verify.py"
 core=$(cat "$kit/core.sha")
 [[ "$core" =~ ^[0-9a-f]{40}$ ]]
 [[ $(git -C "$core_checkout" rev-parse HEAD) == "$core" ]]
+appearance=false
+artifact=Lemma-Feature-Canary
+if [[ $# == 5 ]]; then
+  appearance=true
+  artifact=Lemma-Appearance-Canary
+  a15=$(cat "$kit/appearance/a15.sha")
+  test "$(git -C "$4" rev-parse HEAD)" = "$a15"
+  mkdir -p "$stage/a15"
+  git -C "$4" archive "$a15" app/theme res/font | tar -xf - -C "$stage/a15"
+  theme="$stage/a15/app/theme"
+  cp "$kit/appearance/theme/CanaryAppearanceView.kt" \
+    "$theme/src/main/kotlin/io/github/mymayankyadav/lemma/theme/"
+  "$5" -p "$theme" --no-daemon --dependency-verification strict :assembleDebug
+  aar="$theme/build/outputs/aar/lemma-native-theme-debug.aar"
+  digest=$(sha256sum "$aar" | cut -d' ' -f1)
+fi
 
 # Stage tracked build inputs only. Core's web-service configuration is outside this archive.
 git -C "$core_checkout" archive "$core" public scripts src supabase/functions/_shared \
@@ -38,6 +54,9 @@ app="$stage/app"
   for variable in "${!VITE_@}"; do unset "$variable"; done
   cp "$kit/web/canary-back.ts" src/platform/
   python3 "$kit/configure.py" source src
+  if "$appearance"; then
+    python3 "$kit/appearance/variant.py" source src
+  fi
   npm ci --no-audit --no-fund
   node scripts/generate-icons.mjs
   node_modules/.bin/tsc -b
@@ -57,7 +76,14 @@ cp -R "$kit/host/src/." "$host/src/"
 cp "$kit/host/capacitor.config.json" "$assets/"
 printf '[]\n' > "$assets/capacitor.plugins.json"
 mv "$app/dist-android" "$assets/public"
-if ! (cd "$app/android" && ./gradlew --no-daemon :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest); then
+if "$appearance"; then
+  python3 "$kit/appearance/variant.py" host "$app/android" "$theme"
+  mkdir -p "$host/libs"
+  cp "$aar" "$host/libs/appearance.aar"
+  printf '%s  %s\n' "$digest" "$host/libs/appearance.aar" | sha256sum --check
+fi
+if ! (cd "$app/android" && ./gradlew --no-daemon --dependency-verification strict \
+    :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest); then
   lint="$host/build/reports/lint-results-debug.html"
   if [[ -f "$lint" ]]; then cp "$lint" "$output/lint-results-debug.html"; fi
   exit 1
@@ -65,19 +91,29 @@ fi
 
 apk="$host/build/outputs/apk/debug/app-debug.apk"
 test_apk="$host/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
-python3 "$kit/configure.py" apk "$apk"
 "$tools/aapt" dump badging "$apk" > "$stage/badging.txt"
-python3 "$verify" apk "$stage/badging.txt"
 "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$stage/manifest.xml"
-python3 "$verify" manifest "$stage/manifest.xml"
+if "$appearance"; then
+  python3 "$kit/appearance/variant.py" apk "$apk" "$stage/badging.txt" "$stage/manifest.xml"
+  (cd "$app/android" && ./gradlew --no-daemon --dependency-verification strict \
+     :app:dependencies --configuration debugRuntimeClasspath) > "$output/runtime.txt"
+else
+  python3 "$kit/configure.py" apk "$apk"
+  python3 "$verify" apk "$stage/badging.txt"
+  python3 "$verify" manifest "$stage/manifest.xml"
+fi
 "$tools/apksigner" verify --print-certs "$apk" > "$stage/signer.txt"
 "$tools/apksigner" verify --print-certs "$test_apk" > "$stage/test-signer.txt"
 cmp "$stage/signer.txt" "$stage/test-signer.txt"
 
-cp "$apk" "$output/Lemma-Feature-Canary.apk"
-cp "$test_apk" "$output/Lemma-Feature-Canary-Test.apk"
+cp "$apk" "$output/$artifact.apk"
+cp "$test_apk" "$output/$artifact-Test.apk"
 cp "$stage/manifest.xml" "$stage/signer.txt" "$output/"
 cp "$host/build/reports/lint-results-debug.html" "$output/"
-printf '{\n  "android": "%s",\n  "androidBase": "%s",\n  "core": "%s"\n}\n' \
+printf '{\n  "android": "%s",\n  "androidBase": "%s",\n  "core": "%s"' \
   "$android" "$base" "$core" > "$output/sources.json"
-(cd "$output" && sha256sum Lemma-Feature-Canary.apk Lemma-Feature-Canary-Test.apk > SHA256SUMS && cat SHA256SUMS)
+if "$appearance"; then
+  printf ',\n  "a15": "%s",\n  "a15AarSha256": "%s"' "$a15" "$digest" >> "$output/sources.json"
+fi
+printf '\n}\n' >> "$output/sources.json"
+(cd "$output" && sha256sum "$artifact.apk" "$artifact-Test.apk" > SHA256SUMS && cat SHA256SUMS)

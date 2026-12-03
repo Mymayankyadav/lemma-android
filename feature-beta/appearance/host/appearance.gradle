@@ -1,0 +1,50 @@
+def disposableKey = layout.buildDirectory.file('appearance-canary-debug.keystore')
+
+android {
+    defaultConfig {
+        applicationId 'io.github.mymayankyadav.lemma.canary.preflight'
+        minSdk 30
+        testInstrumentationRunner 'io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation'
+    }
+    signingConfigs.named('debug') {
+        storeFile disposableKey.get().asFile
+        storeType 'PKCS12'
+    }
+}
+
+androidComponents {
+    beforeVariants(selector().withBuildType('release')) { it.enable = false }
+}
+
+dependencies {
+    implementation files('libs/appearance.aar')
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation 'androidx.compose.ui:ui:1.9.3'
+    implementation 'androidx.compose.foundation:foundation:1.9.3'
+}
+
+// Use the same runtime constraints as the exact A15 library build.
+configurations.configureEach {
+    resolutionStrategy.force(
+        'androidx.activity:activity:1.11.0',
+        'androidx.arch.core:core-runtime:2.2.0',
+        'androidx.activity:activity-ktx:1.11.0',
+        'androidx.core:core:1.17.0',
+        'androidx.core:core-ktx:1.17.0',
+        'androidx.lifecycle:lifecycle-process:2.9.4',
+        'org.jetbrains.kotlin:kotlin-stdlib:2.2.21',
+    )
+}
+
+def createDisposableKey = tasks.register('createAppearanceCanaryDebugKey', Exec) {
+    outputs.file(disposableKey)
+    doFirst { disposableKey.get().asFile.parentFile.mkdirs() }
+    executable new File(System.getProperty('java.home'), 'bin/keytool').path
+    args '-genkeypair', '-noprompt', '-alias', 'AndroidDebugKey',
+        '-storepass', 'android', '-keypass', 'android', '-keyalg', 'RSA', '-validity', '2',
+        '-dname', 'CN=Disposable Lemma Appearance Canary', '-storetype', 'PKCS12',
+        '-keystore', disposableKey.get().asFile.path
+}
+tasks.matching { it.name in ['validateSigningDebug', 'validateSigningDebugAndroidTest'] }.configureEach {
+    dependsOn(createDisposableKey)
+}

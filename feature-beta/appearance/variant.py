@@ -1,0 +1,128 @@
+"""Stage and verify the separate offline appearance build."""
+
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+KIT = Path(__file__).resolve().parent
+sys.path.insert(0, str(KIT.parent))
+import configure
+
+PACKAGE = configure.PACKAGE + ".preflight"
+LAUNCHER = configure.PACKAGE + ".AppearanceActivity"
+JAVA_PACKAGE = Path("io/github/mymayankyadav/lemma/canary")
+ANDROID = "{http://schemas.android.com/apk/res/android}"
+VERIFICATION = "https://schema.gradle.org/dependency-verification"
+NS = "{" + VERIFICATION + "}"
+
+
+def source(root):
+    shutil.copyfile(KIT / "web/NativeAppearancePreview.tsx", root / "platform/NativeAppearancePreview.tsx")
+    settings = root / "features/settings/v7/SettingsV7.tsx"
+    configure.replace_source(settings, "function Appearance({settings}",
+                             "import {NativeAppearancePreview} from '../../../platform/NativeAppearancePreview';\n"
+                             "function Appearance({settings}")
+    configure.replace_source(settings, '  {isFlagOn(\'v7Paper\')&&<PaperChoice/>}',
+                             '  <NativeAppearancePreview/>\n  {isFlagOn(\'v7Paper\')&&<PaperChoice/>}')
+
+
+def merge_runtime_pins(host, theme):
+    """Copy the qualified runtime families, keeping unrelated plugin/test pins out."""
+    ET.register_namespace("", VERIFICATION)
+    target = ET.parse(host)
+    existing = target.find(f"{NS}components")
+    components = {
+        tuple(component.attrib[key] for key in ("group", "name", "version")): component for component in existing
+    }
+    approved = ET.parse(theme).find(f"{NS}components")
+    for component in approved:
+        group, name, version = (component.attrib[key] for key in ("group", "name", "version"))
+        if not (group.startswith("androidx.") or group == "org.jetbrains.kotlinx"
+                or (group == "org.jetbrains.kotlin" and name.startswith("kotlin-stdlib"))
+                or (group, name) == ("org.jetbrains", "annotations")):
+            continue
+        previous = components.get((group, name, version))
+        if previous is None:
+            existing.append(component)
+            continue
+        artifacts = {artifact.attrib["name"]: artifact for artifact in previous}
+        for artifact in component:
+            filename = artifact.attrib["name"]
+            known = artifacts.get(filename)
+            if known is None:
+                previous.append(artifact)
+            elif {item.attrib["value"] for item in known} != {item.attrib["value"] for item in artifact}:
+                raise ValueError(f"Conflicting SHA-256 sets for {group}:{name}:{version}:{filename}")
+    ET.indent(target, space="  ")
+    target.write(host, encoding="utf-8", xml_declaration=True)
+
+
+def host(android, theme):
+    app = android / "app"
+    for src_path, name in [
+        ("src/main/java", "AppearanceActivity.java"),
+        ("src/main/java", "AppearanceRequest.java"),
+        ("src/androidTest/java", "AppearanceInstrumentation.java"),
+    ]:
+        shutil.copyfile(KIT / "host" / name, app / src_path / JAVA_PACKAGE / name)
+    inputs = app / "src/androidTest/assets"
+    inputs.mkdir(exist_ok=True)
+    shutil.copyfile(theme / "fixture/src/main/assets/core-palettes.json", inputs / "core-palettes.json")
+    shutil.copyfile(KIT / "host/appearance.gradle", app / "appearance.gradle")
+    with (app / "build.gradle").open("a") as output:
+        output.write("\napply from: 'appearance.gradle'\n")
+    configure.replace_source(app / "src/main/AndroidManifest.xml", 'android:name=".MainActivity"',
+                             'android:name=".AppearanceActivity"')
+    configure.replace_source(app / "src/main/res/values/canary.xml", '>Lemma Canary<',
+                             '>Lemma Appearance Canary<')
+    cap = app / "src/main/assets/capacitor.config.json"
+    config = json.loads(cap.read_text())
+    config.update(appId=PACKAGE, appName="Lemma Appearance Canary")
+    cap.write_text(json.dumps(config, indent=2) + "\n")
+    merge_runtime_pins(android / "gradle/verification-metadata.xml", theme / "gradle/verification-metadata.xml")
+
+
+def apk(path, badging, manifest):
+    configure.apk(path, PACKAGE)
+    rows = badging.read_text().splitlines()
+    for prefix in (f"package: name='{PACKAGE}'", f"launchable-activity: name='{LAUNCHER}'",
+                   "sdkVersion:'30'", "targetSdkVersion:'36'"):
+        if not any(row.startswith(prefix) for row in rows):
+            raise ValueError(f"Missing expected appearance APK metadata: {prefix}")
+    permitted = f"uses-permission: name='{PACKAGE}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'"
+    permissions = [row for row in rows if row.startswith("uses-permission")]
+    if permissions != [permitted]:
+        raise ValueError(f"Unexpected permissions: {permissions}")
+
+    root = ET.parse(manifest).getroot()
+    application = root.find("application")
+    if (application is None or application.get(ANDROID + "allowBackup") != "false"
+            or application.get(ANDROID + "usesCleartextTraffic") != "false"):
+        raise ValueError("Appearance host must disallow backup and cleartext")
+    activities = application.findall("activity")
+    filters = application.findall(".//intent-filter")
+    if (len(activities) != 1 or activities[0].get(ANDROID + "name") != LAUNCHER
+            or activities[0].get(ANDROID + "exported") != "true" or len(filters) != 1
+            or filters[0] not in activities[0].findall("intent-filter") or filters[0].find("data") is not None
+            or [n.get(ANDROID + "name") for n in filters[0].findall("action")] != ["android.intent.action.MAIN"]
+            or [n.get(ANDROID + "name") for n in filters[0].findall("category")] != ["android.intent.category.LAUNCHER"]):
+        raise ValueError("Unexpected appearance launcher")
+    if any(node.get(ANDROID + "exported") != "false" for node in application
+           if node.tag in {"activity-alias", "receiver", "service", "provider"}):
+        raise ValueError("Unexpected exported component")
+
+    with ZipFile(path) as artifact:
+        names = artifact.namelist()
+        if any(re.match(r"lib/.+", name) for name in names):
+            raise ValueError("Unexpected APK native ABI entries")
+        for license in ("instrument-sans-OFL.txt", "newsreader-OFL.txt", "stix-two-text-OFL.txt", "ibmplexmono-OFL.txt"):
+            artifact.getinfo(f"assets/{license}")
+    print("Appearance APK verified: offline assets, sole launcher, no native ABI entries, four OFL files")
+
+
+if __name__ == "__main__":
+    {"source": source, "host": host, "apk": apk}[sys.argv[1]](*(Path(arg) for arg in sys.argv[2:]))

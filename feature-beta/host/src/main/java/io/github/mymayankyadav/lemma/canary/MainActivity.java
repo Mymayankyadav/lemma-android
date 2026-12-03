@@ -13,7 +13,7 @@ import java.io.ByteArrayInputStream;
 import java.util.Collections;
 
 /** Hosts the real Core bundle inside the offline canary sandbox. */
-public final class MainActivity extends BridgeActivity {
+public class MainActivity extends BridgeActivity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         var bridge = getBridge();
@@ -26,8 +26,19 @@ public final class MainActivity extends BridgeActivity {
         settings.setSupportMultipleWindows(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         applyTextZoom(getResources().getConfiguration());
+        prepareLocalSurface(webView);
 
         bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
+            @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                localDocumentStarted();
+                super.onPageStarted(view, url, favicon);
+            }
+
+            @Override public void onPageCommitVisible(WebView view, String url) {
+                super.onPageCommitVisible(view, url);
+                localDocumentCommitted(view, url);
+            }
+
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 var uri = request.getUrl();
                 var path = uri.getPath();
@@ -50,6 +61,7 @@ public final class MainActivity extends BridgeActivity {
         });
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
+                if (closeLocalSurface()) return;
                 String dispatch = "(() => { try { return typeof window.lemmaCanaryBack === 'function'"
                     + " ? window.lemmaCanaryBack(" + webView.canGoBack() + ") : 'unavailable';"
                     + " } catch { return 'unavailable'; } })()";
@@ -63,6 +75,11 @@ public final class MainActivity extends BridgeActivity {
             }
         });
     }
+
+    protected void prepareLocalSurface(WebView view) {}
+    protected void localDocumentStarted() {}
+    protected void localDocumentCommitted(WebView view, String url) {}
+    protected boolean closeLocalSurface() { return false; }
 
     private void backgroundForRecovery() {
         // A missing or failed page handler cannot tell us whether navigation would discard edits.

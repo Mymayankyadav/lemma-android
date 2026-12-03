@@ -64,7 +64,7 @@ def bundle(path):
     path.write_text(original.replace("<head>", "<head>\n" + meta, 1))
 
 
-def apk(path):
+def apk(path, package=PACKAGE):
     with ZipFile(path) as archive:
         assets = "assets/"
         root = assets + "public"
@@ -80,7 +80,7 @@ def apk(path):
                 raise ValueError("Unexpected entry module location")
             archive.getinfo(root + module)
         config = json.loads(archive.read(assets + "capacitor.config.json"))
-        if config["appId"] != PACKAGE or config["server"] != {
+        if config["appId"] != package or config["server"] != {
             "hostname": "localhost", "androidScheme": "https", "appStartPath": START_PATH,
         } or config["android"] != {"allowMixedContent": False, "webContentsDebuggingEnabled": False}:
             raise ValueError("Unexpected canary bridge configuration")
