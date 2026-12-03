@@ -110,6 +110,7 @@ jobs:
         run: |
           tools="$RUNNER_TEMP/a15-tools"
           export JAVA_HOME="$tools/jdk" ANDROID_HOME="$tools/sdk" ANDROID_USER_HOME="$tools/android-user"
+          unset ANDROID_SDK_ROOT
           "$tools/gradle-8.13/bin/gradle" -p app/theme --no-daemon --dependency-verification strict :fixture:assembleDebug
 
       - name: Compare installed native theme pixels, appearance and font resources
