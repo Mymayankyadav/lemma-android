@@ -1,0 +1,162 @@
+name: A15 native theme and fonts
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'app/theme/**'
+      - 'res/font/**'
+      - '.github/workflows/a15-theme.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a15-theme-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  a15-theme:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ANDROID_SHA: ${{ github.event.pull_request.head.sha }}
+      ANDROID_BASE: 9068b54f82451843c454a6e5bdba966010bd7511
+      CORE_SHA: 5bde5337f1ca630fde9111eda5820cddeceee9cd
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the public Core token and font inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ANDROID_SHA"
+          git merge-base --is-ancestor "$ANDROID_BASE" "$ANDROID_SHA"
+          printf 'A15 source %s\nA15 Core %s\n' "$ANDROID_SHA" "$CORE_SHA"
+          input="$RUNNER_TEMP/a15-core"
+          mkdir -p "$input"
+          upstream="https://raw.githubusercontent.com/Mymayankyadav/lemma/$CORE_SHA"
+          fetch() {
+            curl --fail --silent --show-error --retry 2 "$upstream/$1" -o "$input/$2"
+          }
+          fetch scripts/tokens/kotlin.mjs kotlin.mjs
+          fetch scripts/tokens/kotlin.check.mjs kotlin.check.mjs
+          fetch src/ui/v7/design-tokens.json design-tokens.json
+          fetch src/ui/v7/tokens.css tokens.css
+          LEMMA_DESIGN_TOKENS="$input/design-tokens.json" node --test "$input/kotlin.check.mjs"
+          node "$input/kotlin.mjs" "$input/design-tokens.json" "$input/LemmaTokens.kt"
+          cmp "$input/LemmaTokens.kt" app/theme/src/main/kotlin/io/github/mymayankyadav/lemma/tokens/LemmaTokens.kt
+          printf '%s  %s\n' b4d790d53b29675291ed81908f69711c69f318149c86462912a75eb2fa38257d "$input/LemmaTokens.kt" | sha256sum --check
+          node app/theme/tools/reference.mjs "$input/design-tokens.json" "$input/tokens.css" "$input/core-palettes.json"
+          cmp "$input/core-palettes.json" app/theme/fixture/src/main/assets/core-palettes.json
+          python3 - "$upstream" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+          from urllib.request import urlopen
+
+          prefix = sys.argv[1] + "/public/fonts/v7/"
+          fonts = Path("app/theme/licenses")
+          for name, proof in json.loads((fonts / "font-provenance.json").read_text()).items():
+              with urlopen(prefix + proof["source"], timeout=30) as response:
+                  assert hashlib.sha256(response.read()).hexdigest() == proof["sourceSha256"], name
+              assert hashlib.sha256((Path("res/font") / name).read_bytes()).hexdigest() == proof["ttfSha256"], name
+          for license in sorted(fonts.glob("*-OFL.txt")):
+              with urlopen(prefix + license.name, timeout=30) as response:
+                  assert response.read() == license.read_bytes(), license.name
+          print("A15 font source, packaged TTF and OFL checks passed")
+          PY
+
+      - name: Install pinned public build and emulator tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/a15-tools"
+          sdk="$tools/sdk"
+          mkdir -p "$tools/jdk" "$sdk"/{platforms,build-tools,system-images/android-36/default}
+          archive="$tools/download"
+          download() {
+            curl --fail --location --silent --show-error --retry 2 --max-time 240 -o "$archive" "$1"
+            printf '%s  %s\n' "$2" "$archive" | sha256sum --check
+          }
+          repo=https://dl.google.com/android/repository
+          download 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz' \
+            bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
+          tar -xzf "$archive" --strip-components=1 -C "$tools/jdk"
+          download 'https://downloads.gradle.org/distributions/gradle-8.13-bin.zip' \
+            20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78
+          unzip -q "$archive" -d "$tools"
+          download "$repo/platform-36_r02.zip" 37607369a28c5b640b3a7998868d45898ebcb777565a0e85f9acf36f29631d2e
+          unzip -q "$archive" -d "$sdk/platforms"
+          download "$repo/build-tools_r35_linux.zip" bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88
+          unzip -q "$archive" -d "$sdk/build-tools"
+          mv "$sdk/build-tools/android-15" "$sdk/build-tools/35.0.0"
+          download "$repo/platform-tools_r37.0.3-linux.zip" 214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1
+          unzip -q "$archive" -d "$sdk"
+          download "$repo/emulator-linux_x64-16970787.zip" a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26
+          unzip -q "$archive" -d "$sdk"
+          download "$repo/sys-img/android/x86_64-36_r02.zip" e1b9d9fb665001ef27b16e57d8762a2d54aec6bff617e17506edb8676667b9da
+          unzip -q "$archive" -d "$sdk/system-images/android-36/default"
+          rm -- "$archive"
+
+      - name: Compile the isolated theme fixture with strict verification
+        shell: bash
+        run: |
+          tools="$RUNNER_TEMP/a15-tools"
+          export JAVA_HOME="$tools/jdk" ANDROID_HOME="$tools/sdk" ANDROID_USER_HOME="$tools/android-user"
+          "$tools/gradle-8.13/bin/gradle" -p app/theme --no-daemon --dependency-verification strict :fixture:assembleDebug
+
+      - name: Compare installed native theme pixels, appearance and font resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/a15-tools"
+          export JAVA_HOME="$tools/jdk" ANDROID_HOME="$tools/sdk" ANDROID_SDK_ROOT="$tools/sdk"
+          export ANDROID_USER_HOME="$tools/android-user" ANDROID_EMULATOR_HOME="$tools/android-user"
+          export ANDROID_AVD_HOME="$tools/android-user/avd"
+          serial=emulator-5554
+          adb="$ANDROID_HOME/platform-tools/adb"
+          avd=a15-theme
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          mkdir -p "$ANDROID_AVD_HOME/$avd.avd"
+          printf 'path=%s/%s.avd\ntarget=android-36\n' "$ANDROID_AVD_HOME" "$avd" > "$ANDROID_AVD_HOME/$avd.ini"
+          cat > "$ANDROID_AVD_HOME/$avd.avd/config.ini" <<'AVD'
+          AvdId = a15-theme
+          avd.ini.displayname = A15 Theme
+          abi.type = x86_64
+          image.sysdir.1 = system-images/android-36/default/x86_64/
+          tag.id = default
+          hw.cpu.arch = x86_64
+          hw.cpu.ncore = 3
+          hw.ramSize = 3072
+          hw.lcd.width = 720
+          hw.lcd.height = 1280
+          hw.lcd.density = 280
+          disk.dataPartition.size = 6442450944
+          hw.gpu.enabled = yes
+          AVD
+          "$adb" start-server
+          "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port 5554 -accel on -gpu swiftshader_indirect \
+            -no-window -no-audio -no-boot-anim -no-snapshot > "$tools/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          deadline=$((SECONDS + 360))
+          until [[ $(timeout 10 "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] &&
+              [[ $(timeout 10 "$adb" -s "$serial" shell am get-started-user-state 0 2>/dev/null | tr -d '\r') == RUNNING_UNLOCKED ]]; do
+            if ! kill -0 "$pid" || (( SECONDS >= deadline )); then
+              tail -60 "$tools/emulator.log"
+              exit 1
+            fi
+            sleep 3
+          done
+          test "$("$adb" -s "$serial" emu avd name | tr -d '\r' | sed -n '1p')" = "$avd"
+          app/theme/tools/native-check.sh app/theme/fixture/build/outputs/apk/debug/fixture-debug.apk \
+            "$serial" "$adb" "$tools/native-evidence"
