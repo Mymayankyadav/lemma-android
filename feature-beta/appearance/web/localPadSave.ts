@@ -1,4 +1,4 @@
-type Result = 'saved' | 'cancelled' | 'refused' | 'failed';
+type Result = 'saved' | 'cancelled' | 'refused' | 'failed' | 'detached';
 interface SavePort {
   postMessage(message: string): void;
   onmessage: ((event: MessageEvent<string>) => void) | null;
@@ -7,7 +7,10 @@ type SaveWindow = Window & {lemmaPadSave?: SavePort; lemmaPadSaveGeneration?: st
 let inFlight = false;
 
 /** Installed offline canary only. The page sends a Pad format and snapshot, never a destination. */
-export async function saveLocalPad(format: 'backup' | 'readable', contents: string): Promise<Result> {
+export async function saveLocalPad(
+  format: 'backup' | 'readable', contents: string, lifetime: AbortSignal,
+): Promise<Result> {
+  if (lifetime.aborted) return 'detached';
   const owner = window as SaveWindow;
   const port = owner.lemmaPadSave;
   const generation = owner.lemmaPadSaveGeneration;
@@ -26,11 +29,13 @@ export async function saveLocalPad(format: 'backup' | 'readable', contents: stri
         window.removeEventListener('pagehide', leave);
         window.removeEventListener('hashchange', changed);
         window.removeEventListener('popstate', changed);
+        lifetime.removeEventListener('abort', leave);
         resolve(result);
       }
-      function leave() { finish('cancelled'); }
+      function leave() { finish('detached'); }
       function changed() { if (location.href !== address) leave(); }
       port.onmessage = ({data}) => {
+        if (location.href !== address) { leave(); return; }
         if (typeof data !== 'string' || !data.startsWith(id + '|')) return;
         const status = data.slice(id.length + 1);
         if (status === 'saved' || status === 'cancelled' || status === 'refused' || status === 'failed') finish(status);
@@ -38,6 +43,7 @@ export async function saveLocalPad(format: 'backup' | 'readable', contents: stri
       window.addEventListener('pagehide', leave);
       window.addEventListener('hashchange', changed);
       window.addEventListener('popstate', changed);
+      lifetime.addEventListener('abort', leave, {once: true});
       try {
         port.postMessage('1|' + generation + '|' + id + '|' + (format === 'backup' ? 'b' : 'h') + '|' + snapshot);
       } catch {

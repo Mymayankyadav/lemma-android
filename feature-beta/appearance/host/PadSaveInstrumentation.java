@@ -10,8 +10,8 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.CancellationSignal;
 import android.os.Process;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -80,27 +80,28 @@ final class PadSaveInstrumentation {
                 .find(control => control.textContent.trim() === 'Export Pad backup');
               const bridge = window.lemmaPadSave, generation = window.lemmaPadSaveGeneration;
               const id = '11111111111111111111111111111111';
+              window.padCancelReceipts = [];
+              window.observeCancelReceipt = event => window.padCancelReceipts.push(event.data);
+              bridge.addEventListener('message', window.observeCancelReceipt);
               button.click();
-              const original = bridge.onmessage;
-              bridge.onmessage = event => {
-                if (event.data === id + '|refused') window.padRepeatRefused = true;
-                else original(event);
-              };
               bridge.postMessage('1|' + generation + '|' + id + '|b|' + window.padExpected.backup);
               return true;
             })()
             """), "Could not exercise an overlapping save request");
-        waitFor("system picker for cancellation", () -> picker() != null);
-        if (test.shell("dumpsys input_method").contains("mInputShown=true")) {
-            test.shell("input keyevent KEYCODE_BACK");
-            waitFor("picker keyboard dismissed", () -> !test.onMain(activity::hasWindowFocus) && picker() != null);
-        }
-        test.shell("input keyevent KEYCODE_BACK");
+        waitFor("system picker for cancellation", () -> picker() != null && !test.onMain(activity::hasWindowFocus));
+        cancelPicker();
         status("Save As cancelled. Your Pad is unchanged.");
-        require(test.truth("window.padRepeatRefused === true"), "A repeated request did not return an explicit refusal");
+        require(test.truth("""
+            (() => {
+              const replies = window.padCancelReceipts;
+              window.lemmaPadSave.removeEventListener('message', window.observeCancelReceipt);
+              return replies.length === 2 && replies[0] === '11111111111111111111111111111111|refused'
+                && /^[0-9a-f]{32}\\|cancelled$/.test(replies[1]);
+            })()
+            """), "Concurrent request and real picker cancel did not return exactly one refusal then one cancellation");
         require(read(BACKUP).equals(backup) && read(HTML).equals(html), "Cancel or repeat changed an existing fixture");
-        require(test.shell("find " + DIRECTORY + " -type f | wc -l").trim().equals("2"),
-            "Cancel or repeat created an extra synthetic document");
+        require(Set.copyOf(test.shell("find " + DIRECTORY + " -type f").lines().toList()).equals(
+            Set.of(DIRECTORY + "/" + BACKUP, DIRECTORY + "/" + HTML)), "Cancel or repeat created an extra synthetic document");
         unchangedDraft();
         test.report("PAD_SAVE_CANCEL real_picker_cancel no_success no_new_file repeated_request_refused");
 
@@ -108,9 +109,17 @@ final class PadSaveInstrumentation {
         unchangedDraft();
         test.report("PAD_SAVE_ERROR authorized_local_open_failed no_success draft_preserved");
 
-        denyInvalidRequests(backup, html);
-        test.report("PAD_SAVE_DENIAL wrong_route stale_generation foreign_frame bad_format bad_payload oversized invalid_destination");
+        leaseBoundaries(html);
+        test.report("PAD_SAVE_COMMIT retired_before_write_zero_bytes retired_after_write_keeps_bytes_no_receipt");
 
+        denyInvalidRequests(backup, html);
+        test.report("PAD_SAVE_DENIAL wrong_route stale_generation observed_csp_frame_denial native_frame_guard bad_format bad_payload oversized invalid_destination");
+
+        require(test.truth("""
+            window.padRetiredReplies = [];
+            window.lemmaPadSave.addEventListener('message', event => window.padRetiredReplies.push(event.data));
+            true
+            """), "Could not observe the retiring document's actual message port");
         attempt(true);
         chooseFixture();
         editPickerFilename("lemma-stale.json");
@@ -120,12 +129,30 @@ final class PadSaveInstrumentation {
             activity.getBridge().getWebView().getUrl().endsWith("#/settings")) && picker() != null);
         save();
         waitFor("host regained focus after stale selection", () -> test.onMain(activity::hasWindowFocus));
-        require(test.shell("test -f " + DIRECTORY + "/lemma-stale.json && test ! -s " + DIRECTORY
-            + "/lemma-stale.json && echo unwritten").trim().equals("unwritten"),
+        require(statFixture(DIRECTORY + "/lemma-stale.json").startsWith("0 regular"),
             "The picker wrote a payload after its owning Pad route was retired");
+        require(test.truth("window.padRetiredReplies.length === 0"), "A retired Pad received a native receipt");
         require(test.truth("document.querySelector('[aria-label=\"Local Pad workspace\"]')?.textContent.includes('Pad copy saved.') !== true"),
             "A retired route received a false success");
         test.report("PAD_SAVE_LIFECYCLE picker_return_after_navigation payload_discarded");
+    }
+
+    private void cancelPicker() throws Exception {
+        // DocumentsUI Back can dismiss the IME or walk out of Download before cancelling the request.
+        for (int step = 1; step <= 4 && !test.onMain(activity::hasWindowFocus); step++) {
+            require(picker() != null, "The system picker lost the active window before Back");
+            var input = test.getUiAutomation();
+            long at = SystemClock.uptimeMillis();
+            require(input.injectInputEvent(new KeyEvent(at, at, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0), true)
+                    && input.injectInputEvent(new KeyEvent(at, at, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0), true),
+                "Android rejected Back on the system picker");
+            test.getUiAutomation().waitForIdle(250, 4_000);
+            waitFor("picker Back transition", () -> test.onMain(activity::hasWindowFocus) || picker() != null);
+            test.report("PAD_PICKER_BACK step=" + step + " picker_open=" + (picker() != null)
+                + " host_focused=" + test.onMain(activity::hasWindowFocus));
+        }
+        waitFor("real chooser closed and host has focus",
+            () -> test.onMain(activity::hasWindowFocus) && picker() == null);
     }
 
     private void openPad() throws Exception {
@@ -230,13 +257,23 @@ final class PadSaveInstrumentation {
     }
 
     private void status(String text) {
-        waitFor(text, () -> test.onMain(activity::hasWindowFocus) && test.truthUnchecked(
-            "document.querySelector('[aria-label=\"Local Pad workspace\"] > p[role=status]')?.textContent === "
-                + JSONObject.quote(text)));
+        String label = "document.querySelector('[aria-label=\"Local Pad workspace\"] > p[role=status]')?.textContent";
+        try {
+            waitFor(text, () -> test.onMain(activity::hasWindowFocus) && test.truthUnchecked(label + " === " + JSONObject.quote(text)));
+        } catch (AssertionError failure) {
+            test.report("PAD_PICKER_STATUS picker_open=" + (picker() != null) + " host_focused="
+                + test.onMain(activity::hasWindowFocus) + " cancellation_receipts="
+                + test.truthUnchecked("window.padCancelReceipts?.some(value => value.endsWith('|cancelled')) === true"));
+            throw failure;
+        }
     }
 
     private String read(String name) throws Exception {
         return test.shell("cat " + DIRECTORY + "/" + name);
+    }
+
+    private String statFixture(String path) throws Exception {
+        return test.shell("stat -c %s:%F " + path).trim().replaceFirst(":", " ");
     }
 
     private String recordedDigest(String name, String expected) throws Exception {
@@ -257,7 +294,7 @@ final class PadSaveInstrumentation {
     }
 
     private void failWrite() throws Exception {
-        Uri owned = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download/" + FIXTURE + "/" + HTML);
+        Uri owned = ownedHtml();
         int access = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
         require(activity.checkUriPermission(owned, Process.myPid(), Process.myUid(), access) == PackageManager.PERMISSION_GRANTED,
             "The real chooser did not grant the exact local fixture URI");
@@ -265,20 +302,59 @@ final class PadSaveInstrumentation {
         sendTestResult(owned, access);
         require(read(HTML).equals(original), "The canary accepted replacement of an existing document");
         String file = DIRECTORY + "/" + HTML;
-        require(test.shell("mv " + file + " " + file + ".original && mkdir " + file + " && echo prepared")
-            .trim().equals("prepared"), "Could not make the owned fixture URI unwritable");
+        String parked = file + ".original";
+        test.shell("mv " + file + " " + parked);
+        require(original.equals(read(HTML + ".original")) && statFixture(file).isEmpty(),
+            "The existing synthetic HTML did not move to its owned fixture sibling");
         try {
-            require(!PadDocumentSave.write(activity.getContentResolver(), owned, new byte[]{1}, new CancellationSignal()),
+            test.shell("mkdir " + file);
+            require(statFixture(file).endsWith(" directory"), "The test-only destination is not a directory");
+            var unavailable = new PadDocumentSave.WriteLease();
+            require(!PadDocumentSave.write(activity.getContentResolver(), owned, new byte[]{1}, unavailable)
+                    && unavailable.finish(false) == PadDocumentSave.Receipt.FAILED,
                 "The platform unexpectedly opened the fixture directory for writing");
             sendTestResult(owned, access);
         } finally {
-            require(test.shell("rmdir " + file + " && mv " + file + ".original " + file + " && echo restored")
-                .trim().equals("restored"), "Could not restore the disposable HTML fixture");
+            test.shell("rmdir " + file);
+            require(statFixture(file).isEmpty(), "Could not remove the owned failure directory");
+            test.shell("mv " + parked + " " + file);
+            require(original.equals(read(HTML)) && statFixture(parked).isEmpty(), "Could not restore the disposable HTML fixture");
         }
     }
 
+    private static Uri ownedHtml() {
+        return DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download/" + FIXTURE + "/" + HTML);
+    }
+
+    private void leaseBoundaries(String html) throws Exception {
+        // The real system chooser granted this exact synthetic file. Only this companion empties it for the two lease cases.
+        var resolver = activity.getContentResolver();
+        Uri owned = ownedHtml();
+        try (var empty = resolver.openFileDescriptor(owned, "rwt")) {
+            require(empty != null, "Could not reset the disposable HTML bytes");
+        }
+        String path = DIRECTORY + "/" + HTML;
+        require(statFixture(path).startsWith("0 regular"), "Synthetic lease witness did not begin empty");
+        byte[] bytes = html.getBytes(StandardCharsets.UTF_8);
+        var before = new PadDocumentSave.WriteLease();
+        before.retire();
+        require(!PadDocumentSave.write(resolver, owned, bytes, before), "A retired lease crossed the write boundary");
+        var cancelled = before.finish(false);
+        require(cancelled == PadDocumentSave.Receipt.CANCELLED && before.delivery(cancelled) == null
+                && statFixture(path).startsWith("0 regular"), "Retirement before commit did not preserve the empty witness");
+        var after = new PadDocumentSave.WriteLease();
+        require(PadDocumentSave.write(resolver, owned, bytes, after), "The platform did not write the exact lease witness");
+        after.retire(); // Retire after the output closed and before its receipt can reach the document.
+        var committed = after.finish(true);
+        require(committed == PadDocumentSave.Receipt.SAVED && after.delivery(committed) == null && html.equals(read(HTML)),
+            "Retirement changed the committed bytes or exposed the retired document to its receipt");
+    }
+
     private void sendTestResult(Uri owned, int access) throws Exception {
-        var intercepted = test.addMonitor(new IntentFilter(Intent.ACTION_CREATE_DOCUMENT),
+        var createHtml = new IntentFilter(Intent.ACTION_CREATE_DOCUMENT);
+        createHtml.addCategory(Intent.CATEGORY_OPENABLE);
+        createHtml.addDataType("text/html");
+        var intercepted = test.addMonitor(createHtml,
             new Instrumentation.ActivityResult(Activity.RESULT_OK, new Intent().setData(owned).addFlags(access)), true);
         try {
             test.click("[aria-label='Pad export'] button", "Export readable Pad");
@@ -305,18 +381,28 @@ final class PadSaveInstrumentation {
         waitFor("new Pad route generation", () -> test.truthUnchecked(
             "!!window.lemmaPadSaveGeneration && window.lemmaPadSaveGeneration !== window.retiredPadSave"));
         expectRefused("b", JSONObject.quote(backup), "window.retiredPadSave");
+        var origin = Uri.parse(AppearanceActivity.ORIGIN);
+        require(PadDocumentSave.ownsFrame(origin, true) && !PadDocumentSave.ownsFrame(origin, false)
+                && !PadDocumentSave.ownsFrame(Uri.parse("https://foreign.invalid"), true),
+            "The native bridge did not exclude foreign and non-main frames");
         require(test.truth("""
             (() => {
+              window.padBlockedFrame = false;
+              window.addEventListener('securitypolicyviolation', event => {
+                if (event.effectiveDirective === 'frame-src' && event.blockedURI.startsWith('https://foreign.invalid'))
+                  window.padBlockedFrame = true;
+              });
               const frame = document.createElement('iframe');
+              frame.id = 'pad-foreign-fixture';
+              frame.setAttribute('sandbox', '');
+              frame.src = 'https://foreign.invalid/pad-frame-fixture';
               document.body.append(frame);
-              const port = frame.contentWindow?.lemmaPadSave;
-              if (port) port.postMessage('1|' + window.lemmaPadSaveGeneration +
-                '|22222222222222222222222222222222|b|' + window.padExpected.backup);
               return true;
             })()
             """), "Could not probe the subframe boundary");
-        // A later accepted main-frame request must still open its own picker.
-        require(picker() == null, "A subframe opened a system picker");
+        waitFor("installed CSP rejected the foreign synthetic frame", () -> test.truthUnchecked("window.padBlockedFrame === true"));
+        require(test.truth("!document.querySelector('#pad-foreign-fixture').contentDocument") && picker() == null,
+            "The blocked frame had access to the document or a system picker");
         require(!PadDocumentSave.localDocument(Uri.parse("content://com.android.providers.downloads.documents/document/3"))
             && !PadDocumentSave.localDocument(Uri.parse("content://cloud.example/document/primary%3ADownload%2Fx"))
             && !PadDocumentSave.localDocument(Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload")),

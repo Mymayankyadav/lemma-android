@@ -88,7 +88,7 @@ public final class AppearanceActivity extends MainActivity {
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused && padSave != null) padSave.focus();
+        if (padSave != null) padSave.focusChanged(focused);
     }
 
     @Override public void onDestroy() {

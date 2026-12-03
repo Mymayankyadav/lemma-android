@@ -22,11 +22,13 @@ import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /** One foreground export to a single newly created on-device document. */
@@ -47,16 +49,52 @@ final class PadDocumentSave {
     private String generation;
     private Pending pending;
 
+    enum Receipt { SAVED, FAILED, CANCELLED }
+
+    /** The first byte and cancellation compete for one decision. Retirement also ends delivery. */
+    static final class WriteLease {
+        private enum State { OPEN, WRITING, SAVED, FAILED, CANCELLED }
+        private final AtomicReference<State> state = new AtomicReference<>(State.OPEN);
+        private final CancellationSignal opening = new CancellationSignal();
+        private boolean retired;
+
+        boolean beginWrite() { return state.compareAndSet(State.OPEN, State.WRITING); }
+
+        void cancelBeforeWrite() {
+            if (state.compareAndSet(State.OPEN, State.CANCELLED)) opening.cancel();
+        }
+
+        void retire() {
+            retired = true;
+            cancelBeforeWrite();
+        }
+
+        boolean retired() { return retired; }
+
+        Receipt finish(boolean saved) {
+            state.compareAndSet(State.OPEN, State.FAILED);
+            state.compareAndSet(State.WRITING, saved ? State.SAVED : State.FAILED);
+            return switch (state.get()) {
+                case SAVED -> Receipt.SAVED;
+                case CANCELLED -> Receipt.CANCELLED;
+                default -> Receipt.FAILED;
+            };
+        }
+
+        Receipt delivery(Receipt receipt) { return retired ? null : receipt; }
+    }
+
     private static final class Pending {
         final String address;
         final String id;
         final JavaScriptReplyProxy reply;
         final long openedAt = System.currentTimeMillis();
-        final CancellationSignal cancel = new CancellationSignal();
+        final WriteLease lease = new WriteLease();
         PadSavePayload payload;
         Intent selection;
         boolean returned;
-        boolean writing;
+        boolean workerStarted;
+        Receipt receipt;
         int result;
 
         Pending(String address, String id, JavaScriptReplyProxy reply, PadSavePayload payload) {
@@ -87,7 +125,7 @@ final class PadDocumentSave {
         document = null;
         address = null;
         generation = null;
-        invalidate(false);
+        retire();
     }
 
     void committed(String url) {
@@ -98,32 +136,37 @@ final class PadDocumentSave {
     void navigation(String url) {
         if (document == null || Objects.equals(address, url)) return;
         address = url;
-        invalidate(true);
+        retire();
         publish();
     }
 
     void resume() {
         resumed = true;
         publish();
-        completeSelection();
+        advance();
     }
 
     void pause() {
         resumed = false;
         generation = null;
         if (listening && document != null) sendGeneration("null");
-        if (pending != null && pending.writing) invalidate(true);
+        cancelOpenWrite();
     }
 
-    void focus() {
-        completeSelection();
+    void focusChanged(boolean focused) {
+        if (focused) advance();
+        else cancelOpenWrite();
+    }
+
+    private void cancelOpenWrite() {
+        if (pending != null && pending.workerStarted) pending.lease.cancelBeforeWrite();
     }
 
     void destroy() {
         pageStarted();
         pending = null;
         picker.unregister();
-        writer.shutdownNow();
+        writer.shutdown();
     }
 
     private boolean owns(String url) {
@@ -145,7 +188,7 @@ final class PadDocumentSave {
 
     private void receive(WebView sender, WebMessageCompat message, Uri origin, boolean mainFrame,
                          JavaScriptReplyProxy reply) {
-        if (sender != view || !mainFrame || origin == null || !AppearanceActivity.ORIGIN.equals(origin.toString())
+        if (sender != view || !ownsFrame(origin, mainFrame)
                 || message.getType() != WebMessageCompat.TYPE_STRING) return;
         String data = message.getData();
         // A fixed, bounded header leaves every following byte exclusively for the closed Pad payload.
@@ -191,41 +234,58 @@ final class PadDocumentSave {
         send(reply, id, "failed");
     }
 
+    static boolean ownsFrame(Uri origin, boolean mainFrame) {
+        return mainFrame && origin != null && AppearanceActivity.ORIGIN.equals(origin.toString());
+    }
+
     private void acceptResult(int result, Intent selection) {
         if (pending != null && !pending.returned) {
             pending.returned = true;
             pending.result = result;
-            pending.selection = selection;
-            completeSelection();
+            if (!pending.lease.retired()) pending.selection = selection;
+            advance();
         }
     }
 
-    private void completeSelection() {
+    private void advance() {
         Pending operation = pending;
-        if (operation == null || !operation.returned || operation.writing || !resumed
-                || !activity.hasWindowFocus()) return;
-        if (operation.payload == null || !owns(operation.address)) {
-            pending = null;
+        if (operation == null || !operation.returned) return;
+        if (operation.lease.retired()) {
+            if (!operation.workerStarted || operation.receipt != null) pending = null;
             return;
         }
+        if (!resumed || !activity.hasWindowFocus()) return;
+        if (!owns(operation.address)) {
+            retire();
+            return;
+        }
+        if (operation.receipt != null) {
+            pending = null;
+            send(operation.reply, operation.id, operation.lease.delivery(operation.receipt).name().toLowerCase(Locale.ROOT));
+            if (generation == null) publish();
+            return;
+        }
+        if (operation.workerStarted) return;
         if (operation.result != Activity.RESULT_OK) {
-            finish(operation, "cancelled");
+            operation.lease.cancelBeforeWrite();
+            receiveReceipt(operation, operation.lease.finish(false));
             return;
         }
         Uri uri = localDestination(operation.selection);
         if (uri == null) {
-            finish(operation, "failed");
+            receiveReceipt(operation, operation.lease.finish(false));
             return;
         }
         byte[] bytes = operation.payload.bytes();
         operation.payload = null;
         operation.selection = null;
-        operation.writing = true;
+        operation.workerStarted = true;
         writer.execute(() -> {
             var resolver = activity.getContentResolver();
-            boolean saved = freshEmptyDocument(resolver, uri, operation.openedAt, operation.cancel)
-                && write(resolver, uri, bytes, operation.cancel);
-            activity.runOnUiThread(() -> finish(operation, saved ? "saved" : "failed"));
+            boolean saved = freshEmptyDocument(resolver, uri, operation.openedAt, operation.lease.opening)
+                && write(resolver, uri, bytes, operation.lease);
+            Receipt receipt = operation.lease.finish(saved);
+            activity.runOnUiThread(() -> receiveReceipt(operation, receipt));
         });
     }
 
@@ -263,37 +323,35 @@ final class PadDocumentSave {
         }
     }
 
-    static boolean write(ContentResolver resolver, Uri uri, byte[] bytes, CancellationSignal cancel) {
+    static boolean write(ContentResolver resolver, Uri uri, byte[] bytes, WriteLease lease) {
         try {
-            ParcelFileDescriptor descriptor = resolver.openFileDescriptor(uri, "rw", cancel);
+            ParcelFileDescriptor descriptor = resolver.openFileDescriptor(uri, "rw", lease.opening);
             if (descriptor == null) return false;
             try (var output = new ParcelFileDescriptor.AutoCloseOutputStream(descriptor)) {
                 var stat = Os.fstat(descriptor.getFileDescriptor());
                 if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_size != 0) return false;
-                cancel.throwIfCanceled();
+                if (!lease.beginWrite()) return false;
                 output.write(bytes);
                 output.flush();
             }
-            return !cancel.isCanceled();
+            return true;
         } catch (IOException | ErrnoException | IllegalArgumentException | SecurityException | OperationCanceledException failed) {
             return false;
         }
     }
 
-    private void invalidate(boolean reply) {
+    private void retire() {
         if (pending == null) return;
         pending.payload = null;
         pending.selection = null;
-        pending.cancel.cancel();
-        if (reply) send(pending.reply, pending.id, "cancelled");
-        if (pending.returned && !pending.writing) pending = null;
+        pending.lease.retire();
+        advance();
     }
 
-    private void finish(Pending operation, String result) {
+    private void receiveReceipt(Pending operation, Receipt receipt) {
         if (pending != operation) return;
-        pending = null;
-        if (resumed && !operation.cancel.isCanceled() && owns(operation.address)) send(operation.reply, operation.id, result);
-        if (generation == null) publish();
+        operation.receipt = receipt;
+        advance();
     }
 
     private static void send(JavaScriptReplyProxy reply, String id, String result) {

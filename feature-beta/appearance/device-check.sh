@@ -110,7 +110,8 @@ for assertion in \
   'PAD_SAVE system_create_document exact_utf8 json_core_roundtrip inert_html synthetic_notes_ink' \
   'PAD_SAVE_CANCEL real_picker_cancel no_success no_new_file repeated_request_refused' \
   'PAD_SAVE_ERROR authorized_local_open_failed no_success draft_preserved' \
-  'PAD_SAVE_DENIAL wrong_route stale_generation foreign_frame bad_format bad_payload oversized invalid_destination' \
+  'PAD_SAVE_COMMIT retired_before_write_zero_bytes retired_after_write_keeps_bytes_no_receipt' \
+  'PAD_SAVE_DENIAL wrong_route stale_generation observed_csp_frame_denial native_frame_guard bad_format bad_payload oversized invalid_destination' \
   'PAD_SAVE_LIFECYCLE picker_return_after_navigation payload_discarded'; do
   grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/pad-save-instrumentation.log"
 done

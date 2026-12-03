@@ -30,6 +30,18 @@ def source(root):
                              '  <NativeAppearancePreview/>\n  {isFlagOn(\'v7Paper\')&&<PaperChoice/>}')
     shutil.copyfile(KIT / "web/localPadSave.ts", root / "platform/localPadSave.ts")
     pad = root / "features/pad/LocalPadWorkspace.tsx"
+    configure.replace_source(pad, "import {useState} from 'react';", "import {useEffect, useRef, useState} from 'react';")
+    configure.replace_source(pad, "  const [exporting, setExporting] = useState(false);",
+                             """  const [exporting, setExporting] = useState(false);
+  const saveLifetime = useRef<AbortController>(null);
+  useEffect(() => {
+    const lifetime = new AbortController();
+    saveLifetime.current = lifetime;
+    return () => {
+      lifetime.abort();
+      saveLifetime.current = null;
+    };
+  }, []);""")
     configure.replace_source(pad, "import {isNative} from '../../platform/native';",
                              "import {isNative} from '../../platform/native';\n"
                              "import {saveLocalPad} from '../../platform/localPadSave';")
@@ -37,7 +49,10 @@ def source(root):
         const blob = new Blob([file.contents], {type: file.type.split(';')[0]});
         if (!await shareFile(blob, file.filename, 'Save your Local Pad', canExport)) throw new Error('Share sheet unavailable');
         setResult('Choose where to save your Pad.');""", """        setResult('');
-        const outcome = await saveLocalPad(format, file.contents);
+        const lifetime = saveLifetime.current;
+        if (!lifetime) return;
+        const outcome = await saveLocalPad(format, file.contents, lifetime.signal);
+        if (outcome === 'detached') return;
         setResult(outcome === 'saved' ? 'Pad copy saved.' : outcome === 'cancelled'
           ? 'Save As cancelled. Your Pad is unchanged.' : 'Could not save a Pad copy. Your Pad is unchanged.');""")
 

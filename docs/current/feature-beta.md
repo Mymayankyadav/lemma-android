@@ -72,14 +72,18 @@ a temporary grant for that document. The canary uses the system local-only
 create picker and checks the platform primary-storage provider and its temporary
 grant. It checks that the selected document is a new, empty regular file
 before writing, so a picker replacement option cannot overwrite existing content.
-Leaving the route or recreating the activity retires the pending data.
+Leaving the route or recreating the activity retires the pending request and
+its receipt. Cancellation can win before the first write. Once the file write
+starts, the writer records its result and sends it only to the still-current
+Pad when the app regains focus.
 
 The installed verification reuses the launcher/navigation, native Back, resize
 and recovery cases on this same APK before the appearance and Pad checks. The
 companion uses synthetic text and touchscreen ink, confirms both formats through
 the real system picker, compares the local bytes with the pinned exporter and
 round-trips the JSON through Core's strict importer. It checks inert markup,
-picker cancellation, a controlled local write failure and rejected inputs.
+picker closure and its single cancellation receipt, a controlled local write
+failure, retirement on either side of the write boundary and a blocked frame.
 The importer fixture is packaged in the companion APK only.
 
 ## Entry points
