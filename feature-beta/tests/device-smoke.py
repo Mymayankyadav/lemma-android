@@ -12,7 +12,6 @@ PACKAGE = "io.github.mymayankyadav.lemma.canary"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 LAYOUT = "/data/local/tmp/lemma-feature-beta.xml"
 DRAFT = "Synthetic canary draft"
-PAD_DRAFT = "Synthetic Pad Back draft"
 EDITOR = "android.widget.EditText"
 
 
@@ -65,16 +64,6 @@ class Device:
         if right <= left or bottom <= top:
             raise AssertionError(f"No tappable area for {label!r}")
         self.shell(f"input tap {(left + right) // 2} {(top + bottom) // 2}")
-
-    def tap_scrolling(self, label, *, widget=None):
-        width, height = map(int, re.findall(r"(\d+)x(\d+)", self.shell("wm size"))[-1])
-        for _ in range(4):
-            try:
-                self.tap(label, timeout=4, widget=widget)
-                return
-            except AssertionError:
-                self.shell(f"input swipe {width // 2} {height * 3 // 4} {width // 2} {height // 3} 300")
-        self.tap(label, widget=widget)
 
     def launch(self):
         result = self.shell(
@@ -130,39 +119,24 @@ class Device:
         finally:
             self.shell(f"wm size {original_size}; wm user-rotation {rotation}")
 
-    def check_dirty_pad(self):
-        self.tap("Settings")
-        self.tap_scrolling(r"Data and account(?: .*)?")
-        self.tap("Open saved notes")
-        self.find("Lemma Pad")
-        self.tap(r"Path: .*")
-        self.tap("Real Analysis")
-        self.tap(r"Checkpoint: .*")
-        self.tap(r"CP4 .*Compactness")
-        self.tap_scrolling(None, widget=EDITOR)
-        self.shell("input text Synthetic%sPad%sBack%sdraft")
-        self.find(PAD_DRAFT, widget=EDITOR)
-        self.close_keyboard()
-        self.back()
-        self.find(r"Save your Pad before leaving\?")
-        self.tap("Keep editing")
-        self.find(PAD_DRAFT, widget=EDITOR)
-        self.close_keyboard()
-        self.back()
-        self.tap("Discard and leave")
-        self.find(r"Checkpoint: Choose a checkpoint")
-        print("PASS Android Back preserves a dirty Pad on Keep editing and discards on confirmation", flush=True)
-
-    def check_recovery(self, apk):
+    def check_back_scenarios(self, apk):
         if "Success" not in self.run("install", "-r", "-t", str(apk)):
             raise AssertionError("Recovery test APK installation failed.")
         runner = f"{PACKAGE}.test/{PACKAGE}.RecoveryInstrumentation"
-        for scenario in ("missing", "failed"):
+        failures = []
+        for scenario, expected in {
+            "missing": "PASS recovery Back with missing handler",
+            "failed": "PASS recovery Back with failed handler",
+            "dirty-pad": "PASS Android Back preserves a dirty Pad on Keep editing and discards on confirmation",
+        }.items():
+            self.shell(f"am force-stop {PACKAGE}")
             result = self.shell(f"am instrument -w -e scenario {scenario} {runner}")
-            expected = f"PASS recovery Back with {scenario} handler"
             if expected not in result or "INSTRUMENTATION_CODE: -1" not in result:
-                raise AssertionError(result)
-            print(expected, flush=True)
+                failures.append(f"{scenario}: {result}")
+            else:
+                print(expected, flush=True)
+        if failures:
+            raise AssertionError("\n".join(failures))
 
 
 def main():
@@ -242,8 +216,7 @@ def main():
         raise AssertionError("Canary returned in a different activity after Back from Today.")
     device.find("Today")
     print("PASS Back from Today backgrounds and retains the same task", flush=True)
-    device.check_dirty_pad()
-    device.check_recovery(recovery_apk)
+    device.check_back_scenarios(recovery_apk)
 
 
 if __name__ == "__main__":

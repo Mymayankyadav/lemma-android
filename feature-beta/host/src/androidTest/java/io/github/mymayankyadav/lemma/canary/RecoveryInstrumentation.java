@@ -8,11 +8,13 @@ import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
 import android.webkit.WebView;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import org.json.JSONObject;
 
 /** Installed only with the companion test APK. The canary exposes no recovery-test hook. */
 public final class RecoveryInstrumentation extends Instrumentation {
@@ -27,8 +29,18 @@ public final class RecoveryInstrumentation extends Instrumentation {
     @Override public void onStart() {
         var report = new Bundle();
         try {
-            exerciseBack();
-            report.putString("stream", "\nPASS recovery Back with " + scenario + " handler\n");
+            String result = switch (scenario) {
+                case "dirty-pad" -> {
+                    checkDirtyPad();
+                    yield "PASS Android Back preserves a dirty Pad on Keep editing and discards on confirmation";
+                }
+                case "missing", "failed" -> {
+                    checkRecovery();
+                    yield "PASS recovery Back with " + scenario + " handler";
+                }
+                default -> throw new AssertionError("Expected a synthetic Back scenario");
+            };
+            report.putString("stream", "\n" + result + "\n");
             finish(Activity.RESULT_OK, report);
         } catch (RuntimeException | AssertionError | InterruptedException error) {
             report.putString("stream", "\n" + error + "\n");
@@ -36,12 +48,7 @@ public final class RecoveryInstrumentation extends Instrumentation {
         }
     }
 
-    private void exerciseBack() throws InterruptedException {
-        String disableHandler = switch (scenario) {
-            case "missing" -> "delete window.lemmaCanaryBack; typeof window.lemmaCanaryBack === 'undefined'";
-            case "failed" -> "window.lemmaCanaryBack = () => { throw Error('Synthetic recovery'); }; true";
-            default -> throw new AssertionError("Expected a synthetic missing or failed handler");
-        };
+    private MainActivity launchCanary() throws InterruptedException {
         var intent = new Intent(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
             .setClass(getTargetContext(), MainActivity.class)
@@ -51,6 +58,15 @@ public final class RecoveryInstrumentation extends Instrumentation {
         waitUntil(() -> onMain(activity::hasWindowFocus), "Canary did not gain window focus");
         waitUntil(() -> evaluatesTrue(view, "typeof window.lemmaCanaryBack === 'function'"),
             "Core Back handler did not mount");
+        return activity;
+    }
+
+    private void checkRecovery() throws InterruptedException {
+        String disableHandler = "missing".equals(scenario)
+            ? "delete window.lemmaCanaryBack; typeof window.lemmaCanaryBack === 'undefined'"
+            : "window.lemmaCanaryBack = () => { throw Error('Synthetic recovery'); }; true";
+        var activity = launchCanary();
+        var view = activity.getBridge().getWebView();
         require(evaluate(view, "location.hash = '#/projects'; true"), "Could not open a non-Today route");
         waitUntil(() -> evaluatesTrue(view, "document.querySelector('h1')?.textContent.trim() === 'Paths'"),
             "Paths did not load");
@@ -63,6 +79,63 @@ public final class RecoveryInstrumentation extends Instrumentation {
                 && view.getUrl() != null && view.getUrl().endsWith("#/projects"))) {
             throw new AssertionError("Recovery Back finished the Activity or changed its route");
         }
+    }
+
+    private void checkDirtyPad() throws InterruptedException {
+        var activity = launchCanary();
+        var view = activity.getBridge().getWebView();
+        click(view, "a[href='#/settings']", null);
+        click(view, "a[href='#/settings?section=data']", null);
+        click(view, "a[href='#/pad']", "Open saved notes");
+        click(view, "button[aria-label^='Path:']", null);
+        click(view, "label.v7-radio-row, button[role=option]", "Real Analysis");
+        click(view, "button[aria-label^='Checkpoint:']", null);
+        click(view, "label.v7-radio-row, button[role=option]", "CP4 · Compactness");
+        waitUntil(() -> evaluatesTrue(view, "!!document.querySelector('textarea.local-pad-paper')"),
+            "Pad editor did not load");
+        String value = "Synthetic installed Pad Back draft";
+        require(evaluate(view, String.format(Locale.ROOT, """
+            (() => {
+              const field = document.querySelector('textarea.local-pad-paper');
+              const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+              setter.call(field, %s);
+              field.dispatchEvent(new Event('input', {bubbles: true}));
+              return true;
+            })()
+            """, JSONObject.quote(value))), "Could not enter the synthetic Pad draft");
+
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        waitUntil(() -> evaluatesTrue(view, """
+            document.querySelector('dialog[open]')?.textContent.includes('Save your Pad before leaving?') === true
+            """), "Android Back did not show the dirty Pad confirmation");
+        click(view, "dialog[open] button", "Keep editing");
+        waitUntil(() -> evaluatesTrue(view, String.format(Locale.ROOT, """
+            !document.querySelector('dialog[open]') &&
+              document.querySelector('textarea.local-pad-paper')?.value === %s &&
+              location.hash === '#/pad?path=real-analysis&checkpoint=CP4'
+            """, JSONObject.quote(value))), "Keep editing did not preserve the Pad value and route");
+
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        click(view, "dialog[open] button", "Discard and leave");
+        waitUntil(() -> evaluatesTrue(view, """
+            location.hash === '#/pad?path=real-analysis' &&
+              !document.querySelector('textarea.local-pad-paper')
+            """), "Discard did not return to the previous Pad route");
+    }
+
+    private void click(WebView view, String selector, String label) throws InterruptedException {
+        String script = String.format(Locale.ROOT, """
+            (() => {
+              const label = %s;
+              const control = Array.from(document.querySelectorAll(%s)).find(node =>
+                node.getClientRects().length && !node.closest('[inert]') &&
+                (!label || node.textContent.trim() === label));
+              if (!control) return false;
+              control.click();
+              return true;
+            })()
+            """, label == null ? "null" : JSONObject.quote(label), JSONObject.quote(selector));
+        waitUntil(() -> evaluatesTrue(view, script), "Could not activate " + (label == null ? selector : label));
     }
 
     private boolean onMain(BooleanSupplier condition) {
