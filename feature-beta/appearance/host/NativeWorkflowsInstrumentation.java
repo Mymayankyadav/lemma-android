@@ -367,7 +367,12 @@ final class NativeWorkflowsInstrumentation {
 
     private void hideIme() {
         test.runOnMainSync(() -> activity.getWindow().getInsetsController().hide(WindowInsets.Type.ime()));
-        waitFor("Android keyboard hidden before the next tap", () -> test.onMain(() -> !imeVisible()));
+        waitFor("foreground Android keyboard hidden before the next tap", () -> test.onMain(() -> {
+            var decor = activity.getWindow().getDecorView();
+            var insets = decor.getRootWindowInsets();
+            return decor.hasWindowFocus() && insets != null
+                && !insets.isVisible(WindowInsets.Type.ime()) && insets.getInsets(WindowInsets.Type.ime()).bottom == 0;
+        }));
     }
 
     private boolean imeVisible() {
@@ -390,51 +395,102 @@ final class NativeWorkflowsInstrumentation {
               return true;
             })()
             """.formatted(element));
+
+        require(test.truth("""
+            (() => {
+              const target = () => %s;
+              const sample = () => {
+                const node = target(), v = window.visualViewport;
+                if (!node || !v) return null;
+                const r = node.getBoundingClientRect();
+                return {node, geometry:[r.x,r.y,r.width,r.height,v.width,v.height,v.offsetLeft,v.offsetTop,v.scale].join(',')};
+              };
+              const observation = {stable:false};
+              window.nativeWorkflowFrame = observation;
+              let previous = sample(), stableFrames = 0;
+              const frame = () => {
+                if (window.nativeWorkflowFrame !== observation) return;
+                const current = sample();
+                stableFrames = current && previous && current.node === previous.node && current.geometry === previous.geometry
+                  ? stableFrames + 1 : 0;
+                previous = current;
+                if (stableFrames >= 3) observation.stable = true;
+                else requestAnimationFrame(frame);
+              };
+              requestAnimationFrame(frame);
+              return true;
+            })()
+            """.formatted(element)), "Could not observe visible frames for " + subject);
+        await("settled visible control and viewport for " + subject, "window.nativeWorkflowFrame?.stable === true");
         test.waitForDrawnWebView(subject);
+
         String probe = """
             (() => {
-              const node = %s, viewport = window.visualViewport;
-              if (!node || !viewport || viewport.scale !== 1) return null;
-              const bounds = node.getBoundingClientRect();
-              const left = Math.max(0,bounds.left), top = Math.max(0,bounds.top);
-              const right = Math.min(viewport.width,bounds.right), bottom = Math.min(viewport.height,bounds.bottom);
-              if (right-left < 2 || bottom-top < 2) return null;
-              const x = (left+right)/2, y = (top+bottom)/2;
-              if (%s && !node.contains(document.elementFromPoint(x,y))) return null;
-              window.nativeWorkflowTouch?.abort();
-              window.nativeWorkflowTouch = new AbortController();
-              window.nativeWorkflowTouchSeen = false;
-              document.addEventListener('pointerdown', event => {
-                if (event.isTrusted && event.pointerType === 'touch' && node.contains(event.target)) {
-                  window.nativeWorkflowTouchSeen = true;
-                }
-              }, {capture:true,signal:window.nativeWorkflowTouch.signal});
-              return {x,y,dpr:devicePixelRatio,width:viewport.width};
+              const node = %s, v = window.visualViewport;
+              if (!node || !v) return {};
+              const r = node.getBoundingClientRect();
+              const geometry = {rect:[r.left,r.top,r.right,r.bottom], viewport:[v.width,v.height,v.offsetLeft,v.offsetTop,v.scale],
+                layoutWidth:innerWidth,dpr:devicePixelRatio};
+              if (v.offsetLeft !== 0 || v.offsetTop !== 0 || v.scale !== 1) return geometry;
+              const left = Math.max(0,r.left), top = Math.max(0,r.top);
+              const right = Math.min(v.width,r.right), bottom = Math.min(v.height,r.bottom);
+              if (right-left < 2 || bottom-top < 2) return geometry;
+              for (const fx of [.5,.25,.75]) for (const fy of [.5,.25,.75]) {
+                const x = left+(right-left)*fx, y = top+(bottom-top)*fy;
+                const hit = document.elementFromPoint(x,y);
+                if (%s && !node.contains(hit)) continue;
+                window.nativeWorkflowTouch?.abort();
+                window.nativeWorkflowTouch = new AbortController();
+                window.nativeWorkflowTouchEvent = null;
+                document.addEventListener('pointerdown', event => {
+                  window.nativeWorkflowTouchEvent = {owned:node.contains(event.target),
+                    trusted:event.isTrusted,type:event.pointerType,tag:event.target.tagName,
+                    point:[event.clientX,event.clientY]};
+                }, {capture:true,signal:window.nativeWorkflowTouch.signal});
+                return {...geometry, point:[x,y], hit:hit?.tagName};
+              }
+              return geometry;
             })()
             """.formatted(element, expectOwnedTouch);
+        var measurement = new JSONObject[1];
+        var screen = new AppearanceInstrumentation.WebGeometry[1];
         var point = new Point[1];
-        waitFor("owned hit point within the visible WebView for " + subject, () -> {
-            try {
-                String observation = test.evaluate(probe);
-                if (observation == null || observation.equals("null")) return false;
-                var sample = new JSONObject(observation);
-                var area = test.visibleWebView();
-                if (area == null) return false;
-                double scale = sample.getDouble("dpr");
-                int x = area.x() + (int) Math.round(sample.getDouble("x") * scale);
-                int y = area.y() + (int) Math.round(sample.getDouble("y") * scale);
-                if (Math.abs(sample.getDouble("width") * scale - area.width()) > 3 || !area.visible().contains(x, y)) {
-                    return false;
+        try {
+            waitFor("owned hit point within the visible WebView for " + subject, () -> {
+                try {
+                    var sample = new JSONObject(test.evaluate(probe));
+                    measurement[0] = sample;
+                    var area = test.visibleWebView();
+                    screen[0] = area;
+                    if (area == null || !sample.has("point")) return false;
+                    var hit = sample.getJSONArray("point");
+                    double scale = sample.getDouble("dpr");
+                    int x = (int) Math.round(area.x() + hit.getDouble(0) * scale);
+                    int y = (int) Math.round(area.y() + hit.getDouble(1) * scale);
+                    if (Math.abs(sample.getDouble("layoutWidth") * scale - area.width()) > 3 || !area.visible().contains(x, y)) {
+                        return false;
+                    }
+                    point[0] = new Point(x, y);
+                    return true;
+                } catch (Exception failure) {
+                    throw new AssertionError("Could not measure " + subject, failure);
                 }
-                point[0] = new Point(x, y);
-                return true;
-            } catch (Exception failure) {
-                throw new AssertionError("Could not measure " + subject, failure);
+            });
+            test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
+            if (expectOwnedTouch) {
+                await("trusted native touch reached " + subject, """
+                    (() => {
+                      const event = window.nativeWorkflowTouchEvent;
+                      return event?.owned === true && event.trusted && event.type === 'touch';
+                    })()
+                    """);
             }
-        });
-        test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
-        if (expectOwnedTouch) await("trusted native touch reached " + subject, "window.nativeWorkflowTouchSeen === true");
-        test.evaluate("window.nativeWorkflowTouch?.abort()");
+        } catch (AssertionError failure) {
+            throw new AssertionError(failure.getMessage() + " WebView=" + screen[0] + " geometry=" + measurement[0]
+                + " pixels=" + point[0] + " event=" + test.evaluate("window.nativeWorkflowTouchEvent"), failure);
+        } finally {
+            test.evaluate("window.nativeWorkflowTouch?.abort(); delete window.nativeWorkflowFrame");
+        }
     }
 
     private static String target(String selector, String name) {
