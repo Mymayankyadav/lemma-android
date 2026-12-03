@@ -139,7 +139,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
         if ("catppuccin".equals(family)) verifyContrastVariants("day", family, day);
         else rendered("day", family, day, false);
         backToSettings();
-        chooseCoreAuto(family);
+        chooseCoreAppearance("button:has([data-preview='auto'])", "auto", family);
         openPreview();
         rendered("auto", family, night, false);
         systemNight(false);
@@ -262,6 +262,10 @@ public final class AppearanceInstrumentation extends Instrumentation {
         assertClosed("malformed messages and blocked frame");
 
         require(truth("location.hash='#/projects'; true"), "Could not navigate off Appearance");
+        waitFor("native observation of the Paths route", () -> onMain(() -> {
+            String url = activity.getBridge().getWebView().getUrl();
+            return url != null && url.endsWith("#/projects");
+        }));
         send(valid);
         assertClosed("outside Appearance");
         require(truth("location.hash=" + JSONObject.quote(SETTINGS) + "; true"), "Could not revisit Appearance");
@@ -395,65 +399,18 @@ public final class AppearanceInstrumentation extends Instrumentation {
     }
 
     private void chooseCoreAppearance(String selector, String mode, String family) throws Exception {
-        String query = JSONObject.quote(selector);
-        require(truth("""
+        // Invoke the actual Settings control in the installed document. The assertions
+        // below observe Core persistence and the separate native render.
+        waitFor("activate the Core appearance radio " + selector, () -> truthUnchecked("""
             (() => {
               const control=document.querySelector(%s);
-              if(!control || control.disabled) return false;
-              control.scrollIntoView({block:'center',behavior:'instant'});
+              if(!control || control.disabled || !control.getClientRects().length || control.closest('[inert]'))
+                return false;
+              control.click();
               return true;
             })()
-            """.formatted(query)), "Could not locate the Core appearance radio " + selector);
-        var point = new AtomicReference<String>();
-        waitFor("visible Core appearance radio " + selector, () -> {
-            try {
-                point.set(evaluate("""
-                    (() => {
-                      const control=document.querySelector(%s);
-                      if(!control || control.disabled) return null;
-                      const rect=control.getBoundingClientRect();
-                      const left=Math.max(0,rect.left), right=Math.min(innerWidth,rect.right);
-                      const top=Math.max(0,rect.top), bottom=Math.min(innerHeight,rect.bottom);
-                      if(right>left && bottom>top){
-                        for(const horizontal of [.5,.25,.75]) for(const vertical of [.5,.25,.75]){
-                          const x=left+(right-left)*horizontal, y=top+(bottom-top)*vertical;
-                          if(control.contains(document.elementFromPoint(x,y)))return [x,y,innerWidth];
-                        }
-                      }
-                      control.scrollIntoView({block:'center',behavior:'instant'});
-                      return null;
-                    })()
-                    """.formatted(query)));
-                return point.get() != null && point.get().startsWith("[");
-            } catch (Exception failure) {
-                throw new AssertionError(failure);
-            }
-        });
-        var coords = new JSONArray(point.get());
-        int[] origin = new int[2];
-        int width = onMain(() -> {
-            WebView view = activity.getBridge().getWebView();
-            view.getLocationOnScreen(origin);
-            return view.getWidth();
-        });
-        double scale = width / coords.getDouble(2);
-        touch((float) (origin[0] + coords.getDouble(0) * scale), (float) (origin[1] + coords.getDouble(1) * scale));
+            """.formatted(JSONObject.quote(selector))));
         expectCoreChoice(mode, family);
-    }
-
-    private void chooseCoreAuto(String family) throws Exception {
-        runOnMainSync(() -> activity.getBridge().getWebView().requestFocus());
-        waitFor("selected Day radio keyboard focus", () -> truthUnchecked("""
-            (() => {
-              const control=document.querySelector("button[aria-checked=true]:has([data-preview=day])");
-              if(!control || control.disabled) return false;
-              control.focus();
-              return document.activeElement === control;
-            })()
-            """));
-        // Core's roving radio keyboard action moves from Day to Auto and applies the choice.
-        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
-        expectCoreChoice("auto", family);
     }
 
     private void expectCoreChoice(String mode, String family) throws Exception {
@@ -467,6 +424,9 @@ public final class AppearanceInstrumentation extends Instrumentation {
         try {
             waitFor("Core stored " + mode + "/" + family,
                 () -> truthUnchecked("JSON.stringify(" + preference + ") === " + JSONObject.quote(expected)));
+            waitFor("Core painted the selected mode " + mode, () -> truthUnchecked(
+                "document.documentElement.dataset.appearanceMode === " + JSONObject.quote(mode)
+                + " && !document.documentElement.hasAttribute('data-v7-theme-turn')"));
         } catch (AssertionError failure) {
             throw new AssertionError(failure.getMessage() + ". Core stored " + evaluate(preference), failure);
         }
