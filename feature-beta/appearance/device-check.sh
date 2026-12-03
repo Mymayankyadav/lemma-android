@@ -12,16 +12,49 @@ guest() {
   timeout 25 "${device[@]}" shell "$@" | tr -d '\r'
 }
 
+live_package_activities() {
+  # Activity-stack entries and pending stops/finishes carry these labels. Orientation history can still name a retired activity.
+  awk -v component="$package/" '
+    /^ACTIVITY MANAGER ACTIVITIES \(dumpsys activity activities\)[[:space:]]*$/ { header = 1 }
+    /^Display #[0-9]+ \(activities from top to bottom\):[[:space:]]*$/ { display = 1 }
+    /^[[:space:]]*(\*[[:space:]]+)?((Hist|Fin|Stop)[[:space:]]+#[0-9]+:|Resumed:)/ {
+      if ($0 !~ /ActivityRecord[{]-?[0-9]+ u[0-9]+ [^[:space:]\/{}]+\/[^[:space:]{}]+ t-?[0-9]+[[:space:]}]/) {
+        malformed = 1
+        next
+      }
+      records++
+      if (index($0, " " component)) print
+    }
+    END { if (!header || !display || !records || malformed) exit 1 }
+  '
+}
+
+canary_process_state() {
+  awk '
+    /^[[:space:]]*$/ { next }
+    /^PIDOF_STATUS=[01]$/ && !status { status = $0; next }
+    !status && /^[[:space:]]*[1-9][0-9]*([[:space:]]+[1-9][0-9]*)*[[:space:]]*$/ { pids += NF; next }
+    { malformed = 1 }
+    END {
+      if (malformed) exit 1
+      if (status == "PIDOF_STATUS=1" && pids == 0) print "stopped"
+      else if (status == "PIDOF_STATUS=0" && pids > 0) print "running"
+      else exit 1
+    }
+  '
+}
+
 # Confirm the installed packages have no process or live task before instrumentation starts again.
 settle_package() {
-  local check activities settled=0
+  local check activities processes settled=0
   guest am force-stop "$package" || return 1
   [[ $(guest pm path "$package") == package:* ]] || return 1
   [[ $(guest pm path "$package.test") == package:* ]] || return 1
   for ((check=0; check<20; check++)); do
-    if [[ $(guest "if pidof '$package' '$package.test' >/dev/null; then echo running; else echo stopped; fi") == stopped ]] \
-      && activities=$(guest dumpsys activity activities) \
-      && [[ "$activities" != *" $package/"* ]]; then
+    if processes=$(guest "pidof '$package' '$package.test'; printf '\\nPIDOF_STATUS=%s\\n' \$?" | canary_process_state) \
+      && [[ "$processes" == stopped ]] \
+      && activities=$(guest dumpsys activity activities | live_package_activities) \
+      && [[ -z "$activities" ]]; then
       settled=$((settled + 1))
       if (( settled == 2 )); then return 0; fi
     else
