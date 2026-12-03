@@ -89,6 +89,9 @@ public final class RecoveryInstrumentation extends Instrumentation {
         click(view, "a[href='#/pad']", "Open saved notes");
         click(view, "button[aria-label^='Path:']", null);
         click(view, "label.v7-radio-row, button[role=option]", "Real Analysis");
+        waitUntil(() -> evaluatesTrue(view, "location.hash === '#/pad?path=real-analysis'"),
+            "Selecting Real Analysis did not open its checkpoint chooser");
+        String previous = evaluate(view, "location.hash");
         click(view, "button[aria-label^='Checkpoint:']", null);
         click(view, "label.v7-radio-row, button[role=option]", "CP4 · Compactness");
         waitUntil(() -> evaluatesTrue(view, "!!document.querySelector('textarea.local-pad-paper')"),
@@ -117,10 +120,25 @@ public final class RecoveryInstrumentation extends Instrumentation {
 
         sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
         click(view, "dialog[open] button", "Discard and leave");
-        waitUntil(() -> evaluatesTrue(view, """
-            location.hash === '#/pad?path=real-analysis' &&
-              !document.querySelector('textarea.local-pad-paper')
-            """), "Discard did not return to the previous Pad route");
+        try {
+            waitUntil(() -> evaluatesTrue(view, String.format(Locale.ROOT, """
+                location.hash === %s && !document.querySelector('#root textarea.local-pad-paper')
+                """, previous)), "Discard did not return to the previous Pad route");
+        } catch (AssertionError error) {
+            String observed = evaluate(view, """
+                JSON.stringify({
+                  route: location.hash,
+                  historyIndex: history.state?.idx,
+                  hasEditor: !!document.querySelector('#root textarea.local-pad-paper'),
+                  hasDialog: !!document.querySelector('dialog[open]')
+                })
+                """);
+            throw new AssertionError(error.getMessage() + ". Previous route " + previous + ". Observed " + observed);
+        }
+        click(view, "button[aria-label^='Checkpoint:']", null);
+        click(view, "label.v7-radio-row, button[role=option]", "CP4 · Compactness");
+        waitUntil(() -> evaluatesTrue(view, "document.querySelector('#root textarea.local-pad-paper')?.value === ''"),
+            "The discarded synthetic draft reappeared when the checkpoint reopened");
     }
 
     private void click(WebView view, String selector, String label) throws InterruptedException {
@@ -131,11 +149,13 @@ public final class RecoveryInstrumentation extends Instrumentation {
                 node.getClientRects().length && !node.closest('[inert]') &&
                 (!label || node.textContent.trim() === label));
               if (!control) return false;
-              control.click();
-              return true;
+              const target = control instanceof HTMLLabelElement ? control.control : control;
+              target?.focus();
+              return document.activeElement === target;
             })()
             """, label == null ? "null" : JSONObject.quote(label), JSONObject.quote(selector));
         waitUntil(() -> evaluatesTrue(view, script), "Could not activate " + (label == null ? selector : label));
+        sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER);
     }
 
     private boolean onMain(BooleanSupplier condition) {

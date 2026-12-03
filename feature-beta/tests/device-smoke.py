@@ -130,7 +130,7 @@ class Device:
             "dirty-pad": "PASS Android Back preserves a dirty Pad on Keep editing and discards on confirmation",
         }.items():
             self.shell(f"am force-stop {PACKAGE}")
-            result = self.shell(f"am instrument -w -e scenario {scenario} {runner}")
+            result = self.shell(f"am instrument -w -r -e scenario {scenario} {runner}")
             if expected not in result or "INSTRUMENTATION_CODE: -1" not in result:
                 failures.append(f"{scenario}: {result}")
             else:
