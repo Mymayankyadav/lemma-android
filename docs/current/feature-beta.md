@@ -38,7 +38,9 @@ channel accepts only a bounded versioned appearance selection from the current
 owned main document while the Appearance route is active. Unsupported
 transport, invalid input and retired generations leave the native preview
 closed. The package verifier checks the single launcher, exact permission
-allowlist, offline assets, font licenses and absence of native ABI entries.
+allowlist, offline assets and font licenses. The existing pinned Compose
+dependency `androidx.graphics:graphics-path:1.0.1` contributes the only native
+library, with arm64-v8a, armeabi-v7a, x86 and x86_64 entries.
 Both workflow APKs retain the 70 MiB gate. The installed checks use the
 disposable API 36 x86_64 runner. Physical arm64 behavior and later production
 or Browser appearance integration remain separate.

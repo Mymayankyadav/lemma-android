@@ -1,8 +1,8 @@
 """Stage and verify the separate offline appearance build."""
 
+import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import sys
 import xml.etree.ElementTree as ET
@@ -129,11 +129,16 @@ def apk(path, badging, manifest):
 
     with ZipFile(path) as artifact:
         names = artifact.namelist()
-        if any(re.match(r"lib/.+", name) for name in names):
-            raise ValueError("Unexpected APK native ABI entries")
+        packaged = sorted(name for name in names if name.startswith("lib/"))
+        expected = [f"lib/{abi}/libandroidx.graphics.path.so"
+                    for abi in ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")]
+        if packaged != expected:
+            raise ValueError(f"Unexpected APK native ABI entries: {packaged}")
+        for name in packaged:
+            print(f"{hashlib.sha256(artifact.read(name)).hexdigest()}  {name}")
         for license in ("instrument-sans-OFL.txt", "newsreader-OFL.txt", "stix-two-text-OFL.txt", "ibmplexmono-OFL.txt"):
             artifact.getinfo(f"assets/{license}")
-    print("Appearance APK verified: offline assets, sole launcher, no native ABI entries, four OFL files")
+    print("Appearance APK verified: offline assets, sole launcher, scoped graphics-path ABI entries, four OFL files")
 
 
 if __name__ == "__main__":

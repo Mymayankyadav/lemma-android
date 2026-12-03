@@ -6,6 +6,7 @@ import android.widget.FrameLayout;
 import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
+import com.getcapacitor.WebViewListener;
 import io.github.mymayankyadav.lemma.theme.CanaryAppearanceView;
 import java.util.Set;
 import java.util.UUID;
@@ -20,7 +21,33 @@ public final class AppearanceActivity extends MainActivity {
     private String generation;
     private CanaryAppearanceView preview;
 
-    @Override protected void prepareLocalSurface(WebView view) {
+    @Override protected void load() {
+        // Register before Bridge.load makes the first navigation.
+        WebView view = findViewById(com.getcapacitor.android.R.id.webview);
+        if (view != null) {
+            view.getSettings().setBlockNetworkLoads(true);
+            prepareLocalSurface(view);
+            bridgeBuilder.addWebViewListener(new WebViewListener() {
+                @Override public void onPageStarted(WebView sender) {
+                    if (sender == webView) {
+                        document = null;
+                        revokeGeneration();
+                    }
+                }
+
+                @Override public void onPageCommitVisible(WebView sender, String url) {
+                    if (sender == webView) {
+                        document = AppearanceRequest.document(url);
+                        revokeGeneration();
+                        publishGeneration();
+                    }
+                }
+            });
+        }
+        super.load();
+    }
+
+    private void prepareLocalSurface(WebView view) {
         webView = view;
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
         try {
@@ -47,18 +74,6 @@ public final class AppearanceActivity extends MainActivity {
         active = false;
         revokeGeneration();
         super.onPause();
-    }
-
-    @Override protected void localDocumentStarted() {
-        document = null;
-        revokeGeneration();
-    }
-
-    @Override protected void localDocumentCommitted(WebView view, String url) {
-        if (view != webView) return;
-        document = AppearanceRequest.document(url);
-        revokeGeneration();
-        publishGeneration();
     }
 
     private void revokeGeneration() {

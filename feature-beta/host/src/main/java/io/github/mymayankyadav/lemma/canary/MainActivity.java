@@ -26,19 +26,8 @@ public class MainActivity extends BridgeActivity {
         settings.setSupportMultipleWindows(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         applyTextZoom(getResources().getConfiguration());
-        prepareLocalSurface(webView);
 
         bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
-            @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                localDocumentStarted();
-                super.onPageStarted(view, url, favicon);
-            }
-
-            @Override public void onPageCommitVisible(WebView view, String url) {
-                super.onPageCommitVisible(view, url);
-                localDocumentCommitted(view, url);
-            }
-
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 var uri = request.getUrl();
                 var path = uri.getPath();
@@ -76,9 +65,6 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
-    protected void prepareLocalSurface(WebView view) {}
-    protected void localDocumentStarted() {}
-    protected void localDocumentCommitted(WebView view, String url) {}
     protected boolean closeLocalSurface() { return false; }
 
     private void backgroundForRecovery() {
