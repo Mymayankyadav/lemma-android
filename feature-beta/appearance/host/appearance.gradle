@@ -10,6 +10,8 @@ android {
         storeFile disposableKey.get().asFile
         storeType 'PKCS12'
     }
+    // Keep the same 70 MiB APK limit when the higher minSdk defaults to uncompressed dex.
+    packaging.dex.useLegacyPackaging = true
 }
 
 androidComponents {

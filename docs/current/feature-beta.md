@@ -41,7 +41,9 @@ closed. The package verifier checks the single launcher, exact permission
 allowlist, offline assets and font licenses. The existing pinned Compose
 dependency `androidx.graphics:graphics-path:1.0.1` contributes the only native
 library, with arm64-v8a, armeabi-v7a, x86 and x86_64 entries.
-Both workflow APKs retain the 70 MiB gate. The installed checks use the
+Both workflow APKs retain the 70 MiB gate. The appearance build compresses DEX
+files, which AGP otherwise stores uncompressed at its API 30 floor.
+The installed checks use the
 disposable API 36 x86_64 runner. Physical arm64 behavior and later production
 or Browser appearance integration remain separate.
 

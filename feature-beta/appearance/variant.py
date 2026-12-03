@@ -99,6 +99,8 @@ def host(android, theme):
 
 
 def apk(path, badging, manifest, theme):
+    if path.stat().st_size > 70 * 1024 * 1024:
+        raise ValueError("Appearance APK exceeds 70 MiB")
     configure.apk(path, PACKAGE)
     rows = badging.read_text().splitlines()
     for prefix in (f"package: name='{PACKAGE}'", f"launchable-activity: name='{LAUNCHER}'",
