@@ -414,8 +414,8 @@ final class NativeWorkflowsInstrumentation {
                 stableFrames = current && previous && current.node === previous.node && current.geometry === previous.geometry
                   ? stableFrames + 1 : 0;
                 previous = current;
-                if (stableFrames >= 3) observation.stable = true;
-                else requestAnimationFrame(frame);
+                observation.stable = stableFrames >= 3;
+                requestAnimationFrame(frame);
               };
               requestAnimationFrame(frame);
               return true;
@@ -431,7 +431,7 @@ final class NativeWorkflowsInstrumentation {
               const r = node.getBoundingClientRect();
               const geometry = {rect:[r.left,r.top,r.right,r.bottom], viewport:[v.width,v.height,v.offsetLeft,v.offsetTop,v.scale],
                 layoutWidth:innerWidth,dpr:devicePixelRatio};
-              if (v.offsetLeft !== 0 || v.offsetTop !== 0 || v.scale !== 1) return geometry;
+              if (!window.nativeWorkflowFrame?.stable || v.offsetLeft !== 0 || v.offsetTop !== 0 || v.scale !== 1) return geometry;
               const left = Math.max(0,r.left), top = Math.max(0,r.top);
               const right = Math.min(v.width,r.right), bottom = Math.min(v.height,r.bottom);
               if (right-left < 2 || bottom-top < 2) return geometry;
@@ -441,12 +441,21 @@ final class NativeWorkflowsInstrumentation {
                 if (%s && !node.contains(hit)) continue;
                 window.nativeWorkflowTouch?.abort();
                 window.nativeWorkflowTouch = new AbortController();
-                window.nativeWorkflowTouchEvent = null;
-                document.addEventListener('pointerdown', event => {
-                  window.nativeWorkflowTouchEvent = {owned:node.contains(event.target),
-                    trusted:event.isTrusted,type:event.pointerType,tag:event.target.tagName,
-                    point:[event.clientX,event.clientY]};
-                }, {capture:true,signal:window.nativeWorkflowTouch.signal});
+                window.nativeWorkflowTouchEvents = {};
+                window.nativeWorkflowStateAfterTap = () => {
+                  const underPoint = document.elementFromPoint(x,y);
+                  return {route:location.hash, visibleDialogs:[...document.querySelectorAll('dialog[open]')]
+                    .map(dialog => document.getElementById(dialog.getAttribute('aria-labelledby'))?.textContent),
+                    hit:underPoint?.tagName, hitOwned:node.contains(underPoint), connected:node.isConnected,
+                    disabled:node.disabled, checked:node.getAttribute('aria-checked'), active:document.activeElement?.tagName};
+                };
+                for (const kind of ['pointerdown','pointerup','click']) {
+                  document.addEventListener(kind, event => {
+                    window.nativeWorkflowTouchEvents[kind] = {owned:node.contains(event.target), trusted:event.isTrusted,
+                      type:event.pointerType,tag:event.target.tagName, control:event.target.closest('button,a,input,label,textarea')?.tagName,
+                      point:[event.clientX,event.clientY]};
+                  }, {capture:true,signal:window.nativeWorkflowTouch.signal});
+                }
                 return {...geometry, point:[x,y], hit:hit?.tagName};
               }
               return geometry;
@@ -455,14 +464,17 @@ final class NativeWorkflowsInstrumentation {
         var measurement = new JSONObject[1];
         var screen = new AppearanceInstrumentation.WebGeometry[1];
         var point = new Point[1];
+        String before = null;
+        String injection = null;
         try {
             waitFor("owned hit point within the visible WebView for " + subject, () -> {
                 try {
                     var sample = new JSONObject(test.evaluate(probe));
                     measurement[0] = sample;
                     var area = test.visibleWebView();
+                    var previousArea = screen[0];
                     screen[0] = area;
-                    if (area == null || !sample.has("point")) return false;
+                    if (area == null || !area.equals(previousArea) || !sample.has("point")) return false;
                     var hit = sample.getJSONArray("point");
                     double scale = sample.getDouble("dpr");
                     int x = (int) Math.round(area.x() + hit.getDouble(0) * scale);
@@ -476,20 +488,28 @@ final class NativeWorkflowsInstrumentation {
                     throw new AssertionError("Could not measure " + subject, failure);
                 }
             });
-            test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
+            before = test.evaluate("window.nativeWorkflowStateAfterTap?.()");
+            injection = test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
             if (expectOwnedTouch) {
                 await("trusted native touch reached " + subject, """
                     (() => {
-                      const event = window.nativeWorkflowTouchEvent;
+                      const event = window.nativeWorkflowTouchEvents?.pointerdown;
                       return event?.owned === true && event.trusted && event.type === 'touch';
                     })()
                     """);
             }
         } catch (AssertionError failure) {
             throw new AssertionError(failure.getMessage() + " WebView=" + screen[0] + " geometry=" + measurement[0]
-                + " pixels=" + point[0] + " event=" + test.evaluate("window.nativeWorkflowTouchEvent"), failure);
+                + " pixels=" + point[0] + " before=" + before + " input=" + injection
+                + " events=" + test.evaluate("window.nativeWorkflowTouchEvents")
+                + " after=" + test.evaluate("window.nativeWorkflowStateAfterTap?.()"), failure);
         } finally {
-            test.evaluate("window.nativeWorkflowTouch?.abort(); delete window.nativeWorkflowFrame");
+            test.evaluate("""
+                window.nativeWorkflowTouch?.abort();
+                delete window.nativeWorkflowFrame;
+                delete window.nativeWorkflowTouchEvents;
+                delete window.nativeWorkflowStateAfterTap;
+                """);
         }
     }
 
