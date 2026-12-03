@@ -4,9 +4,6 @@ import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.req
 import static io.github.mymayankyadav.lemma.canary.AppearanceInstrumentation.waitFor;
 
 import android.graphics.Point;
-import android.os.SystemClock;
-import android.view.InputDevice;
-import android.view.MotionEvent;
 import android.view.WindowInsets;
 
 import java.util.HashSet;
@@ -527,7 +524,7 @@ final class NativeWorkflowsInstrumentation {
             before = test.evaluate("window.nativeWorkflowStateAfterTap?.()");
             if (touch == Touch.SYNCHRONIZED) {
                 // Inject a single finger gesture through Android's window dispatcher after the IME transition.
-                dispatchFingerTap(point[0]);
+                test.dispatchFingerTap(point[0].x, point[0].y);
                 injection = "one synchronous Android finger gesture";
             } else {
                 injection = test.shell("input touchscreen tap " + point[0].x + " " + point[0].y);
@@ -545,7 +542,7 @@ final class NativeWorkflowsInstrumentation {
                 + " pixels=" + point[0] + " before=" + before + " input=" + injection
                 + " events=" + test.evaluate("window.nativeWorkflowTouchEvents")
                 + " after=" + test.evaluate("window.nativeWorkflowStateAfterTap?.()")
-                + " Android=" + androidTouchState(), failure);
+                + " Android=" + test.androidTouchState(), failure);
         } finally {
             test.evaluate("""
                 window.nativeWorkflowTouch?.abort();
@@ -553,52 +550,6 @@ final class NativeWorkflowsInstrumentation {
                 delete window.nativeWorkflowTouchEvents;
                 delete window.nativeWorkflowStateAfterTap;
                 """);
-        }
-    }
-
-    private String androidTouchState() throws Exception {
-        String insets = test.onMain(() -> {
-            var decor = activity.getWindow().getDecorView();
-            var view = activity.getBridge().getWebView();
-            var root = decor.getRootWindowInsets();
-            return "windowFocus=" + decor.hasWindowFocus() + ", webViewFocus=" + view.hasFocus()
-                + ", imeVisible=" + (root != null && root.isVisible(WindowInsets.Type.ime()))
-                + ", imeBottom=" + (root == null ? -1 : root.getInsets(WindowInsets.Type.ime()).bottom);
-        });
-        var state = new StringBuilder(insets);
-        for (String line : test.shell("dumpsys window windows").split("\n")) {
-            String detail = line.trim();
-            if (detail.startsWith("mCurrentFocus=") || detail.startsWith("mImeInputTarget=")
-                || detail.startsWith("mImeLayeringTarget=") || detail.startsWith("mImeControlTarget=")) {
-                state.append(", ").append(detail);
-            }
-        }
-        return state.toString();
-    }
-
-    private void dispatchFingerTap(Point point) {
-        var finger = new MotionEvent.PointerProperties();
-        finger.id = 0;
-        finger.toolType = MotionEvent.TOOL_TYPE_FINGER;
-        var coords = new MotionEvent.PointerCoords();
-        coords.x = point.x;
-        coords.y = point.y;
-        coords.pressure = 1;
-        coords.size = 1;
-        long downTime = SystemClock.uptimeMillis();
-        for (int action : new int[] { MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP }) {
-            var event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1,
-                new MotionEvent.PointerProperties[] {finger}, new MotionEvent.PointerCoords[] {coords},
-                0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-            try {
-                require(test.getUiAutomation().injectInputEvent(event, true), "Android refused the touchscreen event " + action);
-            } finally {
-                event.recycle();
-            }
-            if (action == MotionEvent.ACTION_DOWN) {
-                SystemClock.sleep(50);
-                coords.pressure = 0;
-            }
         }
     }
 

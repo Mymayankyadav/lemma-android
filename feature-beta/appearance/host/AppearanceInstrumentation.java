@@ -20,6 +20,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.webkit.WebView;
 import io.github.mymayankyadav.lemma.theme.CanaryAppearanceView;
 import io.github.mymayankyadav.lemma.theme.R;
@@ -220,8 +221,6 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
             })()
             """.formatted(query)));
         waitForDrawnWebView(name);
-        var area = visibleWebView();
-        require(area != null, "WebView lost its visible bounds for " + name);
         String probe = """
             (() => {
               const button=document.querySelector(%s), v=window.visualViewport;
@@ -242,19 +241,25 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
             })()
             """.formatted(query);
         var sample = new AtomicReference<JSONObject>();
+        var screen = new AtomicReference<WebGeometry>();
         try {
-            waitFor("owned visible hit on " + name, () -> {
+            waitFor("settled owned hit on " + name, () -> {
                 try {
-                    sample.set(new JSONObject(evaluate(probe)));
-                    return sample.get().has("point");
+                    var measurement = new JSONObject(evaluate(probe));
+                    var previous = sample.getAndSet(measurement);
+                    var area = visibleWebView();
+                    var previousArea = screen.getAndSet(area);
+                    return previous != null && measurement.has("point") && measurement.toString().equals(previous.toString())
+                        && area != null && area.equals(previousArea);
                 } catch (Exception failure) {
                     throw new AssertionError(failure);
                 }
             });
         } catch (AssertionError failure) {
-            throw new AssertionError(failure.getMessage() + " geometry=" + sample.get() + " WebView=" + area, failure);
+            throw new AssertionError(failure.getMessage() + " geometry=" + sample.get() + " WebView=" + screen.get(), failure);
         }
         var geometry = sample.get();
+        var area = screen.get();
         var viewport = geometry.getJSONArray("viewport");
         double pixelRatio = geometry.getDouble("dpr");
         require(viewport.getDouble(2) == 0 && viewport.getDouble(3) == 0 && viewport.getDouble(4) == 1
@@ -281,8 +286,8 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
             })()
             """.formatted(query)), "Could not observe the owned touch on " + name);
         try {
-            // Android's touchscreen tap supplies a finger tool type to the WebView.
-            shell("input touchscreen tap " + x + " " + y);
+            require(area.equals(visibleWebView()), "The measured WebView moved before the Android touch");
+            dispatchFingerTap(x, y);
             waitFor("trusted Android touch and activation of " + name, () -> truthUnchecked("""
                 (() => {
                   const {pointerdown:down,click}=window.appearanceTouchHits||{};
@@ -294,9 +299,56 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
                 + " pixels=[" + x + "," + y + "] events=" + evaluate("window.appearanceTouchHits"));
         } catch (AssertionError failure) {
             throw new AssertionError(failure.getMessage() + " WebView=" + area + " geometry=" + geometry
-                + " pixels=[" + x + "," + y + "] events=" + evaluate("window.appearanceTouchHits"), failure);
+                + " pixels=[" + x + "," + y + "] events=" + evaluate("window.appearanceTouchHits")
+                + " Android=" + androidTouchState(), failure);
         } finally {
             evaluate("window.appearanceTouchProbe?.abort(); delete window.appearanceTouchProbe; delete window.appearanceTouchHits");
+        }
+    }
+
+    String androidTouchState() throws Exception {
+        String insets = onMain(() -> {
+            var decor = activity.getWindow().getDecorView();
+            var view = activity.getBridge().getWebView();
+            var root = decor.getRootWindowInsets();
+            return "windowFocus=" + decor.hasWindowFocus() + ", webViewFocus=" + view.hasFocus()
+                + ", imeVisible=" + (root != null && root.isVisible(WindowInsets.Type.ime()))
+                + ", imeBottom=" + (root == null ? -1 : root.getInsets(WindowInsets.Type.ime()).bottom);
+        });
+        var state = new StringBuilder(insets);
+        for (String line : shell("dumpsys window windows").split("\n")) {
+            String detail = line.trim();
+            if (detail.startsWith("mCurrentFocus=") || detail.startsWith("mImeInputTarget=")
+                || detail.startsWith("mImeLayeringTarget=") || detail.startsWith("mImeControlTarget=")) {
+                state.append(", ").append(detail);
+            }
+        }
+        return state.toString();
+    }
+
+    void dispatchFingerTap(int x, int y) {
+        var finger = new MotionEvent.PointerProperties();
+        finger.id = 0;
+        finger.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        var coords = new MotionEvent.PointerCoords();
+        coords.x = x;
+        coords.y = y;
+        coords.pressure = 1;
+        coords.size = 1;
+        long downTime = SystemClock.uptimeMillis();
+        for (int action : new int[] { MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP }) {
+            var event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, 1,
+                new MotionEvent.PointerProperties[] {finger}, new MotionEvent.PointerCoords[] {coords},
+                0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            try {
+                require(getUiAutomation().injectInputEvent(event, true), "Android refused the touchscreen event " + action);
+            } finally {
+                event.recycle();
+            }
+            if (action == MotionEvent.ACTION_DOWN) {
+                SystemClock.sleep(50);
+                coords.pressure = 0;
+            }
         }
     }
 
