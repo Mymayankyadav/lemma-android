@@ -3,6 +3,12 @@
 live_package_activities() {
   # Activity-stack entries and pending stops/finishes carry these labels. Orientation history can still name a retired activity.
   awk -v component="$package/" '
+    BEGIN {
+      # Android 16 renders SparseArray<SleepToken> as a map of these token entries.
+      uptime = "[0-9]+ [(](now|in [0-9]+ ms|[0-9]+ ms ago)[)]"
+      token = "-?[0-9]+=[{]\"[^\"{}]*\", display -?[0-9]+, acquire at " uptime "[}]"
+      complete_footer = "^  SleepTokens=[{](" token "(, " token ")*)?[}][[:space:]]*$"
+    }
     /^[[:space:]]*$/ { next }
     complete { malformed = 1; next }
     /^ACTIVITY_DUMP_STATUS=/ {
@@ -22,8 +28,8 @@ live_package_activities() {
       if (!header || footer) malformed = 1
       display = 1
     }
-    /^  SleepTokens=.+$/ {
-      if (!display || !records || footer) malformed = 1
+    /^  SleepTokens=/ {
+      if (!display || !records || footer || $0 !~ complete_footer) malformed = 1
       footer = 1
     }
     /^[[:space:]]*(\*[[:space:]]+)?((Hist|Fin|Stop)[[:space:]]+#[0-9]+:|Resumed:)/ {
@@ -32,9 +38,12 @@ live_package_activities() {
         next
       }
       records++
-      if (index($0, " " component)) print
+      if (index($0, " " component)) live[++matched] = $0
     }
-    END { if (!header || !display || !records || !footer || !complete || malformed) exit 1 }
+    END {
+      if (!header || !display || !records || !footer || !complete || malformed) exit 1
+      for (i = 1; i <= matched; i++) print live[i]
+    }
   '
 }
 
