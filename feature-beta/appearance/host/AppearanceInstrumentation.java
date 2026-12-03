@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.canary;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.Application;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -75,6 +76,7 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
                 new PadRestoreInstrumentation(this, activity).reopen();
             } else if ("pad-save".equals(scenario)) {
                 new PadSaveInstrumentation(this, activity).run();
+                retirePadSaveTask();
             } else if ("split-touch".equals(scenario)) {
                 splitEntryAndTouches();
             } else {
@@ -86,7 +88,7 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
         } catch (Exception | AssertionError failure) {
             result.putString("stream", "\n" + android.util.Log.getStackTraceString(failure) + "\n");
         } finally {
-            if (activity != null) runOnMainSync(activity::finish);
+            if (activity != null && !onMain(activity::isDestroyed)) runOnMainSync(activity::finish);
             if (List.of("yes", "no", "auto", "custom").contains(original == null ? "" : original)) {
                 try {
                     shell("cmd uimode night " + original);
@@ -97,6 +99,16 @@ public final class AppearanceInstrumentation extends RecoveryInstrumentation {
             }
         }
         finish(status, result);
+    }
+
+    private void retirePadSaveTask() {
+        int taskId = onMain(activity::getTaskId);
+        var manager = getTargetContext().getSystemService(ActivityManager.class);
+        require(manager != null && taskId >= 0, "Could not identify the Save As task for teardown");
+        runOnMainSync(activity::finishAndRemoveTask);
+        waitFor("Save As activity destruction and task removal " + taskId, () -> onMain(activity::isDestroyed)
+            && manager.getAppTasks().stream().noneMatch(task -> task.getTaskInfo().taskId == taskId));
+        report("PAD_SAVE_TASK_RETIRED task=" + taskId);
     }
 
     private void regression() throws Exception {

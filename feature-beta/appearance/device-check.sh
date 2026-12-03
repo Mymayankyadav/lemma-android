@@ -12,15 +12,20 @@ guest() {
   timeout 25 "${device[@]}" shell "$@" | tr -d '\r'
 }
 
-# Confirm the installed target and its test package are idle before starting the next instrumentation.
+# Confirm the installed packages have no process or live task before instrumentation starts again.
 settle_package() {
-  local check
+  local check activities settled=0
   guest am force-stop "$package" || return 1
   [[ $(guest pm path "$package") == package:* ]] || return 1
   [[ $(guest pm path "$package.test") == package:* ]] || return 1
   for ((check=0; check<20; check++)); do
-    if [[ $(guest "if pidof '$package' '$package.test' >/dev/null; then echo running; else echo stopped; fi") == stopped ]]; then
-      return 0
+    if [[ $(guest "if pidof '$package' '$package.test' >/dev/null; then echo running; else echo stopped; fi") == stopped ]] \
+      && activities=$(guest dumpsys activity activities) \
+      && [[ "$activities" != *" $package/"* ]]; then
+      settled=$((settled + 1))
+      if (( settled == 2 )); then return 0; fi
+    else
+      settled=0
     fi
     sleep 0.25
   done
@@ -29,6 +34,7 @@ settle_package() {
 
 instrumentation_diagnostics() {
   printf 'Disposable launcher or instrumentation failure while running %s\n' "$1" >&2
+  guest dumpsys activity activities | grep -F "$package" || true
   guest dumpsys activity processes | grep -F "$package" || true
   guest logcat -d -t 200 -s ActivityManager AndroidRuntime | grep -F "$package" || true
 }
@@ -141,6 +147,7 @@ timeout 240 "${device[@]}" shell am instrument -w -r -e scenario pad-save "$comp
   | tr -d '\r' | tee "$output/pad-save-instrumentation.log"
 grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/pad-save-instrumentation.log"
 grep -Fx 'APPEARANCE_PASS' "$output/pad-save-instrumentation.log"
+grep -Ex 'INSTRUMENTATION_STATUS: stream=PAD_SAVE_TASK_RETIRED task=[0-9]+' "$output/pad-save-instrumentation.log"
 for assertion in \
   'PAD_SAVE system_create_document exact_utf8 json_core_roundtrip inert_html synthetic_notes_ink' \
   'PAD_SAVE_CANCEL real_picker_cancel no_success no_new_file repeated_request_refused' \
