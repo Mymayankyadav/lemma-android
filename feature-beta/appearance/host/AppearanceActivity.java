@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.canary;
 
+import android.view.View;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
 import androidx.webkit.WebMessageCompat;
@@ -79,20 +80,18 @@ public final class AppearanceActivity extends MainActivity {
     }
 
     private void openPreview(AppearanceRequest request) {
-        preview = new CanaryAppearanceView(this, request.mode(), request.family(), this::closeLocalSurface);
         var content = findViewById(android.R.id.content);
         if (content instanceof FrameLayout parent) {
-            webView.setImportantForAccessibility(WebView.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            preview = new CanaryAppearanceView(this, request.mode(), request.family(), this::closeLocalSurface);
+            webView.setVisibility(View.INVISIBLE);
             parent.addView(preview, new FrameLayout.LayoutParams(-1, -1));
-        } else {
-            preview = null;
         }
     }
 
     @Override protected boolean closeLocalSurface() {
         if (preview == null) return false;
         if (preview.getParent() instanceof FrameLayout parent) parent.removeView(preview);
-        webView.setImportantForAccessibility(WebView.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        webView.setVisibility(View.VISIBLE);
         preview = null;
         return true;
     }

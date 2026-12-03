@@ -65,6 +65,12 @@ jobs:
           test "$bytes" -le "$((70 * 1024 * 1024))"
           printf 'APK bytes: %s\n' "$bytes"
           cat "$output"/{sources.json,SHA256SUMS,signer.txt}
+      - name: Run existing navigation regression and the built app in Chromium
+        run: |
+          node --test beta/tests/navigation.test.cjs
+          core="$RUNNER_TEMP/lemma-core"
+          (cd "$core" && npm ci --no-audit --no-fund && node_modules/.bin/playwright install --with-deps chromium)
+          node feature-beta/tests/web-entry.mjs "$RUNNER_TEMP/feature-canary/Lemma-Feature-Canary.apk" "$core"
       - name: Build and identify the separate offline appearance APK
         id: appearance
         run: |
@@ -82,12 +88,6 @@ jobs:
           test "$bytes" -le "$((70 * 1024 * 1024))"
           printf 'Appearance APK bytes: %s\n' "$bytes"
           cat "$output"/{sources.json,SHA256SUMS,signer.txt,runtime.txt}
-      - name: Run existing navigation regression and the built app in Chromium
-        run: |
-          node --test beta/tests/navigation.test.cjs
-          core="$RUNNER_TEMP/lemma-core"
-          (cd "$core" && npm ci --no-audit --no-fund && node_modules/.bin/playwright install --with-deps chromium)
-          node feature-beta/tests/web-entry.mjs "$RUNNER_TEMP/feature-canary/Lemma-Feature-Canary.apk" "$core"
       - name: Run the same APK from the offline Android launcher
         if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
         run: |

@@ -93,7 +93,9 @@ def host(android, theme):
     config = json.loads(cap.read_text())
     config.update(appId=PACKAGE, appName="Lemma Appearance Canary")
     cap.write_text(json.dumps(config, indent=2) + "\n")
-    merge_pins(android / "gradle/verification-metadata.xml", theme / "gradle/verification-metadata.xml", runtime_family)
+    pins = android / "gradle/verification-metadata.xml"
+    merge_pins(pins, theme / "gradle/verification-metadata.xml", runtime_family)
+    merge_pins(pins, KIT / "host-runtime-verification.xml", runtime_family)
 
 
 def apk(path, badging, manifest):

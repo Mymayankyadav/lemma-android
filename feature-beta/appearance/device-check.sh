@@ -42,7 +42,7 @@ grep -Fx 'INSTRUMENTATION_CODE: -1' "$output/appearance-instrumentation.log"
 grep -Fx 'APPEARANCE_PASS' "$output/appearance-instrumentation.log"
 for assertion in \
   'APPEARANCE_LAUNCHER fresh_auto_warm_night settings_to_native explicit_modes recreation_restore' \
-  'APPEARANCE_PALETTES six_palettes twelve_variants 96_contrast_pairs' \
+  'APPEARANCE_PALETTES four_auto_families six_palettes twelve_variants 96_contrast_pairs' \
   'APPEARANCE_FONTS seven_distinct_faces' \
   'APPEARANCE_DENIAL malformed oversized unknown wrong_route foreign_origin foreign_frame stale_generation unavailable'; do
   grep -Fx "INSTRUMENTATION_STATUS: stream=$assertion" "$output/appearance-instrumentation.log"

@@ -5,6 +5,44 @@ Request `exam-feature-beta-android-integration`. Android base
 `5bde5337f1ca630fde9111eda5820cddeceee9cd`. The [build recipe](../../feature-beta/README.md)
 records both source pins alongside each built artifact.
 
+## Offline native appearance build
+
+The same build entry point has an explicit appearance variant for disposable
+Android API 30+ testing. It keeps the offline baseline as the default.
+Open Settings, choose Appearance, then open the native appearance preview.
+The preview uses the current Core mode and family from the screen's local
+preferences. Auto follows Android's live Day/Night setting. The native contrast
+toggle affects only the current preview.
+
+```sh
+bash feature-beta/build.sh ../lemma-core /tmp/lemma-appearance \
+  --appearance ../lemma-a15 /path/to/gradle-8.13/bin/gradle
+bash feature-beta/appearance/device-check.sh /tmp/lemma-appearance emulator-5554 "$ANDROID_HOME/platform-tools/adb"
+```
+
+The build archives A15 `3cdfd5b9da92d9853deea37f5ff40b05b7245240` and compiles
+the preview adapter with the same A15 toolchain. The exact Browser B2/B5
+verification metadata at `09a2c5ae455b83daf88f73f25a5c868e75327e9b` supplies
+the 27 existing annotation extraction entries needed to assemble an AAR.
+It also supplies the nine existing AndroidX artifact entries selected when
+the host resolves Capacitor and the A15 Compose runtime together.
+Its source SHA-256 is
+`f5d385d67e9d8a3f352dc75d731002b1cf22ce8454bc90f9abc2ec4f0aa2211a`.
+The host verifies the qualified runtime with its existing strict Gradle mode,
+records the resolved graph, and records the staged AAR and both APK hashes.
+[Qualified Browser pins](https://github.com/Mymayankyadav/lemma-browser/blob/09a2c5ae455b83daf88f73f25a5c868e75327e9b/gradle/verification-metadata.xml)
+
+The separate `io.github.mymayankyadav.lemma.canary.preflight` package keeps
+the same bundled HTTPS origin and no Internet permission. Its narrow WebView
+channel accepts only a bounded versioned appearance selection from the current
+owned main document while the Appearance route is active. Unsupported
+transport, invalid input and retired generations leave the native preview
+closed. The package verifier checks the single launcher, exact permission
+allowlist, offline assets, font licenses and absence of native ABI entries.
+Both workflow APKs retain the 70 MiB gate. The installed checks use the
+disposable API 36 x86_64 runner. Physical arm64 behavior and later production
+or Browser appearance integration remain separate.
+
 ## Entry points
 
 Android's sole launcher opens the pinned Core bundle in the local Capacitor host.

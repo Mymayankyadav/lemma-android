@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -54,7 +55,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
                 palettes = new JSONObject(new String(input.readAllBytes(), StandardCharsets.UTF_8)).getJSONObject("palettes");
             }
             original = shell("cmd uimode night").trim().replaceFirst(".* ", "");
-            shell("cmd uimode night yes");
+            systemNight(true);
             activity = (AppearanceActivity) startActivitySync(new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setClassName(PACKAGE, AppearanceActivity.class.getName())
@@ -64,7 +65,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
             openPreview();
             rendered("auto", "warm", "warm-graphite", false);
             screenshot("warm-graphite");
-            shell("cmd uimode night no");
+            systemNight(false);
             rendered("auto", "warm", "warm-paper", false);
             screenshot("warm-paper");
             verifyContrastVariants("auto", "warm", "warm-paper");
@@ -74,7 +75,7 @@ public final class AppearanceInstrumentation extends Instrumentation {
             verifyFamily("Warm Graphite OLED", "warm-oled", "warm-graphite-oled", "warm-paper");
             verifyFamily("Catppuccin Latte Dark", "catppuccin", "catppuccin-latte-dark", "catppuccin-latte");
             verifyFamily("Catppuccin Latte Dark OLED", "catppuccin-oled", "catppuccin-latte-dark-oled", "catppuccin-latte");
-            report("APPEARANCE_PALETTES six_palettes twelve_variants 96_contrast_pairs");
+            report("APPEARANCE_PALETTES four_auto_families six_palettes twelve_variants 96_contrast_pairs");
 
             selectFamily("Catppuccin Latte Dark OLED");
             assertRecreation();
@@ -130,13 +131,18 @@ public final class AppearanceInstrumentation extends Instrumentation {
         openPreview();
         verifyContrastVariants("night", family, night);
         backToSettings();
-        shell("cmd uimode night yes");
+        systemNight(true);
         click("button:has([data-preview='day'])", null);
         openPreview();
         if ("catppuccin".equals(family)) verifyContrastVariants("day", family, day);
         else rendered("day", family, day, false);
         backToSettings();
-        shell("cmd uimode night no");
+        click("button:has([data-preview='auto'])", null);
+        openPreview();
+        rendered("auto", family, night, false);
+        systemNight(false);
+        rendered("auto", family, day, false);
+        backToSettings();
     }
 
     private void verifyContrastVariants(String mode, String family, String palette) throws Exception {
@@ -227,11 +233,21 @@ public final class AppearanceInstrumentation extends Instrumentation {
                 "1|" + before + "|bogus|warm", "1|" + before + "|day|bogus", "x".repeat(65))) {
             send(input);
         }
-        require(truth("(() => { const frame=document.createElement('iframe'); frame.srcdoc='<p>Foreign synthetic frame</p>'; "
-            + "frame.setAttribute('sandbox',''); document.body.append(frame); return !!frame.contentWindow; })()"),
-            "Failed to mount sandboxed synthetic frame");
-        require(truth("!document.querySelector('iframe[sandbox]')?.contentDocument"),
-            "Sandboxed frame became same-origin");
+        require(truth("""
+            (() => {
+              window.appearanceFrameBlocked = false;
+              window.addEventListener('securitypolicyviolation', event => {
+                if (event.effectiveDirective === 'frame-src') window.appearanceFrameBlocked = true;
+              });
+              const frame=document.createElement('iframe');
+              frame.setAttribute('sandbox','');
+              frame.src='https://foreign.invalid/';
+              document.body.append(frame);
+              return true;
+            })()
+            """), "Failed to exercise the foreign synthetic frame");
+        waitFor("CSP rejected the foreign frame", () -> truthUnchecked("window.appearanceFrameBlocked === true"));
+        require(truth("!document.querySelector('iframe[sandbox]')?.contentDocument"), "Frame became same-origin");
         assertClosed("malformed messages and blocked frame");
 
         require(truth("location.hash='#/projects'; true"), "Could not navigate off Appearance");
@@ -425,6 +441,17 @@ public final class AppearanceInstrumentation extends Instrumentation {
     private String shell(String command) throws Exception {
         try (var input = new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(command))) {
             return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private void systemNight(boolean wanted) throws Exception {
+        String mode = wanted ? "yes" : "no";
+        shell("cmd uimode night " + mode);
+        require(shell("cmd uimode night").trim().endsWith(" " + mode), "Android did not apply Night mode " + mode);
+        if (activity != null) {
+            int expected = wanted ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO;
+            waitFor("Android Activity Night configuration " + mode, () -> onMain(() ->
+                (activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == expected));
         }
     }
 
