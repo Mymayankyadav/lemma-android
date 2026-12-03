@@ -52,6 +52,7 @@ try {
     locale: 'en-IN',
     timezoneId: 'Asia/Kolkata',
     viewport: { width: 390, height: 844 },
+    reducedMotion: 'reduce',
     serviceWorkers: 'block',
   });
   context.setDefaultTimeout(10_000);
@@ -145,8 +146,10 @@ try {
   expect(await back(false)).toBe(false);
   const padGuard = page.getByRole('dialog', { name: 'Save your Pad before leaving?', exact: true });
   await padGuard.getByRole('button', { name: 'Keep editing', exact: true }).click();
+  await expect(padGuard).toBeHidden();
   await expect(notes).toHaveValue('Unsaved synthetic Pad draft');
   expect(await back(false)).toBe(false);
+  await expect(padGuard).toBeVisible();
   await padGuard.getByRole('button', { name: 'Discard and leave', exact: true }).click();
   await expect(today).toBeVisible();
   console.log('PASS Pad write, reload, checkpoint scoping and dirty-route Back');

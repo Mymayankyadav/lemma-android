@@ -49,6 +49,7 @@ jobs:
             'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' \
             'platform-tools' 'emulator' 'system-images;android-36;google_apis;x86_64'
       - name: Build, check and identify the local verification APK
+        id: apk
         run: |
           output="$RUNNER_TEMP/feature-canary"
           bash feature-beta/build.sh "$RUNNER_TEMP/lemma-core" "$output"
@@ -64,6 +65,7 @@ jobs:
           (cd "$core" && npm ci --no-audit --no-fund && node_modules/.bin/playwright install --with-deps chromium)
           node feature-beta/tests/web-entry.mjs "$RUNNER_TEMP/feature-canary/Lemma-Feature-Canary.apk" "$core"
       - name: Run the same APK from the offline Android launcher
+        if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
         run: |
           export ANDROID_USER_HOME="$RUNNER_TEMP/feature-android"
           export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
