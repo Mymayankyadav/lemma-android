@@ -228,9 +228,12 @@ public final class AndroidDeviceKeys {
                 || info.isUserAuthenticationRequired() != rules) {
             throw new InvalidKeyException("Unexpected Android Keystore key policy");
         }
-        if (rules && (info.getUserAuthenticationValidityDurationSeconds() != -1
-                || info.getUserAuthenticationType() != KEY_AUTH)) {
-            throw new InvalidKeyException("Rules key must require strong biometric or device credential for each use");
+        if (rules) {
+            int timeout = info.getUserAuthenticationValidityDurationSeconds();
+            // KeyInfo documents -1 for per-use keys. Keystore2 also returns 0 for the absent timeout tag.
+            if ((timeout != -1 && timeout != 0) || info.getUserAuthenticationType() != KEY_AUTH) {
+                throw new InvalidKeyException("Rules key must require strong biometric or device credential for each use");
+            }
         }
         return info;
     }

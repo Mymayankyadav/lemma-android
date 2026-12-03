@@ -122,11 +122,13 @@ public final class KeyInstrumentation extends Instrumentation {
                 require(rulesKey.getEncoded() == null && rulesKey.getFormat() == null, "Rules key export");
                 var info = keyInfo(rulesKey);
                 require(info.isUserAuthenticationRequired(), "Rules auth requirement lost");
-                require(info.getUserAuthenticationValidityDurationSeconds() == -1, "Rules key has reuse window");
+                int timeout = info.getUserAuthenticationValidityDurationSeconds();
+                require(timeout == -1 || timeout == 0, "Rules key has an unexpected authentication timeout");
                 require(info.getUserAuthenticationType()
                     == (KeyProperties.AUTH_BIOMETRIC_STRONG | KeyProperties.AUTH_DEVICE_CREDENTIAL),
                     "Wrong rules authenticator policy");
-                status("A5_RULES_POLICY per_use=true biometric_or_credential=true level=" + rules.securityLevel()
+                status("A5_RULES_POLICY per_use=true timeout_metadata=" + timeout
+                    + " biometric_or_credential=true level=" + rules.securityLevel()
                     + " hardware_auth=" + rules.hardwareEnforcedAuthentication());
                 requireUnauthenticatedRefusal(rulesKey, "without_prompt");
                 verifier.register(VERSION, RULES, rules.spki());
