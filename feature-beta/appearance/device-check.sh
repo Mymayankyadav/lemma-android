@@ -12,37 +12,8 @@ guest() {
   timeout 25 "${device[@]}" shell "$@" | tr -d '\r'
 }
 
-live_package_activities() {
-  # Activity-stack entries and pending stops/finishes carry these labels. Orientation history can still name a retired activity.
-  awk -v component="$package/" '
-    /^ACTIVITY MANAGER ACTIVITIES \(dumpsys activity activities\)[[:space:]]*$/ { header = 1 }
-    /^Display #[0-9]+ \(activities from top to bottom\):[[:space:]]*$/ { display = 1 }
-    /^[[:space:]]*(\*[[:space:]]+)?((Hist|Fin|Stop)[[:space:]]+#[0-9]+:|Resumed:)/ {
-      if ($0 !~ /ActivityRecord[{]-?[0-9]+ u[0-9]+ [^[:space:]\/{}]+\/[^[:space:]{}]+ t-?[0-9]+[[:space:]}]/) {
-        malformed = 1
-        next
-      }
-      records++
-      if (index($0, " " component)) print
-    }
-    END { if (!header || !display || !records || malformed) exit 1 }
-  '
-}
-
-canary_process_state() {
-  awk '
-    /^[[:space:]]*$/ { next }
-    /^PIDOF_STATUS=[01]$/ && !status { status = $0; next }
-    !status && /^[[:space:]]*[1-9][0-9]*([[:space:]]+[1-9][0-9]*)*[[:space:]]*$/ { pids += NF; next }
-    { malformed = 1 }
-    END {
-      if (malformed) exit 1
-      if (status == "PIDOF_STATUS=1" && pids == 0) print "stopped"
-      else if (status == "PIDOF_STATUS=0" && pids > 0) print "running"
-      else exit 1
-    }
-  '
-}
+source "$(dirname -- "$0")/device-state.sh"
+bash "$(dirname -- "$0")/test/device-state.sh"
 
 # Confirm the installed packages have no process or live task before instrumentation starts again.
 settle_package() {
@@ -53,7 +24,7 @@ settle_package() {
   for ((check=0; check<20; check++)); do
     if processes=$(guest "pidof '$package' '$package.test'; printf '\\nPIDOF_STATUS=%s\\n' \$?" | canary_process_state) \
       && [[ "$processes" == stopped ]] \
-      && activities=$(guest dumpsys activity activities | live_package_activities) \
+      && activities=$(guest "dumpsys activity activities 2>&1; printf '\\nACTIVITY_DUMP_STATUS=%s\\n' \$?" | live_package_activities) \
       && [[ -z "$activities" ]]; then
       settled=$((settled + 1))
       if (( settled == 2 )); then return 0; fi
