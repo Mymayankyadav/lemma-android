@@ -1,46 +1,50 @@
 package io.github.mymayankyadav.lemma.gateway.keys;
 
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.InvalidKeyException;
 import java.security.KeyPairGenerator;
 import java.security.spec.ECGenParameterSpec;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 
 public final class DeviceResultTest {
-    private static final UUID ACCOUNT = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     private static final UUID OTHER_ACCOUNT = UUID.fromString("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
-    private static final UUID DEVICE = UUID.fromString("22222222-2222-4222-8222-222222222222");
-    private static final UUID COMMAND = UUID.fromString("11111111-1111-4111-8111-111111111111");
-    private static final UUID SESSION = UUID.fromString("33333333-3333-4333-8333-333333333333");
-    private static final SignedDeviceResult.Context CONTEXT = new SignedDeviceResult.Context(ACCOUNT, DEVICE, COMMAND, SESSION);
-
-    // Core 2ed68a65593d contracts/v1/device-result.fixtures.json valid[0]. Python constructed the frame and OpenSSL signed it.
-    private static final byte[] RESULT = ("{\"protocol_version\":1,\"command_id\":\"" + COMMAND
-        + "\",\"completed_at\":\"2026-12-03T10:00:00Z\",\"outcome\":\"done\",\"payload\":{\"kind\":\"steps\","
-        + "\"results\":[{\"step_index\":0,\"outcome\":\"applied\"}]}}").getBytes(StandardCharsets.UTF_8);
-    private static final String DEVICE_KEY = "p256v1:A971yzeev0-TW4-XJIH0Cebj5XUytIJ_t8MrKPdfcceC";
-    private static final byte[] SPKI = base64("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE3vXLN56/T5Nbj5ckgfQJ5uPldTK0gn+3wyso919xx4JCBhK8cQNGCNdmQPPQgo0CH1tr3RRXYBlDeOOkPO5ZEw==");
-    private static final byte[] PROOF = base64("MEYCIQCqY880pQVtSbGTYoBmpsGKDJrzJuMmWzdCSY/d4m7x0AIhAMct/SSvssWFZVBiRJWFmSk5SSP1A7jpCisqHGx9j4GL");
-    private static final byte[] PAYLOAD = base64("bGVtbWEuZGV2aWNlLXJlc3VsdC52MQCqqqqqqqpKqoqqqqqqqqqqIiIiIiIiQiKCIiIiIiIiIhEREREREUERgREREREREREBMzMzMzMzQzODMzMzMzMzMxSzC2FHYFBOBKdoN2Z8Zl7R6RS9mLUxxA2Nsm+ul3wi");
 
     private DeviceResultTest() {}
 
-    public static void main(String[] args) throws Exception {
-        compressedRegistration();
-        signedCoreVector();
-        registrationScope();
-        System.out.println("A5 host checks passed for app_devices encoding, registration scope and the OpenSSL Core-result vector");
+    private record Vector(String name, SignedDeviceResult.Context context, byte[] result, byte[] signingBytes,
+                          String deviceKey, byte[] spki, byte[] signature) {
+        static Vector fromLine(String line) {
+            String[] fields = line.split("\t", -1);
+            check(fields.length == 10, "expected the verified vector fields");
+            var context = new SignedDeviceResult.Context(UUID.fromString(fields[1]), UUID.fromString(fields[2]),
+                UUID.fromString(fields[3]), fields[4].isEmpty() ? null : UUID.fromString(fields[4]));
+            return new Vector(fields[0], context, base64(fields[5]), HexFormat.of().parseHex(fields[6]),
+                fields[7], base64(fields[8]), base64(fields[9]));
+        }
     }
 
-    private static void compressedRegistration() throws Exception {
-        check(DEVICE_KEY.length() == 51 && DEVICE_KEY.equals(AppDevicePublicKey.encode(SPKI)), "matches OpenSSL compressed SEC1");
-        check(Arrays.equals(SPKI, AppDevicePublicKey.decode(DEVICE_KEY).getEncoded()), "recovers the uncompressed SPKI");
-        expect(InvalidKeyException.class, () -> AppDevicePublicKey.decode(DEVICE_KEY + "="));
-        expect(InvalidKeyException.class, () -> AppDevicePublicKey.decode(DEVICE_KEY.replace("p256v1:", "p256v2:")));
-        expect(InvalidKeyException.class, () -> AppDevicePublicKey.decode(DEVICE_KEY.replace('_', '/')));
+    public static void main(String[] args) throws Exception {
+        var vectors = Files.readAllLines(Path.of(args[0])).stream().map(Vector::fromLine).toList();
+        for (var vector : vectors) {
+            signedCoreVector(vector);
+        }
+        var first = vectors.get(0);
+        compressedRegistrationRefusals(first.deviceKey());
+        signatureRefusals(first);
+        registrationScope(first);
+        System.out.println("A5 host checks passed for app_devices encoding, registration scope and "
+            + vectors.size() + " OpenSSL Core-result vectors");
+    }
+
+    private static void compressedRegistrationRefusals(String registeredKey) throws Exception {
+        expect(InvalidKeyException.class, () -> AppDevicePublicKey.decode(registeredKey + "="));
+        expect(InvalidKeyException.class, () -> AppDevicePublicKey.decode(registeredKey.replace("p256v1:", "p256v2:")));
+        expect(InvalidKeyException.class, () -> AppDevicePublicKey.decode(registeredKey.substring(0, registeredKey.length() - 1) + "/"));
         byte[] x = new byte[33];
         x[0] = 2;
         x[32] = 1; // P-256 has no Y for X = 1.
@@ -52,52 +56,72 @@ public final class DeviceResultTest {
         expect(InvalidKeyException.class, () -> AppDevicePublicKey.encode(otherCurve.generateKeyPair().getPublic().getEncoded()));
     }
 
-    private static void signedCoreVector() throws Exception {
-        byte[] payload = SignedDeviceResult.signingPayload(CONTEXT, RESULT);
-        check(Arrays.equals(payload, PAYLOAD), "matches independently encoded result proof bytes");
-        check(SignedDeviceResult.verifyProof(DEVICE_KEY, payload, PROOF), "matches the OpenSSL P-256 signature");
-        for (var context : List.of(
-                new SignedDeviceResult.Context(OTHER_ACCOUNT, DEVICE, COMMAND, SESSION),
-                new SignedDeviceResult.Context(ACCOUNT, COMMAND, COMMAND, SESSION),
-                new SignedDeviceResult.Context(ACCOUNT, DEVICE, SESSION, SESSION),
-                new SignedDeviceResult.Context(ACCOUNT, DEVICE, COMMAND, null))) {
-            check(!SignedDeviceResult.verifyProof(DEVICE_KEY, SignedDeviceResult.signingPayload(context, RESULT), PROOF),
-                "an altered account, device, command or session cannot verify");
-        }
-        byte[] differentResult = RESULT.clone();
-        differentResult[differentResult.length - 1] ^= 1;
-        check(!SignedDeviceResult.verifyProof(DEVICE_KEY, SignedDeviceResult.signingPayload(CONTEXT, differentResult), PROOF),
-            "different exact result bytes cannot verify");
-        byte[] oppositePoint = Base64.getUrlDecoder().decode(DEVICE_KEY.substring("p256v1:".length()));
-        oppositePoint[0] ^= 1;
-        check(!SignedDeviceResult.verifyProof(deviceKey(oppositePoint), payload, PROOF), "a different valid point cannot verify");
-        check(!SignedDeviceResult.verifyProof(DEVICE_KEY, payload, Arrays.copyOf(PROOF, PROOF.length - 1)),
-            "invalid DER cannot verify");
-        check(!SignedDeviceResult.verifyProof(DEVICE_KEY, payload, null), "missing signature cannot verify");
+    private static void signedCoreVector(Vector vector) throws Exception {
+        byte[] payload = SignedDeviceResult.signingPayload(vector.context(), vector.result());
+        byte[] frame = LocalKeyRegistration.message(LocalKeyRegistration.Purpose.DEVICE_RESULT, payload);
+        check(Arrays.equals(frame, vector.signingBytes()), vector.name() + ": matches the published signing frame");
+        check(vector.deviceKey().length() == 51 && vector.deviceKey().equals(AppDevicePublicKey.encode(vector.spki())),
+            vector.name() + ": matches OpenSSL compressed SEC1");
+        check(Arrays.equals(vector.spki(), AppDevicePublicKey.decode(vector.deviceKey()).getEncoded()),
+            vector.name() + ": recovers the uncompressed SPKI");
+        check(SignedDeviceResult.verifyProof(vector.deviceKey(), payload, vector.signature()),
+            vector.name() + ": verifies the published OpenSSL P-256 signature");
     }
 
-    private static void registrationScope() throws Exception {
+    private static void signatureRefusals(Vector vector) throws Exception {
+        var original = vector.context();
+        UUID account = original.accountId();
+        UUID device = original.deviceId();
+        UUID command = original.commandId();
+        UUID session = original.sessionId();
+        byte[] payload = SignedDeviceResult.signingPayload(original, vector.result());
+        String registeredKey = vector.deviceKey();
+        byte[] proof = vector.signature();
+        for (var context : List.of(
+                new SignedDeviceResult.Context(OTHER_ACCOUNT, device, command, session),
+                new SignedDeviceResult.Context(account, command, command, session),
+                new SignedDeviceResult.Context(account, device, device, session),
+                new SignedDeviceResult.Context(account, device, command, null))) {
+            check(!SignedDeviceResult.verifyProof(registeredKey, SignedDeviceResult.signingPayload(context, vector.result()), proof),
+                "an altered account, device, command or session cannot verify");
+        }
+        byte[] differentResult = Arrays.copyOf(vector.result(), vector.result().length + 1);
+        differentResult[differentResult.length - 1] = ' ';
+        check(!SignedDeviceResult.verifyProof(registeredKey, SignedDeviceResult.signingPayload(original, differentResult), proof),
+            "different exact result bytes cannot verify");
+        byte[] oppositePoint = Base64.getUrlDecoder().decode(registeredKey.substring("p256v1:".length()));
+        oppositePoint[0] ^= 1;
+        check(!SignedDeviceResult.verifyProof(deviceKey(oppositePoint), payload, proof), "a different valid point cannot verify");
+        check(!SignedDeviceResult.verifyProof(registeredKey, payload, Arrays.copyOf(proof, proof.length - 1)),
+            "invalid DER cannot verify");
+        check(!SignedDeviceResult.verifyProof(registeredKey, payload, null), "missing signature cannot verify");
+    }
+
+    private static void registrationScope(Vector vector) throws Exception {
+        var context = vector.context();
+        UUID account = context.accountId();
+        UUID device = context.deviceId();
         var keys = new DeviceKeyGateway.KeyOperations() {
-            @Override public byte[] ensurePublicKey() { return SPKI.clone(); }
+            @Override public byte[] ensurePublicKey() { return vector.spki().clone(); }
             @Override public byte[] sign(byte[] payload) { throw new AssertionError("invalid scope reached signing"); }
         };
         var disabled = new DeviceKeyGateway(false, keys, (owner, token, key, label) -> {
             throw new AssertionError("disabled feature attempted registration");
         });
-        expect(IllegalStateException.class, () -> disabled.register(ACCOUNT, "fixture-token", "Fixture phone"));
-        expect(IllegalStateException.class, () -> disabled.signResult(null, CONTEXT, RESULT));
+        expect(IllegalStateException.class, () -> disabled.register(account, "fixture-token", "Fixture phone"));
+        expect(IllegalStateException.class, () -> disabled.signResult(null, context, vector.result()));
 
         var gateway = new DeviceKeyGateway(true, keys, (owner, token, key, label) -> {
-            check(owner.equals(ACCOUNT) && "fixture-token".equals(token) && DEVICE_KEY.equals(key)
+            check(owner.equals(account) && "fixture-token".equals(token) && vector.deviceKey().equals(key)
                 && "Fixture phone".equals(label), "registration supplies the signed-in account and actual public key");
-            return DEVICE;
+            return device;
         });
-        var registration = gateway.register(ACCOUNT, "fixture-token", " Fixture phone ");
-        expect(InvalidKeyException.class, () -> gateway.signResult(null, CONTEXT, RESULT));
-        var other = new DeviceKeyGateway(true, keys, (owner, token, key, label) -> DEVICE);
-        expect(InvalidKeyException.class, () -> other.signResult(registration, CONTEXT, RESULT));
-        var wrongAccount = new SignedDeviceResult.Context(OTHER_ACCOUNT, DEVICE, COMMAND, SESSION);
-        expect(InvalidKeyException.class, () -> gateway.signResult(registration, wrongAccount, RESULT));
+        var registration = gateway.register(account, "fixture-token", " Fixture phone ");
+        expect(InvalidKeyException.class, () -> gateway.signResult(null, context, vector.result()));
+        var other = new DeviceKeyGateway(true, keys, (owner, token, key, label) -> device);
+        expect(InvalidKeyException.class, () -> other.signResult(registration, context, vector.result()));
+        var wrongAccount = new SignedDeviceResult.Context(OTHER_ACCOUNT, device, context.commandId(), context.sessionId());
+        expect(InvalidKeyException.class, () -> gateway.signResult(registration, wrongAccount, vector.result()));
     }
 
     private static byte[] base64(String value) {

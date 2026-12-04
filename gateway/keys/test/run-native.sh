@@ -137,7 +137,7 @@ prompt_pid=$!
 prompt_seen=false
 deadline=$((SECONDS + 85))
 while kill -0 "$prompt_pid" 2>/dev/null && (( SECONDS < deadline )); do
-    focus="$(guest 'dumpsys window | grep -m 1 mCurrentFocus=' 2>/dev/null || true)"
+    focus="$(guest 'dumpsys window displays | grep -m 1 mCurrentFocus=' 2>/dev/null || true)"
     if [[ "$focus" == *BiometricPrompt* ]] && credential_field; then
         printf 'A5_SYSTEM_CREDENTIAL_SCREEN %s\n' "$focus" | tee "$output/prompt-screen.log"
         guest input text "$fixture_pin"
