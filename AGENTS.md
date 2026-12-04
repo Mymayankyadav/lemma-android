@@ -1,18 +1,30 @@
-# Working on Lemma Android
+# Lemma Android · agent rules (v4)
 
-Use [NEXT.md](NEXT.md) for item scope, dependencies and acceptance. Before claiming work, check current PRs, CI, review findings and upstream dependencies. Handle critical failures first, then dependency-ready items with disjoint write scopes.
+The rules are in https://github.com/Mymayankyadav/lemma-control/blob/main/RULES.md. Builders follow `roles/BUILDER.md`, reviewers `roles/REVIEWER.md`. Your task spec is `specs/<ID>.md` there. This file only adds facts about this repository. It changes only through a `rules:` PR by `Mymayankyadav`.
 
-## Claims and handoffs
+## Repository facts
 
-- Keep claim, heartbeat, transfer and handoff records in private coordination. One approved claim and one PR per item. The Owner authorizes transferable claims. Reuse the existing branch and PR on an authorized transfer.
-- Sign in within five minutes of assignment and wait for the orchestrator's acknowledgement before starting. Edit the same heartbeat record every 15 minutes while assigned. Record progress, the head under test and any CI or review wait there.
-- The orchestrator may revoke the claim 30 minutes after the last acknowledged sign-in or heartbeat. The Owner may order immediate reassignment. Missed sign-in triggers a check, never a duplicate assignment. Before enabling a replacement to write, verify the previous session stopped or isolate the work. Give every assignment and transfer a distinct generation. Before editing, pushing, changing PR state or reporting a verdict, confirm that the acknowledged generation authorizes the action. Stop writes if the claim changed or cannot be confirmed.
-- On an ordinary handoff, stop writes and provide the item, existing PR, exact head, scope delivered, checks and evidence, findings and remaining gates. Obtain acknowledgement of the evidence and handoff before treating the handoff as complete. A new claimant signs in and waits for fresh acknowledgement.
+- Capacitor host plus Java/Kotlin native modules; history imported from `lemma/android` (A1).
+- Keep the production application ID `io.github.mymayankyadav.lemma`, the WebView origin `https://localhost/lemma/` (`androidScheme: https`, host `localhost`, start path `/lemma/`) and the upstream history. Canary keeps its own package and signer.
+- Build: `scripts/build-community-android.sh`; unit tests and lint through Gradle. The emulator smoke runs once per PR on the approved head in `full-e2e`.
+- Security-sensitive modules (🔒 tasks need two approvals): `gateway/`, device keys (A5), the Watch/Drive host (A8).
+- Never sign release builds here; signing lives only in `lemma-private` (D10).
+- Protected paths (only a `rules:` PR by `Mymayankyadav`): `AGENTS.md`, `.github/**`, `ci/**`, `scripts/ci/**` and the APK budget `android/scripts/check-community-apk.mjs` (`ci/gate.json`). Changes to `package-lock.json`, `android/variables.gradle`, `libs.versions.toml`, `verification-metadata.xml`, or dependency lines in `package.json` or Gradle files, need a spec that names the dependency under `Dependencies:`.
+- Security invariants: see `RULES.md`.
 
-## Implementation and review
+## CI (rules v4)
 
-- Submit one complete initial implementation commit with affected tests and a `docs/current/<item>.md` note. Further commits require a real CI failure, an actionable review finding, or a specifically authorized completion exception documented privately. Run affected checks locally and reserve full end-to-end runs for hosted CI.
-- The author records the outcome against the exact head. Every final SHA needs a fresh independent GPT-6.2 Astra Max review. Route actionable findings to the existing claimant and obtain fresh sign-off after any change. Only the current acknowledged author marks their PR ready. Required Owner review and repository protections still apply.
-- Obtain Owner review for CI and gateway changes and approval for new dependencies. Keep the community build reproducible from public sources. Preserve the Capacitor host, production application ID, secure WebView origin and upstream Android history. Keep the canary's app identity and signing path separate.
-- Preserve existing checks, permissions, dependency verification, budgets and release, cutover and activation gates. Leave merges, releases and deployments to the existing authorization process.
-- Use public sources and synthetic fixtures for public evidence. Keep restricted details private and obtain separate approval for restricted work before implementation or testing.
+- `gate` runs on every push and takes about a minute. It checks:
+  - the title is `<ID> <title>` and line 1 is `Task: <ID> · Agent: <name>`;
+  - the task is known and open, with one PR per task;
+  - the changes stay inside the spec's Scope;
+  - protected paths and dependencies.
+  When it fails, one PR comment names the rule and how to comply.
+- `pr-gate` runs only with the `ready` label. When the PR changes the Android build, it runs `bash scripts/build-community-android.sh <apk> --checks` (vitest Android units, build, Gradle tests and lint) and the packaged-APK checks. It always runs the gate's own tests.
+- After the approvals, the merge bot starts `full-e2e` once on that head: the emulator smoke (installed package and WebView origin).
+- `beta-canary.yml` is unchanged until the Owner decides BETA6.
+- CI merges when all of these hold:
+  - `gate`, `pr-gate` and `full-e2e` are green;
+  - Ready and the approvals name the head;
+  - the PR has `ready` and no `hold`.
+  Any push voids Ready and the approvals.
