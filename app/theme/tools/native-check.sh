@@ -31,8 +31,6 @@ esac
 [[ -z $(guest pm list packages "$package") ]]
 if (( sdk >= 29 )); then
     [[ $(guest am get-started-user-state 0) == RUNNING_UNLOCKED ]]
-fi
-if [[ "$sdk" == 36 ]]; then
     guest cmd connectivity airplane-mode enable
     guest svc wifi disable
 else

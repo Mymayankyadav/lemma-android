@@ -36,6 +36,12 @@ import org.json.JSONObject
 class ThemeInstrumentation : Instrumentation() {
     private var phase = "full"
     private val canChangeSystemMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+    // The disposable Android 10 image locks changes to the system night mode.
+    private val nightCommand = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+        "su 0 cmd uimode night"
+    } else {
+        "cmd uimode night"
+    }
     private val restartChoice = LemmaAppearance(AppearanceMode.Night, ColourFamily.CatppuccinOled, highContrast = true)
 
     override fun onCreate(arguments: Bundle?) {
@@ -49,7 +55,7 @@ class ThemeInstrumentation : Instrumentation() {
             check(targetContext.packageName == "io.github.mymayankyadav.lemma.a15fixture")
             val expected = targetContext.assets.open("core-palettes.json").bufferedReader()
                 .use { JSONObject(it.readText()).getJSONObject("palettes") }
-            val originalMode = if (canChangeSystemMode) shell("cmd uimode night").substringAfterLast(' ').trim() else null
+            val originalMode = if (canChangeSystemMode) shell(nightCommand).substringAfterLast(' ').trim() else null
             try {
                 when (phase) {
                     "full" -> checkFullAppearance(expected)
@@ -58,7 +64,7 @@ class ThemeInstrumentation : Instrumentation() {
                 }
             } finally {
                 if (originalMode in setOf("yes", "no", "auto", "custom")) {
-                    shell("cmd uimode night $originalMode")
+                    shell("$nightCommand $originalMode")
                 }
             }
             report("A15_PASS phase=$phase pid=${Process.myPid()}")
@@ -74,7 +80,7 @@ class ThemeInstrumentation : Instrumentation() {
     ) as ThemeActivity
 
     private fun checkFullAppearance(expected: JSONObject) {
-        if (canChangeSystemMode) shell("cmd uimode night yes")
+        if (canChangeSystemMode) setSystemMode("yes")
         var activity = launch()
         try {
             checkFontResources(activity)
@@ -88,7 +94,7 @@ class ThemeInstrumentation : Instrumentation() {
             screenshot(activity, expected.getJSONObject("warm-graphite"), "warm-graphite")
 
             if (canChangeSystemMode) {
-                shell("cmd uimode night no")
+                setSystemMode("no")
             } else {
                 select(activity, LemmaAppearance(AppearanceMode.Day))
             }
@@ -119,7 +125,7 @@ class ThemeInstrumentation : Instrumentation() {
     }
 
     private fun checkRestart(expected: JSONObject, reset: Boolean) {
-        if (canChangeSystemMode) shell("cmd uimode night no")
+        if (canChangeSystemMode) setSystemMode("no")
         val activity = launch()
         try {
             if (!reset) {
@@ -195,7 +201,7 @@ class ThemeInstrumentation : Instrumentation() {
             return
         }
         check(!night) { "Expected system Day before live Day/Night check" }
-        shell("cmd uimode night yes")
+        setSystemMode("yes")
         validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
         for ((family, _, night) in families) {
             select(activity, LemmaAppearance(AppearanceMode.Auto, family, highContrast = true))
@@ -203,7 +209,7 @@ class ThemeInstrumentation : Instrumentation() {
         }
         select(activity, LemmaAppearance(AppearanceMode.Day, ColourFamily.WarmOled))
         validateRendered(activity, expected, "warm-paper")
-        shell("cmd uimode night no")
+        setSystemMode("no")
         report("A15_SYSTEM live_day_night_all_families explicit_day")
     }
 
@@ -212,6 +218,11 @@ class ThemeInstrumentation : Instrumentation() {
 
     private fun warmSystemPalette(activity: ThemeActivity): String =
         if (isSystemNight(activity)) "warm-graphite" else "warm-paper"
+
+    private fun setSystemMode(mode: String) {
+        val result = shell("$nightCommand $mode").trim()
+        check(result == "Night mode: $mode") { "Could not set system night mode to $mode: $result" }
+    }
 
     private fun LemmaPalette.fixtureFamily(): ColourFamily = when (this) {
         LemmaPalette.WarmPaper, LemmaPalette.WarmGraphite -> ColourFamily.Warm
@@ -360,7 +371,14 @@ class ThemeInstrumentation : Instrumentation() {
         var lastMismatch = "no screen capture"
         return try {
             await("screenshot paints for $id") {
-                val capture = uiAutomation.takeScreenshot() ?: return@await null
+                val screen = uiAutomation.takeScreenshot() ?: return@await null
+                val capture = if (screen.config == Bitmap.Config.ARGB_8888) {
+                    screen
+                } else {
+                    val copy = screen.copy(Bitmap.Config.ARGB_8888, false)
+                    screen.recycle()
+                    checkNotNull(copy) { "Could not read back the screenshot pixels" }
+                }
                 for ((role, x, y) in samples) {
                     val observed = capture.getPixel(x.toInt(), y.toInt())
                     if (observed != Color.parseColor(expected.getString(role))) {
