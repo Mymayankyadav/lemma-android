@@ -1,0 +1,201 @@
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {dirname, join, resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {gunzipSync} from 'node:zlib';
+
+const repository = 'Mymayankyadav/lemma';
+const workflow = `${repository}/.github/workflows/publish-artifacts.yml`;
+const artifactNames = ['lemma-web.tar.gz', 'contracts.tar.gz', 'LemmaTokens.kt'];
+const maxArtifactBytes = 512 * 1024 * 1024;
+const maxBundleBytes = 4 * 1024 * 1024;
+const revisionPattern = /^[a-f0-9]{40}$/;
+const sha256Pattern = /^[a-f0-9]{64}$/;
+const tarBlockSize = 512;
+
+const hasKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+
+export function readLock(text) {
+    const lock = JSON.parse(text);
+    if (!hasKeys(lock, ['schemaVersion', 'sourceRevision', 'release']) || lock.schemaVersion !== 1 ||
+        typeof lock.sourceRevision !== 'string' || !revisionPattern.test(lock.sourceRevision)) {
+        throw new Error('Invalid artifacts.lock schema or source revision');
+    }
+    const release = lock.release;
+    if (release === null) return lock;
+    if (!hasKeys(release, ['tag', 'bridgeVersion', 'sha256']) || typeof release.tag !== 'string' ||
+        !/^web-\d{4}\.\d{2}\.\d{2}$/.test(release.tag) ||
+        !Number.isSafeInteger(release.bridgeVersion) || release.bridgeVersion < 1 ||
+        !hasKeys(release.sha256, artifactNames) ||
+        artifactNames.some(name => typeof release.sha256[name] !== 'string' || !sha256Pattern.test(release.sha256[name]))) {
+        throw new Error('Invalid release tag, bridgeVersion, or asset hashes in artifacts.lock');
+    }
+    return lock;
+}
+
+function download(url, destination, limit, extraArgs = []) {
+    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Expected a public HTTPS download');
+    try {
+        execFileSync('curl', ['--disable', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '5',
+            '--proto', '=https', '--proto-redir', '=https', '--max-time', '180', '--max-filesize', String(limit),
+            ...extraArgs, '--output', destination, '--', url.href], {stdio: ['ignore', 'ignore', 'pipe']});
+    } catch (error) {
+        // GitHub supplies expiring URLs for attestation bundles. Keep the signed URL out of diagnostics.
+        const details = error.code === 'ENOENT' ? 'curl is required' : `curl exited with ${error.status ?? error.code}`;
+        throw new Error(`Download failed from ${url.origin} (${details})`);
+    }
+}
+
+async function verifyProvenance(path, sha256, revision, directory) {
+    const url = new URL(`https://api.github.com/repos/${repository}/attestations/sha256:${sha256}`);
+    url.search = 'predicate_type=provenance&per_page=100';
+    const responseFile = join(directory, 'attestations.json');
+    const headersFile = join(directory, 'attestations.headers');
+    const bundleFile = join(directory, 'attestations.jsonl');
+    const objectFile = join(directory, 'attestation.json');
+    let page = url;
+    const seen = new Set();
+    while (page && !seen.has(page.href)) {
+        seen.add(page.href);
+        download(page, responseFile, maxBundleBytes, ['--header', 'Accept: application/vnd.github+json',
+            '--dump-header', headersFile]);
+        const {attestations} = JSON.parse(await readFile(responseFile, 'utf8'));
+        if (!Array.isArray(attestations)) throw new Error('Invalid GitHub attestations response');
+        if (attestations.length) {
+            const bundles = [];
+            for (const entry of attestations) {
+                if (entry.bundle) {
+                    bundles.push(JSON.stringify(entry.bundle));
+                } else {
+                    download(new URL(entry.bundle_url), objectFile, maxBundleBytes);
+                    bundles.push(JSON.stringify(JSON.parse(await readFile(objectFile, 'utf8'))));
+                }
+            }
+            await writeFile(bundleFile, bundles.join('\n') + '\n');
+            try {
+                execFileSync('gh', ['attestation', 'verify', path, '--bundle', bundleFile, '--hostname', 'github.com',
+                    '--repo', repository, '--signer-workflow', workflow, '--source-ref', 'refs/heads/main',
+                    '--source-digest', revision, '--deny-self-hosted-runners', '--predicate-type',
+                    'https://slsa.dev/provenance/v1'], {stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000});
+                return;
+            } catch (error) {
+                if (error.code === 'ENOENT') throw new Error('GitHub CLI with gh attestation verify is required');
+                const next = (await readFile(headersFile, 'utf8')).match(/^link:.*?<([^>]+)>;\s*rel="next"/im);
+                const cursor = next && new URL(next[1]).searchParams.get('after');
+                if (!cursor) throw new Error(String(error.stderr ?? '').trim() || 'GitHub CLI could not verify provenance');
+                page = new URL(url);
+                page.searchParams.set('after', cursor);
+                continue;
+            }
+        }
+        break;
+    }
+    throw new Error('No matching GitHub build provenance attestation');
+}
+
+async function hash(path) {
+    const digest = createHash('sha256');
+    for await (const data of createReadStream(path)) digest.update(data);
+    return digest.digest('hex');
+}
+
+function tarText(header, offset, length) {
+    return header.subarray(offset, offset + length).toString('latin1').split('\0', 1)[0];
+}
+
+function tarNumber(header, offset, length) {
+    const value = tarText(header, offset, length).trim();
+    if (!/^[0-7]+$/.test(value)) throw new Error('Invalid tar number');
+    return Number.parseInt(value, 8);
+}
+
+async function unpack(path, directory, root) {
+    const tar = gunzipSync(await readFile(path), {maxOutputLength: maxArtifactBytes});
+    const trailer = tar.length - 2 * tarBlockSize;
+    if (trailer < tarBlockSize || tar.length % tarBlockSize || tar.subarray(trailer).some(byte => byte !== 0)) {
+        throw new Error('Invalid tar trailer');
+    }
+    let offset = 0;
+    while (offset < trailer) {
+        const header = tar.subarray(offset, offset + tarBlockSize);
+        const prefix = tarText(header, 345, 155);
+        const name = [prefix, tarText(header, 0, 100)].filter(Boolean).join('/');
+        const checksum = header.reduce((sum, byte, index) => sum + (index >= 148 && index < 156 ? 32 : byte), 0);
+        if (tarText(header, 257, 6) !== 'ustar' || header[156] !== 48 ||
+            tarNumber(header, 148, 8) !== checksum || !name.startsWith(`${root}/`) ||
+            /[^\x20-\x7e]|[\\:*?"<>|]/.test(name) || name.split('/').some(part => !part || part === '.git' || /[. ]$/.test(part))) {
+            throw new Error(`Invalid regular file in ${root} archive`);
+        }
+        const size = tarNumber(header, 124, 12);
+        const start = offset + tarBlockSize;
+        offset = start + Math.ceil(size / tarBlockSize) * tarBlockSize;
+        if (offset > trailer) throw new Error('Truncated tar entry');
+        const destination = join(directory, name);
+        await mkdir(dirname(destination), {recursive: true});
+        await writeFile(destination, tar.subarray(start, start + size), {flag: 'wx'});
+    }
+}
+
+export async function prepareArtifacts({lock, output, capacitorAssets, fetch = download, verify = verifyProvenance}) {
+    const {release, sourceRevision} = lock;
+    if (!release) throw new Error('artifacts.lock is awaiting the first attested web release from OS-L2w');
+    const parent = dirname(output);
+    await mkdir(parent, {recursive: true});
+    const temporary = await mkdtemp(join(parent, '.lemma-artifacts-'));
+    const staged = join(temporary, 'verified');
+    try {
+        for (const name of artifactNames) {
+            const path = join(temporary, name);
+            const url = new URL(`https://github.com/${repository}/releases/download/${release.tag}/${name}`);
+            await fetch(url, path, maxArtifactBytes);
+            const size = (await stat(path)).size;
+            if (!size || size > maxArtifactBytes || await hash(path) !== release.sha256[name]) {
+                throw new Error(`SHA-256 mismatch for ${name} in ${release.tag}`);
+            }
+        }
+        for (const name of artifactNames) {
+            try {
+                await verify(join(temporary, name), release.sha256[name], sourceRevision, temporary);
+            } catch (error) {
+                throw new Error(`Provenance verification failed for ${name}: ${error.message}`, {cause: error});
+            }
+        }
+
+        const assets = join(staged, 'assets');
+        const web = join(assets, 'public');
+        await unpack(join(temporary, 'lemma-web.tar.gz'), web, 'lemma');
+        await unpack(join(temporary, 'contracts.tar.gz'), staged, 'contracts');
+        const startPage = join(web, 'lemma', 'index.html');
+        if (!(await stat(startPage)).size || !(await stat(join(staged, 'contracts', 'manifest.json'))).size) {
+            throw new Error('The verified release is missing the web start page or contracts manifest');
+        }
+        await copyFile(startPage, join(web, 'index.html'));
+        // Retain the existing Android packaging exclusion for Play listing screenshots.
+        await rm(join(web, 'lemma', 'screenshots'), {recursive: true, force: true});
+        await copyFile(join(temporary, 'LemmaTokens.kt'), join(staged, 'LemmaTokens.kt'));
+        for (const name of ['capacitor.config.json', 'capacitor.plugins.json', 'public/cordova.js', 'public/cordova_plugins.js']) {
+            await copyFile(join(capacitorAssets, name), join(assets, name));
+        }
+        const bridgeConfig = `Object.defineProperty(window, "LemmaRequiredBridgeVersion", { value: ${release.bridgeVersion} });\n`;
+        await writeFile(join(web, 'lemma-bridge-requirement.js'), bridgeConfig);
+        await rm(output, {recursive: true, force: true});
+        await rename(staged, output);
+        console.log(`Verified ${release.tag} from ${sourceRevision}`);
+    } finally {
+        await rm(temporary, {recursive: true, force: true});
+    }
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+    const [file, output, capacitorAssets] = process.argv.slice(2);
+    try {
+        const lock = readLock(await readFile(file, 'utf8'));
+        await prepareArtifacts({lock, output, capacitorAssets});
+    } catch (error) {
+        console.error(`Lemma artifacts: ${error.message}`);
+        process.exitCode = 1;
+    }
+}
