@@ -5,12 +5,15 @@ import android.app.Instrumentation;
 import android.app.KeyguardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.security.keystore.KeyInfo;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
+import android.security.keystore.UserNotAuthenticatedException;
 import android.util.Base64;
 
 import java.io.PrintWriter;
@@ -21,6 +24,7 @@ import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.Signature;
+import java.security.UnrecoverableKeyException;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
@@ -39,6 +43,7 @@ import static io.github.mymayankyadav.lemma.gateway.keys.LocalKeyRegistration.VE
 public final class KeyInstrumentation extends Instrumentation {
     private static final String RULES_DEFAULTS_REVISION = "3b3efeb237e7c9c4b19e6d996d2b48b59bfab1a86acc5f33c0a41c14732af103";
     private static final String RULES_OWNER = "owner-a5-fixture";
+    private static final String LEGACY_KEYSTORE_EXCEPTION = "android.security.KeyStoreException";
     private String mode;
 
     @Override
@@ -112,7 +117,8 @@ public final class KeyInstrumentation extends Instrumentation {
                     require(!store.containsAlias(RULES_ALIAS), "Rules alias created without secure lock");
                     status("A5_RULES_REFUSED no_lock");
                 } else {
-                    if (store.getKey(RULES_ALIAS, null) instanceof PrivateKey rulesKey) {
+                    var rulesKey = loadRulesKeyAfterClear(store);
+                    if (rulesKey != null) {
                         requireUnauthenticatedRefusal(rulesKey,
                             rulesStatement("unavailable-key", RULES_OWNER, Instant.now().getEpochSecond()), "after_lock_clear");
                     } else {
@@ -284,17 +290,44 @@ public final class KeyInstrumentation extends Instrumentation {
             signer.sign();
         } catch (GeneralSecurityException e) {
             for (Throwable cause = e; cause != null; cause = cause.getCause()) {
-                String type = cause.getClass().getSimpleName();
-                if ("UserNotAuthenticatedException".equals(type) || "KeyPermanentlyInvalidatedException".equals(type)
-                        || (cause instanceof android.security.KeyStoreException ks
-                            && ks.getNumericErrorCode() == android.security.KeyStoreException.ERROR_USER_AUTHENTICATION_REQUIRED)) {
-                    status("A5_KEYSTORE_REFUSED " + scenario + " " + type);
+                if (authenticationRequired(cause)
+                        || ("after_lock_clear".equals(scenario) && cause instanceof KeyPermanentlyInvalidatedException)) {
+                    status("A5_KEYSTORE_REFUSED " + scenario + " " + cause.getClass().getSimpleName());
                     return;
                 }
             }
             throw e;
         }
         throw new AssertionError("Keystore permitted unprompted rules signing: " + scenario);
+    }
+
+    private static PrivateKey loadRulesKeyAfterClear(KeyStore store) throws GeneralSecurityException {
+        try {
+            return (PrivateKey) store.getKey(RULES_ALIAS, null);
+        } catch (UnrecoverableKeyException failure) {
+            // Android 11 reports UNINITIALIZED when the removed credential makes this alias inaccessible.
+            Throwable cause = failure.getCause();
+            if (Build.VERSION.SDK_INT == 30 && "Failed to obtain information about key".equals(failure.getMessage())
+                    && cause != null && LEGACY_KEYSTORE_EXCEPTION.equals(cause.getClass().getName())
+                    && "Keystore not initialized".equals(cause.getMessage())) {
+                return null;
+            }
+            throw failure;
+        }
+    }
+
+    private static boolean authenticationRequired(Throwable cause) {
+        if (cause instanceof UserNotAuthenticatedException) return true;
+        if (Build.VERSION.SDK_INT >= 33) {
+            return cause instanceof android.security.KeyStoreException keystoreFailure
+                && keystoreFailure.getNumericErrorCode()
+                    == android.security.KeyStoreException.ERROR_USER_AUTHENTICATION_REQUIRED;
+        }
+        // Legacy AOSP wraps the hidden Keystore exception with one of these exact authorization messages.
+        if (!LEGACY_KEYSTORE_EXCEPTION.equals(cause.getClass().getName())) return false;
+        String reason = cause.getMessage();
+        return "Operation requires authorization".equals(reason) || "User authentication required".equals(reason)
+            || "Key user not authenticated".equals(reason);
     }
 
     private KeyInfo keyInfo(PrivateKey key) throws GeneralSecurityException {

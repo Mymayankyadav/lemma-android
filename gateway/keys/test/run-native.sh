@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the real Keystore/authentication checks on a dedicated disposable API 36 AVD.
+# Runs the real Keystore/authentication checks on a pinned disposable API 30 or 36 AVD.
 set -euo pipefail
 
 : "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK with platform and build tools 36}"
@@ -30,12 +30,18 @@ guest() {
     timeout 30 "${device[@]}" shell "$@" | tr -d '\r'
 }
 owned_emulator() {
-    local name
+    local name api fingerprint
     name="$(timeout 15 "${device[@]}" emu avd name | tr -d '\r' | sed -n '1p')"
-    [[ "$name" == a5-* ]] &&
-        [[ "$(guest getprop ro.boot.qemu)" == 1 ]] &&
-        [[ "$(guest getprop ro.build.version.sdk)" == 36 ]] &&
-        [[ "$(guest getprop ro.build.fingerprint)" == 'Android/sdk_phone64_x86_64/emu64x:16/BE2A.250530.026.D1/13818094:userdebug/test-keys' ]]
+    [[ "$name" == a5-* ]] || return 1
+    api="$(guest getprop ro.build.version.sdk)"
+    fingerprint="$(guest getprop ro.build.fingerprint)"
+    case "$api:$fingerprint" in
+        '30:Android/sdk_phone_x86_64/generic_x86_64:11/RSR1.210722.013.A2/10067904:userdebug/test-keys')
+            [[ "$(guest getprop ro.kernel.qemu)" == 1 ]] ;;
+        '36:Android/sdk_phone64_x86_64/emu64x:16/BE2A.250530.026.D1/13818094:userdebug/test-keys')
+            [[ "$(guest getprop ro.boot.qemu)" == 1 ]] ;;
+        *) return 1 ;;
+    esac
 }
 cleanup() {
     local result=$?
@@ -51,7 +57,8 @@ cleanup() {
     exit "$result"
 }
 
-owned_emulator || { echo "Use the pinned disposable API 36 AOSP emulator named a5-*" >&2; exit 2; }
+owned_emulator || { echo "Use a pinned disposable API 30 or 36 AOSP emulator named a5-*" >&2; exit 2; }
+guest getprop ro.build.fingerprint | tee "$output/android.txt"
 [[ "$(guest am get-started-user-state 0)" == RUNNING_UNLOCKED ]]
 test -z "$(guest pm list packages "$package")"
 trap cleanup EXIT
@@ -61,7 +68,10 @@ guest cmd connectivity airplane-mode enable
 guest svc wifi disable
 test "$(guest settings get global airplane_mode_on)" = 1
 test "$(guest settings get global wifi_on)" = 0
-test -z "$(guest 'ip route show default; ip -6 route show default')"
+# API 30's ip ignores the destination filter, so inspect the returned routes explicitly.
+routes="$(guest 'ip route show && ip -6 route show')"
+printf '%s\n' "$routes" > "$output/routes.txt"
+test -z "$(printf '%s\n' "$routes" | awk '$1 == "default" || $2 == "default" || $1 == "0.0.0.0/0" || $1 == "::/0"')"
 
 "$test_root/build-fixture.sh" "$output/apk" > "$output/build.log" 2>&1
 apk="$output/apk/a5-fixture.apk"
