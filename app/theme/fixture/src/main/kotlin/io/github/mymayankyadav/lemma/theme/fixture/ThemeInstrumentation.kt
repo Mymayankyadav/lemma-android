@@ -356,10 +356,12 @@ class ThemeInstrumentation : Instrumentation() {
         await("placed theme surfaces") {
             var regions = emptyMap<String, Rect>()
             runOnMainSync {
-                val origin = IntArray(2)
-                activity.window.decorView.getLocationOnScreen(origin)
-                val offset = Offset(origin[0].toFloat(), origin[1].toFloat())
-                regions = activity.bounds.mapValues { (_, bounds) -> bounds.translate(offset) }
+                if (activity.hasWindowFocus()) {
+                    val origin = IntArray(2)
+                    activity.window.decorView.getLocationOnScreen(origin)
+                    val offset = Offset(origin[0].toFloat(), origin[1].toFloat())
+                    regions = activity.bounds.mapValues { (_, bounds) -> bounds.translate(offset) }
+                }
             }
             regions.takeIf { it.keys.containsAll(names.toList()) }
         }
