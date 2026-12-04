@@ -7,6 +7,7 @@ import com.getcapacitor.PluginMethod;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -37,18 +38,30 @@ public class HostVersionTest {
         Path fixture = checkout.resolve("android/app/src/test/js/host-version-fixture.mjs");
         for (String scenario : List.of("legacy", "versioned", "unknown", "absent", "malformed",
                 "foreign", "frame", "no-transport")) {
-            Process process = new ProcessBuilder("node", "--import", "tsx", fixture.toString(),
-                checkout.toString(), scenario, "legacy")
-                .directory(checkout.toFile())
-                .redirectErrorStream(true)
-                .start();
-            try {
-                assertTrue(scenario + " did not finish", process.waitFor(20, TimeUnit.SECONDS));
-                String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-                assertEquals(scenario + "\n" + output, 0, process.exitValue());
-            } finally {
-                if (process.isAlive()) process.destroyForcibly();
-            }
+            assertNodeSucceeds(checkout, scenario, "--import", "tsx", fixture.toString(),
+                checkout.toString(), scenario, "legacy");
+        }
+    }
+
+    @Test public void verifiesArtifactPinsAndBridgeCompatibility() throws Exception {
+        Path checkout = Path.of(System.getProperty("lemma.checkout"));
+        assertNodeSucceeds(checkout, "Android artifacts and bridge compatibility", "--test",
+            "android/buildSrc/lemma-artifacts.test.mjs", "android/app/src/test/js/bridge-compatibility.test.mjs");
+    }
+
+    private static void assertNodeSucceeds(Path checkout, String label, String... arguments) throws Exception {
+        List<String> command = new ArrayList<>(List.of("node"));
+        command.addAll(Arrays.asList(arguments));
+        Process process = new ProcessBuilder(command)
+            .directory(checkout.toFile())
+            .redirectErrorStream(true)
+            .start();
+        try {
+            assertTrue(label + " did not finish", process.waitFor(20, TimeUnit.SECONDS));
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(label + "\n" + output, 0, process.exitValue());
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
         }
     }
 }

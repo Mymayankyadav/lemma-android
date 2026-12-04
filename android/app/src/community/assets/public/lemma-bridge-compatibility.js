@@ -1,7 +1,7 @@
 (() => {
     if (window.top !== window || window.location.origin !== 'https://localhost' ||
         typeof window.androidBridge?.postMessage !== 'function' ||
-        Object.hasOwn(window, 'LemmaBridgeCompatibility')) return;
+        Object.prototype.hasOwnProperty.call(window, 'LemmaBridgeCompatibility')) return;
 
     const headers = window.Capacitor?.PluginHeaders;
     const nativeHeaders = Array.isArray(headers) ? headers.filter(header => header?.name === 'LemmaNative') : [];
@@ -43,7 +43,13 @@
 
     function updateSettingsNotice() {
         const route = window.location.hash.slice(1).split(/[?#]/, 1)[0];
-        const settings = route === '/settings' ? document.querySelector('main#main-content') : null;
+        let onSettings = false;
+        try {
+            onSettings = /^\/?settings\/*$/i.test(decodeURI(route));
+        } catch {
+            // Malformed URLs cannot open Settings.
+        }
+        const settings = onSettings ? document.querySelector('main#main-content') : null;
         if (!settings) notice.remove();
         else if (notice.parentNode !== settings) settings.prepend(notice);
     }

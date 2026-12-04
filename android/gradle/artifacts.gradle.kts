@@ -1,8 +1,8 @@
 import groovy.json.JsonSlurper
 
-val checkout = rootProject.layout.projectDirectory.dir("..")
-val lockFile = checkout.file("artifacts.lock")
-val prepareScript = checkout.file("buildSrc/lemma-artifacts.mjs")
+val androidProject = rootProject.layout.projectDirectory
+val lockFile = androidProject.file("artifacts.lock")
+val prepareScript = androidProject.file("buildSrc/lemma-artifacts.mjs")
 val output = layout.buildDirectory.dir("lemma-artifacts")
 val capacitorAssets = layout.projectDirectory.dir("src/main/assets")
 

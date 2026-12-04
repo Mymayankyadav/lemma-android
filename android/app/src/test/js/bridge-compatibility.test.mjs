@@ -43,6 +43,10 @@ test('bridge mismatch hides the test feature and Settings prompts for an update'
     document.querySelector('main').outerHTML = '<main id="main-content"><h1>Settings</h1></main>';
     await waitForMutations();
     assert.equal(document.querySelector('main [role="status"]').textContent, 'Update the app');
+    window.history.pushState(null, '', '#/Settings/?section=advanced');
+    document.querySelector('main').outerHTML = '<main id="main-content"><h1>Settings</h1></main>';
+    await waitForMutations();
+    assert.equal(document.querySelectorAll('main [role="status"]').length, 1);
     window.history.pushState(null, '', '#/');
     window.dispatchEvent(new window.PopStateEvent('popstate'));
     assert.equal(document.querySelector('[role="status"]'), null);
