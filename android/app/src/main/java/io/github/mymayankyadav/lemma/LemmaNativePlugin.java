@@ -62,6 +62,7 @@ public class LemmaNativePlugin extends Plugin {
     public void load() {
         instance = new WeakReference<>(this);
         Channels.create(getContext());
+        getBridge().injectScriptBeforeLoad("lemma-native-host-version.js");
     }
 
     /** Tell the web layer something happened natively (a lock-screen action, a share), if it is running. */
