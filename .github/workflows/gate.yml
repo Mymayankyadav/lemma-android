@@ -1,0 +1,29 @@
+name: gate
+# Required check `gate` (rules v4, lemma-control gate/SPEC.md). Runs scripts/ci/gate.mjs from the BASE branch and reads
+# the PR only through the API, so a PR can never change the code that judges it. On failure it edits one PR comment
+# that names each failing rule and how to comply.
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+concurrency:
+  group: gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+      - name: Gate rules
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node scripts/ci/gate.mjs

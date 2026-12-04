@@ -1,0 +1,50 @@
+name: review-merge
+# Rules v4 merge bot (scripts/ci/approve.mjs, lemma-control gate/SPEC.md). CI merges, agents do not. Re-evaluates a PR
+# on Ready and verdict comments, when the PR gate finishes, when ready or hold changes, and when full-e2e reports. It
+# dispatches full-e2e.yml once the approvals are in, and squash-merges with CI_BOT_TOKEN when every rule holds.
+# Runs from the default branch only and never checks out or runs PR code.
+on:
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: ['PR gate']
+    types: [completed]
+  pull_request_target:
+    types: [labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to evaluate
+        required: true
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  checks: read
+  statuses: write
+  actions: write
+concurrency:
+  group: review-merge-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr || github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+jobs:
+  review-merge:
+    if: >-
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       (startsWith(github.event.comment.body, 'Ready') || startsWith(github.event.comment.body, 'Approve') ||
+        startsWith(github.event.comment.body, 'Rework') || startsWith(github.event.comment.body, 'Spec question') ||
+        startsWith(github.event.comment.body, 'Fixed'))) ||
+      (github.event_name == 'pull_request_target' && (github.event.label.name == 'ready' || github.event.label.name == 'hold')) ||
+      github.event_name == 'workflow_run' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Evaluate and, if every rule holds, squash-merge
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_BOT_TOKEN: ${{ secrets.CI_BOT_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr }}
+        run: node scripts/ci/approve.mjs
