@@ -38,6 +38,10 @@ else
     # Use the userdebug emulator's privileged shell for the legacy radio commands.
     guest su 0 svc data disable
     guest su 0 svc wifi disable
+    # The virtual modem can still receive IPv6 router advertisements with mobile data off.
+    if guest su 0 ip link show dev radio0 >/dev/null 2>&1; then
+        guest su 0 ip link set dev radio0 down
+    fi
 fi
 [[ $(guest settings get global airplane_mode_on) == 1 ]]
 [[ $(guest settings get global wifi_on) == 0 ]]
