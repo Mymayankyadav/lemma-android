@@ -1,0 +1,26 @@
+name: ready label
+# Rules v4: the PR gate's jobs run only on PRs with the `ready` label (see pr-gate.yml). Adding the label starts the
+# gate on the PR's head through workflow_dispatch, so adding or removing any other label never re-runs or cancels it.
+# Never checks out or runs PR code.
+on:
+  pull_request_target:
+    types: [labeled]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  dispatch:
+    if: >-
+      github.event.label.name == 'ready' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Start the PR gate on the PR's head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR: ${{ github.event.pull_request.number }}
+        run: >-
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/pr-gate.yml/dispatches"
+          -f ref="$HEAD_REF" -f "inputs[pr]=$PR"

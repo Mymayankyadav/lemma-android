@@ -1,0 +1,124 @@
+name: PR gate
+# Required check `pr-gate` (rules v4). Was community-android.yml: the build, JVM unit tests, lint and packaged-APK
+# checks are unchanged and still run only when the PR changes the Android paths below (the former path filter). The
+# emulator smoke runs once per PR in full-e2e.yml, after the approvals. Jobs run only when the PR carries the `ready`
+# label (the builder adds it with Ready); without it every job, pr-gate included, is skipped, and the merge bot never
+# merges on a skipped pr-gate. Adding the label dispatches this workflow on the PR head (ready-label.yml).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number (set by ready-label.yml)
+        required: false
+
+permissions:
+  contents: read
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number || inputs.pr || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ready')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.paths.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Did the PR change the Android build?
+        id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+        run: |
+          changed=$(git diff --name-only "$(git merge-base "$BASE" HEAD)" HEAD)
+          printf '%s\n' "$changed"
+          android=false
+          while IFS= read -r f; do
+            case "$f" in
+              .github/workflows/pr-gate.yml|.github/workflows/full-e2e.yml|android/*|capacitor.config.json|package.json|package-lock.json|\
+              scripts/android-*.mjs|scripts/brand/android-colors.mjs|scripts/brand/lemma-mark.mjs|scripts/generate-icons.mjs|\
+              scripts/build-community-android.sh|scripts/verify-community-android.mjs) android=true ;;
+            esac
+          done <<< "$changed"
+          echo "android=$android" >>"$GITHUB_OUTPUT"
+
+  community-android:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK 36
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools'
+      - name: Run tests and lint and build community debug APK
+        id: apk
+        run: |
+          bash scripts/build-community-android.sh build/lemma-community-debug.apk --checks
+          (cd build && sha256sum lemma-community-debug.apk > SHA256SUMS)
+      - name: Check packaged permissions and APK size
+        shell: bash
+        run: |
+          node android/scripts/check-community-apk.mjs build/lemma-community-debug.apk | tee build/apk-checks.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
+        with:
+          name: lemma-community-android-build
+          path: |
+            build/lemma-community-debug.apk
+            build/SHA256SUMS
+            build/lemma-community-debug.apk.sources.json
+            build/lemma-community-debug.apk.reports/
+            build/apk-checks.json
+          if-no-files-found: error
+          retention-days: 7
+
+  ci-scripts:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Gate and merge bot tests
+        run: node --test scripts/ci/test/gate-rules.mjs scripts/ci/test/merge-rules.mjs
+
+  pr-gate:
+    name: pr-gate
+    needs: [changes, community-android, ci-scripts]
+    # skipped as a whole (not failed) when the jobs were skipped for want of the ready label
+    if: always() && needs.changes.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Every job must have succeeded (community-android may skip when no Android path changed)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad=$(jq -r 'to_entries[] | select(.value.result != "success" and (.key != "community-android" or .value.result != "skipped")) | .key' <<< "$NEEDS")
+          if [ -n "$bad" ]; then echo "::error::pr-gate failed because of: $bad"; exit 1; fi
