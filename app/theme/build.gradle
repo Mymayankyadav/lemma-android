@@ -22,7 +22,7 @@ allprojects {
 android {
     namespace 'io.github.mymayankyadav.lemma.theme'
     compileSdk 36
-    defaultConfig { minSdk 26 }
+    defaultConfig { minSdk 24 }
     buildFeatures { compose true }
     sourceSets.main.res.srcDir('../../res')
     sourceSets.main.assets.srcDir('licenses')

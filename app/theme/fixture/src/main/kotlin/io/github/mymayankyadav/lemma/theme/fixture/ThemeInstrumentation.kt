@@ -4,34 +4,41 @@ import android.app.Activity
 import android.app.Application
 import android.app.Instrumentation
 import android.content.Intent
-import android.graphics.Bitmap
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
-import android.view.PixelCopy
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.createFontFamilyResolver
 import io.github.mymayankyadav.lemma.theme.AppearanceMode
 import io.github.mymayankyadav.lemma.theme.ColourFamily
 import io.github.mymayankyadav.lemma.theme.LemmaAppearance
+import io.github.mymayankyadav.lemma.theme.LemmaFonts
 import io.github.mymayankyadav.lemma.theme.LemmaPalette
 import io.github.mymayankyadav.lemma.theme.resolvePalette
 import io.github.mymayankyadav.lemma.tokens.LemmaColors
 import java.io.File
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.pow
 import org.json.JSONObject
 
 class ThemeInstrumentation : Instrumentation() {
+    private var phase = "full"
+    private val canChangeSystemMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+    private val restartChoice = LemmaAppearance(AppearanceMode.Night, ColourFamily.CatppuccinOled, highContrast = true)
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        phase = arguments?.getString("phase") ?: "full"
         start()
     }
 
@@ -40,51 +47,111 @@ class ThemeInstrumentation : Instrumentation() {
             check(targetContext.packageName == "io.github.mymayankyadav.lemma.a15fixture")
             val expected = targetContext.assets.open("core-palettes.json").bufferedReader()
                 .use { JSONObject(it.readText()).getJSONObject("palettes") }
-            val originalMode = shell("cmd uimode night").substringAfterLast(' ').trim()
-            var activity: ThemeActivity? = null
+            val originalMode = if (canChangeSystemMode) shell("cmd uimode night").substringAfterLast(' ').trim() else null
             try {
-                shell("cmd uimode night yes")
-                val fresh = startActivitySync(
-                    Intent(targetContext, ThemeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                ) as ThemeActivity
-                activity = fresh
-                checkFontResources(fresh)
-                checkRenderedChoice(fresh, LemmaAppearance())
-                validateRendered(fresh, expected, "warm-graphite")
-                screenshot(fresh, expected.getJSONObject("warm-graphite"), "warm-graphite")
-
-                shell("cmd uimode night no")
-                validateRendered(fresh, expected, "warm-paper")
-                screenshot(fresh, expected.getJSONObject("warm-paper"), "warm-paper")
-
-                val persisted = LemmaAppearance(AppearanceMode.Night, ColourFamily.CatppuccinOled, highContrast = true)
-                select(fresh, persisted)
-                validateRendered(fresh, expected, "catppuccin-latte-dark-oled-high")
-                val recreated = recreate(fresh)
-                activity = recreated
-                checkRenderedChoice(recreated, persisted)
-                validateRendered(recreated, expected, "catppuccin-latte-dark-oled-high")
-                tapControl(recreated, "action")
-                checkRenderedChoice(recreated, LemmaAppearance())
-                validateRendered(recreated, expected, "warm-paper")
-                report("A15_FIXTURE_CONTROLS fresh_auto_warm_system_night mode_family_contrast_recreated reset")
-
-                checkMatrix(recreated, expected)
-                checkSystemMode(recreated, expected)
-                verifyLegacyChoice()
-                report("A15_APPEARANCE all_palette_variants auto_night explicit_day app_action legacy")
+                when (phase) {
+                    "full" -> checkFullAppearance(expected)
+                    "reopen", "reset" -> checkRestart(expected, reset = phase == "reset")
+                    else -> error("Unknown fixture phase $phase")
+                }
             } finally {
-                activity?.let { runOnMainSync { it.finish() } }
                 if (originalMode in setOf("yes", "no", "auto", "custom")) {
                     shell("cmd uimode night $originalMode")
                 }
             }
-            report("A15_PASS")
+            report("A15_PASS phase=$phase pid=${Process.myPid()}")
             finish(Activity.RESULT_OK, Bundle())
         } catch (error: Throwable) {
             report("A15_FAIL ${error.stackTraceToString()}")
             finish(Activity.RESULT_CANCELED, Bundle())
         }
+    }
+
+    private fun launch(): ThemeActivity = startActivitySync(
+        Intent(targetContext, ThemeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+    ) as ThemeActivity
+
+    private fun checkFullAppearance(expected: JSONObject) {
+        if (canChangeSystemMode) shell("cmd uimode night yes")
+        var activity = launch()
+        try {
+            checkFontResources(activity)
+            checkRenderedChoice(activity, LemmaAppearance())
+            if (canChangeSystemMode) {
+                validateRendered(activity, expected, "warm-graphite")
+            } else {
+                validateRendered(activity, expected, warmSystemPalette(activity))
+                select(activity, LemmaAppearance(AppearanceMode.Night))
+            }
+            screenshot(activity, expected.getJSONObject("warm-graphite"), "warm-graphite")
+
+            if (canChangeSystemMode) {
+                shell("cmd uimode night no")
+            } else {
+                select(activity, LemmaAppearance(AppearanceMode.Day))
+            }
+            validateRendered(activity, expected, "warm-paper")
+            screenshot(activity, expected.getJSONObject("warm-paper"), "warm-paper")
+
+            select(activity, restartChoice)
+            validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
+            activity = recreate(activity)
+            checkRenderedChoice(activity, restartChoice)
+            validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
+            tapControl(activity, "action")
+            checkRenderedChoice(activity, LemmaAppearance())
+            validateRendered(activity, expected, warmSystemPalette(activity))
+            report("A15_FIXTURE_CONTROLS fresh_auto_warm mode_family_contrast_recreated reset")
+
+            checkAppPreferences(activity, expected)
+            checkMatrix(activity, expected)
+            checkSystemMode(activity, expected)
+            verifyLegacyChoice()
+            report("A15_APPEARANCE all_palette_variants app_preferences legacy")
+            select(activity, restartChoice)
+            validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
+        } finally {
+            runOnMainSync { activity.finish() }
+        }
+    }
+
+    private fun checkRestart(expected: JSONObject, reset: Boolean) {
+        if (canChangeSystemMode) shell("cmd uimode night no")
+        val activity = launch()
+        try {
+            if (!reset) {
+                checkRenderedChoice(activity, restartChoice)
+                validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
+                tapControl(activity, "action")
+            }
+            checkRenderedChoice(activity, LemmaAppearance())
+            validateRendered(activity, expected, warmSystemPalette(activity))
+        } finally {
+            runOnMainSync { activity.finish() }
+        }
+    }
+
+    private fun checkAppPreferences(activity: ThemeActivity, expected: JSONObject) {
+        tapControl(activity, "contrast")
+        val highContrast = LemmaAppearance(highContrast = true)
+        checkRenderedChoice(activity, highContrast)
+
+        activity.appearancePreferences.updateAppChoice("day", "catppuccin", "graph-night")
+        val day = highContrast.copy(mode = AppearanceMode.Day, family = ColourFamily.Catppuccin)
+        checkRenderedChoice(activity, day)
+        validateRendered(activity, expected, "catppuccin-latte-high")
+
+        activity.appearancePreferences.updateAppChoice(null, null, "warm-graphite-oled")
+        val night = highContrast.copy(mode = AppearanceMode.Night, family = ColourFamily.WarmOled)
+        checkRenderedChoice(activity, night)
+        validateRendered(activity, expected, "warm-graphite-oled-high")
+
+        activity.appearancePreferences.updateAppChoice("auto", "warm")
+        checkRenderedChoice(activity, highContrast)
+        validateRendered(activity, expected, "${warmSystemPalette(activity)}-high")
+        tapControl(activity, "contrast")
+        checkRenderedChoice(activity, LemmaAppearance())
+        validateRendered(activity, expected, warmSystemPalette(activity))
     }
 
     private fun checkMatrix(activity: ThemeActivity, expected: JSONObject) {
@@ -114,10 +181,16 @@ class ThemeInstrumentation : Instrumentation() {
             Triple(ColourFamily.Catppuccin, "catppuccin-latte", "catppuccin-latte-dark"),
             Triple(ColourFamily.CatppuccinOled, "catppuccin-latte", "catppuccin-latte-dark-oled"),
         )
-        for ((family, day) in families) {
+        val night = isSystemNight(activity)
+        for ((family, day, dark) in families) {
             select(activity, LemmaAppearance(AppearanceMode.Auto, family, highContrast = true))
-            validateRendered(activity, expected, "$day-high")
+            validateRendered(activity, expected, "${if (night) dark else day}-high")
         }
+        if (!canChangeSystemMode) {
+            report("A15_SYSTEM auto_uses_device_configuration")
+            return
+        }
+        check(!night) { "Expected system Day before live Day/Night check" }
         shell("cmd uimode night yes")
         validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
         for ((family, _, night) in families) {
@@ -127,7 +200,14 @@ class ThemeInstrumentation : Instrumentation() {
         select(activity, LemmaAppearance(AppearanceMode.Day, ColourFamily.WarmOled))
         validateRendered(activity, expected, "warm-paper")
         shell("cmd uimode night no")
+        report("A15_SYSTEM live_day_night_all_families explicit_day")
     }
+
+    private fun isSystemNight(activity: ThemeActivity): Boolean =
+        (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun warmSystemPalette(activity: ThemeActivity): String =
+        if (isSystemNight(activity)) "warm-graphite" else "warm-paper"
 
     private fun LemmaPalette.fixtureFamily(): ColourFamily = when (this) {
         LemmaPalette.WarmPaper, LemmaPalette.WarmGraphite -> ColourFamily.Warm
@@ -218,54 +298,66 @@ class ThemeInstrumentation : Instrumentation() {
 
     private fun screenshot(activity: ThemeActivity, expected: JSONObject, id: String) {
         var regions = emptyMap<String, Rect>()
-        lateinit var bitmap: Bitmap
-        val done = CountDownLatch(1)
-        var result = -1
+        val origin = IntArray(2)
         await("placed theme surfaces") {
-            runOnMainSync { regions = activity.bounds.toMap() }
+            runOnMainSync {
+                regions = activity.bounds.toMap()
+                activity.window.decorView.getLocationOnScreen(origin)
+            }
             regions.takeIf { it.keys.containsAll(listOf("page", "panel", "action")) }
         }
         waitForIdleSync()
-        runOnMainSync {
-            val decor = activity.window.decorView
-            bitmap = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
-            PixelCopy.request(activity.window, bitmap, { result = it; done.countDown() }, Handler(Looper.getMainLooper()))
-        }
-        check(done.await(20, TimeUnit.SECONDS) && result == PixelCopy.SUCCESS) { "PixelCopy $result for $id" }
         val samples = listOf(
             Triple("surface.page", regions.getValue("page"), 0.02f),
             Triple("surface.raised", regions.getValue("panel"), 0.92f),
             Triple("action.bg", regions.getValue("action"), 0.90f),
         )
-        for ((role, rect, xFraction) in samples) {
-            val x = (rect.left + rect.width * xFraction).toInt()
-            val y = if (role == "surface.page") (rect.top + rect.height * 0.12f).toInt() else rect.center.y.toInt()
-            val observed = bitmap.getPixel(x, y)
-            check(observed == Color.parseColor(expected.getString(role))) {
-                "$id screenshot $role at $x,$y was ${Integer.toHexString(observed)}"
+        var lastMismatch = "no screen capture"
+        val bitmap = try {
+            await("screenshot paints for $id") {
+                val capture = uiAutomation.takeScreenshot() ?: return@await null
+                for ((role, rect, xFraction) in samples) {
+                    val x = origin[0] + (rect.left + rect.width * xFraction).toInt()
+                    val y = origin[1] + (if (role == "surface.page") rect.top + rect.height * 0.12f else rect.center.y).toInt()
+                    val observed = capture.getPixel(x, y)
+                    if (observed != Color.parseColor(expected.getString(role))) {
+                        lastMismatch = "$role at $x,$y was ${Integer.toHexString(observed)}"
+                        capture.recycle()
+                        return@await null
+                    }
+                }
+                capture
             }
+        } catch (failure: IllegalStateException) {
+            throw IllegalStateException("$id screenshot did not match Core: $lastMismatch", failure)
         }
-        val directory = requireNotNull(activity.getExternalFilesDir(null))
-        File(directory, "$id.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-        bitmap.recycle()
+        try {
+            val directory = requireNotNull(activity.getExternalFilesDir(null))
+            File(directory, "$id.png").outputStream().use {
+                check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+            }
+        } finally {
+            bitmap.recycle()
+        }
         report("A15_SCREENSHOT $id page_panel_action_match_core_reference")
     }
 
     private fun checkFontResources(activity: ThemeActivity) {
         val fonts = listOf(
-            io.github.mymayankyadav.lemma.theme.R.font.body_regular,
-            io.github.mymayankyadav.lemma.theme.R.font.body_semibold,
-            io.github.mymayankyadav.lemma.theme.R.font.display_medium,
-            io.github.mymayankyadav.lemma.theme.R.font.display_italic,
-            io.github.mymayankyadav.lemma.theme.R.font.math_regular,
-            io.github.mymayankyadav.lemma.theme.R.font.math_italic,
-            io.github.mymayankyadav.lemma.theme.R.font.numbers_regular,
+            Triple(LemmaFonts.body, FontWeight.Normal, FontStyle.Normal),
+            Triple(LemmaFonts.body, FontWeight.SemiBold, FontStyle.Normal),
+            Triple(LemmaFonts.display, FontWeight.Medium, FontStyle.Normal),
+            Triple(LemmaFonts.display, FontWeight.Normal, FontStyle.Italic),
+            Triple(LemmaFonts.math, FontWeight.Normal, FontStyle.Normal),
+            Triple(LemmaFonts.math, FontWeight.Normal, FontStyle.Italic),
+            Triple(LemmaFonts.numbers, FontWeight.Normal, FontStyle.Normal),
         )
+        val resolver = createFontFamilyResolver(activity)
         val probes = listOf("Study review 42", "iii", "WWW", "f(x) = x + 1")
         val paint = Paint().apply { textSize = 36f }
         val fallback = probes.map { paint.measureText(it) }
-        val metrics = fonts.map { id ->
-            paint.typeface = activity.resources.getFont(id)
+        val metrics = fonts.map { (family, weight, style) ->
+            paint.typeface = resolver.resolve(family, weight, style).value as Typeface
             probes.map { paint.measureText(it) }
         }
         check(metrics.none { it == fallback } && metrics.toSet().size == fonts.size) { "A fixture font fell back" }

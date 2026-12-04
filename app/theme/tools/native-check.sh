@@ -17,15 +17,34 @@ guest() {
     timeout 30 "${device[@]}" shell "$@" | tr -d '\r'
 }
 
-[[ $(guest getprop ro.boot.qemu) == 1 ]]
-[[ $(guest getprop ro.build.fingerprint) == 'Android/sdk_phone64_x86_64/emu64x:16/BE2A.250530.026.D1/13818094:userdebug/test-keys' ]]
-[[ $(guest am get-started-user-state 0) == RUNNING_UNLOCKED ]]
+sdk=$(guest getprop ro.build.version.sdk)
+case "$sdk" in
+    24) fingerprint='Android/sdk_phone_x86/generic_x86:7.0/NYC/4174735:userdebug/test-keys' ;;
+    25) fingerprint='Android/sdk_phone_x86/generic_x86:7.1.1/NYC/4931657:userdebug/test-keys' ;;
+    36) fingerprint='Android/sdk_phone64_x86_64/emu64x:16/BE2A.250530.026.D1/13818094:userdebug/test-keys' ;;
+    *) echo "Unsupported disposable emulator API $sdk" >&2; exit 2 ;;
+esac
+[[ $(guest getprop ro.kernel.qemu) == 1 ]]
+[[ $(guest getprop ro.build.fingerprint) == "$fingerprint" ]]
+[[ $(guest getprop sys.boot_completed) == 1 ]]
 [[ -z $(guest pm list packages "$package") ]]
-guest cmd connectivity airplane-mode enable
-guest svc wifi disable
+if [[ "$sdk" == 36 ]]; then
+    [[ $(guest am get-started-user-state 0) == RUNNING_UNLOCKED ]]
+    guest cmd connectivity airplane-mode enable
+    guest svc wifi disable
+else
+    guest settings put global airplane_mode_on 1
+    guest svc data disable
+    # Nougat's shell UID lacks CHANGE_WIFI_STATE on these userdebug images.
+    guest su 0 svc wifi disable
+fi
 [[ $(guest settings get global airplane_mode_on) == 1 ]]
 [[ $(guest settings get global wifi_on) == 0 ]]
-[[ -z $(guest 'ip route show default; ip -6 route show default') ]]
+routes=$(guest 'ip route show table all && ip -6 route show table all')
+if grep -q '^default ' <<< "$routes"; then
+    echo 'The disposable emulator still has a default route' >&2
+    exit 1
+fi
 
 mkdir -p "$evidence"
 built=$(sha256sum "$apk" | cut -d' ' -f1)
@@ -41,21 +60,36 @@ timeout 120 "${device[@]}" install "$apk"
 trap 'timeout 25 "${device[@]}" shell pm uninstall "$package" >/dev/null 2>&1 || true' EXIT
 installed_path=$(guest pm path "$package")
 [[ "$installed_path" =~ ^package:/data/app/[^[:space:]]+/base\.apk$ ]]
-installed=$(guest sha256sum "${installed_path#package:}" | cut -d' ' -f1)
+installed=$(timeout 30 "${device[@]}" exec-out cat "${installed_path#package:}" | sha256sum | cut -d' ' -f1)
 [[ "$installed" == "$built" ]]
 printf 'A15 installed APK SHA-256 %s\n' "$installed"
 guest input keyevent KEYCODE_WAKEUP
-guest wm dismiss-keyguard
+if [[ "$sdk" == 36 ]]; then
+    guest wm dismiss-keyguard
+else
+    guest input keyevent KEYCODE_MENU
+fi
 
-timeout 180 "${device[@]}" shell am instrument -w -r "$component" | tr -d '\r' | tee "$evidence/instrumentation.log"
-grep -Fx 'INSTRUMENTATION_CODE: -1' "$evidence/instrumentation.log"
-grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_PASS' "$evidence/instrumentation.log"
-grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FONTS distinct_metrics=7 monospaced_numbers=true' "$evidence/instrumentation.log"
-grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_CONTRAST 12_variants 8_pairs_each' "$evidence/instrumentation.log"
-grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FIXTURE_CONTROLS fresh_auto_warm_system_night mode_family_contrast_recreated reset' "$evidence/instrumentation.log"
-grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_APPEARANCE all_palette_variants auto_night explicit_day app_action legacy' "$evidence/instrumentation.log"
+run_phase() {
+    local phase="$1" log="$evidence/$1.log"
+    timeout 180 "${device[@]}" shell am instrument -w -r -e phase "$phase" "$component" |
+        tr -d '\r' | tee "$log"
+    grep -Fx 'INSTRUMENTATION_CODE: -1' "$log"
+    grep -Ex "INSTRUMENTATION_STATUS: stream=A15_PASS phase=$phase pid=[0-9]+" "$log"
+}
+
+run_phase full
+grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FONTS distinct_metrics=7 monospaced_numbers=true' "$evidence/full.log"
+grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_CONTRAST 12_variants 8_pairs_each' "$evidence/full.log"
+grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FIXTURE_CONTROLS fresh_auto_warm mode_family_contrast_recreated reset' "$evidence/full.log"
+grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_APPEARANCE all_palette_variants app_preferences legacy' "$evidence/full.log"
+if [[ "$sdk" == 36 ]]; then
+    grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_SYSTEM live_day_night_all_families explicit_day' "$evidence/full.log"
+else
+    grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_SYSTEM auto_uses_device_configuration' "$evidence/full.log"
+fi
 for id in warm-paper warm-graphite; do
-    grep -Fx "INSTRUMENTATION_STATUS: stream=A15_SCREENSHOT $id page_panel_action_match_core_reference" "$evidence/instrumentation.log"
+    grep -Fx "INSTRUMENTATION_STATUS: stream=A15_SCREENSHOT $id page_panel_action_match_core_reference" "$evidence/full.log"
     timeout 30 "${device[@]}" exec-out "cat /sdcard/Android/data/$package/files/$id.png" > "$evidence/$id.png"
     python3 - "$evidence/$id.png" <<'PY'
 import pathlib
@@ -65,3 +99,12 @@ assert png.startswith(b"\x89PNG\r\n\x1a\n") and png.endswith(b"IEND\xaeB\x60\x82
 PY
     sha256sum "$evidence/$id.png"
 done
+
+for phase in reopen reset; do
+    guest am force-stop "$package"
+    run_phase "$phase"
+done
+process_count=$(sed -nE 's/^INSTRUMENTATION_STATUS: stream=A15_PASS phase=[a-z]+ pid=([0-9]+)$/\1/p' \
+    "$evidence/full.log" "$evidence/reopen.log" "$evidence/reset.log" | sort -u | wc -l)
+[[ "$process_count" == 3 ]]
+printf 'A15_RESTART api=%s persisted_mode_family_contrast reset_persisted processes=%s\n' "$sdk" "$process_count"

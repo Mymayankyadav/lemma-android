@@ -24,8 +24,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +40,7 @@ import io.github.mymayankyadav.lemma.theme.AppearanceMode
 import io.github.mymayankyadav.lemma.theme.ColourFamily
 import io.github.mymayankyadav.lemma.theme.LemmaAction
 import io.github.mymayankyadav.lemma.theme.LemmaAppearance
+import io.github.mymayankyadav.lemma.theme.LemmaAppearancePreferences
 import io.github.mymayankyadav.lemma.theme.LemmaFonts
 import io.github.mymayankyadav.lemma.theme.LemmaPage
 import io.github.mymayankyadav.lemma.theme.LemmaPanel
@@ -52,8 +51,9 @@ import io.github.mymayankyadav.lemma.tokens.LemmaColors
 import io.github.mymayankyadav.lemma.tokens.LemmaTokens
 
 class ThemeActivity : ComponentActivity() {
-    private val preferences by lazy { getSharedPreferences("fixture-appearance", MODE_PRIVATE) }
-    private var appearance by mutableStateOf(LemmaAppearance())
+    internal val appearancePreferences by lazy {
+        LemmaAppearancePreferences(getSharedPreferences("fixture-appearance", MODE_PRIVATE))
+    }
 
     @Volatile internal var rendered: Rendered? = null
         private set
@@ -61,24 +61,10 @@ class ThemeActivity : ComponentActivity() {
 
     internal data class Rendered(val label: String, val colors: LemmaColors, val appearance: LemmaAppearance)
 
-    private fun select(choice: LemmaAppearance) {
-        preferences.edit()
-            .putString("mode", choice.mode.value)
-            .putString("family", choice.family.value)
-            .putBoolean("highContrast", choice.highContrast)
-            .apply()
-        appearance = choice
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        appearance = LemmaAppearance.fromApp(
-            preferences.getString("mode", null),
-            preferences.getString("family", null),
-            highContrast = preferences.getBoolean("highContrast", false),
-        )
         setContent {
-            val choice = appearance
+            val choice by appearancePreferences.asState()
             LemmaTheme(choice) {
                 val palette = LemmaTheme.palette
                 val colors = LemmaTheme.colors
@@ -95,7 +81,7 @@ class ThemeActivity : ComponentActivity() {
                         LemmaText("f(x) = x + 1", LemmaTextRole.Math)
                     }
                     AppearanceControls(choice)
-                    LemmaAction("Reset appearance", { select(LemmaAppearance()) }, Modifier.width(220.dp).sample("action"))
+                    LemmaAction("Reset appearance", appearancePreferences::reset, Modifier.width(220.dp).sample("action"))
                 }
             }
         }
@@ -110,7 +96,9 @@ class ThemeActivity : ComponentActivity() {
                     val selected = choice.mode == mode
                     ChoiceChip(
                         mode.name, selected, Modifier.weight(1f).sample("mode:${mode.value}")
-                            .selectable(selected, role = Role.RadioButton, onClick = { select(choice.copy(mode = mode)) }),
+                            .selectable(selected, role = Role.RadioButton) {
+                                appearancePreferences.updateAppChoice(mode.value, appearancePreferences.read().family.value)
+                            },
                     )
                 }
             }
@@ -124,8 +112,10 @@ class ThemeActivity : ComponentActivity() {
                             ChoiceChip(
                                 name, selected, Modifier.weight(1f).sample("family:${family.value}")
                                     .selectable(
-                                        selected, role = Role.RadioButton, onClick = { select(choice.copy(family = family)) },
-                                    ),
+                                        selected, role = Role.RadioButton,
+                                    ) {
+                                        appearancePreferences.updateAppChoice(appearancePreferences.read().mode.value, family.value)
+                                    },
                             )
                         }
                     }
@@ -134,7 +124,7 @@ class ThemeActivity : ComponentActivity() {
             ChoiceChip(
                 "High contrast", choice.highContrast,
                 Modifier.fillMaxWidth().sample("contrast").toggleable(
-                    choice.highContrast, role = Role.Switch, onValueChange = { select(choice.copy(highContrast = it)) },
+                    choice.highContrast, role = Role.Switch, onValueChange = appearancePreferences::setHighContrast,
                 ),
             )
         }

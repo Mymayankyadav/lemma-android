@@ -11,7 +11,7 @@ android {
     compileSdk 36
     defaultConfig {
         applicationId 'io.github.mymayankyadav.lemma.a15fixture'
-        minSdk 26
+        minSdk 24
         targetSdk 35
     }
     buildFeatures { compose true }
