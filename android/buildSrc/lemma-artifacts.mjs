@@ -49,6 +49,47 @@ function download(url, destination, limit, extraArgs = []) {
     }
 }
 
+// GitHub's bundle_url points to a raw Snappy block, as decoded by the GitHub CLI's attestation client.
+export function decodeAttestationBundle(compressed) {
+    let input = 0;
+    let length = 0;
+    for (let shift = 0; ; shift += 7) {
+        if (shift > 28 || input >= compressed.length) throw new Error('Invalid Snappy length');
+        const byte = compressed[input++];
+        length += (byte & 127) * 2 ** shift;
+        if (byte < 128) break;
+    }
+    if (length > maxBundleBytes) throw new Error('Attestation bundle exceeds the decompression limit');
+
+    const output = Buffer.alloc(length);
+    let written = 0;
+    const read = bytes => {
+        if (input + bytes > compressed.length) throw new Error('Truncated Snappy block');
+        const value = compressed.readUIntLE(input, bytes);
+        input += bytes;
+        return value;
+    };
+    while (written < length) {
+        const tag = read(1);
+        const type = tag & 3;
+        if (type === 0) {
+            const field = tag >> 2;
+            const size = 1 + (field < 60 ? field : read(field - 59));
+            if (input + size > compressed.length || written + size > length) throw new Error('Invalid Snappy literal');
+            compressed.copy(output, written, input, input + size);
+            input += size;
+            written += size;
+        } else {
+            const size = type === 1 ? 4 + ((tag >> 2) & 7) : 1 + (tag >> 2);
+            const offset = type === 1 ? ((tag & 224) << 3) + read(1) : read(type === 2 ? 2 : 4);
+            if (offset < 1 || offset > written || written + size > length) throw new Error('Invalid Snappy copy');
+            for (let end = written + size; written < end; written++) output[written] = output[written - offset];
+        }
+    }
+    if (input !== compressed.length) throw new Error('Trailing data in Snappy block');
+    return output.toString('utf8');
+}
+
 async function verifyProvenance(path, sha256, revision, directory) {
     const url = new URL(`https://api.github.com/repos/${repository}/attestations/sha256:${sha256}`);
     url.search = 'predicate_type=provenance&per_page=100';
@@ -67,11 +108,13 @@ async function verifyProvenance(path, sha256, revision, directory) {
         if (attestations.length) {
             const bundles = [];
             for (const entry of attestations) {
-                if (entry.bundle) {
+                if (entry.bundle_url) {
+                    download(new URL(entry.bundle_url), objectFile, maxBundleBytes);
+                    bundles.push(JSON.stringify(JSON.parse(decodeAttestationBundle(await readFile(objectFile)))));
+                } else if (entry.bundle) {
                     bundles.push(JSON.stringify(entry.bundle));
                 } else {
-                    download(new URL(entry.bundle_url), objectFile, maxBundleBytes);
-                    bundles.push(JSON.stringify(JSON.parse(await readFile(objectFile, 'utf8'))));
+                    throw new Error('GitHub returned no attestation bundle or bundle URL');
                 }
             }
             await writeFile(bundleFile, bundles.join('\n') + '\n');

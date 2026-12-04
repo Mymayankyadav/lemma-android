@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import {test} from 'node:test';
 import {gzipSync} from 'node:zlib';
-import {prepareArtifacts, readLock} from './lemma-artifacts.mjs';
+import {decodeAttestationBundle, prepareArtifacts, readLock} from './lemma-artifacts.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const revision = 'a'.repeat(40);
@@ -106,4 +106,14 @@ test('a partially pinned release cannot fall back to a source build', async t =>
     const {lock} = await fixture(t);
     delete lock.release.sha256['contracts.tar.gz'];
     assert.throws(() => readLock(JSON.stringify(lock)), /Invalid release/);
+});
+
+test('the GitHub bundle transport decodes raw Snappy literals and overlapping copies', () => {
+    const literal = Buffer.from('a'.repeat(61));
+    const encoded = Buffer.concat([Buffer.from([79, 240, 60]), literal,
+        Buffer.from([13, 1, 26, 1, 0, 15, 1, 0, 0, 0])]);
+    assert.equal(decodeAttestationBundle(encoded), 'a'.repeat(79));
+    assert.throws(() => decodeAttestationBundle(encoded.subarray(0, -1)), /Truncated Snappy block/);
+    assert.throws(() => decodeAttestationBundle(Buffer.from([4, 1, 0])), /Invalid Snappy copy/);
+    assert.throws(() => decodeAttestationBundle(Buffer.from([128, 128, 128, 4])), /decompression limit/);
 });

@@ -8,16 +8,20 @@ const hostVersion = asset('lemma-native-host-version.js');
 const compatibility = asset('lemma-bridge-compatibility.js');
 
 function startup(t, {url = 'https://localhost/lemma/#/', host, required = 2, transport = true} = {}) {
-    const dom = new JSDOM('<main id="main-content"><h1>Today</h1></main>', {url, runScripts: 'outside-only'});
+    const dom = new JSDOM('<main id="main-content"><h1>Today</h1></main>', {
+        url, runScripts: 'outside-only',
+        beforeParse(window) {
+            assert.equal(window.document.head, null);
+            window.Capacitor = {PluginHeaders: [{name: 'LemmaNative', methods: [{name: 'notificationStatus'}]}]};
+            if (host) window.Capacitor.PluginHeaders[0].hostVersion = host;
+            if (transport) window.androidBridge = {postMessage: () => assert.fail('Compatibility must not dispatch native calls')};
+            window.eval(hostVersion);
+            Object.defineProperty(window, 'LemmaRequiredBridgeVersion', {value: required});
+            window.eval(compatibility);
+        },
+    });
     t.after(() => dom.window.close());
-    const {window} = dom;
-    window.Capacitor = {PluginHeaders: [{name: 'LemmaNative', methods: [{name: 'notificationStatus'}]}]};
-    if (host) window.Capacitor.PluginHeaders[0].hostVersion = host;
-    if (transport) window.androidBridge = {postMessage: () => assert.fail('Compatibility must not dispatch native calls')};
-    window.eval(hostVersion);
-    Object.defineProperty(window, 'LemmaRequiredBridgeVersion', {value: required});
-    window.eval(compatibility);
-    return window;
+    return dom.window;
 }
 
 const waitForMutations = () => new Promise(resolve => setImmediate(resolve));

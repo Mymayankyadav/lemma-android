@@ -23,7 +23,10 @@
         [${blocked}] { display: none !important; }
         .lemma-bridge-update { padding: .75rem 1rem; }
     `;
-    document.head.append(style);
+    function attachStyle() {
+        // Capacitor can inject this script before the WebView creates the document head.
+        if (document.head && !style.isConnected) document.head.append(style);
+    }
 
     const notice = document.createElement('p');
     notice.className = 'lemma-bridge-update';
@@ -55,12 +58,14 @@
     }
 
     new MutationObserver(changes => {
+        attachStyle();
         for (const change of changes) {
             if (change.type === 'attributes') checkFeature(change.target);
             else change.addedNodes.forEach(checkTree);
         }
         if (needsUpdate) updateSettingsNotice();
     }).observe(document, {subtree: true, childList: true, attributes: true, attributeFilter: [requirement]});
+    attachStyle();
     document.querySelectorAll(`[${requirement}]`).forEach(checkFeature);
     if (needsUpdate) {
         window.addEventListener('hashchange', updateSettingsNotice);
