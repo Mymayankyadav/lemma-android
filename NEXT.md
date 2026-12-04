@@ -72,6 +72,7 @@ See [queue reconciliation](docs/current/queue-reconciliation.md) for the PR snap
 
 ## A9 Versioned native bridge
 
+- **Public host metadata** The Android slice advertises version 1 on the existing LemmaNative registration. Current-Core installed compatibility and restricted authorization remain separate acceptance gates.
 - **Acceptance** Extend the typed PlatformPort for the new capabilities, increment the bridge version, and preserve compatibility. Rule changes require separate authorization and local confirmation.
 - **Tests** Run contract tests on both sides using synthetic payloads, including unsupported versions and rejected requests.
 - **Scope** Native bridge, typed contract conformance and evidence. Excludes new screens and separately authorized runtime actions.
