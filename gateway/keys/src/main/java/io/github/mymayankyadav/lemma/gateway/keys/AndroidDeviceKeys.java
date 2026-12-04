@@ -15,6 +15,8 @@ import android.security.keystore.KeyProperties;
 import android.security.keystore.StrongBoxUnavailableException;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
@@ -22,14 +24,16 @@ import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.Signature;
+import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
+import java.time.Instant;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Objects;
 
 import static io.github.mymayankyadav.lemma.gateway.keys.LocalKeyRegistration.Purpose.DEVICE_RESULT;
-import static io.github.mymayankyadav.lemma.gateway.keys.LocalKeyRegistration.Purpose.RULES;
 
-/** Local key operations for the offline A5 prototype. No application flow calls this class. */
+/** Android Keystore operations enabled explicitly by the gateway or the native test fixture. */
 public final class AndroidDeviceKeys {
     static final String KEYSTORE = "AndroidKeyStore";
     static final String DEVICE_ALIAS = "lemma.a5.local.v1.device-result";
@@ -40,10 +44,16 @@ public final class AndroidDeviceKeys {
         | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
 
     private final Context context;
+    private final boolean enabled;
 
     public AndroidDeviceKeys(Context context) {
-        if (Build.VERSION.SDK_INT < 30) throw new UnsupportedOperationException("A5 keys require Android 11");
+        this(context, false);
+    }
+
+    public AndroidDeviceKeys(Context context, boolean enabled) {
+        if (enabled && Build.VERSION.SDK_INT < 30) throw new UnsupportedOperationException("A5 keys require Android 11");
         this.context = Objects.requireNonNull(context, "context").getApplicationContext();
+        this.enabled = enabled;
     }
 
     public enum SecurityLevel {
@@ -59,44 +69,61 @@ public final class AndroidDeviceKeys {
         public byte[] spki() {
             return spki.clone();
         }
+
+        /** Identifier to pin with the rules SPKI in B11's trusted phone enrollment. */
+        public String keyId() throws GeneralSecurityException {
+            return LocalKeyRegistration.keyId(spki);
+        }
     }
 
     /** Invoked on the main thread. Refusal never carries a signature. */
     public interface RulesResult {
-        void signed(byte[] signature);
+        void signed(String signatureBase64);
         void refused();
     }
 
     public PublicKeyInfo ensureDeviceKey() throws GeneralSecurityException {
-        synchronized (KEY_LOCK) {
-            var store = openStore();
-            if (!store.containsAlias(DEVICE_ALIAS)) {
-                boolean strongBox = context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
-                if (strongBox) {
-                    try {
-                        generate(DEVICE_ALIAS, true);
-                    } catch (StrongBoxUnavailableException e) {
-                        if (store.containsAlias(DEVICE_ALIAS)) throw e;
-                        generate(DEVICE_ALIAS, false);
-                    }
-                } else {
-                    generate(DEVICE_ALIAS, false);
-                }
-            }
-            return describe(store, DEVICE_ALIAS);
-        }
+        return ensureKey(DEVICE_ALIAS);
     }
 
     public PublicKeyInfo ensureRulesKey() throws GeneralSecurityException {
+        return ensureKey(RULES_ALIAS);
+    }
+
+    private PublicKeyInfo ensureKey(String alias) throws GeneralSecurityException {
+        requireEnabled();
         synchronized (KEY_LOCK) {
-            requireSecureLock();
-            var store = openStore();
-            if (!store.containsAlias(RULES_ALIAS)) generate(RULES_ALIAS, false);
-            return describe(store, RULES_ALIAS);
+            // The file lock also protects the shared Keystore aliases if the app has multiple processes.
+            var lockPath = context.getNoBackupFilesDir().toPath().resolve("lemma.a5.keys.lock");
+            try (var channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                    var lock = channel.lock()) {
+                boolean rules = RULES_ALIAS.equals(alias);
+                if (rules) requireSecureLock();
+                var store = openStore();
+                if (!store.containsAlias(alias)) generateWithStrongBoxPreference(store, alias);
+                var publicKey = describe(store, alias);
+                if (rules) requireSecureLock();
+                return publicKey;
+            } catch (IOException e) {
+                throw new GeneralSecurityException("Could not lock Android Keystore setup", e);
+            }
         }
     }
 
-    public byte[] signDeviceResult(byte[] payload) throws GeneralSecurityException {
+    private void generateWithStrongBoxPreference(KeyStore store, String alias) throws GeneralSecurityException {
+        if (context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)) {
+            try {
+                generate(alias, true);
+                return;
+            } catch (StrongBoxUnavailableException e) {
+                if (store.containsAlias(alias)) throw e;
+            }
+        }
+        generate(alias, false);
+    }
+
+    byte[] signDeviceResult(byte[] payload) throws GeneralSecurityException {
+        requireEnabled();
         var message = LocalKeyRegistration.message(DEVICE_RESULT, payload);
         var store = openStore();
         var signer = createSigner(store, DEVICE_ALIAS);
@@ -104,71 +131,100 @@ public final class AndroidDeviceKeys {
         return signer.sign();
     }
 
-    /** One platform authentication authorizes one signature over these exact bytes. */
-    public void authenticateAndSignRules(Activity activity, byte[] payload, CancellationSignal cancellation,
+    /** One platform authentication authorizes one B11 signature over this immutable statement. */
+    public void authenticateAndSignRules(Activity activity, RulesRelaxationStatement statement, CancellationSignal cancellation,
             RulesResult result) {
         Objects.requireNonNull(activity, "activity");
+        Objects.requireNonNull(statement, "statement");
         Objects.requireNonNull(cancellation, "cancellation");
         Objects.requireNonNull(result, "result");
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("Call from the main thread");
-        byte[] message = LocalKeyRegistration.message(RULES, payload);
-        if (cannotContinue(activity, cancellation)) {
+        if (!enabled || cannotContinue(activity, statement, cancellation)) {
             result.refused();
             return;
         }
+        byte[] message = statement.signingBytes();
+        Signature signer;
+        ECPublicKey publicKey;
+        BiometricPrompt prompt;
         try {
             var biometrics = activity.getSystemService(BiometricManager.class);
             if (biometrics == null || biometrics.canAuthenticate(PROMPT_AUTH) != BiometricManager.BIOMETRIC_SUCCESS) {
                 throw new InvalidKeyException("No eligible rules authenticator is available");
             }
-            var signer = createSigner(openStore(), RULES_ALIAS);
-            var prompt = new BiometricPrompt.Builder(activity)
-                .setTitle("Sign local rules")
-                .setDescription("Confirm this local rules signature")
+            var store = openStore();
+            publicKey = loadPublicKey(store, RULES_ALIAS);
+            if (!statement.keyId().equals(LocalKeyRegistration.keyId(publicKey.getEncoded()))) {
+                throw new InvalidKeyException("Rules statement names a different signing key");
+            }
+            signer = createSigner(store, RULES_ALIAS);
+            prompt = new BiometricPrompt.Builder(activity)
+                .setTitle("Authorize a browser rules exception")
+                .setSubtitle(statement.origin())
+                .setDescription(statement.action().wireName() + " · " + statement.from().wireName()
+                    + " → " + statement.to().wireName())
                 .setAllowedAuthenticators(PROMPT_AUTH)
                 .build();
-            prompt.authenticate(new BiometricPrompt.CryptoObject(signer), cancellation, activity.getMainExecutor(),
-                new BiometricPrompt.AuthenticationCallback() {
-                    private boolean finished;
-
-                    @Override
-                    public void onAuthenticationError(int errorCode, CharSequence errString) {
-                        if (finished) return;
-                        finished = true;
-                        result.refused();
-                    }
-
-                    @Override
-                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult authentication) {
-                        if (finished) return;
-                        finished = true;
-                        var crypto = authentication.getCryptoObject();
-                        if (crypto == null || crypto.getSignature() != signer || cannotContinue(activity, cancellation)) {
-                            result.refused();
-                            return;
-                        }
-                        byte[] signature;
-                        try {
-                            signer.update(message);
-                            signature = signer.sign();
-                        } catch (GeneralSecurityException | RuntimeException e) {
-                            result.refused();
-                            return;
-                        }
-                        if (cannotContinue(activity, cancellation)) {
-                            result.refused();
-                            return;
-                        }
-                        result.signed(signature);
-                    }
-                });
         } catch (GeneralSecurityException | RuntimeException e) {
             result.refused();
+            return;
         }
+        var callback = new BiometricPrompt.AuthenticationCallback() {
+            private boolean finished;
+
+            @Override
+            public void onAuthenticationError(int errorCode, CharSequence errString) {
+                refuse();
+            }
+
+            void refuse() {
+                if (finished) return;
+                finished = true;
+                result.refused();
+            }
+
+            @Override
+            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult authentication) {
+                if (finished) return;
+                var crypto = authentication.getCryptoObject();
+                if (crypto == null || crypto.getSignature() != signer || cannotContinue(activity, statement, cancellation)) {
+                    refuse();
+                    return;
+                }
+                byte[] signature;
+                try {
+                    signer.update(message);
+                    signature = signer.sign();
+                } catch (GeneralSecurityException | RuntimeException e) {
+                    refuse();
+                    return;
+                }
+                if (!LocalKeyRegistration.verifySignature(publicKey, message, signature)
+                        || cannotContinue(activity, statement, cancellation)) {
+                    refuse();
+                    return;
+                }
+                finished = true;
+                result.signed(Base64.getEncoder().encodeToString(signature));
+            }
+        };
+        try {
+            prompt.authenticate(new BiometricPrompt.CryptoObject(signer), cancellation, activity.getMainExecutor(), callback);
+        } catch (RuntimeException e) {
+            callback.refuse();
+            return;
+        }
+        // The platform can return without a callback if cancellation won during prompt setup.
+        if (cancellation.isCanceled()) callback.refuse();
     }
 
-    private boolean cannotContinue(Activity activity, CancellationSignal cancellation) {
-        return cancellation.isCanceled() || activity.isFinishing() || activity.isDestroyed() || !hasSecureLock();
+    private boolean cannotContinue(Activity activity, RulesRelaxationStatement statement, CancellationSignal cancellation) {
+        return cancellation.isCanceled() || activity.isFinishing() || activity.isDestroyed() || !hasSecureLock()
+            || !statement.isCurrent(Instant.now().getEpochSecond());
+    }
+
+    private void requireEnabled() throws InvalidKeyException {
+        if (!enabled) throw new InvalidKeyException("A5 key operations are disabled");
     }
 
     private boolean hasSecureLock() {
@@ -231,7 +287,8 @@ public final class AndroidDeviceKeys {
         if (rules) {
             int timeout = info.getUserAuthenticationValidityDurationSeconds();
             // KeyInfo documents -1 for per-use keys. Keystore2 also returns 0 for the absent timeout tag.
-            if ((timeout != -1 && timeout != 0) || info.getUserAuthenticationType() != KEY_AUTH) {
+            if ((timeout != -1 && timeout != 0) || info.getUserAuthenticationType() != KEY_AUTH
+                    || info.isUserAuthenticationValidWhileOnBody()) {
                 throw new InvalidKeyException("Rules key must require strong biometric or device credential for each use");
             }
         }
@@ -240,10 +297,7 @@ public final class AndroidDeviceKeys {
 
     private static PublicKeyInfo describe(KeyStore store, String alias) throws GeneralSecurityException {
         var info = checkedKeyInfo(loadPrivateKey(store, alias), alias);
-        var certificate = store.getCertificate(alias);
-        if (certificate == null) throw new InvalidKeyException("Missing Android Keystore public certificate");
-        byte[] spki = certificate.getPublicKey().getEncoded();
-        LocalKeyRegistration.decodePublicKey(spki);
+        byte[] spki = loadPublicKey(store, alias).getEncoded();
         var level = SecurityLevel.UNKNOWN;
         if (Build.VERSION.SDK_INT >= 31) {
             level = switch (info.getSecurityLevel()) {
@@ -254,5 +308,11 @@ public final class AndroidDeviceKeys {
             };
         }
         return new PublicKeyInfo(spki, level, info.isUserAuthenticationRequirementEnforcedBySecureHardware());
+    }
+
+    private static ECPublicKey loadPublicKey(KeyStore store, String alias) throws GeneralSecurityException {
+        var certificate = store.getCertificate(alias);
+        if (certificate == null) throw new InvalidKeyException("Missing Android Keystore public certificate");
+        return LocalKeyRegistration.decodePublicKey(certificate.getPublicKey().getEncoded());
     }
 }

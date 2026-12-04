@@ -7,6 +7,7 @@ import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
+import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECFieldFp;
@@ -14,18 +15,24 @@ import java.security.spec.ECGenParameterSpec;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.Objects;
 
-/** Offline prototype registration and verification. This format has no server or approval authority. */
-public final class LocalKeyRegistration {
+/** In-memory fixture pins and the shared A5 P-256 verification primitives. */
+final class LocalKeyRegistration {
     public static final int VERSION = 1;
     static final String SIGNATURE = "SHA256withECDSA";
     private static final byte[] DOMAIN = "lemma.a5.local".getBytes(StandardCharsets.US_ASCII);
     private static final int MAX_PAYLOAD = 64 * 1024;
     private static final BigInteger ORDER = new BigInteger(
         "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16);
+    // id-ecPublicKey with prime256v1 and an uncompressed 65-byte point in a BIT STRING.
+    private static final byte[] P256_SPKI_PREFIX = {
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, (byte) 0x86, 0x48, (byte) 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+    };
 
     public enum Purpose {
         DEVICE_RESULT(1), RULES(2);
@@ -55,16 +62,32 @@ public final class LocalKeyRegistration {
         keys.put(purpose, key);
     }
 
-    public synchronized boolean verify(int version, Purpose purpose, byte[] payload, byte[] signature) {
-        if (version != VERSION || purpose == null || payload == null || payload.length > MAX_PAYLOAD
-                || signature == null || signature.length > 72) return false;
+    public synchronized boolean verifyDeviceResult(int version, byte[] payload, byte[] signature) {
+        if (version != VERSION || payload == null || payload.length > MAX_PAYLOAD) return false;
+        return verifySignature(keys.get(Purpose.DEVICE_RESULT), message(Purpose.DEVICE_RESULT, payload), signature);
+    }
+
+    public synchronized boolean verifyRules(RulesRelaxationStatement statement, String signatureBase64) {
+        if (statement == null || signatureBase64 == null || signatureBase64.length() < 12
+                || signatureBase64.length() > 96) return false;
+        byte[] signature;
+        try {
+            signature = Base64.getDecoder().decode(signatureBase64);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (!Base64.getEncoder().encodeToString(signature).equals(signatureBase64)) return false;
+        return verifySignature(keys.get(Purpose.RULES), statement.signingBytes(), signature);
+    }
+
+    static boolean verifySignature(ECPublicKey key, byte[] message, byte[] signature) {
+        if (key == null || signature == null || signature.length > 72) return false;
         byte[] encoded = signature.clone();
-        ECPublicKey key = keys.get(purpose);
-        if (key == null || !isDerSignature(encoded)) return false;
+        if (!isDerSignature(encoded)) return false;
         try {
             Signature verifier = Signature.getInstance(SIGNATURE);
             verifier.initVerify(key);
-            verifier.update(message(purpose, payload));
+            verifier.update(message);
             return verifier.verify(encoded);
         } catch (GeneralSecurityException e) {
             return false;
@@ -72,7 +95,7 @@ public final class LocalKeyRegistration {
     }
 
     static byte[] message(Purpose purpose, byte[] payload) {
-        Objects.requireNonNull(purpose, "purpose");
+        if (purpose != Purpose.DEVICE_RESULT) throw new IllegalArgumentException("Expected the device-result purpose");
         Objects.requireNonNull(payload, "payload");
         if (payload.length > MAX_PAYLOAD) throw new IllegalArgumentException("Offline payload exceeds limit");
         return ByteBuffer.allocate(DOMAIN.length + 7 + payload.length)
@@ -81,15 +104,16 @@ public final class LocalKeyRegistration {
     }
 
     static ECPublicKey decodePublicKey(byte[] spki) throws GeneralSecurityException {
-        if (spki == null || spki.length > 120) throw new InvalidKeyException("Invalid P-256 SPKI");
+        if (spki == null || spki.length != P256_SPKI_PREFIX.length + 64) throw new InvalidKeyException("Invalid P-256 SPKI");
         byte[] encoded = spki.clone();
+        if (!Arrays.equals(P256_SPKI_PREFIX, Arrays.copyOf(encoded, P256_SPKI_PREFIX.length))) {
+            throw new InvalidKeyException("Expected named-curve P-256 SPKI with an uncompressed public point");
+        }
         var key = KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(encoded));
         if (!(key instanceof ECPublicKey ec) || !Arrays.equals(encoded, key.getEncoded())) {
             throw new InvalidKeyException("Expected canonical EC SPKI");
         }
-        var parameters = AlgorithmParameters.getInstance("EC");
-        parameters.init(new ECGenParameterSpec("secp256r1"));
-        var p256 = parameters.getParameterSpec(ECParameterSpec.class);
+        var p256 = p256Parameters();
         var actual = ec.getParams();
         if (actual == null || !actual.getCurve().equals(p256.getCurve())
                 || !actual.getGenerator().equals(p256.getGenerator())
@@ -109,8 +133,25 @@ public final class LocalKeyRegistration {
         return ec;
     }
 
+    static ECParameterSpec p256Parameters() throws GeneralSecurityException {
+        var parameters = AlgorithmParameters.getInstance("EC");
+        parameters.init(new ECGenParameterSpec("secp256r1"));
+        return parameters.getParameterSpec(ECParameterSpec.class);
+    }
+
+    static String keyId(byte[] spki) throws GeneralSecurityException {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(spki);
+        var fingerprint = new StringBuilder(digest.length * 2);
+        for (byte value : digest) {
+            fingerprint.append(Character.forDigit((value & 0xf0) >>> 4, 16));
+            fingerprint.append(Character.forDigit(value & 0x0f, 16));
+        }
+        return fingerprint.toString();
+    }
+
     private static boolean isDerSignature(byte[] signature) {
-        if (signature.length < 8 || signature[0] != 0x30 || signature[1] != signature.length - 2) {
+        if (signature == null || signature.length < 8 || signature.length > 72
+                || signature[0] != 0x30 || signature[1] != signature.length - 2) {
             return false;
         }
         int offset = 2;

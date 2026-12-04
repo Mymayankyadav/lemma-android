@@ -15,13 +15,13 @@ import android.util.Base64;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.Signature;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -37,7 +37,8 @@ import static io.github.mymayankyadav.lemma.gateway.keys.LocalKeyRegistration.Pu
 import static io.github.mymayankyadav.lemma.gateway.keys.LocalKeyRegistration.VERSION;
 
 public final class KeyInstrumentation extends Instrumentation {
-    private static final byte[] PAYLOAD = "synthetic-a5-rule-or-result".getBytes(StandardCharsets.US_ASCII);
+    private static final String RULES_DEFAULTS_REVISION = "3b3efeb237e7c9c4b19e6d996d2b48b59bfab1a86acc5f33c0a41c14732af103";
+    private static final String RULES_OWNER = "owner-a5-fixture";
     private String mode;
 
     @Override
@@ -64,11 +65,17 @@ public final class KeyInstrumentation extends Instrumentation {
     private void runChecks() throws Exception {
         var context = getTargetContext();
         require("io.github.mymayankyadav.lemma.a5fixture".equals(context.getPackageName()), "Fixture UID only");
-        var keys = new AndroidDeviceKeys(context);
+        var keys = new AndroidDeviceKeys(context, true);
+        var disabledKeys = new AndroidDeviceKeys(context);
         var store = KeyStore.getInstance(KEYSTORE);
         store.load(null);
         if ("no-lock".equals(mode)) {
-            expectInvalid(() -> keys.signDeviceResult(PAYLOAD), "Missing device alias");
+            expectInvalid(disabledKeys::ensureDeviceKey, "Disabled device setup");
+            expectInvalid(disabledKeys::ensureRulesKey, "Disabled rules setup");
+            expectInvalid(() -> disabledKeys.signDeviceResult(new byte[]{1}), "Disabled device signing");
+            require(!store.containsAlias(DEVICE_ALIAS) && !store.containsAlias(RULES_ALIAS),
+                "Disabled key operations created an alias");
+            expectInvalid(() -> keys.signDeviceResult(new byte[]{1}), "Missing device alias");
         }
         var device = keys.ensureDeviceKey();
         var deviceKey = (PrivateKey) store.getKey(DEVICE_ALIAS, null);
@@ -78,21 +85,22 @@ public final class KeyInstrumentation extends Instrumentation {
         status("A5_DEVICE level=" + device.securityLevel() + " strongbox_feature="
             + context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE));
 
-        byte[] signature = keys.signDeviceResult(PAYLOAD);
+        var signed = RegistrationInstrumentationChecks.run(keys);
+        byte[] resultPayload = SignedDeviceResult.signingPayload(signed.context(), signed.resultUtf8());
+        byte[] signature = signed.signatureDer();
         var verifier = new LocalKeyRegistration();
         verifier.register(VERSION, DEVICE_RESULT, device.spki());
         verifier.register(VERSION, DEVICE_RESULT, device.spki());
-        require(verifier.verify(VERSION, DEVICE_RESULT, PAYLOAD, signature), "Device signature");
-        require(!verifier.verify(VERSION, DEVICE_RESULT, changed(PAYLOAD), signature), "Changed payload accepted");
-        require(!verifier.verify(VERSION, RULES, PAYLOAD, signature), "Unregistered rules purpose accepted");
-        require(!verifier.verify(2, DEVICE_RESULT, PAYLOAD, signature), "Wrong version accepted");
-        require(!verifier.verify(VERSION, DEVICE_RESULT, PAYLOAD, Arrays.copyOf(signature, signature.length + 1)),
+        require(verifier.verifyDeviceResult(VERSION, resultPayload, signature), "Device signature");
+        require(!verifier.verifyDeviceResult(VERSION, changed(resultPayload), signature), "Changed payload accepted");
+        require(!verifier.verifyDeviceResult(2, resultPayload, signature), "Wrong version accepted");
+        require(!verifier.verifyDeviceResult(VERSION, resultPayload, Arrays.copyOf(signature, signature.length + 1)),
             "Trailing DER accepted");
-        require(!verifier.verify(VERSION, DEVICE_RESULT, PAYLOAD, new byte[]{0x30, 6, 2, 1, 0, 2, 1, 1}),
+        require(!verifier.verifyDeviceResult(VERSION, resultPayload, new byte[]{0x30, 6, 2, 1, 0, 2, 1, 1}),
             "Zero DER scalar accepted");
         expectInvalid(() -> verifier.register(VERSION, RULES, new byte[]{0x30, 0}), "Malformed SPKI");
         expectInvalid(() -> verifier.register(VERSION, RULES, device.spki()), "Key reuse across purposes");
-        status("A5_VECTOR purpose=device spki=" + base64(device.spki()) + " payload=" + base64(PAYLOAD)
+        status("A5_VECTOR purpose=device spki=" + base64(device.spki()) + " payload=" + base64(resultPayload)
             + " signature=" + base64(signature));
 
         boolean secure = context.getSystemService(KeyguardManager.class).isDeviceSecure();
@@ -105,11 +113,13 @@ public final class KeyInstrumentation extends Instrumentation {
                     status("A5_RULES_REFUSED no_lock");
                 } else {
                     if (store.getKey(RULES_ALIAS, null) instanceof PrivateKey rulesKey) {
-                        requireUnauthenticatedRefusal(rulesKey, "after_lock_clear");
+                        requireUnauthenticatedRefusal(rulesKey,
+                            rulesStatement("unavailable-key", RULES_OWNER, Instant.now().getEpochSecond()), "after_lock_clear");
                     } else {
                         status("A5_RULES_ALIAS_UNAVAILABLE after_lock_clear");
                     }
-                    require(runPrompt(keys, false) == null, "Rules prompted or signed after lock clear");
+                    require(runPrompt(keys, rulesStatement("unavailable-key", RULES_OWNER, Instant.now().getEpochSecond()),
+                        false, true) == null, "Rules prompted or signed after lock clear");
                     status("A5_RULES_REFUSED after_lock_clear");
                 }
             }
@@ -130,32 +140,38 @@ public final class KeyInstrumentation extends Instrumentation {
                 status("A5_RULES_POLICY per_use=true timeout_metadata=" + timeout
                     + " biometric_or_credential=true level=" + rules.securityLevel()
                     + " hardware_auth=" + rules.hardwareEnforcedAuthentication());
-                requireUnauthenticatedRefusal(rulesKey, "without_prompt");
+                long now = Instant.now().getEpochSecond();
+                var statement = rulesStatement(rules.keyId(), RULES_OWNER, now);
+                requireUnauthenticatedRefusal(rulesKey, statement, "without_prompt");
+                require(!verifier.verifyRules(statement, base64(signature)), "Unregistered rules purpose accepted");
                 verifier.register(VERSION, RULES, rules.spki());
-                require(!verifier.verify(VERSION, RULES, PAYLOAD, signature), "Device signature accepted as rules");
+                require(!verifier.verifyRules(statement, base64(signature)), "Device signature accepted as rules");
                 var wrongKey = new LocalKeyRegistration();
                 wrongKey.register(VERSION, DEVICE_RESULT, rules.spki());
-                require(!wrongKey.verify(VERSION, DEVICE_RESULT, PAYLOAD, signature), "Wrong registration accepted");
+                require(!wrongKey.verifyDeviceResult(VERSION, resultPayload, signature), "Wrong registration accepted");
                 expectInvalid(() -> verifier.register(VERSION, DEVICE_RESULT, rules.spki()), "Registration replacement");
                 // A signature under the same public key also has to match its encoded purpose.
                 var otherPurpose = new LocalKeyRegistration();
                 otherPurpose.register(VERSION, RULES, device.spki());
-                require(!otherPurpose.verify(VERSION, RULES, PAYLOAD, signature), "Purpose was not authenticated");
+                require(!otherPurpose.verifyRules(statement, base64(signature)), "Purpose was not authenticated");
                 if ("secured".equals(mode)) {
-                    require(runPrompt(keys, true) == null, "Cancelled authentication signed");
+                    requireImmediateRulesRefusals(disabledKeys, keys, statement, now);
+                    require(runPrompt(keys, statement, true, false) == null, "Cancelled authentication signed");
                     status("A5_RULES_REFUSED cancelled");
                 } else {
-                    byte[] rulesSignature = runPrompt(keys, false);
+                    String rulesSignature = runPrompt(keys, statement, false, false);
                     require(rulesSignature != null, "System prompt did not return a signature");
-                    require(verifier.verify(VERSION, RULES, PAYLOAD, rulesSignature), "Rules signature did not verify");
-                    require(!verifier.verify(VERSION, RULES, changed(PAYLOAD), rulesSignature), "Changed rules accepted");
+                    require(verifier.verifyRules(statement, rulesSignature), "Rules signature did not verify");
+                    require(!verifier.verifyRules(rulesStatement(rules.keyId(), "other-owner", now), rulesSignature),
+                        "Changed rules owner accepted");
                     var sameKeyOtherPurpose = new LocalKeyRegistration();
                     sameKeyOtherPurpose.register(VERSION, DEVICE_RESULT, rules.spki());
-                    require(!sameKeyOtherPurpose.verify(VERSION, DEVICE_RESULT, PAYLOAD, rulesSignature),
+                    require(!sameKeyOtherPurpose.verifyDeviceResult(VERSION, statement.signingBytes(),
+                            Base64.decode(rulesSignature, Base64.DEFAULT)),
                         "Rules signature accepted for other purpose under the same key");
-                    status("A5_VECTOR purpose=rules spki=" + base64(rules.spki()) + " payload=" + base64(PAYLOAD)
-                        + " signature=" + base64(rulesSignature));
-                    requireUnauthenticatedRefusal(rulesKey, "after_success_new_operation");
+                    status("A5_VECTOR purpose=rules spki=" + base64(rules.spki())
+                        + " payload=" + base64(statement.signingBytes()) + " signature=" + rulesSignature);
+                    requireUnauthenticatedRefusal(rulesKey, statement, "after_success_new_operation");
                 }
             }
             default -> throw new AssertionError("Unknown fixture mode");
@@ -163,19 +179,74 @@ public final class KeyInstrumentation extends Instrumentation {
         status("A5_VERIFIER altered_payload wrong_key wrong_purpose wrong_version malformed_der malformed_spki");
     }
 
-    private byte[] runPrompt(AndroidDeviceKeys keys, boolean cancel) throws InterruptedException {
+    private static RulesRelaxationStatement rulesStatement(String keyId, String ownerId, long now) {
+        return new RulesRelaxationStatement(keyId, ownerId, "phone-a5-fixture", "session-a5-fixture", "a".repeat(64),
+            RULES_DEFAULTS_REVISION, "https://general.fixture.invalid", RulesRelaxationStatement.Action.READ,
+            RulesRelaxationStatement.Preset.STANDARD, RulesRelaxationStatement.Decision.SESSION_ONLY,
+            RulesRelaxationStatement.Decision.ALLOW, now - 30, now + 240);
+    }
+
+    private void requireImmediateRulesRefusals(AndroidDeviceKeys disabledKeys, AndroidDeviceKeys keys,
+            RulesRelaxationStatement statement, long now) {
+        var intent = new Intent(getTargetContext(), KeyFixtureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var activity = (KeyFixtureActivity) startActivitySync(intent);
+        runOnMainSync(() -> {
+            try {
+                requireImmediateRefusal(disabledKeys, activity, statement, new CancellationSignal());
+                requireImmediateRefusal(keys, activity, rulesStatement(statement.keyId(), RULES_OWNER, now - 300),
+                    new CancellationSignal());
+                requireImmediateRefusal(keys, activity, rulesStatement("other-key", RULES_OWNER, now), new CancellationSignal());
+                var cancelled = new CancellationSignal();
+                cancelled.cancel();
+                requireImmediateRefusal(keys, activity, statement, cancelled);
+                var cancelledDuringSetup = new CancellationSignal();
+                activity.cancelAtBiometricServiceLookup = cancelledDuringSetup;
+                requireImmediateRefusal(keys, activity, statement, cancelledDuringSetup);
+                require(activity.cancelAtBiometricServiceLookup == null, "Biometric lookup did not trigger cancellation");
+                activity.finish();
+                requireImmediateRefusal(keys, activity, statement, new CancellationSignal());
+            } finally {
+                activity.finish();
+            }
+        });
+        status("A5_RULES_REFUSED disabled expired wrong_key pre_cancelled cancelled_during_setup finishing_activity");
+    }
+
+    private void requireImmediateRefusal(AndroidDeviceKeys keys, Activity activity, RulesRelaxationStatement statement,
+            CancellationSignal cancellation) {
+        var refused = new AtomicInteger();
+        try {
+            keys.authenticateAndSignRules(activity, statement, cancellation, new AndroidDeviceKeys.RulesResult() {
+                @Override
+                public void signed(String signatureBase64) {
+                    throw new AssertionError("Unexpected rules signature");
+                }
+
+                @Override
+                public void refused() {
+                    refused.incrementAndGet();
+                }
+            });
+            require(refused.get() == 1, "Rules call did not refuse immediately");
+        } finally {
+            cancellation.cancel();
+        }
+    }
+
+    private String runPrompt(AndroidDeviceKeys keys, RulesRelaxationStatement statement, boolean cancel,
+            boolean immediate) throws InterruptedException {
         var intent = new Intent(getTargetContext(), KeyFixtureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         var activity = startActivitySync(intent);
         var cancellation = new CancellationSignal();
-        var result = new AtomicReference<byte[]>();
+        var result = new AtomicReference<String>();
         var callbacks = new AtomicInteger();
         var cancelledAtRefusal = new AtomicBoolean();
         var completed = new CountDownLatch(1);
         try {
             runOnMainSync(() -> {
-                keys.authenticateAndSignRules(activity, PAYLOAD, cancellation, new AndroidDeviceKeys.RulesResult() {
+                keys.authenticateAndSignRules(activity, statement, cancellation, new AndroidDeviceKeys.RulesResult() {
                     @Override
-                    public void signed(byte[] signature) {
+                    public void signed(String signature) {
                         result.set(signature);
                         callbacks.incrementAndGet();
                         completed.countDown();
@@ -188,6 +259,7 @@ public final class KeyInstrumentation extends Instrumentation {
                         completed.countDown();
                     }
                 });
+                if (immediate) require(callbacks.get() == 1, "Rules call did not refuse immediately");
                 if (cancel) {
                     new Handler(Looper.getMainLooper()).postDelayed(cancellation::cancel, 1000);
                 }
@@ -204,11 +276,11 @@ public final class KeyInstrumentation extends Instrumentation {
         }
     }
 
-    private void requireUnauthenticatedRefusal(PrivateKey key, String scenario) throws Exception {
+    private void requireUnauthenticatedRefusal(PrivateKey key, RulesRelaxationStatement statement, String scenario) throws Exception {
         try {
             var signer = Signature.getInstance(LocalKeyRegistration.SIGNATURE);
             signer.initSign(key);
-            signer.update(LocalKeyRegistration.message(RULES, PAYLOAD));
+            signer.update(statement.signingBytes());
             signer.sign();
         } catch (GeneralSecurityException e) {
             for (Throwable cause = e; cause != null; cause = cause.getCause()) {
