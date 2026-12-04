@@ -104,10 +104,15 @@ fun LemmaAction(label: String, onClick: () -> Unit, modifier: Modifier = Modifie
         hovered -> colors.actionHover
         else -> colors.actionBg
     }
-    val outline = if (focused) Modifier.border(2.dp, Color(colors.focusRing), shape) else Modifier
+    val outline = if (focused) {
+        Modifier.border(2.dp, Color(colors.focusRing), RoundedCornerShape(LemmaTokens.Shape.radius2.dp))
+    } else {
+        Modifier
+    }
     Box(
-        modifier.sizeIn(minWidth = LemmaTokens.Shape.button.dp, minHeight = LemmaTokens.Shape.button.dp).clip(shape)
-            .background(Color(fill)).then(outline)
+        modifier.then(outline).padding(LemmaTokens.Space.space1.dp)
+            .sizeIn(minWidth = LemmaTokens.Shape.button.dp, minHeight = LemmaTokens.Shape.button.dp)
+            .clip(shape).background(Color(fill))
             .clickable(interactionSource = interactions, indication = null, role = Role.Button, onClick = onClick)
             .padding(horizontal = LemmaTokens.Space.space4.dp),
         contentAlignment = Alignment.Center,

@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
@@ -57,6 +58,8 @@ class ThemeActivity : ComponentActivity() {
 
     @Volatile internal var rendered: Rendered? = null
         private set
+    @Volatile internal var resetFocused = false
+        private set
     internal val bounds = mutableMapOf<String, Rect>()
 
     internal data class Rendered(val label: String, val colors: LemmaColors, val appearance: LemmaAppearance)
@@ -81,7 +84,11 @@ class ThemeActivity : ComponentActivity() {
                         LemmaText("f(x) = x + 1", LemmaTextRole.Math)
                     }
                     AppearanceControls(choice)
-                    LemmaAction("Reset appearance", appearancePreferences::reset, Modifier.width(220.dp).sample("action"))
+                    LemmaAction(
+                        "Reset appearance",
+                        appearancePreferences::reset,
+                        Modifier.width(220.dp).sample("action").onFocusChanged { resetFocused = it.isFocused },
+                    )
                 }
             }
         }

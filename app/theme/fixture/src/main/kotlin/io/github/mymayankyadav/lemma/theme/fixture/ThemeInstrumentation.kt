@@ -5,6 +5,7 @@ import android.app.Application
 import android.app.Instrumentation
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
@@ -13,6 +14,7 @@ import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -92,6 +94,7 @@ class ThemeInstrumentation : Instrumentation() {
             }
             validateRendered(activity, expected, "warm-paper")
             screenshot(activity, expected.getJSONObject("warm-paper"), "warm-paper")
+            checkActionFocus(activity, expected.getJSONObject("warm-paper"))
 
             select(activity, restartChoice)
             validateRendered(activity, expected, "catppuccin-latte-dark-oled-high")
@@ -168,10 +171,11 @@ class ThemeInstrumentation : Instrumentation() {
                 contrast(colors.textOnAction, colors.actionHover, 4.5, "$id hover")
                 contrast(colors.textOnAction, colors.actionPressed, 4.5, "$id pressed")
                 contrast(colors.focusRing, colors.surfacePage, 3.0, "$id focus/page")
+                contrast(colors.focusRing, colors.surfaceRaised, 3.0, "$id focus/panel")
                 contrast(colors.borderDefault, colors.surfaceRaised, 3.0, "$id border/panel")
             }
         }
-        report("A15_CONTRAST 12_variants 8_pairs_each")
+        report("A15_CONTRAST 12_variants 9_pairs_each")
     }
 
     private fun checkSystemMode(activity: ThemeActivity, expected: JSONObject) {
@@ -297,29 +301,68 @@ class ThemeInstrumentation : Instrumentation() {
     }
 
     private fun screenshot(activity: ThemeActivity, expected: JSONObject, id: String) {
-        var regions = emptyMap<String, Rect>()
-        val origin = IntArray(2)
-        await("placed theme surfaces") {
-            runOnMainSync {
-                regions = activity.bounds.toMap()
-                activity.window.decorView.getLocationOnScreen(origin)
-            }
-            regions.takeIf { it.keys.containsAll(listOf("page", "panel", "action")) }
-        }
-        waitForIdleSync()
+        val regions = screenBounds(activity, "page", "panel", "action")
+        val page = regions.getValue("page")
+        val panel = regions.getValue("panel")
+        val action = regions.getValue("action")
         val samples = listOf(
-            Triple("surface.page", regions.getValue("page"), 0.02f),
-            Triple("surface.raised", regions.getValue("panel"), 0.92f),
-            Triple("action.bg", regions.getValue("action"), 0.90f),
+            PaintSample("surface.page", page.left + page.width * 0.02f, page.top + page.height * 0.12f),
+            PaintSample("surface.raised", panel.left + panel.width * 0.92f, panel.center.y),
+            PaintSample("action.bg", action.left + action.width * 0.90f, action.center.y),
         )
+        val bitmap = capturePaints(expected, samples, id)
+        try {
+            val directory = requireNotNull(activity.getExternalFilesDir(null))
+            File(directory, "$id.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally {
+            bitmap.recycle()
+        }
+        report("A15_SCREENSHOT $id page_panel_action_match_core_reference")
+    }
+
+    private fun checkActionFocus(activity: ThemeActivity, expected: JSONObject) {
+        repeat(AppearanceMode.entries.size + ColourFamily.entries.size + 2) {
+            if (!activity.resetFocused) {
+                sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
+                waitForIdleSync()
+            }
+        }
+        check(activity.resetFocused) { "Keyboard navigation did not focus the reset action" }
+        val action = screenBounds(activity, "action").getValue("action")
+        val density = activity.resources.displayMetrics.density
+        capturePaints(
+            expected,
+            listOf(
+                PaintSample("focus.ring", action.left + density, action.center.y),
+                PaintSample("surface.page", action.left + 3 * density, action.center.y),
+            ),
+            "keyboard focus",
+        ).recycle()
+        report("A15_ACTION_FOCUS keyboard_outline_and_surface_gap")
+    }
+
+    private fun screenBounds(activity: ThemeActivity, vararg names: String): Map<String, Rect> =
+        await("placed theme surfaces") {
+            var regions = emptyMap<String, Rect>()
+            runOnMainSync {
+                val origin = IntArray(2)
+                activity.window.decorView.getLocationOnScreen(origin)
+                val offset = Offset(origin[0].toFloat(), origin[1].toFloat())
+                regions = activity.bounds.mapValues { (_, bounds) -> bounds.translate(offset) }
+            }
+            regions.takeIf { it.keys.containsAll(names.toList()) }
+        }
+
+    private data class PaintSample(val role: String, val x: Float, val y: Float)
+
+    private fun capturePaints(expected: JSONObject, samples: List<PaintSample>, id: String): Bitmap {
+        waitForIdleSync()
         var lastMismatch = "no screen capture"
-        val bitmap = try {
+        return try {
             await("screenshot paints for $id") {
                 val capture = uiAutomation.takeScreenshot() ?: return@await null
-                for ((role, rect, xFraction) in samples) {
-                    val x = origin[0] + (rect.left + rect.width * xFraction).toInt()
-                    val y = origin[1] + (if (role == "surface.page") rect.top + rect.height * 0.12f else rect.center.y).toInt()
-                    val observed = capture.getPixel(x, y)
+                for ((role, x, y) in samples) {
+                    val observed = capture.getPixel(x.toInt(), y.toInt())
                     if (observed != Color.parseColor(expected.getString(role))) {
                         lastMismatch = "$role at $x,$y was ${Integer.toHexString(observed)}"
                         capture.recycle()
@@ -331,15 +374,6 @@ class ThemeInstrumentation : Instrumentation() {
         } catch (failure: IllegalStateException) {
             throw IllegalStateException("$id screenshot did not match Core: $lastMismatch", failure)
         }
-        try {
-            val directory = requireNotNull(activity.getExternalFilesDir(null))
-            File(directory, "$id.png").outputStream().use {
-                check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
-            }
-        } finally {
-            bitmap.recycle()
-        }
-        report("A15_SCREENSHOT $id page_panel_action_match_core_reference")
     }
 
     private fun checkFontResources(activity: ThemeActivity) {

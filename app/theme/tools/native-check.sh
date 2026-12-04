@@ -21,6 +21,7 @@ sdk=$(guest getprop ro.build.version.sdk)
 case "$sdk" in
     24) fingerprint='Android/sdk_phone_x86/generic_x86:7.0/NYC/4174735:userdebug/test-keys' ;;
     25) fingerprint='Android/sdk_phone_x86/generic_x86:7.1.1/NYC/4931657:userdebug/test-keys' ;;
+    29) fingerprint='Android/sdk_phone_x86/generic_x86:10/QSR1.210820.001/7663313:userdebug/test-keys' ;;
     36) fingerprint='Android/sdk_phone64_x86_64/emu64x:16/BE2A.250530.026.D1/13818094:userdebug/test-keys' ;;
     *) echo "Unsupported disposable emulator API $sdk" >&2; exit 2 ;;
 esac
@@ -28,14 +29,16 @@ esac
 [[ $(guest getprop ro.build.fingerprint) == "$fingerprint" ]]
 [[ $(guest getprop sys.boot_completed) == 1 ]]
 [[ -z $(guest pm list packages "$package") ]]
-if [[ "$sdk" == 36 ]]; then
+if (( sdk >= 29 )); then
     [[ $(guest am get-started-user-state 0) == RUNNING_UNLOCKED ]]
+fi
+if [[ "$sdk" == 36 ]]; then
     guest cmd connectivity airplane-mode enable
     guest svc wifi disable
 else
     guest settings put global airplane_mode_on 1
-    guest svc data disable
-    # Nougat's shell UID lacks CHANGE_WIFI_STATE on these userdebug images.
+    # Use the userdebug emulator's privileged shell for the legacy radio commands.
+    guest su 0 svc data disable
     guest su 0 svc wifi disable
 fi
 [[ $(guest settings get global airplane_mode_on) == 1 ]]
@@ -59,12 +62,12 @@ grep -Fx 'Signer #1 certificate DN: CN=Disposable Lemma A15 fixture' <<< "$certi
 timeout 120 "${device[@]}" install "$apk"
 trap 'timeout 25 "${device[@]}" shell pm uninstall "$package" >/dev/null 2>&1 || true' EXIT
 installed_path=$(guest pm path "$package")
-[[ "$installed_path" =~ ^package:/data/app/[^[:space:]]+/base\.apk$ ]]
+[[ "$installed_path" =~ ^package:/data/app/[[:alnum:]_./~=-]+/base\.apk$ ]]
 installed=$(timeout 30 "${device[@]}" exec-out cat "${installed_path#package:}" | sha256sum | cut -d' ' -f1)
 [[ "$installed" == "$built" ]]
 printf 'A15 installed APK SHA-256 %s\n' "$installed"
 guest input keyevent KEYCODE_WAKEUP
-if [[ "$sdk" == 36 ]]; then
+if (( sdk >= 29 )); then
     guest wm dismiss-keyguard
 else
     guest input keyevent KEYCODE_MENU
@@ -80,10 +83,11 @@ run_phase() {
 
 run_phase full
 grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FONTS distinct_metrics=7 monospaced_numbers=true' "$evidence/full.log"
-grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_CONTRAST 12_variants 8_pairs_each' "$evidence/full.log"
+grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_CONTRAST 12_variants 9_pairs_each' "$evidence/full.log"
+grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_ACTION_FOCUS keyboard_outline_and_surface_gap' "$evidence/full.log"
 grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_FIXTURE_CONTROLS fresh_auto_warm mode_family_contrast_recreated reset' "$evidence/full.log"
 grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_APPEARANCE all_palette_variants app_preferences legacy' "$evidence/full.log"
-if [[ "$sdk" == 36 ]]; then
+if (( sdk >= 29 )); then
     grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_SYSTEM live_day_night_all_families explicit_day' "$evidence/full.log"
 else
     grep -Fx 'INSTRUMENTATION_STATUS: stream=A15_SYSTEM auto_uses_device_configuration' "$evidence/full.log"
