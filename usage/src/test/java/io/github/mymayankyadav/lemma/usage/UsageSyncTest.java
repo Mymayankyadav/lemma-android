@@ -138,6 +138,32 @@ public final class UsageSyncTest {
             new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 12)), totals.finish());
     }
 
+    @Test public void overlappingInstancesOfTheSameActivityCountOnceUntilBothPause() {
+        String app = "example.listed";
+        String activity = "SharedActivity";
+        ForegroundUsage totals = new ForegroundUsage(0, 60 * MINUTE, Set.of(app), id -> "maps");
+        totals.accept(0, RESUMED, app, activity);
+        totals.accept(5 * MINUTE, RESUMED, app, activity);
+        totals.accept(8 * MINUTE, PAUSED, app, activity);
+        totals.accept(9 * MINUTE, STOPPED, app, activity);
+        totals.accept(12 * MINUTE, PAUSED, app, activity);
+        totals.accept(13 * MINUTE, STOPPED, app, activity);
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 12),
+            new UsageHost.Row(UsageHost.Dimension.APP, app, 12)), totals.finish());
+    }
+
+    @Test public void resumingClearsThePriorPauseBeforeAStopWithoutPause() {
+        String app = "example.listed";
+        String activity = "SharedActivity";
+        ForegroundUsage totals = new ForegroundUsage(0, 60 * MINUTE, Set.of(app), id -> "maps");
+        totals.accept(0, RESUMED, app, activity);
+        totals.accept(5 * MINUTE, PAUSED, app, activity);
+        totals.accept(10 * MINUTE, RESUMED, app, activity);
+        totals.accept(15 * MINUTE, STOPPED, app, activity);
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 10),
+            new UsageHost.Row(UsageHost.Dimension.APP, app, 10)), totals.finish());
+    }
+
     private UsageSync.Result run() {
         return sync.syncPendingDays("owner-a", DAY.plusDays(1), ZONE,
             Set.of("example.listed", "example.unused"), cursor);
