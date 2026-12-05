@@ -118,11 +118,11 @@ async function verifyProvenance(path, hashes, directory) {
         if (attestations.length) {
             const bundles = [];
             for (const entry of attestations) {
-                if (entry.bundle_url) {
+                if (entry.bundle) {
+                    bundles.push(JSON.stringify(entry.bundle));
+                } else if (entry.bundle_url) {
                     download(new URL(entry.bundle_url), objectFile, maxBundleBytes);
                     bundles.push(JSON.stringify(JSON.parse(decodeAttestationBundle(await readFile(objectFile)))));
-                } else if (entry.bundle) {
-                    bundles.push(JSON.stringify(entry.bundle));
                 } else {
                     throw new Error('GitHub returned no attestation bundle or bundle URL');
                 }
