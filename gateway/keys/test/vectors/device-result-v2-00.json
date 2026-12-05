@@ -1,0 +1,13 @@
+{
+  "result_json": "{\"command_id\":\"00000000-0000-4000-8000-000000000102\",\"completed_at\":\"2026-01-01T00:00:05Z\",\"protocol_version\":2,\"result\":{\"outcome\":\"done\",\"receipt\":{\"kind\":\"opened\",\"tab_ref\":\"fixture-new-tab\"}}}",
+  "context": {
+    "account_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "device_id": "00000000-0000-4000-8000-000000000103",
+    "command_id": "00000000-0000-4000-8000-000000000102",
+    "session_id": "00000000-0000-4000-8000-000000000101"
+  },
+  "signing_bytes_hex": "6c656d6d612e61352e6c6f63616c000101000000786c656d6d612e6465766963652d726573756c742e763100aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa00000000000040008000000000000103000000000000400080000000000001020100000000000040008000000000000101396dda85675c16f9f70475fa4ad9f85f1a44c7c4f0c007c0b1410a012ce0084f",
+  "device_key": "p256v1:AnIBi6AXVT9a23Ns84EzEcPBjrNtCEx4OYV7VAacb00M",
+  "public_key_spki_base64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcgGLoBdVP1rbc2zzgTMRw8GOs20ITHg5hXtUBpxvTQwXxiE1cb1bi1rLO1oJCetxA7tg1tGwEZv8nxbqlwSNhg==",
+  "signature_der_base64": "MEYCIQDae53OHEk3v3xkzFIPbjGFHBUttIe0X0RHxA01tCXX9AIhANBy0arIYJtu2xx2QWM4JBJ8MiKbk5ZaiSdWDnjN0TBh"
+}
