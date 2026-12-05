@@ -159,6 +159,35 @@ public final class ImapReadClientTest {
         }
     }
 
+    @Test public void queuedInboxResultsCannotBeShownAfterTheLoginChanges() throws Exception {
+        Inbox inbox = new Inbox(77, 43, 42, "05-Dec-2026");
+        try (Fixture server = new Fixture(List.of(inbox, inbox), false); MailCredential credential = login()) {
+            MailVault vault = testVault(server);
+            vault.saveAccount(credential);
+            MailIndexSync sync = new MailIndexSync(vault, server.client("localhost"));
+            MailIndexSync.Result beforeReplacement = sync.run(() -> true, row -> {
+                throw new IOException("Synthetic index failure");
+            }, NOW);
+            assertEquals(MailIndexSync.Status.RETRY, beforeReplacement.status());
+            assertEquals(vault.accountRevision(), beforeReplacement.revision());
+            assertEquals(1, beforeReplacement.recent().size());
+
+            vault.saveAccount(credential);
+            assertFalse(vault.withCurrentRevision(beforeReplacement.revision(),
+                () -> fail("A result queued before login replacement must not publish")));
+
+            MailIndexSync.Result beforeDisconnect = sync.run(() -> true, row -> {}, NOW);
+            assertEquals(MailIndexSync.Status.SYNCED, beforeDisconnect.status());
+            assertEquals(vault.accountRevision(), beforeDisconnect.revision());
+            assertEquals(1, beforeDisconnect.recent().size());
+
+            vault.disconnect();
+            assertFalse(vault.withCurrentRevision(beforeDisconnect.revision(),
+                () -> fail("A result queued before disconnect must not publish")));
+            server.done();
+        }
+    }
+
     @Test public void indexSkipsMailOutsideTheInitialThirtyDays() throws Exception {
         try (Fixture server = new Fixture(List.of(new Inbox(77, 43, 42, "05-Nov-2026")), false);
              MailCredential credential = login()) {

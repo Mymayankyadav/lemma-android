@@ -18,8 +18,15 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
@@ -34,6 +41,7 @@ final class MailVault {
     private static final String AUTH = "account";
     private static final int MAX_INDEX_BYTES = 256 * 1024;
     private static final Object STORAGE_LOCK = new Object();
+    private static final Map<Path, Set<Runnable>> ACCOUNT_LISTENERS = new HashMap<>();
     private static final String INDEX_PREFIX = "index-";
     private static final String BODY_PREFIX = "body-";
     private final Path root;
@@ -57,16 +65,19 @@ final class MailVault {
             throw new IOException("Invalid IMAP login");
         }
         ByteBuffer plain = ByteBuffer.allocate(4 + user.length + credential.password.length * Character.BYTES);
+        boolean replaced = false;
         try {
             plain.putInt(user.length).put(user);
             for (char character : credential.password) plain.putChar(character);
             synchronized (STORAGE_LOCK) {
                 write(AUTH, plain.array(), null);
+                replaced = true;
                 clearFiles(INDEX_PREFIX);
                 clearFiles(BODY_PREFIX);
             }
         } finally {
             Arrays.fill(plain.array(), (byte) 0);
+            if (replaced) notifyAccountChanged();
         }
     }
 
@@ -113,6 +124,29 @@ final class MailVault {
             action.run();
             return true;
         }
+    }
+
+    void addAccountListener(Runnable listener) {
+        synchronized (STORAGE_LOCK) {
+            ACCOUNT_LISTENERS.computeIfAbsent(root, path -> new HashSet<>()).add(listener);
+        }
+    }
+
+    void removeAccountListener(Runnable listener) {
+        synchronized (STORAGE_LOCK) {
+            Set<Runnable> listeners = ACCOUNT_LISTENERS.get(root);
+            if (listeners == null) return;
+            listeners.remove(listener);
+            if (listeners.isEmpty()) ACCOUNT_LISTENERS.remove(root);
+        }
+    }
+
+    private void notifyAccountChanged() {
+        List<Runnable> listeners;
+        synchronized (STORAGE_LOCK) {
+            listeners = new ArrayList<>(ACCOUNT_LISTENERS.getOrDefault(root, Collections.emptySet()));
+        }
+        listeners.forEach(Runnable::run);
     }
 
     MailIndexState readIndex(String revision) throws IOException, GeneralSecurityException {
@@ -209,10 +243,15 @@ final class MailVault {
     }
 
     void disconnect() throws IOException {
-        synchronized (STORAGE_LOCK) {
-            Files.deleteIfExists(root.resolve(AUTH));
-            clearFiles(INDEX_PREFIX);
-            clearFiles(BODY_PREFIX);
+        boolean disconnected = false;
+        try {
+            synchronized (STORAGE_LOCK) {
+                disconnected = Files.deleteIfExists(root.resolve(AUTH));
+                clearFiles(INDEX_PREFIX);
+                clearFiles(BODY_PREFIX);
+            }
+        } finally {
+            if (disconnected) notifyAccountChanged();
         }
     }
 

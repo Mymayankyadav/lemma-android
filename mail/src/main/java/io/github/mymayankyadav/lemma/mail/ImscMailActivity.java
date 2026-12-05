@@ -19,8 +19,6 @@ import jakarta.mail.MessagingException;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.time.Instant;
-import java.util.Collections;
-import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -36,10 +34,14 @@ public final class ImscMailActivity extends Activity {
     private Button sync;
     private Button inbox;
     private Button disconnect;
-    private List<MailMessage> messages = Collections.emptyList();
+    private MailIndexSync.Result inboxIndex;
+    private AlertDialog preview;
     private boolean busy;
-    private boolean openedInbox;
+    private String openedRevision;
     private volatile boolean closed;
+    private final Runnable onAccountChanged = () -> runOnUiThread(() -> {
+        if (!closed) refresh();
+    });
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -68,6 +70,7 @@ public final class ImscMailActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
         setContentView(scroll);
+        if (vault != null) vault.addAccountListener(onAccountChanged);
         refresh();
         if (vault != null) {
             ImscMailJob.scheduleCacheExpiry(this);
@@ -88,10 +91,8 @@ public final class ImscMailActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (!current()) messages = Collections.emptyList();
-        refresh();
-        if (current() && vault.hasAccount() && !busy && !openedInbox) {
-            openedInbox = true;
+        String revision = refresh();
+        if (revision != null && !revision.equals(openedRevision) && !busy) {
             ImscMailJob.schedulePeriodic(this);
             sync();
         }
@@ -101,16 +102,37 @@ public final class ImscMailActivity extends Activity {
         return !closed && vault != null && owner.equals(host.mailOwnerId()) && server.equals(host.imscServer());
     }
 
-    private void refresh() {
+    private String refresh() {
         boolean ready = current();
         boolean connected = ready && vault.hasAccount();
+        String revision = connected ? accountRevision() : null;
+        clearStaleInbox(revision);
         connect.setEnabled(ready && !busy);
         connect.setText(connected ? "Update IMSc login" : "Connect IMSc mail");
         sync.setEnabled(connected && !busy);
         disconnect.setEnabled(connected && !busy);
-        inbox.setEnabled(connected && !busy && !messages.isEmpty());
-        status.setText(ready ? connected ? "IMSc mail is connected." : "IMSc mail is off."
-            : host == null || owner == null ? "Sign in to set up IMSc mail." : "IMSc mail is unavailable.");
+        inbox.setEnabled(connected && !busy && inboxIndex != null && !inboxIndex.recent().isEmpty());
+        if (!busy) {
+            status.setText(ready ? connected ? "IMSc mail is connected." : "IMSc mail is off."
+                : host == null || owner == null ? "Sign in to set up IMSc mail." : "IMSc mail is unavailable.");
+        }
+        return revision;
+    }
+
+    private String accountRevision() {
+        try {
+            return vault.accountRevision();
+        } catch (IOException unavailable) {
+            return null;
+        }
+    }
+
+    private void clearStaleInbox(String revision) {
+        if (inboxIndex == null || inboxIndex.revision().equals(revision)) return;
+        inboxIndex = null;
+        if (preview == null) return;
+        preview.dismiss();
+        preview = null;
     }
 
     private void askForLogin() {
@@ -164,7 +186,7 @@ public final class ImscMailActivity extends Activity {
             try (credential) {
                 if (!current()) return;
                 vault.saveAccount(credential);
-                finish("IMSc login saved on this phone.", Collections.emptyList(), () -> {
+                finish("IMSc login saved on this phone.", () -> {
                     ImscMailJob.schedulePeriodic(this);
                     sync();
                 });
@@ -174,33 +196,42 @@ public final class ImscMailActivity extends Activity {
 
     private void sync() {
         if (!current() || busy) return;
+        openedRevision = accountRevision();
+        if (openedRevision == null) {
+            refresh();
+            return;
+        }
         start("Reading inbox index…", () -> {
             MailIndexSync task = new MailIndexSync(vault, imap);
             MailIndexSync.Result result = task.run(this::current,
                 message -> LifeMailIndex.upsert(host.mailIndexSession(), owner, message, Instant.now()),
                 Instant.now());
-            String message = switch (result.status()) {
-                case SYNCED -> "Inbox index synced.";
-                case DISABLED -> "Connect IMSc mail first.";
-                case RETRY -> "The inbox index could not be refreshed.";
-            };
-            finish(message, result.recent(), null);
+            finish("", () -> showForLogin(result.revision(), () -> {
+                clearStaleInbox(result.revision());
+                inboxIndex = result;
+                openedRevision = result.revision();
+                refresh();
+                status.setText(result.status() == MailIndexSync.Status.SYNCED
+                    ? "Inbox index synced." : "The inbox index could not be refreshed.");
+            }));
         });
     }
 
     private void openInbox() {
-        if (!current() || busy || messages.isEmpty()) return;
-        List<MailMessage> shown = messages;
-        String[] subjects = shown.stream().map(MailMessage::subject).toArray(String[]::new);
-        new AlertDialog.Builder(this).setTitle("IMSc inbox")
-            .setItems(subjects, (dialog, index) -> openBody(shown.get(index))).show();
+        MailIndexSync.Result shown = inboxIndex;
+        if (!current() || busy || shown == null || shown.recent().isEmpty()) return;
+        showForLogin(shown.revision(), () -> {
+            String[] subjects = shown.recent().stream().map(MailMessage::subject).toArray(String[]::new);
+            preview = new AlertDialog.Builder(this).setTitle("IMSc inbox")
+                .setItems(subjects, (dialog, index) -> openBody(shown.revision(), shown.recent().get(index)))
+                .show();
+        });
     }
 
-    private void openBody(MailMessage message) {
+    private void openBody(String revision, MailMessage message) {
         if (!current() || busy) return;
         start("Opening message…", () -> {
             Instant now = Instant.now();
-            String revision = vault.accountRevision();
             try (MailCredential credential = vault.readAccount()) {
                 if (credential == null || !current() || !vault.isCurrentRevision(revision)) {
                     discardOpenedBody();
@@ -222,26 +253,30 @@ public final class ImscMailActivity extends Activity {
                     ImscMailJob.scheduleCacheExpiry(this);
                 }
                 MailBody result = body;
-                finish("", null, () -> showBody(revision, message.subject(), result));
+                finish("", () -> showBody(revision, message.subject(), result));
             }
         });
     }
 
     private void showBody(String revision, String subject, MailBody body) {
         String text = body.html() ? Html.fromHtml(body.text(), Html.FROM_HTML_MODE_COMPACT).toString() : body.text();
+        showForLogin(revision, () -> preview = new AlertDialog.Builder(this).setTitle(subject).setMessage(text)
+            .setPositiveButton("Close", null).show());
+    }
+
+    private void showForLogin(String revision, Runnable display) {
         try {
-            if (vault.withCurrentRevision(revision, () -> {
-                if (current()) new AlertDialog.Builder(this).setTitle(subject).setMessage(text)
-                    .setPositiveButton("Close", null).show();
+            if (current() && vault.withCurrentRevision(revision, () -> {
+                if (current()) display.run();
             })) return;
         } catch (IOException unavailable) {
-            // A body is unavailable if we cannot check its login revision.
+            // The inbox is unavailable if the login revision cannot be checked.
         }
-        discardOpenedBody();
+        refresh();
     }
 
     private void discardOpenedBody() {
-        finish("The IMSc login changed. Refresh the inbox.", Collections.emptyList(), null);
+        finish("The IMSc login changed. Refresh the inbox.", null);
     }
 
     private void disconnect() {
@@ -250,7 +285,7 @@ public final class ImscMailActivity extends Activity {
             if (!current()) return;
             vault.disconnect();
             ImscMailJob.cancel(this);
-            finish("IMSc mail disconnected.", Collections.emptyList(), null);
+            finish("IMSc mail disconnected.", null);
         });
     }
 
@@ -262,17 +297,15 @@ public final class ImscMailActivity extends Activity {
             try {
                 work.run();
             } catch (IOException | MessagingException | GeneralSecurityException failure) {
-                finish("IMSc mail could not complete that request.", null, null);
+                finish("IMSc mail could not complete that request.", null);
             }
         });
     }
 
-    private void finish(String text, List<MailMessage> loaded, Runnable action) {
+    private void finish(String text, Runnable action) {
         runOnUiThread(() -> {
             if (isDestroyed()) return;
             busy = false;
-            if (!current()) messages = Collections.emptyList();
-            else if (loaded != null) messages = loaded;
             refresh();
             if (!current()) return;
             if (!text.isEmpty()) status.setText(text);
@@ -290,6 +323,8 @@ public final class ImscMailActivity extends Activity {
 
     @Override protected void onDestroy() {
         closed = true;
+        if (vault != null) vault.removeAccountListener(onAccountChanged);
+        clearStaleInbox(null);
         worker.shutdown();
         super.onDestroy();
     }

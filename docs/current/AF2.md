@@ -6,7 +6,7 @@ This PR builds A13 Health Connect, A14 screen time and A12 IMSc mail in that ord
 | --- | --- |
 | [A13](A13.md) | Nine tests cover the AndroidX aggregate fixture, date bounds, optional access, denied permissions and revocation. Android lint and AAR build passed. |
 | [A14](A14.md) | Eleven tests cover usage events, permission denial, concurrent activities including multiple instances of the same class, skipped dates and a retry across midnight. Android lint and AAR build passed. |
-| [A12](A12.md) | Thirteen JVM tests cover the local TLS IMAP fixture, read-only PEEK, IMAP-only packaging, encrypted storage, offline cleanup, login replacement and the incremental UID checkpoint. Three I9 checks cover the checkout and the native and web bridge boundaries. Android lint and a forced AAR rebuild passed. |
+| [A12](A12.md) | Fifteen JVM tests cover the local TLS IMAP fixture, read-only PEEK, IMAP-only packaging, encrypted storage, offline cleanup, login replacement, queued inbox results and the incremental UID checkpoint. Three I9 checks cover the checkout and the native and web bridge boundaries. Android lint and a forced AAR rebuild passed. |
 
 A temporary APK built with the three libraries, Java 21 and merged dependency notices. Its manifest contains the Health Connect permissions and rationale activity, the Usage Access permission and the periodic IMAP job. The APK's DEX contains the Angus IMAP provider. The community APK check rejects that fixture's `PACKAGE_USAGE_STATS` permission.
 

@@ -16,7 +16,7 @@ final class MailIndexSync {
     private final ImapReadClient imap;
 
     enum Status { SYNCED, DISABLED, RETRY }
-    record Result(Status status, List<MailMessage> recent) {}
+    record Result(Status status, String revision, List<MailMessage> recent) {}
 
     @FunctionalInterface
     interface Writer {
@@ -40,7 +40,8 @@ final class MailIndexSync {
                 scan = imap.index(credential, now, previous);
             } catch (MessagingException | IOException unavailable) {
                 if (!active(current, revision)) return disabled();
-                return new Result(Status.RETRY, previous == null ? Collections.emptyList() : previous.recent());
+                return new Result(Status.RETRY, revision,
+                    previous == null ? Collections.emptyList() : previous.recent());
             }
 
             MailIndexState latest = MailIndexState.merge(previous, scan, now);
@@ -51,11 +52,11 @@ final class MailIndexSync {
                 }
             } catch (IOException | JSONException unavailable) {
                 if (!active(current, revision)) return disabled();
-                return new Result(Status.RETRY, latest.recent());
+                return new Result(Status.RETRY, revision, latest.recent());
             }
             if (!active(current, revision)) return disabled();
             if (!latest.equals(previous) && !vault.saveIndex(revision, latest)) return disabled();
-            return new Result(Status.SYNCED, latest.recent());
+            return new Result(Status.SYNCED, revision, latest.recent());
         }
     }
 
@@ -65,6 +66,6 @@ final class MailIndexSync {
     }
 
     private static Result disabled() {
-        return new Result(Status.DISABLED, Collections.emptyList());
+        return new Result(Status.DISABLED, null, Collections.emptyList());
     }
 }

@@ -153,6 +153,40 @@ public final class MailVaultTest {
         }
     }
 
+    @Test public void loginChangesNotifyOpenViewsInTheSameAccount() throws Exception {
+        Path root = files.newFolder().toPath();
+        SecretKey key = KeyGenerator.getInstance("AES").generateKey();
+        MailVault settings = new MailVault(root, "owner-a", ENDPOINT, () -> key);
+        MailVault inbox = new MailVault(root, "owner-a", ENDPOINT, () -> key);
+        MailVault body = new MailVault(root, "owner-a", ENDPOINT, () -> key);
+        MailVault other = new MailVault(root, "owner-b", ENDPOINT, () -> key);
+        saveLogin(settings, "first-fixture-value");
+
+        AtomicInteger inboxUpdates = new AtomicInteger();
+        AtomicInteger bodyUpdates = new AtomicInteger();
+        Runnable refreshInbox = inboxUpdates::incrementAndGet;
+        Runnable refreshBody = bodyUpdates::incrementAndGet;
+        inbox.addAccountListener(refreshInbox);
+        body.addAccountListener(refreshBody);
+        try {
+            saveLogin(other, "unrelated-fixture-value");
+            assertEquals(0, inboxUpdates.get());
+            assertEquals(0, bodyUpdates.get());
+
+            saveLogin(settings, "second-fixture-value");
+            assertEquals(1, inboxUpdates.get());
+            assertEquals(1, bodyUpdates.get());
+
+            body.removeAccountListener(refreshBody);
+            settings.disconnect();
+            assertEquals(2, inboxUpdates.get());
+            assertEquals(1, bodyUpdates.get());
+        } finally {
+            inbox.removeAccountListener(refreshInbox);
+            body.removeAccountListener(refreshBody);
+        }
+    }
+
     private static String saveLogin(MailVault vault, String fixtureValue) throws Exception {
         try (MailCredential login = new MailCredential("fixture-account", fixtureValue.toCharArray())) {
             vault.saveAccount(login);
