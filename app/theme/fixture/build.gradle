@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+def fixtureKey = layout.buildDirectory.file('a15-fixture-debug.keystore')
+
+android {
+    namespace 'io.github.mymayankyadav.lemma.theme.fixture'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'io.github.mymayankyadav.lemma.a15fixture'
+        minSdk 24
+        targetSdk 35
+    }
+    buildFeatures { compose true }
+    signingConfigs.named('debug') {
+        storeFile fixtureKey.get().asFile
+        storeType 'PKCS12'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin {
+    jvmToolchain(21)
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+}
+
+dependencies {
+    implementation project(':')
+    implementation 'androidx.activity:activity-compose:1.11.0'
+}
+
+// The fixture never reads the default Android or production signing stores.
+def createFixtureKey = tasks.register('createFixtureDebugKey', Exec) {
+    outputs.file(fixtureKey)
+    doFirst { fixtureKey.get().asFile.parentFile.mkdirs() }
+    executable new File(System.getProperty('java.home'), 'bin/keytool').path
+    args '-genkeypair', '-noprompt', '-alias', 'AndroidDebugKey',
+        '-storepass', 'android', '-keypass', 'android', '-keyalg', 'RSA', '-validity', '365',
+        '-dname', 'CN=Disposable Lemma A15 fixture', '-storetype', 'PKCS12',
+        '-keystore', fixtureKey.get().asFile.path
+}
+tasks.matching { it.name == 'validateSigningDebug' }.configureEach {
+    dependsOn(createFixtureKey)
+}
