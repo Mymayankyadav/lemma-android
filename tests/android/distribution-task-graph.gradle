@@ -1,0 +1,34 @@
+// Run from android with ./gradlew -I ../tests/android/distribution-task-graph.gradle :app:checkDistributionManifests
+gradle.projectsEvaluated {
+    def app = rootProject.project(':app')
+    def appDependencies = { String name ->
+        def visited = [] as Set
+        def pending = new ArrayDeque([app.tasks.getByName(name)])
+        while (!pending.isEmpty()) {
+            def task = pending.removeFirst()
+            if (visited.add(task)) {
+                pending.addAll(task.taskDependencies.getDependencies(task))
+            }
+        }
+        visited.findAll { it.project == app }*.name
+    }
+
+    [
+        assemble: ['assembleCommunityDebug', 'assembleCommunityRelease'],
+        assembleRelease: ['assembleCommunityRelease'],
+        bundle: ['bundleCommunityDebug', 'bundleCommunityRelease'],
+        bundleRelease: ['bundleCommunityRelease'],
+    ].each { name, communityTasks ->
+        def dependencies = appDependencies(name)
+        assert dependencies.containsAll(communityTasks)
+        assert !dependencies.any { it.contains('Canary') }
+    }
+
+    ['assembleCanaryRelease', 'bundleCanaryRelease'].each { name ->
+        assert 'validateCanaryReleaseSigning' in appDependencies(name)
+    }
+
+    def manifestTasks = appDependencies('checkDistributionManifests')
+    assert manifestTasks.containsAll(['processCommunityDebugMainManifest', 'processCanaryReleaseMainManifest'])
+    assert !manifestTasks.contains('validateCanaryReleaseSigning')
+}

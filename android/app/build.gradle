@@ -120,6 +120,24 @@ tasks.configureEach {
     }
 }
 
+// Keep aggregate packaging tasks on the community distribution. AGP wires its task groups during evaluation.
+afterEvaluate {
+    [
+        assemble: 'assembleCanary',
+        assembleRelease: 'assembleCanaryRelease',
+        bundle: 'bundleCanary',
+        bundleRelease: 'bundleCanaryRelease',
+    ].each { aggregateName, canaryTaskName ->
+        def canaryTask = tasks.named(canaryTaskName)
+        tasks.named(aggregateName) { aggregate ->
+            def dependencies = aggregate.dependsOn.findAll { it != canaryTask }.collect { dependency ->
+                dependency instanceof Iterable ? dependency.findAll { it != canaryTask } : dependency
+            }
+            aggregate.setDependsOn(dependencies)
+        }
+    }
+}
+
 androidComponents {
     beforeVariants(selector().withFlavor('distribution', 'canary').withBuildType('debug')) { variant ->
         variant.enable = false
