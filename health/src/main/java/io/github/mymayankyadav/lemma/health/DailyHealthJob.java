@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 
 public final class DailyHealthJob extends JobService {
     private static final int ID = 0x4c484c;
+    private static final int DAYS_PER_RUN = 7;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private JobParameters running;
@@ -44,21 +45,36 @@ public final class DailyHealthJob extends JobService {
         String owner = host.healthOwnerId();
         if (owner == null || owner.isEmpty()) return false;
         HealthConsent consent = new HealthConsent(this, owner);
-        if (!consent.background()) return false;
-        HealthSync sync = new HealthSync(host, new HealthConnectSource(this), consent::background);
+        String epoch = consent.backgroundEpoch();
+        if (epoch == null) return false;
+        HealthSync sync = new HealthSync(host, new HealthConnectSource(this),
+            () -> epoch.equals(consent.backgroundEpoch()));
         running = params;
         pending = worker.submit(() -> {
-            ZoneId zone = ZoneId.systemDefault();
-            LocalDate today = LocalDate.now(zone);
-            HealthSync.Result result = sync.sync(owner, today.minusDays(1), today, zone, true);
+            boolean retry = syncPendingDays(owner, epoch, consent, sync);
             main.post(() -> {
                 if (running != params) return;
                 running = null;
                 pending = null;
-                jobFinished(params, result == HealthSync.Result.RETRY);
+                jobFinished(params, retry);
             });
         });
         return true;
+    }
+
+    private boolean syncPendingDays(String owner, String epoch, HealthConsent consent, HealthSync sync) {
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate today = LocalDate.now(zone);
+        LocalDate day = consent.pendingDay(epoch);
+        for (int sent = 0; sent < DAYS_PER_RUN && day != null && day.isBefore(today); sent++) {
+            HealthSync.Result result = sync.sync(owner, day, today, zone, true);
+            if (result != HealthSync.Result.SYNCED && result != HealthSync.Result.SKIPPED_DATE) {
+                return result == HealthSync.Result.RETRY;
+            }
+            if (!consent.acknowledge(epoch, day)) return epoch.equals(consent.backgroundEpoch());
+            day = day.plusDays(1);
+        }
+        return day != null && day.isBefore(today) && epoch.equals(consent.backgroundEpoch());
     }
 
     @Override

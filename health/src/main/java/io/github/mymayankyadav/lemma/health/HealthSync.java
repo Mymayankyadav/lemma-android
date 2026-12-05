@@ -9,7 +9,7 @@ import java.util.function.BooleanSupplier;
 
 /** Permission and consent checks surround the aggregate read and upload. */
 final class HealthSync {
-    record Access(boolean available, boolean basic, boolean background, boolean history) {}
+    record Access(boolean available, boolean basic, boolean background) {}
     record Totals(Long steps, Duration sleep, Duration exercise) {}
 
     interface Source {
@@ -18,7 +18,7 @@ final class HealthSync {
     }
 
     enum Result {
-        SYNCED, DISABLED, UNAVAILABLE, PERMISSION_REQUIRED, UNFINISHED_DAY, RETRY
+        SYNCED, DISABLED, UNAVAILABLE, PERMISSION_REQUIRED, UNFINISHED_DAY, SKIPPED_DATE, RETRY
     }
 
     private final HealthHost host;
@@ -34,15 +34,16 @@ final class HealthSync {
     Result sync(String owner, LocalDate day, LocalDate today, ZoneId zone, boolean background) {
         if (!isCurrent(owner)) return Result.DISABLED;
         if (!day.isBefore(today)) return Result.UNFINISHED_DAY;
-        boolean history = day.isBefore(today.minusDays(30));
+        Instant start = day.atStartOfDay(zone).toInstant();
+        Instant end = day.plusDays(1).atStartOfDay(zone).toInstant();
+        if (!start.isBefore(end)) return Result.SKIPPED_DATE;
         try {
-            Result blocked = blocked(source.access(), background, history);
+            Result blocked = blocked(source.access(), background);
             if (blocked != null) return blocked;
             if (!isCurrent(owner)) return Result.DISABLED;
-            Totals totals = source.aggregate(day.atStartOfDay(zone).toInstant(),
-                day.plusDays(1).atStartOfDay(zone).toInstant());
+            Totals totals = source.aggregate(start, end);
             if (!isCurrent(owner)) return Result.DISABLED;
-            blocked = blocked(source.access(), background, history);
+            blocked = blocked(source.access(), background);
             if (blocked != null) return blocked;
             if (!isCurrent(owner)) return Result.DISABLED;
 
@@ -64,9 +65,9 @@ final class HealthSync {
             && owner.equals(host.healthOwnerId()) && !Thread.currentThread().isInterrupted();
     }
 
-    private static Result blocked(Access access, boolean background, boolean history) {
+    private static Result blocked(Access access, boolean background) {
         if (!access.available()) return Result.UNAVAILABLE;
-        if (!access.basic() || (background && !access.background()) || (history && !access.history())) {
+        if (!access.basic() || (background && !access.background())) {
             return Result.PERMISSION_REQUIRED;
         }
         return null;

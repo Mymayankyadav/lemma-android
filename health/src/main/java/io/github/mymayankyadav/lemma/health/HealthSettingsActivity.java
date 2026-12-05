@@ -177,6 +177,7 @@ public final class HealthSettingsActivity extends ComponentActivity {
                     case PERMISSION_REQUIRED -> "Review Health Connect permissions to sync this date.";
                     case UNAVAILABLE -> "Health Connect is unavailable.";
                     case UNFINISHED_DAY -> "Choose a completed date.";
+                    case SKIPPED_DATE -> "This date did not occur in your time zone.";
                     case DISABLED -> "Health is off.";
                     case RETRY -> "Health could not sync. Try again.";
                 });

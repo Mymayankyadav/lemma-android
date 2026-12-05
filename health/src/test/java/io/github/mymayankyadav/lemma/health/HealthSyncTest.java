@@ -45,13 +45,12 @@ public final class HealthSyncTest {
 
     @Test public void unavailableAndDeniedNeverReadOrUpload() {
         enabled = true;
-        source.access = new HealthSync.Access(false, false, false, false);
+        source.access = new HealthSync.Access(false, false, false);
         assertEquals(UNAVAILABLE, run(false));
-        source.access = new HealthSync.Access(true, false, false, false);
+        source.access = new HealthSync.Access(true, false, false);
         assertEquals(PERMISSION_REQUIRED, run(false));
-        source.access = new HealthSync.Access(true, true, false, false);
+        source.access = new HealthSync.Access(true, true, false);
         assertEquals(PERMISSION_REQUIRED, run(true));
-        assertEquals(PERMISSION_REQUIRED, sync.sync("owner-a", DAY.minusDays(30), TODAY, ZONE, false));
         assertEquals(0, source.reads);
         assertTrue(rows.isEmpty());
     }
@@ -65,23 +64,34 @@ public final class HealthSyncTest {
         assertEquals(List.of(new HealthHost.Day(DAY, 8432L, 411, 36)), rows);
     }
 
-    @Test public void independentlyGrantedHistoryAndBackgroundAllowTheirReads() {
+    @Test public void healthConnectEnforcesItsGrantDateHistoryBoundaryAndBackgroundIsSeparate() {
         enabled = true;
         LocalDate older = DAY.minusDays(64);
-        source.access = new HealthSync.Access(true, true, false, true);
+        source.access = new HealthSync.Access(true, true, false);
+        source.earliest = older.atStartOfDay(ZONE).toInstant();
+        assertEquals(PERMISSION_REQUIRED, sync.sync(owner, older.minusDays(1), TODAY, ZONE, false));
+        assertTrue(rows.isEmpty());
         assertEquals(SYNCED, sync.sync(owner, older, TODAY, ZONE, false));
         assertEquals(PERMISSION_REQUIRED, sync.sync(owner, older, TODAY, ZONE, true));
-        source.access = new HealthSync.Access(true, true, true, false);
+        source.access = new HealthSync.Access(true, true, true);
         assertEquals(SYNCED, run(true));
         assertEquals(List.of(older, DAY), rows.stream().map(HealthHost.Day::day).toList());
     }
 
+    @Test public void skippedLocalDateDoesNotReachHealthConnect() {
+        enabled = true;
+        LocalDate skipped = LocalDate.of(2011, 12, 30);
+        assertEquals(SKIPPED_DATE, sync.sync(owner, skipped, skipped.plusDays(1), ZoneId.of("Pacific/Apia"), false));
+        assertEquals(0, source.permissionChecks);
+        assertTrue(rows.isEmpty());
+    }
+
     @Test public void deniedDuringReadNeverUploads() {
         enabled = true;
-        source.afterRead = () -> source.access = new HealthSync.Access(true, false, false, false);
+        source.afterRead = () -> source.access = new HealthSync.Access(true, false, false);
         assertEquals(PERMISSION_REQUIRED, run(false));
         assertTrue(rows.isEmpty());
-        source.access = new HealthSync.Access(true, true, false, false);
+        source.access = new HealthSync.Access(true, true, false);
         source.afterRead = () -> { throw new SecurityException(); };
         assertEquals(PERMISSION_REQUIRED, run(false));
         assertTrue(rows.isEmpty());
@@ -110,11 +120,12 @@ public final class HealthSyncTest {
     }
 
     private static final class Fixture implements HealthSync.Source {
-        HealthSync.Access access = new HealthSync.Access(true, true, false, false);
+        HealthSync.Access access = new HealthSync.Access(true, true, false);
         HealthSync.Totals totals = new HealthSync.Totals(8432L, Duration.ofMinutes(411), Duration.ofMinutes(36));
         Runnable afterRead = () -> {};
         int permissionChecks;
         int reads;
+        Instant earliest = Instant.MIN;
         Instant start;
         Instant end;
 
@@ -125,6 +136,7 @@ public final class HealthSyncTest {
 
         @Override public HealthSync.Totals aggregate(Instant start, Instant end) {
             reads++;
+            if (start.isBefore(earliest)) throw new SecurityException();
             this.start = start;
             this.end = end;
             afterRead.run();

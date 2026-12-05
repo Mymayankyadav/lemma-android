@@ -21,6 +21,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import kotlin.ResultKt;
 import kotlin.coroutines.Continuation;
 import kotlin.coroutines.CoroutineContext;
@@ -37,19 +39,27 @@ final class HealthConnectSource implements HealthSync.Source {
     static final int BACKGROUND_FEATURE = HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND;
     static final int HISTORY_FEATURE = HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_HISTORY;
 
-    private final Context context;
+    private final BooleanSupplier available;
+    private final Supplier<HealthConnectClient> client;
 
     HealthConnectSource(Context context) {
-        this.context = context.getApplicationContext();
+        Context app = context.getApplicationContext();
+        available = () -> HealthConnectClient.getSdkStatus(app) == HealthConnectClient.SDK_AVAILABLE;
+        client = () -> HealthConnectClient.getOrCreate(app);
+    }
+
+    HealthConnectSource(BooleanSupplier available, Supplier<HealthConnectClient> client) {
+        this.available = available;
+        this.client = client;
     }
 
     boolean available() {
-        return HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE;
+        return available.getAsBoolean();
     }
 
     boolean supports(int feature) {
         try {
-            return available() && supports(HealthConnectClient.getOrCreate(context), feature);
+            return available() && supports(client.get(), feature);
         } catch (IllegalStateException serviceChanged) {
             return false;
         }
@@ -57,13 +67,12 @@ final class HealthConnectSource implements HealthSync.Source {
 
     @Override
     public HealthSync.Access access() throws IOException, InterruptedException {
-        if (!available()) return new HealthSync.Access(false, false, false, false);
+        if (!available()) return new HealthSync.Access(false, false, false);
         try {
-            HealthConnectClient client = HealthConnectClient.getOrCreate(context);
-            Set<String> granted = await(client.getPermissionController()::getGrantedPermissions);
+            HealthConnectClient connect = client.get();
+            Set<String> granted = await(connect.getPermissionController()::getGrantedPermissions);
             return new HealthSync.Access(true, granted.containsAll(BASIC),
-                supports(client, BACKGROUND_FEATURE) && granted.contains(BACKGROUND),
-                supports(client, HISTORY_FEATURE) && granted.contains(HISTORY));
+                supports(connect, BACKGROUND_FEATURE) && granted.contains(BACKGROUND));
         } catch (IllegalStateException serviceChanged) {
             throw new IOException(serviceChanged);
         }
@@ -77,14 +86,18 @@ final class HealthConnectSource implements HealthSync.Source {
         AggregateRequest request = new AggregateRequest(metrics, TimeRangeFilter.between(start, end),
             Collections.emptySet());
         try {
-            HealthConnectClient client = HealthConnectClient.getOrCreate(context);
-            AggregationResult values = await(continuation -> client.aggregate(request, continuation));
-            return new HealthSync.Totals(values.get(StepsRecord.COUNT_TOTAL),
-                values.get(SleepSessionRecord.SLEEP_DURATION_TOTAL),
-                values.get(ExerciseSessionRecord.EXERCISE_DURATION_TOTAL));
+            HealthConnectClient connect = client.get();
+            AggregationResult values = await(continuation -> connect.aggregate(request, continuation));
+            return decode(values);
         } catch (IllegalStateException serviceChanged) {
             throw new IOException(serviceChanged);
         }
+    }
+
+    private static HealthSync.Totals decode(AggregationResult values) {
+        return new HealthSync.Totals(values.get(StepsRecord.COUNT_TOTAL),
+            values.get(SleepSessionRecord.SLEEP_DURATION_TOTAL),
+            values.get(ExerciseSessionRecord.EXERCISE_DURATION_TOTAL));
     }
 
     private static boolean supports(HealthConnectClient client, int feature) {
