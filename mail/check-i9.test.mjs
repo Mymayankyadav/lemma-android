@@ -60,3 +60,17 @@ test('I9 rejects the Keystore alias in the Life web bridge', t => {
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /IMSc credential storage or retrieval reference outside mail.*port\.ts/);
 });
+
+test('I9 rejects credential access in the Canary Android flavor', t => {
+  const { mail, root } = fixture(t);
+  const source = join(root, 'android/app/src/canary/java/example/CanaryPhoneData.java');
+  mkdirSync(dirname(source), { recursive: true });
+  writeFileSync(source, 'package example;\nimport io.github.mymayankyadav.lemma.mail.MailHost;\n');
+  const clean = run(mail);
+  assert.equal(clean.status, 0, clean.stderr);
+
+  writeFileSync(source, 'package example;\nimport io.github.mymayankyadav.lemma.mail.MailVault;\n');
+  const invalid = run(mail);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /IMSc credential storage or retrieval reference outside mail.*CanaryPhoneData\.java/);
+});

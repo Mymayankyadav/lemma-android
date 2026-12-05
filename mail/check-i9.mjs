@@ -43,10 +43,10 @@ assert(/store\.connect\([^;]*new String\(credential\.password\)\);/.test(imap),
 
 const outsideSourceRoots = ['android/app/src/main', 'beta/host/src/main', 'beta/web', 'health/src/main', 'usage/src/main']
   .map(dir => join(moduleDir, '..', dir));
-// A9's bridge paths exist when the host task is based on A9 or built in the merged tree.
-for (const dir of ['bridge/native/src/main', 'bridge/web']) {
-  const bridge = join(moduleDir, '..', dir);
-  if (existsSync(bridge)) outsideSourceRoots.push(bridge);
+// Include the A17 flavor and the Life bridge when they are present in the checkout.
+for (const dir of ['android/app/src/canary', 'bridge/native/src/main', 'bridge/web']) {
+  const root = join(moduleDir, '..', dir);
+  if (existsSync(root)) outsideSourceRoots.push(root);
 }
 for (const root of outsideSourceRoots) {
   for (const path of sources(root)) {
