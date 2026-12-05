@@ -1,4 +1,5 @@
 apply plugin: 'com.android.application'
+apply from: rootProject.file('gradle/artifacts.gradle.kts')
 
 // N123 · Lemma for Android (Capacitor), installed from GitHub Releases (no Play Console). versionCode stays above
 // every earlier TWA build. Release signing uses the Owner's own key (ANDROID_KEYSTORE_FILE, ANDROID_KEYSTORE_PASSWORD,
@@ -26,6 +27,7 @@ android {
         buildConfigField 'String', 'FCM_API_KEY', "\"${firebaseValue('apiKey')}\""
         buildConfigField 'String', 'FCM_PROJECT_ID', "\"${firebaseValue('projectId')}\""
         buildConfigField 'String', 'FCM_SENDER_ID', "\"${firebaseValue('senderId')}\""
+        buildConfigField 'boolean', 'ATTESTED_WEB_RELEASE', lemmaAttestedWeb.toString()
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
@@ -93,3 +95,10 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
+
+if (lemmaAttestedWeb) {
+    android.sourceSets.main.assets.setSrcDirs([lemmaArtifactAssets])
+    tasks.named('preBuild') {
+        dependsOn tasks.named('prepareLemmaArtifacts')
+    }
+}

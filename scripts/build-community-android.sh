@@ -45,6 +45,17 @@ git -C "$stage" cat-file blob "$firebase_blob" > "$stage/$firebase_path"
   GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon "${tasks[@]}" :app:assembleCommunityDebug
 )
 
+# Read the archived lock used by Gradle to identify the web assets in the APK.
+web_source=$(
+  cd "$stage"
+  node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    import { readLock } from "./android/buildSrc/lemma-artifacts.mjs";
+    const { release, sourceRevision } = readLock(readFileSync("android/artifacts.lock", "utf8"));
+    console.log(release ? sourceRevision : process.argv[1]);
+  ' "$upstream"
+)
+
 mkdir -p "$(dirname "$output")"
 if [[ $checks == --checks ]]; then
   mkdir -p "$output.reports/junit"
@@ -52,6 +63,6 @@ if [[ $checks == --checks ]]; then
   cp "$stage/android/app/build/reports/lint-results-communityDebug.html" "$output.reports/"
 fi
 cp "$stage/android/app/build/outputs/apk/community/debug/app-community-debug.apk" "$output"
-printf '{\n  "android": "%s",\n  "upstreamWeb": "%s"\n}\n' "$android_source" "$upstream" > "$output.sources.json"
-printf 'Android source %s\nWeb source %s\n' "$android_source" "$upstream"
+printf '{\n  "android": "%s",\n  "upstreamWeb": "%s"\n}\n' "$android_source" "$web_source" > "$output.sources.json"
+printf 'Android source %s\nWeb source %s\n' "$android_source" "$web_source"
 sha256sum "$output"
