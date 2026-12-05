@@ -1,0 +1,244 @@
+package io.github.mymayankyadav.lemma.bridge;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.regex.Pattern;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** Dispatches a closed set of Life calls against the app's native owner session. */
+public final class LifeBridge {
+    public static final int BRIDGE_VERSION = 2;
+    private static final int MAX_INTAKE_APPS = 100;
+    private static final Pattern PACKAGE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+");
+
+    public enum Method {
+        LIFE_CAPABILITIES("lifeCapabilities"),
+        BROWSER_OPEN("browserOpen", "url", "site"),
+        BROWSER_DRIVE("browserDrive", "task", "preset"),
+        BROWSER_WATCH("browserWatch"),
+        BROWSER_SESSIONS("browserSessions"),
+        BROWSER_STOP("browserStop"),
+        SITE_CONNECT("siteConnect", "site"),
+        SITE_FORGET("siteForget", "site"),
+        SITE_STATUS("siteStatus"),
+        RULES_GET("rulesGet"),
+        RULES_SET("rulesSet", "changes"),
+        LOOKUP_WINDOW_START("lookupWindowStart", "clientId", "sources", "minutes"),
+        LOOKUP_STOP("lookupStop"),
+        LOOKUP_STATUS("lookupStatus"),
+        APPROVALS_PENDING("approvalsPending"),
+        APPROVAL_DECIDE("approvalDecide", "requestId", "decision", "minutes"),
+        INTAKE_SETTINGS("intakeSettings"),
+        INTAKE_SET("intakeSet", "activity", "money", "apps"),
+        OPEN_NOTIFICATION_ACCESS("openNotificationAccess"),
+        OPEN_RESTRICTED_SETTINGS_HELP("openRestrictedSettingsHelp"),
+        HEALTH_STATUS("healthStatus"),
+        HEALTH_REQUEST("healthRequest", "types", "background", "history"),
+        USAGE_STATUS("usageStatus"),
+        OPEN_USAGE_ACCESS("openUsageAccess"),
+        USAGE_SET("usageSet", "apps"),
+        MEMORY_SIGNALS("memorySignals", "enabled", "categories"),
+        MAIL_IMAP_STATUS("mailImapStatus"),
+        MAIL_IMAP_CONNECT("mailImapConnect", "host", "port", "user"),
+        DEVICE_REVOKE_SELF("deviceRevokeSelf");
+
+        private final String wireName;
+        private final List<String> requestKeys;
+
+        Method(String wireName, String... requestKeys) {
+            this.wireName = wireName;
+            this.requestKeys = Arrays.asList(requestKeys);
+        }
+
+        public String wireName() {
+            return wireName;
+        }
+
+        private boolean allowsKeys(JSONObject request) {
+            for (Iterator<String> keys = request.keys(); keys.hasNext();) {
+                if (!requestKeys.contains(keys.next())) return false;
+            }
+            return true;
+        }
+    }
+
+    public record OwnerSession(String ownerId, String sessionId) {
+        public OwnerSession {
+            if (ownerId == null || ownerId.isEmpty() || sessionId == null || sessionId.isEmpty()) {
+                throw new IllegalArgumentException("An authenticated owner session is required");
+            }
+        }
+    }
+
+    public record IntakeSettings(boolean activity, boolean money, List<String> apps) {
+        public IntakeSettings {
+            apps = Collections.unmodifiableList(new ArrayList<>(apps));
+        }
+    }
+
+    /** App implementations must check the supplied owner session inside each storage operation. */
+    public interface IntakeStore {
+        boolean supportsActivity();
+        boolean supportsMoney();
+        IntakeSettings read(OwnerSession owner);
+        boolean updateIfCurrent(OwnerSession owner, IntakeSettings settings);
+    }
+
+    public interface NotificationAccess {
+        boolean granted();
+        boolean openSettings();
+        boolean openRestrictedSettingsHelp();
+    }
+
+    /** Installed by the app in native code. Requests carry no account or session identity. */
+    public interface Host {
+        OwnerSession currentOwner();
+
+        default RulesBridge.Store rulesStore() {
+            return null;
+        }
+
+        default IntakeStore intake() {
+            return null;
+        }
+    }
+
+    private final Host host;
+    private final NotificationAccess notificationAccess;
+    private final BooleanSupplier enabled;
+    private final RulesBridge rules;
+    private final IntakeStore intake;
+
+    LifeBridge(Host host, RulesBridge rules, NotificationAccess notificationAccess, BooleanSupplier enabled) {
+        this.host = Objects.requireNonNull(host);
+        this.notificationAccess = Objects.requireNonNull(notificationAccess);
+        this.enabled = Objects.requireNonNull(enabled);
+        this.rules = rules;
+        intake = host.intake();
+    }
+
+    public void dispatch(Method method, JSONObject request, Consumer<JSONObject> reply) {
+        if (request == null || !method.allowsKeys(request)) {
+            reply.accept(failure("invalid_request"));
+            return;
+        }
+        try {
+            boolean active = enabled.getAsBoolean();
+            if (method == Method.LIFE_CAPABILITIES) {
+                reply.accept(capabilities(active));
+                return;
+            }
+            if (!active) {
+                reply.accept(failure("unsupported"));
+                return;
+            }
+            switch (method) {
+                case RULES_GET -> reply.accept(rules == null ? failure("unsupported") : rules.get());
+                case RULES_SET -> {
+                    if (rules == null) reply.accept(failure("unsupported"));
+                    else rules.set(request, reply);
+                }
+                case INTAKE_SETTINGS, INTAKE_SET, OPEN_NOTIFICATION_ACCESS, OPEN_RESTRICTED_SETTINGS_HELP ->
+                    reply.accept(dispatchIntake(method, request));
+                default -> reply.accept(failure("unsupported"));
+            }
+        } catch (RuntimeException | JSONException unavailable) {
+            reply.accept(failure("unavailable"));
+        }
+    }
+
+    public void cancel() {
+        if (rules != null) rules.cancel();
+    }
+
+    OwnerSession ownerForCall() {
+        return enabled.getAsBoolean() ? host.currentOwner() : null;
+    }
+
+    private JSONObject capabilities(boolean active) throws JSONException {
+        boolean signedIn = active && host.currentOwner() != null;
+        boolean canSign = signedIn && rules != null && rules.canSign();
+        boolean activity = signedIn && intake != null && intake.supportsActivity();
+        boolean money = signedIn && intake != null && intake.supportsMoney();
+        String intakePermission = activity || money
+            ? (notificationAccess.granted() ? "granted" : "denied")
+            : "not-needed";
+
+        JSONObject capabilities = new JSONObject();
+        for (String name : Arrays.asList("browser", "browserWatch", "browserDrive", "lookups", "health",
+                "usage", "imap", "memorySignals", "approvals", "deviceRevocation")) {
+            capabilities.put(name, capability(false, "not-needed"));
+        }
+        capabilities.put("rulesSigning", capability(canSign, canSign ? "granted" : "not-needed"));
+        capabilities.put("activityIntake", capability(activity, activity ? intakePermission : "not-needed"));
+        capabilities.put("moneyIntake", capability(money, money ? intakePermission : "not-needed"));
+        return success().put("bridgeVersion", BRIDGE_VERSION).put("enabled", active).put("capabilities", capabilities);
+    }
+
+    private JSONObject dispatchIntake(Method method, JSONObject request) throws JSONException {
+        OwnerSession owner = host.currentOwner();
+        if (owner == null) return failure("sign_in_required");
+        if (method == Method.OPEN_NOTIFICATION_ACCESS) {
+            return notificationAccess.openSettings() ? success() : failure("unsupported");
+        }
+        if (method == Method.OPEN_RESTRICTED_SETTINGS_HELP) {
+            return notificationAccess.openRestrictedSettingsHelp() ? success() : failure("unsupported");
+        }
+        if (intake == null) return failure("unsupported");
+        if (method == Method.INTAKE_SETTINGS) {
+            IntakeSettings settings = intake.read(owner);
+            boolean permission = notificationAccess.granted();
+            if (settings == null || !owner.equals(host.currentOwner())) return failure("state_changed");
+            return success().put("activity", settings.activity()).put("money", settings.money())
+                .put("apps", new JSONArray(settings.apps())).put("notificationAccess", permission);
+        }
+
+        IntakeSettings requested = parseIntakeSettings(request);
+        if (requested == null) return failure("invalid_request");
+        if (((requested.activity() || !requested.apps().isEmpty()) && !intake.supportsActivity())
+                || (requested.money() && !intake.supportsMoney())) {
+            return failure("unsupported");
+        }
+        return intake.updateIfCurrent(owner, requested) ? success() : failure("state_changed");
+    }
+
+    private static IntakeSettings parseIntakeSettings(JSONObject request) {
+        if (!(request.opt("activity") instanceof Boolean activity) || !(request.opt("money") instanceof Boolean money)
+                || !(request.opt("apps") instanceof JSONArray apps) || apps.length() > MAX_INTAKE_APPS) {
+            return null;
+        }
+        List<String> packages = new ArrayList<>(apps.length());
+        HashSet<String> seen = new HashSet<>();
+        for (int index = 0; index < apps.length(); index++) {
+            if (!(apps.opt(index) instanceof String name) || name.length() > 255
+                    || !PACKAGE_NAME.matcher(name).matches() || !seen.add(name)) return null;
+            packages.add(name);
+        }
+        return new IntakeSettings(activity, money, packages);
+    }
+
+    static JSONObject failure(String error) {
+        try {
+            return new JSONObject().put("ok", false).put("error", error);
+        } catch (JSONException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private static JSONObject success() throws JSONException {
+        return new JSONObject().put("ok", true);
+    }
+
+    private static JSONObject capability(boolean available, String permission) throws JSONException {
+        return new JSONObject().put("available", available).put("permission", permission);
+    }
+}

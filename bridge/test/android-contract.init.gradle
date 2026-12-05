@@ -1,0 +1,15 @@
+def checkout = new File(System.getProperty('lemma.life.checkout'))
+
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    project.pluginManager.withPlugin('com.android.application') {
+        def android = project.extensions.getByName('android')
+        android.sourceSets.main.java.srcDir(new File(checkout, 'bridge/native/src/main/java'))
+        android.sourceSets.main.java.srcDir(new File(checkout, 'gateway/keys/src/main/java'))
+        android.sourceSets.test.java.srcDir(new File(checkout, 'bridge/native/src/test/java'))
+        android.testOptions.unitTests.all {
+            systemProperty 'lemma.life.fixtures', new File(checkout, 'bridge/contract/fixtures.json').absolutePath
+            testLogging { events 'passed', 'skipped', 'failed' }
+        }
+    }
+}
