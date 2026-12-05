@@ -4,6 +4,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -16,13 +18,13 @@ import java.util.stream.Collectors;
 import org.junit.Test;
 
 public class HostVersionTest {
-    @Test public void keepsExactlyTheExistingCapacitorMethods() {
+    @Test public void advertisesExactlyTheSupportedCapacitorMethods() {
         Set<String> declared = Arrays.stream(LemmaNativePlugin.class.getDeclaredMethods())
             .filter(method -> method.isAnnotationPresent(PluginMethod.class))
             .map(Method::getName)
             .collect(Collectors.toSet());
         assertEquals(Set.of(
-            "keyTap", "setSession", "clearSession", "moneyIntakeStatus", "moneyIntakeSet",
+            "keyTap", "setSecureWindow", "confirmAppLock", "setSession", "clearSession", "moneyIntakeStatus", "moneyIntakeSet",
             "openMoneyNotificationSettings", "moneyIntakePending", "moneyIntakeAck", "moneyIntakeReconcile",
             "moneyIntakeForgetDeletedOwner", "moneyIntakeBackfill", "moneyUnlock", "moneyOpenUpi",
             "timerUpdate", "timerClear", "timerPendingActions", "timerAckActions", "pushToken",
@@ -31,6 +33,24 @@ public class HostVersionTest {
             "calendarStatus", "calendarRequest", "calendarList", "calendarSync", "calendarRemoveAll",
             "calendarBusy", "shareTake", "shareAck", "voiceAvailable", "voiceRecognise", "shortcutsSet", "shareFile"
         ), declared);
+    }
+
+    @Test public void registersTheVersionedLifePluginWithAllPromiseMethods() {
+        assertEquals(List.of(LemmaNativePlugin.class, LifeBridgeFacade.class), MainActivity.APP_PLUGINS);
+        assertEquals("LemmaLife", LifeBridgeFacade.class.getAnnotation(CapacitorPlugin.class).name());
+        assertEquals(3, LifeBridgeFacade.BRIDGE_VERSION);
+        Set<String> advertised = Arrays.stream(LifeBridgeFacade.class.getDeclaredMethods())
+            .filter(method -> method.isAnnotationPresent(PluginMethod.class))
+            .peek(method -> assertEquals(PluginMethod.RETURN_PROMISE, method.getAnnotation(PluginMethod.class).returnType()))
+            .map(Method::getName)
+            .collect(Collectors.toSet());
+        assertEquals(Set.of(
+            "lifeCapabilities", "browserOpen", "browserDrive", "browserWatch", "browserSessions", "browserStop",
+            "siteConnect", "siteForget", "siteStatus", "rulesGet", "rulesSet", "lookupWindowStart", "lookupStop",
+            "lookupStatus", "approvalsPending", "approvalDecide", "intakeSettings", "intakeSet", "openNotificationAccess",
+            "openRestrictedSettingsHelp", "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
+            "memorySignals", "mailImapStatus", "mailImapConnect", "deviceRevokeSelf", "setSecureWindow", "confirmAppLock"
+        ), advertised);
     }
 
     @Test public void preservesEmbeddedCoreDispatchAndRefusals() throws Exception {

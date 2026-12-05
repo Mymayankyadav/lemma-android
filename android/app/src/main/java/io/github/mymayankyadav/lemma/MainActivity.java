@@ -8,12 +8,21 @@ import android.os.Bundle;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.Plugin;
+import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 /** N123 · the Capacitor activity: the existing React app, plus Lemma's native plugin and share intake. */
 public class MainActivity extends BridgeActivity {
+    static final List<Class<? extends Plugin>> APP_PLUGINS = Collections.unmodifiableList(
+        Arrays.asList(LemmaNativePlugin.class, LifeBridgeFacade.class));
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        registerPlugin(LemmaNativePlugin.class);
+        AndroidAppSecurity.restoreSecureWindow(this);
+        registerPlugins(APP_PLUGINS);
         super.onCreate(savedInstanceState);
         configureLabDebugging(getIntent());
         applyOrientation(getResources().getConfiguration());
@@ -22,6 +31,18 @@ public class MainActivity extends BridgeActivity {
         keepRunningOnBack();
         Channels.create(this);
         ShareIntake.capture(this, getIntent());
+    }
+
+    @Override
+    public void onStart() {
+        AndroidAppSecurity.restoreSecureWindow(this);
+        super.onStart();
+    }
+
+    @Override
+    public void onDestroy() {
+        AndroidAppSecurity.cancelAppLock(this);
+        super.onDestroy();
     }
 
     @Override

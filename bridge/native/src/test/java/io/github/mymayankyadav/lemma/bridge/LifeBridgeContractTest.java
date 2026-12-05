@@ -5,9 +5,13 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import com.getcapacitor.Bridge;
+import com.getcapacitor.JSExport;
+import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginHandle;
 import com.getcapacitor.PluginMethod;
-import com.getcapacitor.annotation.CapacitorPlugin;
+import io.github.mymayankyadav.lemma.WorkspaceBridgeAccess;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Preset;
@@ -24,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -38,19 +43,17 @@ public final class LifeBridgeContractTest {
     public void nativeDispatcherMatchesTheSharedRequestsAndResponses() throws Exception {
         JSONArray cases = new JSONObject(new String(Files.readAllBytes(
             Path.of(System.getProperty("lemma.life.fixtures"))), StandardCharsets.UTF_8)).getJSONArray("cases");
-        Map<String, LifeBridge.Method> methods = new HashMap<>();
-        for (LifeBridge.Method method : LifeBridge.Method.values()) methods.put(method.wireName(), method);
         Set<LifeBridge.Method> covered = new HashSet<>();
         for (int index = 0; index < cases.length(); index++) {
             JSONObject item = cases.getJSONObject(index);
             String name = item.getString("name");
             String scenario = item.optString("scenario", "");
-            LifeBridge.Method method = methods.get(item.getString("method"));
+            LifeBridge.Method method = LifeBridge.Method.fromWireName(item.getString("method"));
             assertNotNull(name, method);
             covered.add(method);
 
             FixtureHost host = new FixtureHost(scenario);
-            LifeBridge bridge = new LifeBridge(host, host.rules, host, () -> !scenario.equals("disabled"));
+            LifeBridge bridge = new LifeBridge(host, host.rules, host, host, () -> !scenario.equals("disabled"));
             List<JSONObject> replies = new ArrayList<>();
             JSONObject request = item.getJSONObject("request");
             bridge.dispatch(method, request, bridge.ownerForCall(), replies::add);
@@ -83,42 +86,83 @@ public final class LifeBridgeContractTest {
             }
             if (method == LifeBridge.Method.OPEN_NOTIFICATION_ACCESS) assertEquals(1, host.notificationSettingsOpened);
             if (method == LifeBridge.Method.OPEN_RESTRICTED_SETTINGS_HELP) assertEquals(1, host.restrictedSettingsOpened);
+            boolean securityAllowed = !List.of("disabled", "invalid_security_request").contains(scenario);
+            if (method == LifeBridge.Method.SET_SECURE_WINDOW) {
+                List<Boolean> expectedSettings = securityAllowed ? List.of(request.getBoolean("enabled")) : List.of();
+                assertEquals(name + " window changes", expectedSettings, host.secureWindowSettings);
+            }
+            if (method == LifeBridge.Method.CONFIRM_APP_LOCK) {
+                assertEquals(name + " app lock prompts", securityAllowed ? 1 : 0, host.appLockPrompts);
+            }
         }
         assertEquals(new HashSet<>(Arrays.asList(LifeBridge.Method.values())), covered);
     }
 
     @Test
-    public void capacitorPluginDeclaresEveryContractMethodAsAPromise() {
-        assertEquals("LemmaLife", LifeBridgePlugin.class.getAnnotation(CapacitorPlugin.class).name());
-        Set<String> exposed = new HashSet<>();
-        for (var method : LifeBridgePlugin.class.getDeclaredMethods()) {
-            PluginMethod annotation = method.getAnnotation(PluginMethod.class);
-            if (annotation == null) continue;
-            assertEquals(PluginMethod.RETURN_PROMISE, annotation.returnType());
-            assertEquals(List.of(PluginCall.class), Arrays.asList(method.getParameterTypes()));
-            exposed.add(method.getName());
-        }
+    public void capacitorDiscoversTheSamePromisesInTheInstalledAndHostBackedLifePlugins() throws Exception {
+        assertEquals(3, LifeBridgeFacade.BRIDGE_VERSION);
+        assertEquals(LifeBridgeFacade.BRIDGE_VERSION, LifeBridge.BRIDGE_VERSION);
+        // Index the public methods with Capacitor without starting a native activity.
+        var indexMethods = PluginHandle.class.getDeclaredConstructor(Class.class, Bridge.class);
+        indexMethods.setAccessible(true);
+        String headerMarker = "\nwindow.Capacitor.PluginHeaders = ";
         Set<String> expected = new HashSet<>();
         for (LifeBridge.Method method : LifeBridge.Method.values()) expected.add(method.wireName());
-        assertEquals(expected, exposed);
+        for (var plugin : List.of(LifeBridgeFacade.class, LifeBridgePlugin.class)) {
+            PluginHandle handle = indexMethods.newInstance(plugin, null);
+            String script = JSExport.getPluginJS(List.of(handle));
+            int headerStart = script.indexOf(headerMarker);
+            assertTrue(headerStart >= 0 && script.endsWith(";"));
+            JSONArray headers = new JSONArray(script.substring(headerStart + headerMarker.length(), script.length() - 1));
+            assertEquals(1, headers.length());
+            JSONObject header = headers.getJSONObject(0);
+            assertEquals("LemmaLife", header.getString("name"));
+            JSONArray advertisedMethods = header.getJSONArray("methods");
+            Set<String> exposed = new HashSet<>();
+            for (int index = 0; index < advertisedMethods.length(); index++) {
+                JSONObject entry = advertisedMethods.getJSONObject(index);
+                String name = entry.getString("name");
+                var declaration = plugin.getMethod(name, PluginCall.class);
+                if (declaration.getDeclaringClass() == Plugin.class) continue;
+                assertEquals(LifeBridgeFacade.class, declaration.getDeclaringClass());
+                assertEquals(PluginMethod.RETURN_PROMISE, entry.getString("rtype"));
+                assertTrue("Duplicate promise method " + name, exposed.add(name));
+            }
+            assertEquals(plugin.getSimpleName(), expected, exposed);
+        }
+    }
+
+    @Test
+    public void sharedPromiseMethodsDispatchToTheirWireNames() throws Exception {
+        List<LifeBridge.Method> forwarded = new ArrayList<>();
+        LifeBridgeFacade facade = new LifeBridgeFacade() {
+            @Override
+            protected void invoke(String wireName, PluginCall call) {
+                forwarded.add(LifeBridge.Method.fromWireName(wireName));
+            }
+        };
+        for (LifeBridge.Method method : LifeBridge.Method.values()) {
+            LifeBridgeFacade.class.getMethod(method.wireName(), PluginCall.class).invoke(facade, (PluginCall) null);
+        }
+        assertEquals(Arrays.asList(LifeBridge.Method.values()), forwarded);
     }
 
     @Test
     public void nativePluginScopesCallsToTheWorkspaceOriginAndRoute() {
-        assertTrue(LifeBridgePlugin.isWorkspaceUrl("https://localhost/lemma/"));
-        assertTrue(LifeBridgePlugin.isWorkspaceUrl("https://localhost/lemma/settings?tab=life"));
-        assertFalse(LifeBridgePlugin.isWorkspaceUrl("https://example.invalid/lemma/"));
-        assertFalse(LifeBridgePlugin.isWorkspaceUrl("https://localhost:444/lemma/"));
-        assertFalse(LifeBridgePlugin.isWorkspaceUrl("http://localhost/lemma/"));
-        assertFalse(LifeBridgePlugin.isWorkspaceUrl("https://localhost/lemma/../elsewhere"));
-        assertFalse(LifeBridgePlugin.isWorkspaceUrl("https://localhost/lemma/%2e%2e/elsewhere"));
-        assertFalse(LifeBridgePlugin.isWorkspaceUrl("https://localhost/lemma-other/"));
+        assertTrue(WorkspaceBridgeAccess.isWorkspaceUrl("https://localhost/lemma/"));
+        assertTrue(WorkspaceBridgeAccess.isWorkspaceUrl("https://localhost/lemma/settings?tab=life"));
+        assertFalse(WorkspaceBridgeAccess.isWorkspaceUrl("https://example.invalid/lemma/"));
+        assertFalse(WorkspaceBridgeAccess.isWorkspaceUrl("https://localhost:444/lemma/"));
+        assertFalse(WorkspaceBridgeAccess.isWorkspaceUrl("http://localhost/lemma/"));
+        assertFalse(WorkspaceBridgeAccess.isWorkspaceUrl("https://localhost/lemma/../elsewhere"));
+        assertFalse(WorkspaceBridgeAccess.isWorkspaceUrl("https://localhost/lemma/%2e%2e/elsewhere"));
+        assertFalse(WorkspaceBridgeAccess.isWorkspaceUrl("https://localhost/lemma-other/"));
     }
 
     @Test
     public void aCallCapturedBeforeAnAccountChangeCannotReadOrWriteIntake() throws Exception {
         FixtureHost host = new FixtureHost("");
-        LifeBridge bridge = new LifeBridge(host, host.rules, host, () -> true);
+        LifeBridge bridge = new LifeBridge(host, host.rules, host, host, () -> true);
         LifeBridge.OwnerSession captured = bridge.ownerForCall();
         host.current = new LifeBridge.OwnerSession("other-owner", "other-session");
         List<JSONObject> replies = new ArrayList<>();
@@ -132,6 +176,20 @@ public final class LifeBridgeContractTest {
             assertEquals("state_changed", reply.getString("error"));
         }
         assertEquals(0, host.intakeWrites);
+    }
+
+    @Test
+    public void securityCallsCapturedBeforeAnAccountChangeFailWithoutAccessingTheDevice() throws Exception {
+        FixtureHost host = new FixtureHost("");
+        LifeBridge bridge = new LifeBridge(host, host.rules, host, host, () -> true);
+        LifeBridge.OwnerSession captured = bridge.ownerForCall();
+        host.current = new LifeBridge.OwnerSession("other-owner", "other-session");
+        List<JSONObject> replies = new ArrayList<>();
+        bridge.dispatch(LifeBridge.Method.SET_SECURE_WINDOW, new JSONObject().put("enabled", true), captured, replies::add);
+        bridge.dispatch(LifeBridge.Method.CONFIRM_APP_LOCK, new JSONObject(), captured, replies::add);
+        assertEquals(List.of(Map.of("ok", false), Map.of("authenticated", false)), structured(new JSONArray(replies)));
+        assertTrue(host.secureWindowSettings.isEmpty());
+        assertEquals(0, host.appLockPrompts);
     }
 
     private static Object structured(Object value) throws JSONException {
@@ -152,7 +210,7 @@ public final class LifeBridgeContractTest {
     }
 
     private static final class FixtureHost implements LifeBridge.Host, LifeBridge.IntakeStore,
-            LifeBridge.NotificationAccess, RulesBridge.Store, RulesBridge.Signer {
+            LifeBridge.NotificationAccess, LifeBridge.AppSecurity, RulesBridge.Store, RulesBridge.Signer {
         final String scenario;
         final RulesBridge rules = new RulesBridge(this, this, () -> NOW);
         RulesBridge.Snapshot snapshot;
@@ -165,6 +223,8 @@ public final class LifeBridgeContractTest {
         int policyPrompts;
         int sessionPrompts;
         int ruleWrites;
+        final List<Boolean> secureWindowSettings = new ArrayList<>();
+        int appLockPrompts;
 
         FixtureHost(String scenario) {
             this.scenario = scenario;
@@ -209,6 +269,19 @@ public final class LifeBridgeContractTest {
         @Override public boolean granted() { return !scenario.equals("no_notification_access"); }
         @Override public boolean openSettings() { notificationSettingsOpened++; return true; }
         @Override public boolean openRestrictedSettingsHelp() { restrictedSettingsOpened++; return true; }
+
+        @Override public void setSecureWindow(boolean enabled, Consumer<Boolean> complete) {
+            secureWindowSettings.add(enabled);
+            if (scenario.equals("security_runtime_failure")) throw new IllegalStateException("fixture window unavailable");
+            complete.accept(true);
+        }
+
+        @Override public void confirmAppLock(Consumer<Boolean> complete) {
+            appLockPrompts++;
+            if (scenario.equals("security_runtime_failure")) throw new IllegalStateException("fixture app lock unavailable");
+            complete.accept(!scenario.equals("lock_cancelled"));
+        }
+
         @Override public RulesBridge.Snapshot snapshot() { return currentOwner() == null ? null : snapshot; }
         @Override public boolean available() { return true; }
 

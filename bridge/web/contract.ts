@@ -1,4 +1,4 @@
-export const LIFE_BRIDGE_VERSION = 2;
+export const LIFE_BRIDGE_VERSION = 3;
 export const LIFE_PLUGIN_NAME = 'LemmaLife';
 
 export const LIFE_CAPABILITIES = [
@@ -151,6 +151,8 @@ interface LifeRequests {
   /** The native dialog is the only recipient of the password. */
   mailImapConnect: {readonly host: string; readonly port: number; readonly user: string};
   deviceRevokeSelf: undefined;
+  setSecureWindow: {readonly enabled: boolean};
+  confirmAppLock: undefined;
 }
 
 type Acknowledgement = Record<never, never>;
@@ -187,11 +189,18 @@ interface LifeResponses {
   deviceRevokeSelf: Acknowledgement;
 }
 
+interface LifeSecurityResponses {
+  setSecureWindow: {readonly ok: boolean};
+  confirmAppLock: {readonly authenticated: boolean};
+}
+
 export type LifeMethod = keyof LifeRequests;
+export type LifeSecurityMethod = keyof LifeSecurityResponses;
 export type LifeFailure = {readonly ok: false; readonly error: LifeError};
-export type LifeResult<Method extends LifeMethod> =
-  | LifeFailure
-  | ({readonly ok: true} & LifeResponses[Method]);
+type LifeResults = {
+  [Method in keyof LifeResponses]: LifeFailure | ({readonly ok: true} & LifeResponses[Method]);
+} & LifeSecurityResponses;
+export type LifeResult<Method extends LifeMethod> = LifeResults[Method];
 
 export type LifeBridge = {
   readonly [Method in LifeMethod]: (

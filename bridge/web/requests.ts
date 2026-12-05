@@ -93,6 +93,8 @@ const shapes = {
   mailImapStatus: empty,
   mailImapConnect: {host: text, port, user: text},
   deviceRevokeSelf: empty,
+  setSecureWindow: {enabled: boolean},
+  confirmAppLock: empty,
 } satisfies Record<LifeMethod, Shape>;
 
 export const LIFE_METHODS: readonly LifeMethod[] = Object.freeze(Object.keys(shapes) as LifeMethod[]);
