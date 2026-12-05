@@ -137,10 +137,11 @@ public final class RulesBridge {
         this.epochSeconds = Objects.requireNonNull(epochSeconds, "epochSeconds");
     }
 
-    public JSONObject get() {
+    public JSONObject get(LifeBridge.OwnerSession owner) {
+        if (owner == null) return failure("sign_in_required");
         try {
             Snapshot snapshot = store.snapshot();
-            if (snapshot == null) return failure("sign_in_required");
+            if (!matchesOwner(owner, snapshot)) return failure("state_changed");
             JSONArray rules = new JSONArray();
             Set<Map<String, Object>> displayed = new HashSet<>();
             for (Rule rule : snapshot.rules()) {
@@ -159,10 +160,10 @@ public final class RulesBridge {
         }
     }
 
-    public boolean canSign() {
+    public boolean canSign(LifeBridge.OwnerSession owner) {
         try {
             Snapshot snapshot = store.snapshot();
-            return snapshot != null && snapshot.signingContext() != null
+            return matchesOwner(owner, snapshot) && snapshot.signingContext() != null
                 && epochSeconds.getAsLong() < snapshot.signingContext().sessionExpiresAtEpochSecond()
                 && signer.available();
         } catch (RuntimeException failure) {
@@ -170,7 +171,11 @@ public final class RulesBridge {
         }
     }
 
-    public synchronized void set(JSONObject options, Consumer<JSONObject> reply) {
+    public synchronized void set(LifeBridge.OwnerSession owner, JSONObject options, Consumer<JSONObject> reply) {
+        if (owner == null) {
+            reply.accept(failure("sign_in_required"));
+            return;
+        }
         if (active != null) {
             reply.accept(failure("unavailable"));
             return;
@@ -187,7 +192,11 @@ public final class RulesBridge {
         List<PlannedChange> planned;
         try {
             snapshot = store.snapshot();
-            planned = snapshot == null ? Collections.emptyList() : plan(snapshot, changes);
+            if (!matchesOwner(owner, snapshot)) {
+                reply.accept(failure("state_changed"));
+                return;
+            }
+            planned = plan(snapshot, changes);
         } catch (IllegalArgumentException invalid) {
             reply.accept(failure("invalid_request"));
             return;
@@ -198,12 +207,13 @@ public final class RulesBridge {
             reply.accept(failure("unavailable"));
             return;
         }
-        if (snapshot == null) {
-            reply.accept(failure("sign_in_required"));
-            return;
-        }
         active = new Transaction(snapshot, planned, reply);
         advance(active);
+    }
+
+    private static boolean matchesOwner(LifeBridge.OwnerSession owner, Snapshot snapshot) {
+        return owner != null && snapshot != null && owner.ownerId().equals(snapshot.ownerId())
+            && owner.sessionId().equals(snapshot.authSessionId());
     }
 
     public synchronized void cancel() {

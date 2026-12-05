@@ -8,6 +8,7 @@ import {LIFE_METHODS} from './requests.ts';
 const fixtures = JSON.parse(readFileSync(new URL('../contract/fixtures.json', import.meta.url), 'utf8')).cases;
 const unsupported = {ok: false, error: 'unsupported'};
 const invalidRequest = {ok: false, error: 'invalid_request'};
+const nativeOptions = {enabled: () => true, ownerSession: () => 'fixture-session'};
 
 function capabilityResponse(overrides = {}) {
   return {
@@ -75,7 +76,7 @@ test('the web facade forwards all 29 declared methods and consumes the shared wi
         return fixture.result;
       });
       await withWindow(host, async () => {
-        const port = extendPlatformPort(createCore(), {enabled: () => true});
+        const port = extendPlatformPort(createCore(), nativeOptions);
         const result = await port.life[fixture.method](request);
         assert.deepEqual(result, fixture.result);
         // The web edge rejects malformed JSON before a phone call. The native suite
@@ -104,7 +105,8 @@ test('Life is off by default and the web, iPad, foreign origin and subframes sta
   const {host, calls} = createHost();
   await withWindow(host, async () => {
     assert.deepEqual(await extendPlatformPort(core).life.lifeCapabilities(), unsupported);
-    const {life} = extendPlatformPort(core, {enabled: () => true});
+    assert.deepEqual(await extendPlatformPort(core, {enabled: () => true}).life.rulesGet(), unsupported);
+    const {life} = extendPlatformPort(core, nativeOptions);
     host.Capacitor.getPlatform = () => 'ios';
     assert.deepEqual(await life.rulesGet(), unsupported);
     host.Capacitor.getPlatform = () => 'android';
@@ -120,13 +122,13 @@ test('Life is off by default and the web, iPad, foreign origin and subframes sta
     core.capabilities = {kind: 'unsupported', methods: []};
     assert.deepEqual(await life.rulesGet(), unsupported);
   });
-  assert.deepEqual(await extendPlatformPort(core, {enabled: () => true}).life.rulesGet(), unsupported);
+  assert.deepEqual(await extendPlatformPort(core, nativeOptions).life.rulesGet(), unsupported);
   assert.deepEqual(calls, []);
 });
 
 test('the adapter requires one registered promise header for the plugin and the method', async () => {
   const {host, calls, methods} = createHost();
-  const {life} = extendPlatformPort(createCore(), {enabled: () => true});
+  const {life} = extendPlatformPort(createCore(), nativeOptions);
   await withWindow(host, async () => {
     const original = host.Capacitor.PluginHeaders[0];
     host.Capacitor.PluginHeaders.push(original);
@@ -147,7 +149,7 @@ test('only the exact enabled v2 handshake dispatches a Life operation', async ()
   for (const value of [1, 3, '2', null]) {
     const {host, calls} = createHost(() => capabilityResponse({bridgeVersion: value}));
     await withWindow(host, async () => {
-      const {life} = extendPlatformPort(createCore(), {enabled: () => true});
+      const {life} = extendPlatformPort(createCore(), nativeOptions);
       assert.deepEqual(await life.rulesGet(), unsupported);
       assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities']);
     });
@@ -155,7 +157,7 @@ test('only the exact enabled v2 handshake dispatches a Life operation', async ()
   for (const reply of [capabilityResponse({enabled: false}), capabilityResponse({capabilities: {}})]) {
     const {host, calls} = createHost(() => reply);
     await withWindow(host, async () => {
-      const {life} = extendPlatformPort(createCore(), {enabled: () => true});
+      const {life} = extendPlatformPort(createCore(), nativeOptions);
       assert.deepEqual(await life.rulesGet(), unsupported);
       assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities']);
     });
@@ -165,7 +167,7 @@ test('only the exact enabled v2 handshake dispatches a Life operation', async ()
 test('unexpected and sensitive request fields never reach the transport', async () => {
   const {host, calls} = createHost();
   await withWindow(host, async () => {
-    const {life} = extendPlatformPort(createCore(), {enabled: () => true});
+    const {life} = extendPlatformPort(createCore(), nativeOptions);
     assert.deepEqual(await life.mailImapConnect({
       host: 'imap.fixture.example', port: 993, user: 'fixture', password: 'discard',
     }), invalidRequest);
@@ -184,7 +186,7 @@ test('requests retain the validated values while capability discovery is pending
     return {ok: true, applied: 1};
   });
   await withWindow(host, async () => {
-    const {life} = extendPlatformPort(createCore(), {enabled: () => true});
+    const {life} = extendPlatformPort(createCore(), nativeOptions);
     const change = {target: 'https://fixture.example', actionClass: 'read', decision: 'blocked', scope: 'session'};
     const pending = life.rulesSet({changes: [change]});
     change.decision = 'allow';
@@ -201,7 +203,7 @@ test('an opt-out during discovery prevents dispatch', async () => {
     return capabilityResponse();
   });
   await withWindow(host, async () => {
-    const {life} = extendPlatformPort(createCore(), {enabled: () => enabled});
+    const {life} = extendPlatformPort(createCore(), {...nativeOptions, enabled: () => enabled});
     assert.deepEqual(await life.deviceRevokeSelf(), unsupported);
     assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities']);
   });

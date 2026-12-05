@@ -29,10 +29,9 @@ export interface PlatformPortWithLife<Native extends object, Capabilities extend
 }
 
 interface LifePortOptions {
-  /** Core supplies its opt-in flag. By default the web adapter does not call the plugin. */
-  readonly enabled?: () => boolean;
-  /** A local session identity lets Core retire requests queued by the previous account. */
-  readonly ownerSession?: () => string | null;
+  readonly enabled: () => boolean;
+  /** A local session identity protects both sides of the asynchronous native dispatch. */
+  readonly ownerSession: () => string | null;
 }
 
 type NativePromise = (plugin: string, method: LifeMethod, options: WireObject) => Promise<unknown>;
@@ -50,7 +49,7 @@ type Transport = {
   readonly host: LifeWindow;
   readonly capacitor: LifeCapacitor;
   readonly send: NativePromise;
-  readonly ownerSession: string | null | undefined;
+  readonly ownerSession: string | null;
 };
 type WireSuccess = Record<string, unknown> & {readonly ok: true};
 
@@ -73,11 +72,12 @@ function advertised(capacitor: LifeCapacitor, method: LifeMethod): boolean {
 
 function getTransport(
   core: CorePlatformPort<object, CoreCapabilities>,
-  options: LifePortOptions,
+  options: LifePortOptions | undefined,
   method: LifeMethod,
 ): Transport | undefined {
   try {
-    if (options.enabled?.() !== true || typeof window === 'undefined') return undefined;
+    if (!options || options.enabled() !== true || typeof options.ownerSession !== 'function'
+      || typeof window === 'undefined') return undefined;
     const host = window as LifeWindow;
     if (host.top !== host || host.location.origin !== 'https://localhost'
       || !host.location.pathname.startsWith('/lemma/')) return undefined;
@@ -86,7 +86,9 @@ function getTransport(
     if (typeof host.androidBridge?.postMessage !== 'function' || typeof capacitor?.nativePromise !== 'function'
       || capacitor.isNativePlatform?.() !== true || capacitor.getPlatform?.() !== 'android'
       || !advertised(capacitor, method)) return undefined;
-    return {host, capacitor, send: capacitor.nativePromise, ownerSession: options.ownerSession?.()};
+    const ownerSession = options.ownerSession();
+    if (ownerSession !== null && (typeof ownerSession !== 'string' || ownerSession.length === 0)) return undefined;
+    return {host, capacitor, send: capacitor.nativePromise, ownerSession};
   } catch {
     return undefined;
   }
@@ -129,7 +131,7 @@ async function capabilities(transport: Transport): Promise<LifeResult<'lifeCapab
 /** Add Life without replacing Core's existing version, discovery, or native adapter. */
 export function extendPlatformPort<Native extends object, Capabilities extends CoreCapabilities>(
   core: CorePlatformPort<Native, Capabilities>,
-  options: LifePortOptions = {},
+  options?: LifePortOptions,
 ): PlatformPortWithLife<Native, Capabilities> {
   async function invoke(method: LifeMethod, input?: unknown): Promise<LifeResult<LifeMethod>> {
     const transport = getTransport(core, options, 'lifeCapabilities');

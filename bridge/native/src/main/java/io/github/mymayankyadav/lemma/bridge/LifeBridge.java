@@ -126,15 +126,19 @@ public final class LifeBridge {
         intake = host.intake();
     }
 
-    public void dispatch(Method method, JSONObject request, Consumer<JSONObject> reply) {
+    public void dispatch(Method method, JSONObject request, OwnerSession owner, Consumer<JSONObject> reply) {
         if (request == null || !method.allowsKeys(request)) {
             reply.accept(failure("invalid_request"));
             return;
         }
         try {
             boolean active = enabled.getAsBoolean();
+            if (active && !Objects.equals(owner, host.currentOwner())) {
+                reply.accept(failure("state_changed"));
+                return;
+            }
             if (method == Method.LIFE_CAPABILITIES) {
-                reply.accept(capabilities(active));
+                reply.accept(capabilities(active, owner));
                 return;
             }
             if (!active) {
@@ -142,13 +146,13 @@ public final class LifeBridge {
                 return;
             }
             switch (method) {
-                case RULES_GET -> reply.accept(rules == null ? failure("unsupported") : rules.get());
+                case RULES_GET -> reply.accept(rules == null ? failure("unsupported") : rules.get(owner));
                 case RULES_SET -> {
                     if (rules == null) reply.accept(failure("unsupported"));
-                    else rules.set(request, reply);
+                    else rules.set(owner, request, reply);
                 }
                 case INTAKE_SETTINGS, INTAKE_SET, OPEN_NOTIFICATION_ACCESS, OPEN_RESTRICTED_SETTINGS_HELP ->
-                    reply.accept(dispatchIntake(method, request));
+                    reply.accept(dispatchIntake(method, request, owner));
                 default -> reply.accept(failure("unsupported"));
             }
         } catch (RuntimeException | JSONException unavailable) {
@@ -164,9 +168,9 @@ public final class LifeBridge {
         return enabled.getAsBoolean() ? host.currentOwner() : null;
     }
 
-    private JSONObject capabilities(boolean active) throws JSONException {
-        boolean signedIn = active && host.currentOwner() != null;
-        boolean canSign = signedIn && rules != null && rules.canSign();
+    private JSONObject capabilities(boolean active, OwnerSession owner) throws JSONException {
+        boolean signedIn = active && owner != null;
+        boolean canSign = signedIn && rules != null && rules.canSign(owner);
         boolean activity = signedIn && intake != null && intake.supportsActivity();
         boolean money = signedIn && intake != null && intake.supportsMoney();
         String intakePermission = activity || money
@@ -184,8 +188,7 @@ public final class LifeBridge {
         return success().put("bridgeVersion", BRIDGE_VERSION).put("enabled", active).put("capabilities", capabilities);
     }
 
-    private JSONObject dispatchIntake(Method method, JSONObject request) throws JSONException {
-        OwnerSession owner = host.currentOwner();
+    private JSONObject dispatchIntake(Method method, JSONObject request, OwnerSession owner) throws JSONException {
         if (owner == null) return failure("sign_in_required");
         if (method == Method.OPEN_NOTIFICATION_ACCESS) {
             return notificationAccess.openSettings() ? success() : failure("unsupported");

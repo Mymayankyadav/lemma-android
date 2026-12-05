@@ -17,6 +17,8 @@ const rulesResult: Promise<LifeResult<'rulesSet'>> = port.life.rulesSet({
 void legacyPort;
 void rulesResult;
 
+// @ts-expect-error Activation requires a local owner session binding.
+void extendPlatformPort(core, {enabled: () => true});
 // @ts-expect-error Only the native IMAP dialog takes the password.
 void port.life.mailImapConnect({host: 'imap.fixture.example', port: 993, user: 'fixture', password: 'discard'});
 // @ts-expect-error No bridge request carries page code.

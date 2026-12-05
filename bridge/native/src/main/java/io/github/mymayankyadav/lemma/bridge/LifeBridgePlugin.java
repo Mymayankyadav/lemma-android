@@ -61,12 +61,10 @@ public final class LifeBridgePlugin extends Plugin {
                             complete.accept(LifeBridge.failure("unsupported"));
                             return;
                         }
-                        if (!Objects.equals(owner, lifeBridge.ownerForCall())) {
-                            complete.accept(LifeBridge.failure("state_changed"));
-                            return;
-                        }
-                        lifeBridge.dispatch(method, call.getData(), result -> activity.runOnUiThread(() ->
-                            complete.accept(isWorkspaceActive(activity) ? result : LifeBridge.failure("state_changed"))));
+                        lifeBridge.dispatch(method, call.getData(), owner, result -> activity.runOnUiThread(() -> {
+                            boolean current = isWorkspaceActive(activity) && Objects.equals(owner, lifeBridge.ownerForCall());
+                            complete.accept(current ? result : LifeBridge.failure("state_changed"));
+                        }));
                     } catch (RuntimeException unavailable) {
                         complete.accept(LifeBridge.failure("unavailable"));
                     }

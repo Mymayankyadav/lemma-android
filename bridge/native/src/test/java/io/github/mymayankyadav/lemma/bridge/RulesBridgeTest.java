@@ -42,6 +42,7 @@ public final class RulesBridgeTest {
     private static final String ORIGIN = "https://general.fixture.invalid";
     private static final String POLICY = "a".repeat(64);
     private static final String DEFAULTS = "b".repeat(64);
+    private static final LifeBridge.OwnerSession OWNER = new LifeBridge.OwnerSession("owner", "auth_a");
 
     private static final class Store implements RulesBridge.Store {
         Snapshot current;
@@ -113,28 +114,28 @@ public final class RulesBridgeTest {
             rule("read", SESSION_ONLY, Scope.ALL, SESSION_ONLY, ALLOW)));
         signer.available = false;
         List<JSONObject> replies = new ArrayList<>();
-        bridge.set(request(change("read", "blocked", "all")), replies::add);
+        bridge.set(OWNER, request(change("read", "blocked", "all")), replies::add);
 
         assertSuccess(replies, 1);
         assertTrue(signer.prompts.isEmpty());
         assertEquals(1, store.commits);
         assertNull(store.received.get(0).proof());
-        JSONObject view = bridge.get().getJSONArray("rules").getJSONObject(0);
+        JSONObject view = bridge.get(OWNER).getJSONArray("rules").getJSONObject(0);
         assertEquals("blocked", view.getString("decision"));
         assertEquals("site", view.getString("source"));
         assertEquals(TARGET, view.getString("target"));
         assertEquals("read", view.getString("actionClass"));
         assertFalse(view.getBoolean("signedHere"));
         assertEquals(5, view.length());
-        assertFalse(bridge.canSign());
+        assertFalse(bridge.canSign(OWNER));
     }
 
     @Test
     public void relaxationSignsTheExactB11StatementWithTheClassDefaultAndSessionExpiry() throws Exception {
         store.current = snapshot(1_180, rule("read", ASK_EVERY_TIME, Scope.SESSION, SESSION_ONLY, ALLOW));
         List<JSONObject> replies = new ArrayList<>();
-        assertTrue(bridge.canSign());
-        bridge.set(request(change("read", "allow", "session")), replies::add);
+        assertTrue(bridge.canSign(OWNER));
+        bridge.set(OWNER, request(change("read", "allow", "session")), replies::add);
         assertEquals(0, store.commits);
         assertTrue(replies.isEmpty());
 
@@ -158,7 +159,7 @@ public final class RulesBridgeTest {
         softwareFixture.initVerify(pair.getPublic());
         softwareFixture.update(expected);
         assertTrue(softwareFixture.verify(Base64.getDecoder().decode(proof.signatureBase64())));
-        JSONObject view = bridge.get().getJSONArray("rules").getJSONObject(0);
+        JSONObject view = bridge.get(OWNER).getJSONArray("rules").getJSONObject(0);
         assertTrue(view.getBoolean("signedHere"));
         assertFalse(view.has("signatureBase64"));
         assertFalse(view.has("ownerId"));
@@ -172,7 +173,7 @@ public final class RulesBridgeTest {
         JSONObject options = request(change("download", "blocked", "all"), change("read", "allow", "session"),
             change("navigate", "allow", "session"));
         List<JSONObject> replies = new ArrayList<>();
-        bridge.set(options, replies::add);
+        bridge.set(OWNER, options, replies::add);
         assertEquals(1, signer.prompts.size());
         signer.prompts.get(0).result().complete("first-proof");
         assertEquals(2, signer.prompts.size());
@@ -181,7 +182,7 @@ public final class RulesBridgeTest {
         assertFailure(replies.get(0), "authentication_failed");
         assertEquals(0, store.commits);
 
-        bridge.set(options, replies::add);
+        bridge.set(OWNER, options, replies::add);
         Prompt pending = signer.prompts.get(2);
         bridge.cancel();
         assertTrue(pending.result().isCancelled());
@@ -199,17 +200,17 @@ public final class RulesBridgeTest {
             rule("download", BLOCKED, Scope.SESSION, BLOCKED, ASK_EVERY_TIME),
             new Rule(new Change(TARGET, "send", BLOCKED, Scope.SESSION), Source.FIXED, false, null));
         List<JSONObject> replies = new ArrayList<>();
-        bridge.set(request(change("send", "allow", "session")), replies::add);
-        bridge.set(request(change("read", "allow", "session").put("ownerId", "other")), replies::add);
-        bridge.set(request(change("read", "allow", "session"), change("read", "blocked", "session")), replies::add);
-        bridge.set(request(change("read", "allow", "all")), replies::add);
-        bridge.set(request(change("read", "session-only", "session")), replies::add);
-        bridge.set(request(change("download", "allow", "session")), replies::add);
+        bridge.set(OWNER, request(change("send", "allow", "session")), replies::add);
+        bridge.set(OWNER, request(change("read", "allow", "session").put("ownerId", "other")), replies::add);
+        bridge.set(OWNER, request(change("read", "allow", "session"), change("read", "blocked", "session")), replies::add);
+        bridge.set(OWNER, request(change("read", "allow", "all")), replies::add);
+        bridge.set(OWNER, request(change("read", "session-only", "session")), replies::add);
+        bridge.set(OWNER, request(change("download", "allow", "session")), replies::add);
         JSONArray oversized = new JSONArray();
         for (int index = 0; index < 65; index++) {
             oversized.put(change("read", "allow", "session").put("target", "test-" + index + ".invalid"));
         }
-        bridge.set(new JSONObject(Map.of("changes", oversized)), replies::add);
+        bridge.set(OWNER, new JSONObject(Map.of("changes", oversized)), replies::add);
 
         for (int index = 0; index < 3; index++) assertFailure(replies.get(index), "invalid_request");
         for (int index = 3; index < 6; index++) assertFailure(replies.get(index), "unsupported");
@@ -224,8 +225,8 @@ public final class RulesBridgeTest {
         store.current = initial;
         JSONObject options = request(change("read", "allow", "session"));
         List<JSONObject> replies = new ArrayList<>();
-        bridge.set(options, replies::add);
-        bridge.set(options, replies::add);
+        bridge.set(OWNER, options, replies::add);
+        bridge.set(OWNER, options, replies::add);
         assertFailure(replies.get(0), "unavailable");
         store.current = new Snapshot(initial.ownerId(), "auth_b", initial.revision(), initial.signingContext(), initial.rules());
         signer.prompts.get(0).result().complete("proof");
@@ -233,7 +234,7 @@ public final class RulesBridgeTest {
         assertEquals(0, store.commits);
 
         store.current = initial;
-        bridge.set(options, replies::add);
+        bridge.set(OWNER, options, replies::add);
         store.rejectCommit = true;
         signer.prompts.get(1).result().complete("proof");
         assertFailure(replies.get(2), "state_changed");
@@ -247,11 +248,11 @@ public final class RulesBridgeTest {
         JSONObject options = request(change("read", "allow", "session"), change("navigate", "allow", "session"));
         List<JSONObject> replies = new ArrayList<>();
         signer.available = false;
-        bridge.set(options, replies::add);
+        bridge.set(OWNER, options, replies::add);
         assertFailure(replies.get(0), "authentication_failed");
         assertTrue(signer.prompts.isEmpty());
         signer.available = true;
-        bridge.set(options, replies::add);
+        bridge.set(OWNER, options, replies::add);
         assertEquals(1_300, signer.prompts.get(0).statement().expiresAtEpochSecond());
         now.set(1_001);
         signer.prompts.get(0).result().complete("old-proof");
@@ -263,9 +264,9 @@ public final class RulesBridgeTest {
 
     @Test
     public void noNativeOwnerSessionMeansNoReadsOrChanges() throws Exception {
-        assertFailure(bridge.get(), "sign_in_required");
+        assertFailure(bridge.get(null), "sign_in_required");
         List<JSONObject> replies = new ArrayList<>();
-        bridge.set(request(change("read", "blocked", "all")), replies::add);
+        bridge.set(null, request(change("read", "blocked", "all")), replies::add);
         assertFailure(replies.get(0), "sign_in_required");
         assertEquals(0, store.commits);
     }
@@ -274,7 +275,28 @@ public final class RulesBridgeTest {
     public void rulesGetDiscardsRulesWhenTheOwnerChangesDuringTheRead() throws Exception {
         store.current = snapshot(1_500, rule("read", SESSION_ONLY, Scope.SESSION, SESSION_ONLY, ALLOW));
         store.replaceAfterRead = new Snapshot("other-owner", "auth_b", 4, null, List.of());
-        assertFailure(bridge.get(), "state_changed");
+        assertFailure(bridge.get(OWNER), "state_changed");
+    }
+
+    @Test
+    public void readAndWriteNeverAdoptTheStoresNewOwnerOrSession() throws Exception {
+        Snapshot original = snapshot(1_500, rule("read", SESSION_ONLY, Scope.SESSION, SESSION_ONLY, ALLOW));
+        List<Snapshot> replaced = List.of(
+            new Snapshot("other-owner", original.authSessionId(), original.revision(),
+                original.signingContext(), original.rules()),
+            new Snapshot(original.ownerId(), "other-session", original.revision(),
+                original.signingContext(), original.rules()));
+        for (Snapshot current : replaced) {
+            store.current = current;
+            List<JSONObject> replies = new ArrayList<>();
+            assertFailure(bridge.get(OWNER), "state_changed");
+            assertFalse(bridge.canSign(OWNER));
+            bridge.set(OWNER, request(change("read", "blocked", "session")), replies::add);
+            assertEquals(1, replies.size());
+            assertFailure(replies.get(0), "state_changed");
+            assertEquals(0, store.commits);
+            assertTrue(signer.prompts.isEmpty());
+        }
     }
 
     private static Snapshot snapshot(long sessionExpiry, Rule... rules) {

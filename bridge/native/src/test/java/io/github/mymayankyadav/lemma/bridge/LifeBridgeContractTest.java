@@ -51,7 +51,7 @@ public final class LifeBridgeContractTest {
             LifeBridge bridge = new LifeBridge(host, host.rules, host, () -> !scenario.equals("disabled"));
             List<JSONObject> replies = new ArrayList<>();
             JSONObject request = item.getJSONObject("request");
-            bridge.dispatch(method, request, replies::add);
+            bridge.dispatch(method, request, bridge.ownerForCall(), replies::add);
             assertEquals(name + " reply count", 1, replies.size());
             JSONObject expected = item.getJSONObject("result");
             assertEquals(name, structured(expected), structured(replies.get(0)));
@@ -106,6 +106,25 @@ public final class LifeBridgeContractTest {
         assertFalse(LifeBridgePlugin.isWorkspaceUrl("https://localhost/lemma-other/"));
     }
 
+    @Test
+    public void aCallCapturedBeforeAnAccountChangeCannotReadOrWriteIntake() throws Exception {
+        FixtureHost host = new FixtureHost("");
+        LifeBridge bridge = new LifeBridge(host, host.rules, host, () -> true);
+        LifeBridge.OwnerSession captured = bridge.ownerForCall();
+        host.current = new LifeBridge.OwnerSession("other-owner", "other-session");
+        List<JSONObject> replies = new ArrayList<>();
+        bridge.dispatch(LifeBridge.Method.INTAKE_SETTINGS, new JSONObject(), captured, replies::add);
+        JSONObject change = new JSONObject().put("activity", true).put("money", true)
+            .put("apps", new JSONArray(List.of("com.example.commerce")));
+        bridge.dispatch(LifeBridge.Method.INTAKE_SET, change, captured, replies::add);
+        assertEquals(2, replies.size());
+        for (JSONObject reply : replies) {
+            assertFalse(reply.getBoolean("ok"));
+            assertEquals("state_changed", reply.getString("error"));
+        }
+        assertEquals(0, host.intakeWrites);
+    }
+
     private static Object structured(Object value) throws JSONException {
         if (value instanceof JSONObject json) {
             Map<String, Object> object = new HashMap<>();
@@ -136,6 +155,7 @@ public final class LifeBridgeContractTest {
                 RulesBridge.Source.SESSION, false,
                 new RulesBridge.Relaxation("https://example.invalid", Decision.SESSION_ONLY, Decision.ALLOW))));
         LifeBridge.IntakeSettings settings = new LifeBridge.IntakeSettings(false, false, List.of());
+        LifeBridge.OwnerSession current = OWNER;
         List<RulesBridge.Update> updates = List.of();
         int intakeWrites;
         int notificationSettingsOpened;
@@ -148,7 +168,7 @@ public final class LifeBridgeContractTest {
         }
 
         @Override public LifeBridge.OwnerSession currentOwner() {
-            return scenario.equals("signed_out") ? null : OWNER;
+            return scenario.equals("signed_out") ? null : current;
         }
 
         @Override public LifeBridge.IntakeStore intake() { return this; }
