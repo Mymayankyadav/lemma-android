@@ -196,11 +196,22 @@ it.each([['--canary', '--checks'], ['--checks', '--canary']])(
   },
 )
 
-it('builds canary without checks and defaults the run number to zero', () => {
+it('rejects missing and invalid canary run numbers before staging', () => {
+  const f = fixture()
+  for (const runNumber of [undefined, '', '0', '000', '-1', '+1', '1.5', 'nightly', ' 73']) {
+    const result = f.run([f.output, '--canary', '--checks'], { GITHUB_RUN_NUMBER: runNumber })
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('GITHUB_RUN_NUMBER must be a positive integer')
+  }
+  expect(f.trace()).toBe('')
+  expect(f.outputExists()).toBe(false)
+})
+
+it('builds canary without checks and keeps the caller run number', () => {
   const f = fixture(['9.0.0', '35.0.0'])
-  const result = f.run([f.output, '--canary'], { GITHUB_RUN_NUMBER: '' })
+  const result = f.run([f.output, '--canary'], { GITHUB_RUN_NUMBER: '00073' })
   expect(result.status, result.stderr).toBe(0)
-  expect(f.trace()).toContain('gradlew 0 --no-daemon :app:assembleCanaryRelease\n')
+  expect(f.trace()).toContain('gradlew 00073 --no-daemon :app:assembleCanaryRelease\n')
   expect(f.trace()).toContain('apksigner verify --print-certs (35.0.0)')
   expect(f.trace()).not.toContain('vitest')
   expect(existsSync(f.output)).toBe(true)

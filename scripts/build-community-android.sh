@@ -31,6 +31,10 @@ if [[ $canary == true ]]; then
     printf 'Canary signing requires %s\n' "${missing[@]}" >&2
     exit 2
   fi
+  if [[ ! ${GITHUB_RUN_NUMBER:-} =~ ^0*[1-9][0-9]*$ ]]; then
+    echo 'GITHUB_RUN_NUMBER must be a positive integer for canary builds' >&2
+    exit 2
+  fi
   if [[ ! -f $ANDROID_KEYSTORE_FILE || ! -r $ANDROID_KEYSTORE_FILE ]]; then
     echo 'ANDROID_KEYSTORE_FILE must be a readable keystore file' >&2
     exit 2
@@ -112,7 +116,7 @@ fi
   if [[ $canary == true ]]; then
     ANDROID_KEYSTORE_FILE="$signing_file" ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
       ANDROID_KEY_ALIAS="$signing_alias" ANDROID_KEY_PASSWORD="$signing_key_password" \
-      GITHUB_RUN_NUMBER="${GITHUB_RUN_NUMBER:-0}" ./gradlew --no-daemon "${tasks[@]}"
+      GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" ./gradlew --no-daemon "${tasks[@]}"
   else
     GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon "${tasks[@]}"
   fi
