@@ -63,6 +63,7 @@ final class MailVault {
             synchronized (STORAGE_LOCK) {
                 write(AUTH, plain.array(), null);
                 clearFiles(INDEX_PREFIX);
+                clearFiles(BODY_PREFIX);
             }
         } finally {
             Arrays.fill(plain.array(), (byte) 0);
@@ -102,6 +103,18 @@ final class MailVault {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(iv);
     }
 
+    boolean isCurrentRevision(String revision) throws IOException {
+        return revision != null && revision.equals(accountRevision());
+    }
+
+    boolean withCurrentRevision(String revision, Runnable action) throws IOException {
+        synchronized (STORAGE_LOCK) {
+            if (!isCurrentRevision(revision)) return false;
+            action.run();
+            return true;
+        }
+    }
+
     MailIndexState readIndex(String revision) throws IOException, GeneralSecurityException {
         byte[] bytes = read(INDEX_PREFIX + revision, MAX_INDEX_BYTES);
         if (bytes == null) return null;
@@ -114,7 +127,7 @@ final class MailVault {
 
     boolean saveIndex(String revision, MailIndexState index) throws IOException, GeneralSecurityException {
         synchronized (STORAGE_LOCK) {
-            if (!revision.equals(accountRevision())) return false;
+            if (!isCurrentRevision(revision)) return false;
             byte[] bytes = index.encode();
             try {
                 if (bytes.length > MAX_INDEX_BYTES) throw new IOException("IMSc index cache is too large");
@@ -126,9 +139,11 @@ final class MailVault {
         }
     }
 
-    MailBody readBody(MailMessage.Pointer item, Instant now) throws IOException, GeneralSecurityException {
+    MailBody readBody(String revision, MailMessage.Pointer item, Instant now)
+        throws IOException, GeneralSecurityException {
         synchronized (STORAGE_LOCK) {
-            String slot = bodySlot(item);
+            if (!isCurrentRevision(revision)) return null;
+            String slot = bodySlot(revision, item);
             byte[] plain = read(slot, MAX_CACHE_BYTES);
             if (plain == null) return null;
             try {
@@ -146,14 +161,17 @@ final class MailVault {
         }
     }
 
-    void cacheBody(MailMessage.Pointer item, MailBody body, Instant now) throws IOException, GeneralSecurityException {
+    boolean cacheBody(String revision, MailMessage.Pointer item, MailBody body, Instant now)
+        throws IOException, GeneralSecurityException {
         byte[] text = body.text().getBytes(StandardCharsets.UTF_8);
         ByteBuffer plain = ByteBuffer.allocate(Long.BYTES + 1 + text.length);
         try {
             plain.putLong(now.plus(BODY_TTL).toEpochMilli()).put((byte) (body.html() ? 1 : 0)).put(text);
             if (plain.capacity() > MAX_CACHE_BYTES) throw new IOException("Body is too large to cache");
             synchronized (STORAGE_LOCK) {
-                write(bodySlot(item), plain.array(), now);
+                if (!isCurrentRevision(revision)) return false;
+                write(bodySlot(revision, item), plain.array(), now);
+                return true;
             }
         } finally {
             Arrays.fill(text, (byte) 0);
@@ -194,12 +212,6 @@ final class MailVault {
         synchronized (STORAGE_LOCK) {
             Files.deleteIfExists(root.resolve(AUTH));
             clearFiles(INDEX_PREFIX);
-            clearBodies();
-        }
-    }
-
-    void clearBodies() throws IOException {
-        synchronized (STORAGE_LOCK) {
             clearFiles(BODY_PREFIX);
         }
     }
@@ -252,8 +264,8 @@ final class MailVault {
         return ("lemma-imsc-v1:" + scope + ":" + slot).getBytes(StandardCharsets.UTF_8);
     }
 
-    private static String bodySlot(MailMessage.Pointer item) {
-        return BODY_PREFIX + digest(item.key());
+    private static String bodySlot(String revision, MailMessage.Pointer item) {
+        return BODY_PREFIX + digest(revision + '\0' + item.key());
     }
 
     static String digest(String value) {

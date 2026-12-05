@@ -61,7 +61,7 @@ final class MailIndexSync {
 
     private boolean active(BooleanSupplier current, String revision) throws IOException {
         return revision != null && !Thread.currentThread().isInterrupted()
-            && current.getAsBoolean() && revision.equals(vault.accountRevision());
+            && current.getAsBoolean() && vault.isCurrentRevision(revision);
     }
 
     private static Result disabled() {

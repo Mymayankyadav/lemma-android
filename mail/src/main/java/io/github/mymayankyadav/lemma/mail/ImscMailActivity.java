@@ -164,7 +164,6 @@ public final class ImscMailActivity extends Activity {
             try (credential) {
                 if (!current()) return;
                 vault.saveAccount(credential);
-                vault.clearBodies();
                 finish("IMSc login saved on this phone.", Collections.emptyList(), () -> {
                     ImscMailJob.schedulePeriodic(this);
                     sync();
@@ -201,29 +200,48 @@ public final class ImscMailActivity extends Activity {
         if (!current() || busy) return;
         start("Opening message…", () -> {
             Instant now = Instant.now();
+            String revision = vault.accountRevision();
             try (MailCredential credential = vault.readAccount()) {
-                if (credential == null || !current()) {
-                    finish("Connect IMSc mail first.", Collections.emptyList(), null);
+                if (credential == null || !current() || !vault.isCurrentRevision(revision)) {
+                    discardOpenedBody();
                     return;
                 }
                 if (!imap.account(credential).equals(message.pointer().account())) throw new IOException("Mailbox changed");
                 vault.purgeExpired(now);
-                MailBody body = vault.readBody(message.pointer(), now);
+                MailBody body = vault.readBody(revision, message.pointer(), now);
                 if (body == null) {
+                    if (!current() || !vault.isCurrentRevision(revision)) {
+                        discardOpenedBody();
+                        return;
+                    }
                     body = imap.body(credential, message.pointer());
-                    if (!current()) return;
-                    vault.cacheBody(message.pointer(), body, Instant.now());
+                    if (!current() || !vault.cacheBody(revision, message.pointer(), body, Instant.now())) {
+                        discardOpenedBody();
+                        return;
+                    }
                     ImscMailJob.scheduleCacheExpiry(this);
                 }
                 MailBody result = body;
-                finish("", null, () -> {
-                    String text = result.html() ? Html.fromHtml(result.text(), Html.FROM_HTML_MODE_COMPACT).toString()
-                        : result.text();
-                    new AlertDialog.Builder(this).setTitle(message.subject()).setMessage(text)
-                        .setPositiveButton("Close", null).show();
-                });
+                finish("", null, () -> showBody(revision, message.subject(), result));
             }
         });
+    }
+
+    private void showBody(String revision, String subject, MailBody body) {
+        String text = body.html() ? Html.fromHtml(body.text(), Html.FROM_HTML_MODE_COMPACT).toString() : body.text();
+        try {
+            if (vault.withCurrentRevision(revision, () -> {
+                if (current()) new AlertDialog.Builder(this).setTitle(subject).setMessage(text)
+                    .setPositiveButton("Close", null).show();
+            })) return;
+        } catch (IOException unavailable) {
+            // A body is unavailable if we cannot check its login revision.
+        }
+        discardOpenedBody();
+    }
+
+    private void discardOpenedBody() {
+        finish("The IMSc login changed. Refresh the inbox.", Collections.emptyList(), null);
     }
 
     private void disconnect() {

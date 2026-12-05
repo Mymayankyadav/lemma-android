@@ -79,7 +79,7 @@ dependencies {
 
 def credentialBoundary = tasks.register('checkMailCredentialBoundary', Exec) {
     workingDir projectDir
-    commandLine 'node', 'check-i9.mjs'
+    commandLine 'node', '--test', 'check-i9.test.mjs'
 }
 
 tasks.withType(Test).configureEach {

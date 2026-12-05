@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import org.junit.Rule;
@@ -78,21 +79,23 @@ public final class MailVaultTest {
         Path root = files.newFolder().toPath();
         SecretKey key = KeyGenerator.getInstance("AES").generateKey();
         MailVault vault = new MailVault(root, "owner-a", ENDPOINT, () -> key);
-        assertNull(vault.readBody(POINTER, NOW));
+        String revision = saveLogin(vault, "first-fixture-value");
+        assertNull(vault.readBody(revision, POINTER, NOW));
         MailBody body = new MailBody("fixture mail body", false);
-        vault.cacheBody(POINTER, body, NOW);
-        assertEquals(body, vault.readBody(POINTER, NOW.plus(MailVault.BODY_TTL).minusMillis(1)));
+        assertTrue(vault.cacheBody(revision, POINTER, body, NOW));
+        assertEquals(body, vault.readBody(revision, POINTER, NOW.plus(MailVault.BODY_TTL).minusMillis(1)));
         try (var paths = Files.walk(root)) {
-            Path stored = paths.filter(Files::isRegularFile).findFirst().orElseThrow();
+            Path stored = paths.filter(p -> p.getFileName().toString().startsWith("body-"))
+                .findFirst().orElseThrow();
             assertFalse(new String(Files.readAllBytes(stored), StandardCharsets.UTF_8).contains(body.text()));
         }
-        assertNull(vault.readBody(POINTER, NOW.plus(MailVault.BODY_TTL)));
-        vault.cacheBody(POINTER, body, NOW);
+        assertNull(vault.readBody(revision, POINTER, NOW.plus(MailVault.BODY_TTL)));
+        assertTrue(vault.cacheBody(revision, POINTER, body, NOW));
         vault.purgeExpired(NOW.plus(MailVault.BODY_TTL));
-        assertNull(vault.readBody(POINTER, NOW));
-        vault.cacheBody(POINTER, body, NOW);
+        assertNull(vault.readBody(revision, POINTER, NOW));
+        assertTrue(vault.cacheBody(revision, POINTER, body, NOW));
         vault.disconnect();
-        assertNull(vault.readBody(POINTER, NOW));
+        assertNull(vault.readBody(revision, POINTER, NOW));
         assertFalse(vault.hasAccount());
     }
 
@@ -103,23 +106,58 @@ public final class MailVaultTest {
         MailVault current = new MailVault(root, "current-owner",
             new MailHost.Server("localhost", 143, true), () -> key);
         MailBody body = new MailBody("synthetic body", false);
-        try (MailCredential login = new MailCredential("fixture-account", "fixture-secret".toCharArray())) {
-            signedOut.saveAccount(login);
-        }
-        signedOut.cacheBody(POINTER, body, NOW);
+        String previousRevision = saveLogin(signedOut, "previous-fixture-value");
+        String currentRevision = saveLogin(current, "current-fixture-value");
+        assertTrue(signedOut.cacheBody(previousRevision, POINTER, body, NOW));
         Path expiredFile;
         try (var paths = Files.walk(root)) {
             expiredFile = paths.filter(p -> p.getFileName().toString().startsWith("body-"))
                 .findFirst().orElseThrow();
         }
         Instant expiry = NOW.plus(MailVault.BODY_TTL);
-        current.cacheBody(POINTER, body, expiry.minusSeconds(1));
+        assertTrue(current.cacheBody(currentRevision, POINTER, body, expiry.minusSeconds(1)));
 
         MailVault.purgeExpired(root, expiry);
 
         assertFalse(Files.exists(expiredFile));
         assertTrue(signedOut.hasAccount());
-        assertEquals(body, current.readBody(POINTER, expiry));
+        assertEquals(body, current.readBody(currentRevision, POINTER, expiry));
+    }
+
+    @Test public void replacedOrDisconnectedLoginCannotPublishAnInflightBody() throws Exception {
+        Path root = files.newFolder().toPath();
+        SecretKey key = KeyGenerator.getInstance("AES").generateKey();
+        MailVault viewer = new MailVault(root, "owner-a", ENDPOINT, () -> key);
+        MailVault settings = new MailVault(root, "owner-a", ENDPOINT, () -> key);
+        String previous = saveLogin(settings, "first-fixture-value");
+        MailBody staleBody = new MailBody("old body", false);
+        MailBody currentBody = new MailBody("new body", false);
+        assertTrue(viewer.cacheBody(previous, POINTER, staleBody, NOW));
+
+        String replacement = saveLogin(settings, "second-fixture-value");
+        AtomicInteger displayed = new AtomicInteger();
+        assertFalse(viewer.cacheBody(previous, POINTER, staleBody, NOW));
+        assertFalse(viewer.withCurrentRevision(previous, displayed::incrementAndGet));
+        assertNull(viewer.readBody(replacement, POINTER, NOW));
+        assertTrue(viewer.cacheBody(replacement, POINTER, currentBody, NOW));
+        assertEquals(currentBody, viewer.readBody(replacement, POINTER, NOW));
+        assertTrue(viewer.withCurrentRevision(replacement, displayed::incrementAndGet));
+
+        settings.disconnect();
+        assertFalse(viewer.cacheBody(replacement, POINTER, currentBody, NOW));
+        assertFalse(viewer.withCurrentRevision(replacement, displayed::incrementAndGet));
+        assertNull(viewer.readBody(replacement, POINTER, NOW));
+        assertEquals(1, displayed.get());
+        try (var paths = Files.walk(root)) {
+            assertFalse(paths.anyMatch(p -> p.getFileName().toString().startsWith("body-")));
+        }
+    }
+
+    private static String saveLogin(MailVault vault, String fixtureValue) throws Exception {
+        try (MailCredential login = new MailCredential("fixture-account", fixtureValue.toCharArray())) {
+            vault.saveAccount(login);
+        }
+        return vault.accountRevision();
     }
 
 }

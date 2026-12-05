@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,6 +8,7 @@ const ignored = new Set(['.git', '.gradle', 'build', 'node_modules', 'assets']);
 const secret = /\b(?:MailCredential|password|readAccount|saveAccount)\b/i;
 const exportsOrNetwork = /\b(?:WebView|JavascriptInterface|PluginMethod|JSONObject|JSONArray|HttpURLConnection|URLConnection|Log|Socket|putExtra|setResult|printStackTrace)\b/;
 const mutation = /\b(?:READ_WRITE|Transport|SMTPTransport|setFlag|setFlags|appendMessages|copyMessages|moveMessages|expunge)\b/;
+const outsideCredential = /\b(?:MailCredential|ImapReadClient|MailVault|AndroidMailKey)\b|lemma\.imsc\.mail\.v1/;
 const authorized = new Set(['ImscMailActivity.java', 'MailCredential.java', 'MailVault.java', 'ImapReadClient.java', 'MailIndexSync.java']);
 
 function sources(dir) {
@@ -40,10 +41,17 @@ assert(/inbox\.open\(Folder\.READ_ONLY\)/.test(imap) && /message\.setPeek\(true\
 assert(/store\.connect\([^;]*new String\(credential\.password\)\);/.test(imap),
   'Only the IMAP connect call should materialize the credential for the provider');
 
-for (const dir of ['android/app/src/main', 'beta/host/src/main', 'beta/web', 'health/src/main', 'usage/src/main']) {
-  for (const path of sources(join(moduleDir, '..', dir))) {
+const outsideSourceRoots = ['android/app/src/main', 'beta/host/src/main', 'beta/web', 'health/src/main', 'usage/src/main']
+  .map(dir => join(moduleDir, '..', dir));
+// A9's bridge paths exist when the host task is based on A9 or built in the merged tree.
+for (const dir of ['bridge/native/src/main', 'bridge/web']) {
+  const bridge = join(moduleDir, '..', dir);
+  if (existsSync(bridge)) outsideSourceRoots.push(bridge);
+}
+for (const root of outsideSourceRoots) {
+  for (const path of sources(root)) {
     const contents = readFileSync(path, 'utf8');
-    assert(!/\b(?:MailCredential|ImapReadClient|MailVault)\b|lemma\.imsc\.mail\.v1/.test(contents),
+    assert(!outsideCredential.test(contents),
       `IMSc credential storage or retrieval reference outside mail in ${path}`);
   }
 }
