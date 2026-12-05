@@ -1,0 +1,13 @@
+{
+  "result_json": "{\"protocol_version\":1,\"command_id\":\"11111111-1111-4111-8111-111111111111\",\"completed_at\":\"2026-12-03T10:00:00Z\",\"outcome\":\"waiting_for_owner\",\"payload\":{\"request_ref\":\"request-fixture\"}}",
+  "context": {
+    "account_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "device_id": "22222222-2222-4222-8222-222222222222",
+    "command_id": "11111111-1111-4111-8111-111111111111",
+    "session_id": null
+  },
+  "signing_bytes_hex": "6c656d6d612e61352e6c6f63616c000101000000686c656d6d612e6465766963652d726573756c742e763100aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa22222222222242228222222222222222111111111111411181111111111111110015ded5889fcfe4f4d3776e7f11d01aab8fade1c44728fb7adec9abbb10b30986",
+  "device_key": "p256v1:AnIBi6AXVT9a23Ns84EzEcPBjrNtCEx4OYV7VAacb00M",
+  "public_key_spki_base64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcgGLoBdVP1rbc2zzgTMRw8GOs20ITHg5hXtUBpxvTQwXxiE1cb1bi1rLO1oJCetxA7tg1tGwEZv8nxbqlwSNhg==",
+  "signature_der_base64": "MEQCIEBFpGW0b8XVr+v073k28Jntly2Meeroafz8A4EgxwM2AiAiE5O7eyY+rUtH3QoK32IiBKhWn55aRq10cgfzW5bS0w=="
+}

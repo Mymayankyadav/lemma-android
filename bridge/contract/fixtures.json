@@ -1,0 +1,430 @@
+{
+  "cases": [
+    {
+      "name": "enabled capabilities",
+      "method": "lifeCapabilities",
+      "request": {},
+      "result": {
+        "ok": true,
+        "bridgeVersion": 3,
+        "enabled": true,
+        "capabilities": {
+          "browser": {"available":false,"permission":"not-needed"},
+          "browserWatch": {"available":false,"permission":"not-needed"},
+          "browserDrive": {"available":false,"permission":"not-needed"},
+          "lookups": {"available":false,"permission":"not-needed"},
+          "rulesSigning": {"available":true,"permission":"granted"},
+          "activityIntake": {"available":true,"permission":"granted"},
+          "moneyIntake": {"available":true,"permission":"granted"},
+          "health": {"available":false,"permission":"not-needed"},
+          "usage": {"available":false,"permission":"not-needed"},
+          "imap": {"available":false,"permission":"not-needed"},
+          "memorySignals": {"available":false,"permission":"not-needed"},
+          "approvals": {"available":false,"permission":"not-needed"},
+          "deviceRevocation": {"available":false,"permission":"not-needed"}
+        }
+      }
+    },
+    {
+      "name": "default-off capabilities",
+      "method": "lifeCapabilities",
+      "request": {},
+      "result": {
+        "ok": true,
+        "bridgeVersion": 3,
+        "enabled": false,
+        "capabilities": {
+          "browser": {"available":false,"permission":"not-needed"},
+          "browserWatch": {"available":false,"permission":"not-needed"},
+          "browserDrive": {"available":false,"permission":"not-needed"},
+          "lookups": {"available":false,"permission":"not-needed"},
+          "rulesSigning": {"available":false,"permission":"not-needed"},
+          "activityIntake": {"available":false,"permission":"not-needed"},
+          "moneyIntake": {"available":false,"permission":"not-needed"},
+          "health": {"available":false,"permission":"not-needed"},
+          "usage": {"available":false,"permission":"not-needed"},
+          "imap": {"available":false,"permission":"not-needed"},
+          "memorySignals": {"available":false,"permission":"not-needed"},
+          "approvals": {"available":false,"permission":"not-needed"},
+          "deviceRevocation": {"available":false,"permission":"not-needed"}
+        }
+      },
+      "scenario": "disabled"
+    },
+    {
+      "name": "notification permission denied",
+      "method": "lifeCapabilities",
+      "request": {},
+      "result": {
+        "ok": true,
+        "bridgeVersion": 3,
+        "enabled": true,
+        "capabilities": {
+          "browser": {"available":false,"permission":"not-needed"},
+          "browserWatch": {"available":false,"permission":"not-needed"},
+          "browserDrive": {"available":false,"permission":"not-needed"},
+          "lookups": {"available":false,"permission":"not-needed"},
+          "rulesSigning": {"available":true,"permission":"granted"},
+          "activityIntake": {"available":true,"permission":"denied"},
+          "moneyIntake": {"available":true,"permission":"denied"},
+          "health": {"available":false,"permission":"not-needed"},
+          "usage": {"available":false,"permission":"not-needed"},
+          "imap": {"available":false,"permission":"not-needed"},
+          "memorySignals": {"available":false,"permission":"not-needed"},
+          "approvals": {"available":false,"permission":"not-needed"},
+          "deviceRevocation": {"available":false,"permission":"not-needed"}
+        }
+      },
+      "scenario": "no_notification_access"
+    },
+    {
+      "name": "browserOpen unavailable",
+      "method": "browserOpen",
+      "request": {"url":"https://example.invalid/"},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "browserDrive unavailable",
+      "method": "browserDrive",
+      "request": {"task":"Find published opening hours","preset":"research"},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "browserWatch unavailable",
+      "method": "browserWatch",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "browserSessions unavailable",
+      "method": "browserSessions",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "browserStop unavailable",
+      "method": "browserStop",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "siteConnect unavailable",
+      "method": "siteConnect",
+      "request": {"site":"example.invalid"},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "siteForget unavailable",
+      "method": "siteForget",
+      "request": {"site":"example.invalid"},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "siteStatus unavailable",
+      "method": "siteStatus",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "current owner rules",
+      "method": "rulesGet",
+      "request": {},
+      "result": {"ok":true,"rules":[{"target":"example.invalid","actionClass":"read","decision":"session-only","source":"session","signedHere":false}]}
+    },
+    {
+      "name": "tightening applies without an app lock",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"blocked","scope":"session"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"blocked","scope":"session"}]}
+    },
+    {
+      "name": "loosening applies with an authenticated proof",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"allow","scope":"session"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"allow","scope":"session","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nsite\nhttps://example.invalid\nread\nsession\nsession-only\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="},"sessionException":{"statement":"org.lemma.browser.rules/class-relaxation/v1\nfixture-key\nfixture-owner\nfixture-phone\nfixture-browser\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nhttps://example.invalid\nread\nstandard\nsession-only\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]}
+    },
+    {
+      "name": "restore a permanent site rule to its default",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"all"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"all","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nsite\nhttps://example.invalid\nread\npermanent\nblocked\nsession-only\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "site_restore_all"
+    },
+    {
+      "name": "restore a session site rule to its default",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"session"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"session","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nsite\nhttps://example.invalid\nread\nsession\nblocked\nsession-only\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "site_restore_session"
+    },
+    {
+      "name": "loosen a permanent group rule",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"all"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"all","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ngroup\n_commerce\nread\npermanent\nblocked\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "group_relax_all"
+    },
+    {
+      "name": "loosen a session group rule",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"session"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"session","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ngroup\n_commerce\nread\nsession\nblocked\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "group_relax_session"
+    },
+    {
+      "name": "unchanged rule returns no applied edits",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"session"}]},
+      "result": {"ok":true,"applied":0,"changes":[]}
+    },
+    {
+      "name": "app lock refusal discards a relaxation",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"allow","scope":"session"}]},
+      "result": {"ok":false,"error":"authentication_failed"},
+      "scenario": "auth_refused"
+    },
+    {
+      "name": "signed-out rules are private",
+      "method": "rulesGet",
+      "request": {},
+      "result": {"ok":false,"error":"sign_in_required"},
+      "scenario": "signed_out"
+    },
+    {
+      "name": "disabled bridge rejects rules changes",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"blocked","scope":"session"}]},
+      "result": {"ok":false,"error":"unsupported"},
+      "scenario": "disabled"
+    },
+    {
+      "name": "unknown nested rule fields are rejected",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"allow","scope":"session","signature":"fixture-only"}]},
+      "result": {"ok":false,"error":"invalid_request"}
+    },
+    {
+      "name": "lookupWindowStart unavailable",
+      "method": "lookupWindowStart",
+      "request": {"clientId":"fixture-client","sources":["example.invalid"],"minutes":15},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "lookupStop unavailable",
+      "method": "lookupStop",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "lookupStatus unavailable",
+      "method": "lookupStatus",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "approvalsPending unavailable",
+      "method": "approvalsPending",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "approvalDecide unavailable",
+      "method": "approvalDecide",
+      "request": {"requestId":"fixture-request","decision":"allow_once"},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "owner notification settings",
+      "method": "intakeSettings",
+      "request": {},
+      "result": {"ok":true,"activity":false,"money":false,"apps":[],"notificationAccess":true}
+    },
+    {
+      "name": "owner sets activity and Money intake",
+      "method": "intakeSet",
+      "request": {"activity":true,"money":true,"apps":["com.example.store"]},
+      "result": {"ok":true}
+    },
+    {
+      "name": "intake refuses an account change",
+      "method": "intakeSet",
+      "request": {"activity":true,"money":false,"apps":["com.example.store"]},
+      "result": {"ok":false,"error":"state_changed"},
+      "scenario": "owner_changed"
+    },
+    {
+      "name": "signed-out intake is private",
+      "method": "intakeSettings",
+      "request": {},
+      "result": {"ok":false,"error":"sign_in_required"},
+      "scenario": "signed_out"
+    },
+    {
+      "name": "notification settings intent",
+      "method": "openNotificationAccess",
+      "request": {},
+      "result": {"ok":true}
+    },
+    {
+      "name": "restricted settings help intent",
+      "method": "openRestrictedSettingsHelp",
+      "request": {},
+      "result": {"ok":true}
+    },
+    {
+      "name": "healthStatus unavailable",
+      "method": "healthStatus",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "healthRequest unavailable",
+      "method": "healthRequest",
+      "request": {"types":["steps"],"background":false,"history":false},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "usageStatus unavailable",
+      "method": "usageStatus",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "openUsageAccess unavailable",
+      "method": "openUsageAccess",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "usageSet unavailable",
+      "method": "usageSet",
+      "request": {"apps":["com.example.app"]},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "memorySignals unavailable",
+      "method": "memorySignals",
+      "request": {"enabled":true,"categories":["research"]},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "mailImapStatus unavailable",
+      "method": "mailImapStatus",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "mailImapConnect unavailable",
+      "method": "mailImapConnect",
+      "request": {"host":"mail.example.invalid","port":993,"user":"fixture-user"},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "deviceRevokeSelf unavailable",
+      "method": "deviceRevokeSelf",
+      "request": {},
+      "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "screen protection enabled",
+      "method": "setSecureWindow",
+      "request": {"enabled":true},
+      "result": {"ok":true}
+    },
+    {
+      "name": "screen protection disabled",
+      "method": "setSecureWindow",
+      "request": {"enabled":false},
+      "result": {"ok":true}
+    },
+    {
+      "name": "screen protection requires the enabled setting",
+      "method": "setSecureWindow",
+      "request": {},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "screen protection refuses a string setting",
+      "method": "setSecureWindow",
+      "request": {"enabled":"true"},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "screen protection refuses a null setting",
+      "method": "setSecureWindow",
+      "request": {"enabled":null},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "screen protection refuses additional fields",
+      "method": "setSecureWindow",
+      "request": {"enabled":true,"window":"fixture"},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "default-off bridge refuses screen protection",
+      "method": "setSecureWindow",
+      "request": {"enabled":true},
+      "result": {"ok":false},
+      "scenario": "disabled"
+    },
+    {
+      "name": "screen protection failure yields a plain boolean status",
+      "method": "setSecureWindow",
+      "request": {"enabled":true},
+      "result": {"ok":false},
+      "scenario": "security_runtime_failure"
+    },
+    {
+      "name": "app lock accepts system authentication",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":true}
+    },
+    {
+      "name": "app lock cancellation returns false",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":false},
+      "scenario": "lock_cancelled"
+    },
+    {
+      "name": "app lock exception returns false",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":false},
+      "scenario": "security_runtime_failure"
+    },
+    {
+      "name": "default-off bridge refuses app lock confirmation",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":false},
+      "scenario": "disabled"
+    },
+    {
+      "name": "app lock confirmation refuses any supplied fields",
+      "method": "confirmAppLock",
+      "request": {"credential":"fixture"},
+      "result": {"authenticated":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "mail passwords are not bridge fields",
+      "method": "mailImapConnect",
+      "request": {"host":"mail.example.invalid","port":993,"user":"fixture-user","password":"invalid-fixture"},
+      "result": {"ok":false,"error":"invalid_request"}
+    },
+    {
+      "name": "browser requests cannot carry page code",
+      "method": "browserOpen",
+      "request": {"url":"https://example.invalid","code":"invalid-fixture"},
+      "result": {"ok":false,"error":"invalid_request"}
+    }
+  ]
+}

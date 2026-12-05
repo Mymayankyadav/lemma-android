@@ -1,0 +1,138 @@
+package io.github.mymayankyadav.lemma.gateway.keys;
+
+import android.util.JsonReader;
+import android.util.JsonToken;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.HashSet;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+
+import static io.github.mymayankyadav.lemma.gateway.keys.LocalKeyRegistration.Purpose.DEVICE_RESULT;
+
+/** A detached A5 proof over an existing Core DeviceResult payload. */
+public record SignedDeviceResult(Context context, byte[] resultUtf8, byte[] signatureDer) {
+    private static final byte[] DOMAIN = "lemma.device-result.v1\0".getBytes(StandardCharsets.US_ASCII);
+    private static final int MAX_RESULT_BYTES = 1024 * 1024;
+    private static final Set<String> RESULT_V1_FIELDS = Set.of("protocol_version", "command_id", "completed_at", "outcome", "payload");
+    private static final Set<String> RESULT_V2_FIELDS = Set.of("protocol_version", "command_id", "completed_at", "result");
+
+    public record Context(UUID accountId, UUID deviceId, UUID commandId, UUID sessionId) {
+        public Context {
+            Objects.requireNonNull(accountId, "accountId");
+            Objects.requireNonNull(deviceId, "deviceId");
+            Objects.requireNonNull(commandId, "commandId");
+        }
+    }
+
+    public SignedDeviceResult {
+        Objects.requireNonNull(context, "context");
+        requireBoundedResult(resultUtf8);
+        resultUtf8 = resultUtf8.clone();
+        signatureDer = signatureDer.clone();
+    }
+
+    @Override
+    public byte[] resultUtf8() {
+        return resultUtf8.clone();
+    }
+
+    @Override
+    public byte[] signatureDer() {
+        return signatureDer.clone();
+    }
+
+    /** The expected context and public key come from the command and its authenticated app_devices row. */
+    public boolean verify(Context expected, String registeredDeviceKey) {
+        if (!context.equals(expected)) return false;
+        try {
+            requireMatchingCommand(context, resultUtf8);
+            return verifyProof(registeredDeviceKey, signingPayload(context, resultUtf8), signatureDer);
+        } catch (GeneralSecurityException | IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    static boolean verifyProof(String deviceKey, byte[] payload, byte[] signature) throws GeneralSecurityException {
+        return LocalKeyRegistration.verifySignature(AppDevicePublicKey.decode(deviceKey),
+            LocalKeyRegistration.message(DEVICE_RESULT, payload), signature);
+    }
+
+    static byte[] signingPayload(Context context, byte[] resultUtf8) throws GeneralSecurityException {
+        requireBoundedResult(resultUtf8);
+        byte[] resultDigest = MessageDigest.getInstance("SHA-256").digest(resultUtf8);
+        UUID session = context.sessionId();
+        var payload = ByteBuffer.allocate(DOMAIN.length + 3 * 16 + 1 + (session == null ? 0 : 16)
+            + resultDigest.length).put(DOMAIN);
+        putUuid(payload, context.accountId());
+        putUuid(payload, context.deviceId());
+        putUuid(payload, context.commandId());
+        payload.put((byte) (session == null ? 0 : 1));
+        if (session != null) putUuid(payload, session);
+        return payload.put(resultDigest).array();
+    }
+
+    static void requireMatchingCommand(Context context, byte[] resultUtf8) {
+        requireBoundedResult(resultUtf8);
+        var source = new InputStreamReader(new ByteArrayInputStream(resultUtf8), StandardCharsets.UTF_8.newDecoder());
+        try (var json = new JsonReader(source)) {
+            int version = 0;
+            String commandId = null;
+            var fields = new HashSet<String>();
+            json.beginObject();
+            while (json.hasNext()) {
+                String field = json.nextName();
+                if (!fields.add(field)) throw new IllegalArgumentException("Duplicate Core DeviceResult field");
+                switch (field) {
+                    case "protocol_version" -> {
+                        requireToken(json, JsonToken.NUMBER);
+                        version = json.nextInt();
+                    }
+                    case "command_id" -> {
+                        requireToken(json, JsonToken.STRING);
+                        commandId = json.nextString();
+                    }
+                    case "completed_at", "outcome" -> {
+                        requireToken(json, JsonToken.STRING);
+                        json.skipValue();
+                    }
+                    case "payload", "result" -> {
+                        requireToken(json, JsonToken.BEGIN_OBJECT);
+                        json.skipValue();
+                    }
+                    default -> throw new IllegalArgumentException("Unknown Core DeviceResult field");
+                }
+            }
+            json.endObject();
+            boolean versionMatches = version == 1 && fields.equals(RESULT_V1_FIELDS)
+                || version == 2 && fields.equals(RESULT_V2_FIELDS) && context.sessionId() != null;
+            if (json.peek() == JsonToken.END_DOCUMENT && context.commandId().toString().equals(commandId) && versionMatches) {
+                return;
+            }
+        } catch (IOException | IllegalStateException e) {
+            throw new IllegalArgumentException("Invalid Core DeviceResult JSON", e);
+        }
+        throw new IllegalArgumentException("The Core DeviceResult does not match the command context");
+    }
+
+    static void requireBoundedResult(byte[] resultUtf8) {
+        if (resultUtf8 == null || resultUtf8.length == 0 || resultUtf8.length > MAX_RESULT_BYTES) {
+            throw new IllegalArgumentException("The Core DeviceResult exceeds the supported byte bounds");
+        }
+    }
+
+    private static void requireToken(JsonReader json, JsonToken expected) throws IOException {
+        if (json.peek() != expected) throw new IllegalArgumentException("Invalid Core DeviceResult field type");
+    }
+
+    private static void putUuid(ByteBuffer bytes, UUID uuid) {
+        bytes.putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits());
+    }
+}

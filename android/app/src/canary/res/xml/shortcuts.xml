@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="focus" android:enabled="true" android:icon="@drawable/shortcut_focus" android:shortcutShortLabel="@string/shortcut_focus">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.MainActivity" android:data="https://mymayankyadav.github.io/lemma/#/?quick=1"/>
+    </shortcut>
+    <shortcut android:shortcutId="capture" android:enabled="true" android:icon="@drawable/shortcut_capture" android:shortcutShortLabel="@string/shortcut_capture">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.MainActivity" android:data="https://mymayankyadav.github.io/lemma/#/?capture=1"/>
+    </shortcut>
+    <shortcut android:shortcutId="inbox" android:enabled="true" android:icon="@drawable/shortcut_inbox" android:shortcutShortLabel="@string/shortcut_inbox">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.MainActivity" android:data="https://mymayankyadav.github.io/lemma/#/proposals"/>
+    </shortcut>
+</shortcuts>

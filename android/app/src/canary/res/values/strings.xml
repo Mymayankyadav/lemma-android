@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lemma Canary</string>
+    <string name="title_activity_main">Lemma Canary</string>
+    <string name="share_label">Add to Lemma Canary</string>
+    <string name="package_name" translatable="false">io.github.mymayankyadav.lemma.canary</string>
+    <string name="custom_url_scheme" translatable="false">io.github.mymayankyadav.lemma.canary</string>
+</resources>

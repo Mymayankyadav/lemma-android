@@ -1,0 +1,9 @@
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    project.pluginManager.withPlugin('com.android.application') {
+        project.extensions.getByName('androidComponents').finalizeDsl { android ->
+            android.defaultConfig.testInstrumentationRunner = 'io.github.mymayankyadav.lemma.SecureWindowInstrumentation'
+            android.buildTypes.getByName('debug').applicationIdSuffix = '.a16fixture'
+        }
+    }
+}

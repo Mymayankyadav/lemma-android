@@ -63,6 +63,10 @@ public class LemmaNativePlugin extends Plugin {
         instance = new WeakReference<>(this);
         Channels.create(getContext());
         getBridge().injectScriptBeforeLoad("lemma-native-host-version.js");
+        if (BuildConfig.ATTESTED_WEB_RELEASE) {
+            getBridge().injectScriptBeforeLoad("lemma-bridge-requirement.js");
+        }
+        getBridge().injectScriptBeforeLoad("lemma-bridge-compatibility.js");
     }
 
     /** Tell the web layer something happened natively (a lock-screen action, a share), if it is running. */
@@ -85,6 +89,18 @@ public class LemmaNativePlugin extends Plugin {
             }
             call.resolve();
         });
+    }
+
+    // ---- app security --------------------------------------------------------------------------------------------
+
+    @PluginMethod
+    public void setSecureWindow(PluginCall call) {
+        AppSecurityBridge.setSecureWindow(getBridge(), call);
+    }
+
+    @PluginMethod
+    public void confirmAppLock(PluginCall call) {
+        AppSecurityBridge.confirmAppLock(getBridge(), call);
     }
 
     // ---- session -------------------------------------------------------------------------------------------------

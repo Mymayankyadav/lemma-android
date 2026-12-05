@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "d80bbf0683ebb94ec04914bb6ab65f2e019064b7",
+  "release": {
+    "tag": "web-2026.12.05",
+    "bridgeVersion": 1,
+    "sha256": {
+      "lemma-web.tar.gz": "2af94025a667657cb8d056de18d79e0ad0d354bc1bb424339e0d5ad1f129f375",
+      "contracts.tar.gz": "6f0d7d8e438955c4aaf99e676f93446e33bedccf1acac6244ffb6a29bcd3cca9",
+      "LemmaTokens.kt": "b4d790d53b29675291ed81908f69711c69f318149c86462912a75eb2fa38257d",
+      "provenance.json": "a42b11cbc963380e15a82ad0f929ed078efe31c0af1edc873e82af8ce38ed3a4"
+    }
+  }
+}

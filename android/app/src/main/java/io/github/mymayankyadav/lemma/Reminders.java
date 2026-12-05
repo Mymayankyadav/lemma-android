@@ -23,8 +23,8 @@ import org.json.JSONObject;
  * open the app on the right route. The whole schedule is replaced on every sync; snoozes survive until they fire.
  */
 public class Reminders extends BroadcastReceiver {
-    static final String ACTION_FIRE = "io.github.mymayankyadav.lemma.REMINDER";
-    static final String ACTION_DO = "io.github.mymayankyadav.lemma.REMINDER_ACTION";
+    static final String ACTION_FIRE = BuildConfig.APPLICATION_ID + ".REMINDER";
+    static final String ACTION_DO = BuildConfig.APPLICATION_ID + ".REMINDER_ACTION";
     private static final String PREFS = "lemma.reminders";
 
     /** A stable notification and alarm id for a reminder id. Pure. */

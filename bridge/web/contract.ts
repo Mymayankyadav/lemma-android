@@ -1,0 +1,209 @@
+export const LIFE_BRIDGE_VERSION = 3;
+export const LIFE_PLUGIN_NAME = 'LemmaLife';
+
+export const LIFE_CAPABILITIES = [
+  'browser', 'browserWatch', 'browserDrive', 'lookups', 'rulesSigning',
+  'activityIntake', 'moneyIntake', 'health', 'usage', 'imap', 'memorySignals',
+  'approvals', 'deviceRevocation',
+] as const;
+
+export const LIFE_PERMISSIONS = ['granted', 'denied', 'not-asked', 'not-needed'] as const;
+export const LIFE_ERRORS = [
+  'unsupported', 'invalid_request', 'sign_in_required', 'authentication_failed',
+  'state_changed', 'unavailable',
+] as const;
+
+// The wire vocabulary follows the merged B11 engine and the A5 signing statement.
+export const RULE_ACTIONS = [
+  'navigate', 'read', 'download', 'field.edit', 'form.submit', 'upload',
+  'account.sign_in', 'sensitive.input', 'send', 'account.create', 'order', 'payment',
+] as const;
+export const RULE_DECISIONS = ['blocked', 'ask-every-time', 'session-only', 'allow'] as const;
+
+export const BROWSER_PRESETS = ['research', 'shopping', 'errands', 'custom'] as const;
+export const LOOKUP_MINUTES = [15, 30, 60] as const;
+export const APPROVAL_DECISIONS = ['allow', 'allow_once', 'deny'] as const;
+export const RULE_SCOPES = ['all', 'session'] as const;
+export const HEALTH_TYPES = ['sleep', 'steps', 'exercise'] as const;
+
+export type LifeCapabilityName = (typeof LIFE_CAPABILITIES)[number];
+export type LifePermission = (typeof LIFE_PERMISSIONS)[number];
+export type LifeError = (typeof LIFE_ERRORS)[number];
+export type RuleAction = (typeof RULE_ACTIONS)[number];
+export type RuleDecision = (typeof RULE_DECISIONS)[number];
+
+export interface LifeCapability {
+  readonly available: boolean;
+  readonly permission: LifePermission;
+}
+
+export interface LifeCapabilities {
+  readonly bridgeVersion: typeof LIFE_BRIDGE_VERSION;
+  readonly enabled: boolean;
+  readonly capabilities: Readonly<Record<LifeCapabilityName, LifeCapability>>;
+}
+
+export interface RuleChange {
+  readonly target: string;
+  readonly actionClass: RuleAction;
+  readonly decision: RuleDecision;
+  readonly scope: (typeof RULE_SCOPES)[number];
+}
+
+export interface RuleProof {
+  /** The exact ASCII statement signed by the phone, including the final LF. */
+  readonly statement: string;
+  readonly signatureBase64: string;
+}
+
+type UnsignedRuleChange = RuleChange & {
+  readonly policyEdit?: never;
+  readonly sessionException?: never;
+};
+
+export type AppliedRuleChange = UnsignedRuleChange | (RuleChange & {
+  readonly policyEdit: RuleProof;
+  readonly sessionException?: never;
+}) | (RuleChange & {
+  readonly scope: 'session';
+  readonly policyEdit: RuleProof;
+  readonly sessionException: RuleProof;
+});
+
+export interface RuleView {
+  readonly target: string;
+  readonly actionClass: RuleAction;
+  readonly decision: RuleDecision;
+  readonly source: 'fixed' | 'default' | 'group' | 'site' | 'session';
+  readonly signedHere: boolean;
+}
+
+interface BrowserSession {
+  readonly id: string;
+  readonly kind: 'watch' | 'drive';
+  readonly state: 'waiting_for_chat' | 'active' | 'paused' | 'handed_over' | 'ended';
+  readonly task: string;
+  readonly client?: string;
+  readonly endsAt: string;
+}
+
+interface LookupWindow {
+  readonly clientId: string;
+  readonly sources: readonly string[];
+  readonly endsAt: string;
+}
+
+interface Approval {
+  readonly id: string;
+  readonly clientId: string;
+  readonly sources: readonly string[];
+  readonly expiresAt: string;
+}
+
+interface IntakeOptions {
+  readonly activity: boolean;
+  readonly money: boolean;
+  readonly apps: readonly string[];
+}
+
+interface HealthOptions {
+  readonly types: readonly (typeof HEALTH_TYPES)[number][];
+  readonly background: boolean;
+  readonly history: boolean;
+}
+
+interface LifeRequests {
+  lifeCapabilities: undefined;
+  browserOpen: {readonly url?: string; readonly site?: string};
+  browserDrive: {readonly task?: string; readonly preset: (typeof BROWSER_PRESETS)[number]};
+  browserWatch: undefined;
+  browserSessions: undefined;
+  browserStop: undefined;
+  siteConnect: {readonly site: string};
+  siteForget: {readonly site: string};
+  siteStatus: undefined;
+  rulesGet: undefined;
+  rulesSet: {readonly changes: readonly UnsignedRuleChange[]};
+  lookupWindowStart: {
+    readonly clientId: string;
+    readonly sources: readonly string[];
+    readonly minutes: (typeof LOOKUP_MINUTES)[number];
+  };
+  lookupStop: undefined;
+  lookupStatus: undefined;
+  approvalsPending: undefined;
+  approvalDecide: {
+    readonly requestId: string;
+    readonly decision: (typeof APPROVAL_DECISIONS)[number];
+    readonly minutes?: (typeof LOOKUP_MINUTES)[number];
+  };
+  intakeSettings: undefined;
+  intakeSet: IntakeOptions;
+  openNotificationAccess: undefined;
+  openRestrictedSettingsHelp: undefined;
+  healthStatus: undefined;
+  healthRequest: HealthOptions;
+  usageStatus: undefined;
+  openUsageAccess: undefined;
+  usageSet: {readonly apps: readonly string[]};
+  memorySignals: {readonly enabled: boolean; readonly categories: readonly string[]};
+  mailImapStatus: undefined;
+  /** The native dialog is the only recipient of the password. */
+  mailImapConnect: {readonly host: string; readonly port: number; readonly user: string};
+  deviceRevokeSelf: undefined;
+  setSecureWindow: {readonly enabled: boolean};
+  confirmAppLock: undefined;
+}
+
+type Acknowledgement = Record<never, never>;
+
+interface LifeResponses {
+  lifeCapabilities: LifeCapabilities;
+  browserOpen: Acknowledgement;
+  browserDrive: Acknowledgement;
+  browserWatch: Acknowledgement;
+  browserSessions: {readonly sessions: readonly BrowserSession[]};
+  browserStop: Acknowledgement;
+  siteConnect: Acknowledgement;
+  siteForget: Acknowledgement;
+  siteStatus: {readonly sites: readonly {readonly site: string; readonly connected: boolean}[]};
+  rulesGet: {readonly rules: readonly RuleView[]};
+  rulesSet: {readonly applied: number; readonly changes: readonly AppliedRuleChange[]};
+  lookupWindowStart: Acknowledgement;
+  lookupStop: Acknowledgement;
+  lookupStatus: {readonly window: LookupWindow | null};
+  approvalsPending: {readonly requests: readonly Approval[]};
+  approvalDecide: Acknowledgement;
+  intakeSettings: IntakeOptions & {readonly notificationAccess: boolean};
+  intakeSet: Acknowledgement;
+  openNotificationAccess: Acknowledgement;
+  openRestrictedSettingsHelp: Acknowledgement;
+  healthStatus: LifeCapability & HealthOptions;
+  healthRequest: LifeCapability & HealthOptions;
+  usageStatus: {readonly access: boolean; readonly apps: readonly string[]};
+  openUsageAccess: Acknowledgement;
+  usageSet: Acknowledgement;
+  memorySignals: Acknowledgement;
+  mailImapStatus: {readonly connected: boolean};
+  mailImapConnect: Acknowledgement;
+  deviceRevokeSelf: Acknowledgement;
+}
+
+interface LifeSecurityResponses {
+  setSecureWindow: {readonly ok: boolean};
+  confirmAppLock: {readonly authenticated: boolean};
+}
+
+export type LifeMethod = keyof LifeRequests;
+export type LifeSecurityMethod = keyof LifeSecurityResponses;
+export type LifeFailure = {readonly ok: false; readonly error: LifeError};
+type LifeResults = {
+  [Method in keyof LifeResponses]: LifeFailure | ({readonly ok: true} & LifeResponses[Method]);
+} & LifeSecurityResponses;
+export type LifeResult<Method extends LifeMethod> = LifeResults[Method];
+
+export type LifeBridge = {
+  readonly [Method in LifeMethod]: (
+    ...args: LifeRequests[Method] extends undefined ? [] : [options: LifeRequests[Method]]
+  ) => Promise<LifeResult<Method>>;
+};

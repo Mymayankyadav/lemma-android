@@ -21,7 +21,8 @@ public final class StudyMode {
     private StudyMode() {}
 
     private static final String PREFS = "lemma.studymode";
-    private static final Uri CONDITION = Uri.parse("condition://io.github.mymayankyadav.lemma/study");
+    static final String CONDITION_URI = "condition://" + BuildConfig.APPLICATION_ID + "/study";
+    private static final Uri CONDITION = Uri.parse(CONDITION_URI);
 
     public static boolean hasAccess(Context context) {
         NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
