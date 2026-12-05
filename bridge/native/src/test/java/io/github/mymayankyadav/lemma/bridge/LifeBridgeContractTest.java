@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -198,7 +199,8 @@ public final class LifeBridgeContractTest {
             return true;
         }
 
-        @Override public CompletableFuture<String> sign(RulesRelaxationStatement statement) {
+        @Override public CompletableFuture<String> sign(RulesRelaxationStatement statement, BooleanSupplier current) {
+            assertTrue(current.getAsBoolean());
             assertEquals("https://example.invalid", statement.origin());
             assertEquals(Decision.SESSION_ONLY, statement.from());
             assertEquals(Decision.ALLOW, statement.to());

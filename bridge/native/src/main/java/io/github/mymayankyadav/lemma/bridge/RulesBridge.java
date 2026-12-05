@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
@@ -95,8 +96,8 @@ public final class RulesBridge {
     public interface Signer {
         boolean available();
 
-        /** Completes with A5's signature or null on refusal. Cancellation closes the app lock. */
-        CompletableFuture<String> sign(RulesRelaxationStatement statement);
+        /** Returns A5's signature or null on refusal. Checks the snapshot before opening the app lock. */
+        CompletableFuture<String> sign(RulesRelaxationStatement statement, BooleanSupplier current);
     }
 
     private record RuleKey(String target, String actionClass, Scope scope) {
@@ -230,7 +231,7 @@ public final class RulesBridge {
         Change change = null;
         JSONObject result = null;
         try {
-            if (!transaction.snapshot.equals(store.snapshot())) {
+            if (!isCurrent(transaction)) {
                 result = failure("state_changed");
             }
             while (result == null && pending == null && transaction.nextChange < transaction.changes.size()) {
@@ -242,7 +243,7 @@ public final class RulesBridge {
                     result = failure("authentication_failed");
                 } else {
                     statement = statement(transaction.snapshot, item, epochSeconds.getAsLong());
-                    pending = Objects.requireNonNull(signer.sign(statement));
+                    pending = Objects.requireNonNull(signer.sign(statement, () -> isCurrent(transaction)));
                 }
             }
             if (result == null && pending == null) result = apply(transaction);
@@ -267,12 +268,25 @@ public final class RulesBridge {
         String signature) {
         if (transaction != active) return;
         transaction.pendingSignature = null;
+        try {
+            if (!isCurrent(transaction)) {
+                finish(transaction, failure("state_changed"));
+                return;
+            }
+        } catch (RuntimeException unavailable) {
+            finish(transaction, failure("unavailable"));
+            return;
+        }
         if (signature == null || signature.isEmpty()) {
             finish(transaction, failure("authentication_failed"));
             return;
         }
         transaction.updates.add(new Update(change, new Proof(statement, signature)));
         advance(transaction);
+    }
+
+    private boolean isCurrent(Transaction transaction) {
+        return transaction.snapshot.equals(store.snapshot());
     }
 
     private JSONObject apply(Transaction transaction) {

@@ -30,9 +30,10 @@ public final class LifeBridgePlugin extends Plugin {
         })()
         """;
     private LifeBridge lifeBridge;
+    private LifeBridge.Host boundHost;
     private boolean destroyed;
 
-    /** The workspace activity supplies native services when it registers this plugin. */
+    /** The workspace activity exposes a stable native host to Capacitor's plugin and UI threads. */
     public interface HostProvider {
         LifeBridge.Host lifeBridgeHost();
     }
@@ -41,6 +42,16 @@ public final class LifeBridgePlugin extends Plugin {
         Activity activity = getActivity();
         if (activity == null) {
             resolve(call, LifeBridge.failure("unsupported"));
+            return;
+        }
+        final LifeBridge.Host host;
+        final LifeBridge.OwnerSession owner;
+        try {
+            // A setSession call can run on Capacitor's plugin thread while the UI queue waits.
+            host = hostFor(activity);
+            owner = host == null ? null : host.currentOwner();
+        } catch (RuntimeException unavailable) {
+            resolve(call, LifeBridge.failure("unavailable"));
             return;
         }
         activity.runOnUiThread(() -> {
@@ -53,16 +64,20 @@ public final class LifeBridgePlugin extends Plugin {
                     complete.accept(LifeBridge.failure("unsupported"));
                     return;
                 }
-                if (lifeBridge == null) lifeBridge = createBridge(activity);
-                LifeBridge.OwnerSession owner = lifeBridge.ownerForCall();
                 getBridge().getWebView().evaluateJavascript(MESSAGE_LISTENER_PRESENT, present -> {
                     try {
                         if (!"true".equals(present) || !isWorkspaceActive(activity)) {
                             complete.accept(LifeBridge.failure("unsupported"));
                             return;
                         }
-                        lifeBridge.dispatch(method, call.getData(), owner, result -> activity.runOnUiThread(() -> {
-                            boolean current = isWorkspaceActive(activity) && Objects.equals(owner, lifeBridge.ownerForCall());
+                        if (hostFor(activity) != host) {
+                            complete.accept(LifeBridge.failure("state_changed"));
+                            return;
+                        }
+                        LifeBridge bound = bridgeFor(activity, host);
+                        bound.dispatch(method, call.getData(), owner, result -> activity.runOnUiThread(() -> {
+                            boolean current = isWorkspaceActive(activity) && hostFor(activity) == host
+                                && Objects.equals(owner, bound.ownerForCall());
                             complete.accept(current ? result : LifeBridge.failure("state_changed"));
                         }));
                     } catch (RuntimeException unavailable) {
@@ -75,14 +90,21 @@ public final class LifeBridgePlugin extends Plugin {
         });
     }
 
-    private LifeBridge createBridge(Activity activity) {
-        LifeBridge.Host supplied = activity instanceof HostProvider provider ? provider.lifeBridgeHost() : null;
+    private static LifeBridge.Host hostFor(Activity activity) {
+        return activity instanceof HostProvider provider ? provider.lifeBridgeHost() : null;
+    }
+
+    private LifeBridge bridgeFor(Activity activity, LifeBridge.Host supplied) {
+        if (lifeBridge != null && boundHost == supplied) return lifeBridge;
+        if (lifeBridge != null) lifeBridge.cancel();
         LifeBridge.Host host = supplied == null ? () -> null : supplied;
         BooleanSupplier enabled = () -> supplied != null && activity.getResources().getBoolean(R.bool.lemma_life_enabled)
-            && isWorkspaceActive(activity);
+            && isWorkspaceActive(activity) && hostFor(activity) == supplied;
         RulesBridge.Store store = host.rulesStore();
         RulesBridge rules = store == null ? null : new RulesBridge(store, new AndroidRulesSigner(activity, enabled));
-        return new LifeBridge(host, rules, new AndroidNotificationAccess(activity), enabled);
+        lifeBridge = new LifeBridge(host, rules, new AndroidNotificationAccess(activity), enabled);
+        boundHost = supplied;
+        return lifeBridge;
     }
 
     private boolean isWorkspaceActive(Activity activity) {

@@ -101,6 +101,7 @@ public final class LifeBridge {
 
     /** Installed by the app in native code. Requests carry no account or session identity. */
     public interface Host {
+        /** A thread-safe read so Capacitor can bind the owner before posting to the UI thread. */
         OwnerSession currentOwner();
 
         default RulesBridge.Store rulesStore() {
@@ -165,7 +166,7 @@ public final class LifeBridge {
     }
 
     OwnerSession ownerForCall() {
-        return enabled.getAsBoolean() ? host.currentOwner() : null;
+        return host.currentOwner();
     }
 
     private JSONObject capabilities(boolean active, OwnerSession owner) throws JSONException {

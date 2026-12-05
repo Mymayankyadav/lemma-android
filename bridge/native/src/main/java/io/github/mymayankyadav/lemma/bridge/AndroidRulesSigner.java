@@ -5,6 +5,7 @@ import android.app.KeyguardManager;
 import android.hardware.biometrics.BiometricManager;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.os.Looper;
 
 import io.github.mymayankyadav.lemma.gateway.keys.AndroidDeviceKeys;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement;
@@ -37,34 +38,29 @@ public final class AndroidRulesSigner implements RulesBridge.Signer {
     }
 
     @Override
-    public CompletableFuture<String> sign(RulesRelaxationStatement statement) {
-        if (Build.VERSION.SDK_INT < 30 || !available()) return CompletableFuture.completedFuture(null);
+    public CompletableFuture<String> sign(RulesRelaxationStatement statement, BooleanSupplier current) {
+        if (Build.VERSION.SDK_INT < 30 || Looper.myLooper() != Looper.getMainLooper() || !available()) {
+            return CompletableFuture.completedFuture(null);
+        }
         CompletableFuture<String> result = new CompletableFuture<>();
         CancellationSignal cancellation = new CancellationSignal();
         result.whenComplete((signature, error) -> {
             if (result.isCancelled()) cancellation.cancel();
         });
         try {
-            activity.getMainExecutor().execute(() -> {
-                if (result.isDone()) return;
-                try {
-                    if (!available()) {
-                        result.complete(null);
-                        return;
-                    }
-                    new AndroidDeviceKeys(activity, true).authenticateAndSignRules(activity, statement, cancellation,
-                        new AndroidDeviceKeys.RulesResult() {
-                            @Override
-                            public void signed(String signatureBase64) {
-                                result.complete(signatureBase64);
-                            }
+            AndroidDeviceKeys keys = new AndroidDeviceKeys(activity, true);
+            if (!current.getAsBoolean()) {
+                result.complete(null);
+                return result;
+            }
+            keys.authenticateAndSignRules(activity, statement, cancellation, new AndroidDeviceKeys.RulesResult() {
+                @Override
+                public void signed(String signatureBase64) {
+                    result.complete(signatureBase64);
+                }
 
-                            @Override
-                            public void refused() {
-                                result.complete(null);
-                            }
-                        });
-                } catch (RuntimeException failure) {
+                @Override
+                public void refused() {
                     result.complete(null);
                 }
             });

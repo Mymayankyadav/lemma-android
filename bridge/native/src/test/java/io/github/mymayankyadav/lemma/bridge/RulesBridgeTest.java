@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import static io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision.ALLOW;
 import static io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision.ASK_EVERY_TIME;
@@ -84,7 +85,7 @@ public final class RulesBridgeTest {
         }
     }
 
-    private record Prompt(RulesRelaxationStatement statement, CompletableFuture<String> result) {}
+    private record Prompt(RulesRelaxationStatement statement, BooleanSupplier current, CompletableFuture<String> result) {}
 
     private static final class Signer implements RulesBridge.Signer {
         List<Prompt> prompts = new ArrayList<>();
@@ -96,9 +97,9 @@ public final class RulesBridgeTest {
         }
 
         @Override
-        public CompletableFuture<String> sign(RulesRelaxationStatement statement) {
+        public CompletableFuture<String> sign(RulesRelaxationStatement statement, BooleanSupplier current) {
             CompletableFuture<String> result = new CompletableFuture<>();
-            prompts.add(new Prompt(statement, result));
+            prompts.add(new Prompt(statement, current, result));
             return result;
         }
     }
@@ -297,6 +298,23 @@ public final class RulesBridgeTest {
             assertEquals(0, store.commits);
             assertTrue(signer.prompts.isEmpty());
         }
+    }
+
+    @Test
+    public void stalePolicyCannotOpenAnAppLockForAnEarlierRequest() throws Exception {
+        Snapshot original = snapshot(1_500, rule("read", SESSION_ONLY, Scope.SESSION, SESSION_ONLY, ALLOW));
+        store.current = original;
+        List<JSONObject> replies = new ArrayList<>();
+        bridge.set(OWNER, request(change("read", "allow", "session")), replies::add);
+        Prompt prompt = signer.prompts.get(0);
+        assertTrue(prompt.current().getAsBoolean());
+        store.current = new Snapshot(original.ownerId(), original.authSessionId(), original.revision() + 1,
+            original.signingContext(), original.rules());
+        assertFalse(prompt.current().getAsBoolean());
+        prompt.result().complete(null);
+        assertEquals(1, replies.size());
+        assertFailure(replies.get(0), "state_changed");
+        assertEquals(0, store.commits);
     }
 
     private static Snapshot snapshot(long sessionExpiry, Rule... rules) {
