@@ -12,7 +12,7 @@ A temporary APK built with the three libraries, Java 21 and merged dependency no
 
 The current AF2 scope excludes the Android apps' Gradle settings, build staging, session adapters and navigation. Both current APKs build without the AF2 classes. The community APK policy rejects Usage Access. Canary Beta 1 stages its own offline host. Its verifier allows one launcher activity and only its own AndroidX receiver permission. Control needs to select the intended host and authorize the build, session and permission changes for it. [Community build](../../scripts/build-community-android.sh) · [Canary build](../../beta/build.sh) · [Canary verifier](../../beta/verify.py)
 
-A9's Life bridge is merged under `bridge/`. Its dispatch still reports the health, usage and IMAP methods as unsupported, and its APK registration and staging are pending. The AF2 scope also excludes those bridge paths. The mail boundary check passed against a temporary tree containing the merged A9 sources and the AF2 libraries. [A9 hand-off](A9.md)
+A9's Life bridge is merged under `bridge/`. Its dispatch still reports the health, usage and IMAP methods as unsupported, and its APK registration and staging are pending. The AF2 scope also excludes those bridge paths. The mail boundary check passed against a temporary tree containing the merged A9 sources and the AF2 libraries. [A9 hand-off](https://github.com/Mymayankyadav/lemma-android/blob/dab0ae990f2e4310c8828a74fa5076ef67b94e31/docs/current/A9.md)
 
 The existing `pr-gate` runs web and JVM units, Android lint and the packaged APK checks when its path filter matches. The existing `full-e2e` runs the installed package and WebView smoke. Control needs to add the three library paths and I9 to the checks.
 
