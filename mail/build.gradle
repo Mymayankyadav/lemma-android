@@ -1,0 +1,86 @@
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
+plugins {
+    id 'com.android.library'
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+android {
+    namespace 'io.github.mymayankyadav.lemma.mail'
+    compileSdk 36
+    defaultConfig {
+        minSdk 26
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint {
+        disable 'GradleDependency', 'NewerVersionAvailable', 'AndroidGradlePluginVersion'
+    }
+}
+
+configurations {
+    angusMail {
+        canBeConsumed = false
+    }
+}
+
+dependencies {
+    angusMail 'org.eclipse.angus:angus-mail:2.0.5'
+    testImplementation 'org.json:json:20240303'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+def isAngusMail = { component ->
+    component instanceof ModuleComponentIdentifier
+        && component.group == 'org.eclipse.angus' && component.module == 'angus-mail'
+}
+def angusJar = configurations.angusMail.incoming.artifactView {
+    componentFilter { isAngusMail(it) }
+}.files
+def angusRuntime = configurations.angusMail.incoming.artifactView {
+    componentFilter { !isAngusMail(it) }
+}.files
+
+// Package only the approved artifact's IMAP implementation, shared MIME code and notices.
+def angusImap = tasks.register('angusImapJar', Jar) {
+    archiveBaseName = 'angus-mail-imap'
+    reproducibleFileOrder = true
+    preserveFileTimestamps = false
+    inputs.files(angusJar)
+    from({ zipTree(angusJar.singleFile) }) {
+        include 'org/eclipse/angus/mail/auth/**', 'org/eclipse/angus/mail/handlers/**',
+            'org/eclipse/angus/mail/iap/**', 'org/eclipse/angus/mail/imap/**', 'org/eclipse/angus/mail/util/**'
+        exclude 'org/eclipse/angus/mail/util/logging/**'
+        include 'META-INF/LICENSE.md', 'META-INF/NOTICE.md', 'META-INF/mailcap', 'META-INF/jakarta.mailcap',
+            'META-INF/javamail.charset.map', 'META-INF/jakarta.charset.map',
+            'META-INF/services/jakarta.mail.util.StreamProvider', 'META-INF/services/jakarta.mail.Provider',
+            'META-INF/javamail.default.providers', 'META-INF/jakarta.default.providers'
+        filesMatching('META-INF/services/jakarta.mail.Provider') {
+            filter { String line -> line.startsWith('org.eclipse.angus.mail.imap.') ? line : null }
+        }
+        filesMatching(['META-INF/javamail.default.providers', 'META-INF/jakarta.default.providers']) {
+            filter { String line ->
+                line.startsWith('protocol=imap;') || line.startsWith('protocol=imaps;') ? line : null
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation files(angusImap, angusRuntime)
+}
+
+def credentialBoundary = tasks.register('checkMailCredentialBoundary', Exec) {
+    workingDir projectDir
+    commandLine 'node', 'check-i9.mjs'
+}
+
+tasks.withType(Test).configureEach {
+    dependsOn credentialBoundary
+}

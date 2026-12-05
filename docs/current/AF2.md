@@ -1,3 +1,15 @@
 # AF2 · Phone data
 
-Implementation order: A13 Health Connect, A14 screen time, A12 IMSc mail.
+This PR builds A13 Health Connect, A14 screen time and A12 IMSc mail in that order. Each library builds from its own directory under the AF2 scope.
+
+| Member | Verification |
+| --- | --- |
+| [A13](A13.md) | Nine tests cover the AndroidX aggregate fixture, date bounds, optional access, denied permissions and revocation. Android lint and AAR build passed. |
+| [A14](A14.md) | Nine tests cover usage events, permission denial, concurrent foreground activities, skipped dates and a retry across midnight. Android lint and AAR build passed. |
+| [A12](A12.md) | Seven tests cover the local TLS IMAP fixture, read-only PEEK, the IMAP-only Angus package, and the encrypted credential and body cache. I9 source search, Android lint and AAR build passed. |
+
+A temporary APK built with the three libraries, Java 21 and merged dependency notices. Its manifest contains the Health Connect permissions and rationale activity and the Usage Access permission. The APK's DEX contains the Angus IMAP provider. The community APK check rejects that fixture's `PACKAGE_USAGE_STATS` permission.
+
+The current AF2 scope excludes the Android apps' Gradle settings, build staging, session adapters and navigation. The intended APK needs those changes and the D13 Usage Access policy update. The existing `pr-gate` runs web and JVM units, Android lint and the packaged APK checks when its path filter matches. The existing `full-e2e` runs the installed package and WebView smoke. Control needs to add the three library paths and I9 to the checks.
+
+Core [OS-F1](https://github.com/Mymayankyadav/lemma/pull/1987) is open. Its migrations expose the mail index command and read-only daily Health and Usage tables. A13 and A14 still need an authenticated aggregate writer, including a stable key for selected-app rows. A12 needs the deployed mail command, native session wiring and a confirmed TLS IMAP endpoint. The Owner checks the real mailbox on and off campus after merge.
