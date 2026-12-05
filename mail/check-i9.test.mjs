@@ -74,3 +74,17 @@ test('I9 rejects credential access in the Canary Android flavor', t => {
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /IMSc credential storage or retrieval reference outside mail.*CanaryPhoneData\.java/);
 });
+
+test('I9 rejects the Keystore alias in shared Canary bridge assets', t => {
+  const { mail, root } = fixture(t);
+  const source = join(root, 'android/app/src/community/assets/public/lemma-bridge-compatibility.js');
+  mkdirSync(dirname(source), { recursive: true });
+  writeFileSync(source, 'window.LemmaBridgeCompatibility = { version: 3 };\n');
+  const clean = run(mail);
+  assert.equal(clean.status, 0, clean.stderr);
+
+  writeFileSync(source, "window.LemmaBridgeCompatibility = { alias: 'lemma.imsc.mail.v1' };\n");
+  const invalid = run(mail);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /IMSc credential storage or retrieval reference outside mail.*lemma-bridge-compatibility\.js/);
+});

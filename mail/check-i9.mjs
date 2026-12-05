@@ -43,8 +43,14 @@ assert(/store\.connect\([^;]*new String\(credential\.password\)\);/.test(imap),
 
 const outsideSourceRoots = ['android/app/src/main', 'beta/host/src/main', 'beta/web', 'health/src/main', 'usage/src/main']
   .map(dir => join(moduleDir, '..', dir));
-// Include the A17 flavor and the Life bridge when they are present in the checkout.
-for (const dir of ['android/app/src/canary', 'bridge/native/src/main', 'bridge/web']) {
+// Canary packages its own assets and the shared Community bridge scripts.
+for (const dir of [
+  'android/app/src/canary',
+  'android/app/src/canary/assets',
+  'android/app/src/community/assets',
+  'bridge/native/src/main',
+  'bridge/web',
+]) {
   const root = join(moduleDir, '..', dir);
   if (existsSync(root)) outsideSourceRoots.push(root);
 }
