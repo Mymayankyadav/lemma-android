@@ -11,7 +11,10 @@ public interface ApprovalSigner {
 
     sealed interface Result permits Signed, Refusal {}
 
-    record Signed(String keyId, String signatureDerBase64) implements Result {}
+    record Signed(String keyId, byte[] signatureDer) implements Result {
+        public Signed { signatureDer = signatureDer.clone(); }
+        @Override public byte[] signatureDer() { return signatureDer.clone(); }
+    }
 
     enum Refusal implements Result { DECLINED, REENROLLMENT_REQUIRED }
 

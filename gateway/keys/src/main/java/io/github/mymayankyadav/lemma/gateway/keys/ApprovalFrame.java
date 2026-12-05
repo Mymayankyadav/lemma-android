@@ -7,58 +7,64 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.UUID;
 
 /** The exact canonical bytes from the B25 approval sheet, with the claims used by the native signer. */
 public final class ApprovalFrame {
-    private static final String TYPE = "org.lemma.browser.approval/v1";
+    private static final String TYPE = "lemma.browser.step-approval";
+    private static final long LIFETIME_MS = 60_000;
+    private static final long CODE_LIFETIME_MS = 600_000;
     private static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
-    private static final int MAX_BYTES = 32 * 1024;
+    // The largest B25 review can include three lists of 40 recipients and a 4,096-character body preview.
+    private static final int MAX_BYTES = 256 * 1024;
     private static final int MAX_DEPTH = 16;
-    private static final Set<String> FIELDS = Set.of("accountId", "deviceId", "expiresAt", "issuedAt", "nonce",
-        "sessionId", "summary", "type");
-    private static final Set<String> SUMMARY_FIELDS = Set.of("action", "details", "origin", "target");
+    private static final Set<String> FIELDS = Set.of("expiresAtMs", "issuedAtMs", "nonce", "summary", "summarySha256",
+        "type", "version");
+    private static final Set<String> SUMMARY_FIELDS = Set.of("action", "details", "element", "origin", "sessionId",
+        "stepId", "tabId");
 
     private final byte[] bytes;
-    private final UUID accountId;
-    private final UUID deviceId;
-    private final long issuedAt;
-    private final long expiresAt;
+    private final long issuedAtMs;
+    private final long validUntilMs;
     private final String actionLabel;
     private final String site;
 
-    private ApprovalFrame(byte[] bytes, Map<?, ?> frame) {
-        if (!frame.keySet().equals(FIELDS) || !TYPE.equals(frame.get("type"))
-                || !(frame.get("summary") instanceof Map<?, ?> summary) || !summary.keySet().equals(SUMMARY_FIELDS)
-                || !(summary.get("details") instanceof Map<?, ?> details) || details.isEmpty()) {
+    private ApprovalFrame(byte[] bytes, Map<?, ?> frame) throws GeneralSecurityException {
+        if (!frame.keySet().equals(FIELDS) || !TYPE.equals(frame.get("type")) || integer(frame, "version") != 1
+                || !(frame.get("summary") instanceof Map<?, ?> summary)
+                || !(summary.get("details") instanceof Map<?, ?> details)) {
             throw new IllegalArgumentException("Invalid approval frame fields");
         }
-        accountId = uuid(frame, "accountId");
-        deviceId = uuid(frame, "deviceId");
-        issuedAt = integer(frame, "issuedAt");
-        expiresAt = integer(frame, "expiresAt");
-        if (issuedAt < 0 || expiresAt - issuedAt != 60 || !string(frame, "nonce").matches("[0-9a-f]{32}")
-                || !string(frame, "sessionId").matches("[a-zA-Z0-9_-]{1,128}")) {
-            throw new IllegalArgumentException("Invalid approval lifetime, nonce or session");
+        issuedAtMs = integer(frame, "issuedAtMs");
+        long expiresAtMs = integer(frame, "expiresAtMs");
+        if (issuedAtMs < 0 || expiresAtMs - issuedAtMs != LIFETIME_MS || !string(frame, "nonce").matches("[0-9a-f]{32}")) {
+            throw new IllegalArgumentException("Invalid approval lifetime or nonce");
         }
-        String target = string(summary, "target");
-        if (target.length() > 512 || target.codePoints().allMatch(Character::isWhitespace)) {
-            throw new IllegalArgumentException("Invalid approval target");
+        boolean committed = summary.containsKey("requestCommitment");
+        requireSummary(summary, committed);
+        if (!LocalKeyRegistration.sha256Hex(canonicalBytes(summary)).equals(frame.get("summarySha256"))) {
+            throw new IllegalArgumentException("Approval summary digest does not match");
         }
-        actionLabel = switch (string(summary, "action")) {
+        String action = string(summary, "action");
+        actionLabel = switch (action) {
             case "order" -> "place order";
             case "send" -> "send message";
             case "account.create" -> "create account";
             case "account.change" -> "change account";
             case "delete" -> "delete item";
+            case "secret.fill.code" -> "fill code";
+            case "secret.fill.password" -> "fill saved password";
             default -> throw new IllegalArgumentException("Invalid approval action");
         };
+        requireDetails(action, details, committed);
+        validUntilMs = action.equals("secret.fill.code")
+            ? Math.min(expiresAtMs, integer(details, "receivedAtMs") + CODE_LIFETIME_MS) : expiresAtMs;
         site = originAuthority(string(summary, "origin"));
         this.bytes = bytes;
     }
@@ -73,24 +79,20 @@ public final class ApprovalFrame {
             if (!(value instanceof Map<?, ?> frame) || json.peek() != JsonToken.END_DOCUMENT) {
                 throw new IllegalArgumentException("Expected one approval frame object");
             }
-            var canonical = new StringBuilder();
-            write(canonical, frame);
-            if (!Arrays.equals(bytes, canonical.toString().getBytes(StandardCharsets.UTF_8))) {
+            if (!Arrays.equals(bytes, canonicalBytes(frame))) {
                 throw new IllegalArgumentException("Expected a canonical UTF-8 approval frame");
             }
             return new ApprovalFrame(bytes, frame);
-        } catch (IOException | IllegalStateException e) {
+        } catch (IOException | GeneralSecurityException | IllegalStateException e) {
             throw new IllegalArgumentException("Invalid approval frame JSON", e);
         }
     }
 
     public byte[] signingBytes() { return bytes.clone(); }
-    public UUID accountId() { return accountId; }
-    public UUID deviceId() { return deviceId; }
 
-    boolean isCurrent(long epochSecond) { return issuedAt <= epochSecond && epochSecond < expiresAt; }
+    boolean isCurrent(long nowMs) { return issuedAtMs <= nowMs && nowMs < validUntilMs; }
 
-    long remainingMillis() { return Math.max(0, expiresAt * 1000 - System.currentTimeMillis()); }
+    long remainingMillis() { return Math.max(0, validUntilMs - System.currentTimeMillis()); }
 
     String promptTitle() {
         String title = "Approve: " + actionLabel + " on " + site;
@@ -108,19 +110,71 @@ public final class ApprovalFrame {
                 || !value.equals("https://" + host + (port == -1 ? "" : ":" + port))) {
             throw new IllegalArgumentException("Expected a canonical HTTPS approval origin");
         }
-        for (String label : host.split("\\.")) {
+        var labels = host.split("\\.");
+        for (String label : labels) {
             if (label.isEmpty() || label.length() > 63 || label.startsWith("-") || label.endsWith("-")) {
                 throw new IllegalArgumentException("Invalid approval hostname");
             }
         }
+        char lastLabelStart = labels[labels.length - 1].charAt(0);
+        if (labels.length < 2 || lastLabelStart < 'a' || lastLabelStart > 'z') {
+            throw new IllegalArgumentException("Expected a canonical approval DNS name");
+        }
         return uri.getRawAuthority();
     }
 
-    private static UUID uuid(Map<?, ?> object, String name) {
-        String value = string(object, name);
-        UUID id = UUID.fromString(value);
-        if (!id.toString().equals(value)) throw new IllegalArgumentException("Invalid approval " + name);
-        return id;
+    private static void requireSummary(Map<?, ?> summary, boolean committed) {
+        if (!summary.keySet().containsAll(SUMMARY_FIELDS) || summary.size() != SUMMARY_FIELDS.size() + (committed ? 1 : 0)
+                || (committed && !string(summary, "requestCommitment").matches("[0-9a-f]{64}"))
+                || !(summary.get("element") instanceof Map<?, ?> element) || !element.keySet().equals(Set.of("ref", "snapshotId"))
+                || !string(element, "ref").matches("e[1-9][0-9]{0,10}")
+                || !string(element, "snapshotId").matches("[0-9-]{5,40}:[1-9][0-9]{0,10}")) {
+            throw new IllegalArgumentException("Invalid approval summary or element reference");
+        }
+        for (String identifier : List.of("sessionId", "stepId", "tabId")) {
+            if (!string(summary, identifier).matches("[a-zA-Z0-9_-]{1,64}")) {
+                throw new IllegalArgumentException("Invalid approval identifier: " + identifier);
+            }
+        }
+    }
+
+    private void requireDetails(String action, Map<?, ?> details, boolean committed) {
+        boolean valid = switch (action) {
+            case "order" -> details.keySet().equals(Set.of("deliveryLabel", "items", "paymentLabel", "total"))
+                && reviewList(details.get("items"), false) && text(details, "deliveryLabel", "paymentLabel", "total");
+            case "send" -> details.keySet().equals(Set.of("bcc", "bodySha256", "cc", "firstLines", "subject", "to"))
+                && reviewList(details.get("bcc"), true) && reviewList(details.get("cc"), true)
+                && reviewList(details.get("to"), true) && text(details, "firstLines", "subject")
+                && string(details, "bodySha256").matches("[0-9a-f]{64}")
+                && List.of("to", "cc", "bcc").stream().anyMatch(field -> !((List<?>) details.get(field)).isEmpty());
+            case "account.create" -> details.keySet().equals(Set.of("account")) && text(details, "account");
+            case "account.change" -> {
+                if (Boolean.TRUE.equals(details.get("masked"))) {
+                    yield committed && details.keySet().equals(Set.of("masked", "setting")) && text(details, "setting");
+                }
+                yield Boolean.FALSE.equals(details.get("masked")) && details.keySet().equals(Set.of("masked", "setting", "value"))
+                    && text(details, "setting", "value");
+            }
+            case "delete" -> details.keySet().equals(Set.of("objects")) && reviewList(details.get("objects"), false);
+            case "secret.fill.code" -> details.keySet().equals(Set.of("receivedAtMs", "sender")) && text(details, "sender")
+                && integer(details, "receivedAtMs") >= 0
+                && integer(details, "receivedAtMs") <= Math.min(issuedAtMs, MAX_SAFE_INTEGER - CODE_LIFETIME_MS);
+            case "secret.fill.password" -> details.isEmpty();
+            default -> false;
+        };
+        if (!valid) throw new IllegalArgumentException("Invalid approval details for " + action);
+    }
+
+    private static boolean reviewList(Object value, boolean mayBeEmpty) {
+        return value instanceof List<?> list && (mayBeEmpty || !list.isEmpty()) && list.size() <= 40
+            && list.stream().allMatch(String.class::isInstance);
+    }
+
+    private static boolean text(Map<?, ?> object, String... names) {
+        for (String name : names) {
+            if (!(object.get(name) instanceof String)) return false;
+        }
+        return true;
     }
 
     private static String string(Map<?, ?> object, String name) {
@@ -141,7 +195,9 @@ public final class ApprovalFrame {
                 json.beginObject();
                 while (json.hasNext()) {
                     String name = json.nextName();
-                    if (object.containsKey(name)) throw new IllegalArgumentException("Duplicate approval field");
+                    if (object.containsKey(name) || !name.matches("[a-zA-Z0-9]+")) {
+                        throw new IllegalArgumentException("Invalid or duplicate approval field");
+                    }
                     object.put(name, read(json, depth + 1));
                 }
                 json.endObject();
@@ -163,15 +219,17 @@ public final class ApprovalFrame {
                 yield number;
             }
             case BOOLEAN -> json.nextBoolean();
-            case NULL -> {
-                json.nextNull();
-                yield null;
-            }
             default -> throw new IllegalArgumentException("Invalid approval value");
         };
     }
 
-    // RFC 8785 for the frame's JSON subset. TreeMap orders property names by UTF-16 code units.
+    private static byte[] canonicalBytes(Map<?, ?> object) {
+        var encoded = new StringBuilder();
+        write(encoded, object);
+        return encoded.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    // B25 orders its ASCII field names and keeps arrays in their original order.
     private static void write(StringBuilder out, Object value) {
         if (value instanceof Map<?, ?> object) {
             out.append('{');

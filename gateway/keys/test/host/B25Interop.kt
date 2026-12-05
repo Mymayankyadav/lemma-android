@@ -1,0 +1,98 @@
+package io.github.mymayankyadav.lemma.gateway.keys
+
+import org.lemma.browser.agent.ElementRef
+import org.lemma.browser.agent.approval.ApprovalAuthority
+import org.lemma.browser.agent.approval.ApprovalDetails
+import org.lemma.browser.agent.approval.ApprovalFrame as BrowserFrame
+import org.lemma.browser.agent.approval.ApprovalRequestCommitment
+import org.lemma.browser.agent.approval.ApprovalSignature
+import org.lemma.browser.agent.approval.ApprovalSigner as BrowserSigner
+import org.lemma.browser.agent.approval.ApprovalSummary
+import org.lemma.browser.agent.approval.P256ApprovalVerifier
+import org.lemma.browser.rules.Origin
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.X509EncodedKeySpec
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
+import java.util.Base64
+import java.util.HexFormat
+import java.util.concurrent.CompletableFuture
+
+private const val ISSUED_AT = 1_796_490_000_123L
+
+private fun summary(details: ApprovalDetails, request: ApprovalRequestCommitment? = null) = ApprovalSummary(
+    "session-1", "step-9", "t1", checkNotNull(Origin.parse("https://checkout.fixture.invalid")),
+    ElementRef("123-456-789:4", "e17"), details, request,
+)
+
+fun main(args: Array<String>) {
+    val decoder = Base64.getDecoder()
+    val b25 = Path.of(args[1])
+    val fixtures = linkedMapOf(
+        "account-change" to ApprovalDetails.AccountChange.visible("Delivery notices", "Off"),
+        "account-create" to ApprovalDetails.AccountCreate("Fixture reader"),
+        "delete" to ApprovalDetails.Delete(listOf("Draft 3", "Old note")),
+        "password" to ApprovalDetails.Password,
+        "send" to ApprovalDetails.Send(listOf("reader@example.test"), emptyList(), emptyList(), "Résumé / revision",
+            "Line 1\nLine 2\nLine 3\nFixture footer"),
+        "order" to ApprovalDetails.Order(listOf("2 × Travel mug", "Notebook \"A6\""), "₹1,234.50", "UPI", "Home"),
+        "code" to ApprovalDetails.Code("VM-FIXTURE", 1_796_490_000_000L),
+    )
+    val nonces = fixtures.keys.take(5).mapIndexed { index, name -> name to (index + 1).toString(16).padStart(32, '0') }.toMap()
+        .plus("order" to "00112233445566778899aabbccddeeff")
+        .plus("code" to "ffeeddccbbaa99887766554433221100")
+
+    for (line in Files.readAllLines(Path.of(args[0]))) {
+        val (name, hex, spki, _, signature) = line.split('\t')
+        val bytes = HexFormat.of().parseHex(hex)
+        val publicKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decoder.decode(spki)))
+        val proof = ApprovalSignature(decoder.decode(signature))
+        val frame = BrowserFrame(summary(fixtures.getValue(name)), nonces.getValue(name), ISSUED_AT)
+        check(frame.bytes().contentEquals(bytes)) { "$name differs from B25 production bytes" }
+        check(ApprovalFrame.parse(bytes).signingBytes().contentEquals(bytes)) { "$name changed at the A18 boundary" }
+        check(P256ApprovalVerifier.verify(frame, proof, publicKey)) { "B25 refused $name signature" }
+
+        if (name == "order" || name == "code") {
+            check(bytes.contentEquals(Files.readAllBytes(b25.resolve("$name.json"))))
+            check(proof.bytes().contentEquals(decoder.decode(Files.readString(b25.resolve("$name.sig.base64")).trim())))
+            check(publicKey.encoded.contentEquals(decoder.decode(Files.readString(b25.resolve("public-key.der.base64")).trim())))
+        }
+    }
+
+    val pairs = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+    val syntheticKey = pairs.generateKeyPair()
+    val signer = BrowserSigner { incoming ->
+        val frame = ApprovalFrame.parse(incoming.bytes())
+        val signature = Signature.getInstance("SHA256withECDSA").run {
+            initSign(syntheticKey.private)
+            update(frame.signingBytes())
+            sign()
+        }
+        val result = ApprovalSigner.Signed("fixture", signature)
+        CompletableFuture.completedFuture(ApprovalSignature(result.signatureDer()))
+    }
+    val clock = Clock.fixed(Instant.ofEpochMilli(ISSUED_AT), ZoneOffset.UTC)
+    val authority = ApprovalAuthority(signer, { syntheticKey.public }, clock = clock)
+    val request = ApprovalRequestCommitment.Binder()
+    val masked = ApprovalDetails.AccountChange.masked("Recovery address")
+    val current = summary(masked, request.commit("address=first".encodeToByteArray()))
+    val changed = summary(masked, request.commit("address=second".encodeToByteArray()))
+    val proof = authority.requestSignature(current).toCompletableFuture().join()!!
+    check(!authority.verifyAndConsume(proof, changed))
+    val accepted = authority.requestSignature(current).toCompletableFuture().join()!!
+    check(authority.verifyAndConsume(accepted, current))
+    check(!authority.verifyAndConsume(accepted, current))
+
+    val recipients = List(40) { "क".repeat(512) }
+    val large = summary(ApprovalDetails.Send(recipients, recipients, recipients, "Fixture", "First line"))
+    val largeProof = authority.requestSignature(large).toCompletableFuture().join()!!
+    check(largeProof.frame.bytes().size > 32 * 1024)
+    check(authority.verifyAndConsume(largeProof, large))
+    println("A18/B25 interoperability passed for seven signed vectors, masked changes, nonce replay and large recipient lists")
+}

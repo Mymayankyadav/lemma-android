@@ -16,11 +16,10 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.SignatureException;
-import java.time.Instant;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -127,7 +126,7 @@ public final class ApprovalInstrumentation extends Instrumentation {
             case "prompt-cancel", "prompt-sign" -> {
                 check(hasLock, "fixture needs a secure lock");
                 var registration = gateway.enroll(device, TOKEN);
-                var frame = frame(Instant.now().getEpochSecond());
+                var frame = frame(System.currentTimeMillis());
                 var outcome = runPrompt(gateway, registration, frame);
                 if (mode.equals("prompt-cancel")) {
                     check(outcome == ApprovalSigner.Refusal.DECLINED, "system prompt cancellation was not declined");
@@ -136,7 +135,7 @@ public final class ApprovalInstrumentation extends Instrumentation {
                     var signed = (ApprovalSigner.Signed) outcome;
                     check(signed.keyId().equals(registration.keyId()), "signature used a different key");
                     check(LocalKeyRegistration.verifySignature(registration.publicKey(), frame.signingBytes(),
-                        Base64.getDecoder().decode(signed.signatureDerBase64())), "invalid signature from the system prompt");
+                        signed.signatureDer()), "invalid signature from the system prompt");
                     checkKey(store, store.containsAlias(GUARD_ALIAS) ? BIOMETRIC | CREDENTIAL : CREDENTIAL, registration);
                 }
             }
@@ -200,11 +199,14 @@ public final class ApprovalInstrumentation extends Instrumentation {
         throw new AssertionError("The system prompt did not receive focus before cancellation");
     }
 
-    private static ApprovalFrame frame(long now) {
-        String json = "{\"accountId\":\"" + ACCOUNT + "\",\"deviceId\":\"" + DEVICE + "\",\"expiresAt\":" + (now + 60)
-            + ",\"issuedAt\":" + now + ",\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"sessionId\":\"a18-fixture\","
-            + "\"summary\":{\"action\":\"order\",\"details\":{\"total\":\"1.00\"},\"origin\":\"https://amazon.in\","
-            + "\"target\":\"fixture-button\"},\"type\":\"org.lemma.browser.approval/v1\"}";
+    private static ApprovalFrame frame(long now) throws GeneralSecurityException {
+        String summary = "{\"action\":\"order\",\"details\":{\"deliveryLabel\":\"Test address\",\"items\":[\"Fixture mug\"],"
+            + "\"paymentLabel\":\"Cash on delivery\",\"total\":\"INR 1.00\"},\"element\":{\"ref\":\"e17\",\"snapshotId\":\"123-456-789:4\"},"
+            + "\"origin\":\"https://amazon.in\",\"sessionId\":\"a18-fixture\",\"stepId\":\"test-order\",\"tabId\":\"t1\"}";
+        String digest = LocalKeyRegistration.sha256Hex(summary.getBytes(UTF_8));
+        String json = "{\"expiresAtMs\":" + (now + 60_000) + ",\"issuedAtMs\":" + now
+            + ",\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"summary\":" + summary + ",\"summarySha256\":\"" + digest
+            + "\",\"type\":\"lemma.browser.step-approval\",\"version\":1}";
         return ApprovalFrame.parse(json.getBytes(UTF_8));
     }
 

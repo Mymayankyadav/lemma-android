@@ -9,8 +9,6 @@ import android.os.Looper;
 import android.os.SystemClock;
 
 import java.security.GeneralSecurityException;
-import java.time.Instant;
-import java.util.Base64;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -49,8 +47,7 @@ final class AndroidApprovalSigner implements ApprovalSigner {
                 completion.accept(outcome);
             }
         });
-        if (!canContinue(frame) || !registration.accountId().equals(frame.accountId())
-                || !registration.deviceId().equals(frame.deviceId())) {
+        if (!canContinue(frame)) {
             request.cancel();
             return request;
         }
@@ -126,7 +123,7 @@ final class AndroidApprovalSigner implements ApprovalSigner {
         try (operation) {
             if (!request.isPending()) return;
             byte[] signature = keys.sign(operation, frame.signingBytes());
-            main.post(() -> request.finish(new Signed(registration.keyId(), Base64.getEncoder().encodeToString(signature))));
+            main.post(() -> request.finish(new Signed(registration.keyId(), signature)));
         } catch (ApprovalEnrollmentRequiredException e) {
             request.finish(Refusal.REENROLLMENT_REQUIRED);
         } catch (GeneralSecurityException | RuntimeException e) {
@@ -135,6 +132,6 @@ final class AndroidApprovalSigner implements ApprovalSigner {
     }
 
     private boolean canContinue(ApprovalFrame frame) {
-        return !activity.isFinishing() && !activity.isDestroyed() && frame.isCurrent(Instant.now().getEpochSecond());
+        return !activity.isFinishing() && !activity.isDestroyed() && frame.isCurrent(System.currentTimeMillis());
     }
 }
