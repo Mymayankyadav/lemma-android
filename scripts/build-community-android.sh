@@ -1,17 +1,81 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 || ($# == 2 && $2 != --checks) ]]; then
-  echo "Usage: bash scripts/build-community-android.sh <output.apk> [--checks]" >&2
+usage() {
+  echo "Usage: bash scripts/build-community-android.sh <output.apk> [--canary] [--checks]" >&2
   exit 2
+}
+
+[[ $# -ge 1 && -n $1 && $1 != --* ]] || usage
+output_arg=$1
+shift
+canary=false
+checks=false
+for option in "$@"; do
+  case "$option" in
+    --canary) [[ $canary == false ]] || usage; canary=true ;;
+    --checks) [[ $checks == false ]] || usage; checks=true ;;
+    *) usage ;;
+  esac
+done
+
+variant=CommunityDebug
+reports_variant=communityDebug
+apk_path=community/debug/app-community-debug.apk
+if [[ $canary == true ]]; then
+  missing=()
+  for name in ANDROID_KEYSTORE_FILE ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+    [[ -n ${!name:-} ]] || missing+=("$name")
+  done
+  if ((${#missing[@]})); then
+    printf 'Canary signing requires %s\n' "${missing[@]}" >&2
+    exit 2
+  fi
+  if [[ ! -f $ANDROID_KEYSTORE_FILE || ! -r $ANDROID_KEYSTORE_FILE ]]; then
+    echo 'ANDROID_KEYSTORE_FILE must be a readable keystore file' >&2
+    exit 2
+  fi
+  sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+  apksigner=
+  if [[ -n $sdk ]]; then
+    while IFS= read -r -d '' candidate; do
+      if [[ -f $candidate && -x $candidate ]]; then
+        apksigner=$candidate
+        break
+      fi
+    done < <(printf '%s\0' "$sdk"/build-tools/*/apksigner | sort -zVr)
+  fi
+  if [[ -z $apksigner ]] && ! apksigner=$(command -v apksigner); then
+    echo 'Canary verification requires apksigner from the Android SDK build-tools' >&2
+    exit 2
+  fi
+
+  signing_file=$(realpath -e -- "$ANDROID_KEYSTORE_FILE")
+  signing_store_password=$ANDROID_KEYSTORE_PASSWORD
+  signing_alias=$ANDROID_KEY_ALIAS
+  signing_key_password=$ANDROID_KEY_PASSWORD
+  # Pass signing credentials only to tools that need them.
+  unset ANDROID_KEYSTORE_FILE ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+  if ! expected_digest=$(
+    ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
+      "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -exportcert -keystore "$signing_file" \
+      -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$signing_alias" | sha256sum
+  ); then
+    echo 'Could not read the requested canary signing certificate' >&2
+    exit 1
+  fi
+  expected_digest=${expected_digest%% *}
+
+  variant=CanaryRelease
+  reports_variant=canaryRelease
+  apk_path=canary/release/app-canary-release.apk
 fi
 
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 android_source=$(git -C "$repo" rev-parse HEAD)
 upstream=8df847d5040d87ec4f8d7ce4cb77a10b8f888c2e
 firebase_blob=40fa0092da0e3107953b8b7531ad1755fcc8d545
-output=$(realpath -m "$1")
-checks=${2:-}
+output=$(realpath -m -- "$output_arg")
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 
@@ -21,29 +85,56 @@ git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma
 test "$(git -C "$stage" rev-parse FETCH_HEAD)" = "$upstream"
 git -C "$stage" checkout --detach --quiet "$upstream"
 git -C "$stage" rm -r --quiet android
-git -C "$repo" archive "$android_source" android capacitor.config.json package.json package-lock.json \
-  scripts/android-icons.mjs scripts/android-web.mjs scripts/generate-icons.mjs \
+git -C "$repo" archive "$android_source" android capacitor.config.json package.json package-lock.json tests \
+  scripts/android-icons.mjs scripts/android-web.mjs scripts/build-community-android.sh scripts/generate-icons.mjs \
   scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
 
-# Supply the upstream public Firebase client config only to the disposable build.
-firebase_path=android/app/firebase.properties
-test "$(git -C "$stage" rev-parse "$upstream:$firebase_path")" = "$firebase_blob"
-git -C "$stage" cat-file blob "$firebase_blob" > "$stage/$firebase_path"
+# The upstream public Firebase client config is for the community app.
+if [[ $canary == false ]]; then
+  firebase_path=android/app/firebase.properties
+  test "$(git -C "$stage" rev-parse "$upstream:$firebase_path")" = "$firebase_blob"
+  git -C "$stage" cat-file blob "$firebase_blob" > "$stage/$firebase_path"
+fi
 
 (
   cd "$stage"
   npm ci
-  if [[ $checks == --checks ]]; then
+  if [[ $checks == true ]]; then
     ./node_modules/.bin/vitest run tests/unit/android --exclude tests/unit/android/android-shell.test.ts
   fi
   npm run build:android
   cd android
   tasks=()
-  if [[ $checks == --checks ]]; then
-    tasks+=(:app:testCommunityDebugUnitTest :app:lintCommunityDebug)
+  if [[ $checks == true ]]; then
+    tasks+=(":app:test${variant}UnitTest" ":app:lint${variant}" :app:checkDistributionManifests)
   fi
-  GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon "${tasks[@]}" :app:assembleCommunityDebug
+  tasks+=(":app:assemble${variant}")
+  if [[ $canary == true ]]; then
+    ANDROID_KEYSTORE_FILE="$signing_file" ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
+      ANDROID_KEY_ALIAS="$signing_alias" ANDROID_KEY_PASSWORD="$signing_key_password" \
+      GITHUB_RUN_NUMBER="${GITHUB_RUN_NUMBER:-0}" ./gradlew --no-daemon "${tasks[@]}"
+  else
+    GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon "${tasks[@]}"
+  fi
 )
+
+apk="$stage/android/app/build/outputs/apk/$apk_path"
+if [[ $canary == true ]]; then
+  if ! verification=$("$apksigner" verify --print-certs "$apk"); then
+    echo 'Canary APK signature verification failed' >&2
+    exit 1
+  fi
+  if grep -qiE '^Signer #[0-9]+ certificate DN: .*CN=Android Debug([,+]|$)' <<< "$verification"; then
+    echo 'Canary APK was signed with an Android debug certificate' >&2
+    exit 1
+  fi
+  certificate_digest=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]{64})$/\1/p' <<< "$verification")
+  if [[ ${certificate_digest,,} != "$expected_digest" ]]; then
+    echo 'Canary APK certificate does not match the requested signing key' >&2
+    exit 1
+  fi
+  printf 'Signer #1 certificate SHA-256 digest: %s\n' "$certificate_digest"
+fi
 
 # Read the archived lock used by Gradle to identify the web assets in the APK.
 web_source=$(
@@ -57,12 +148,12 @@ web_source=$(
 )
 
 mkdir -p "$(dirname "$output")"
-if [[ $checks == --checks ]]; then
+if [[ $checks == true ]]; then
   mkdir -p "$output.reports/junit"
-  cp "$stage/android/app/build/test-results/testCommunityDebugUnitTest/"TEST-*.xml "$output.reports/junit/"
-  cp "$stage/android/app/build/reports/lint-results-communityDebug.html" "$output.reports/"
+  cp "$stage/android/app/build/test-results/test${variant}UnitTest/"TEST-*.xml "$output.reports/junit/"
+  cp "$stage/android/app/build/reports/lint-results-${reports_variant}.html" "$output.reports/"
 fi
-cp "$stage/android/app/build/outputs/apk/community/debug/app-community-debug.apk" "$output"
+cp "$apk" "$output"
 printf '{\n  "android": "%s",\n  "upstreamWeb": "%s"\n}\n' "$android_source" "$web_source" > "$output.sources.json"
 printf 'Android source %s\nWeb source %s\n' "$android_source" "$web_source"
 sha256sum "$output"

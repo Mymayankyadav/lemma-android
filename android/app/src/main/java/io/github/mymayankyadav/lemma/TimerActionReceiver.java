@@ -18,7 +18,7 @@ import java.util.Collections;
  * stored session, and anything the server did not confirm waits for the web layer to replay it.
  */
 public class TimerActionReceiver extends BroadcastReceiver {
-    public static final String ACTION = "io.github.mymayankyadav.lemma.TIMER";
+    public static final String ACTION = BuildConfig.APPLICATION_ID + ".TIMER";
     public static final String EXTRA_OP = "op";
     public static final String EXTRA_ENTRY = "entryId";
     public static final String EXTRA_AT = "at";

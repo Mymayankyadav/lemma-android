@@ -1,0 +1,232 @@
+// @vitest-environment node
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { afterEach, expect, it } from 'vitest'
+
+const script = resolve('scripts/build-community-android.sh')
+const androidRevision = 'a'.repeat(40)
+const signingCertificate = 'fixture certificate bytes'
+const signingDigest = createHash('sha256').update(signingCertificate).digest('hex')
+const fixtures: string[] = []
+
+afterEach(() => {
+  for (const path of fixtures.splice(0)) rmSync(path, { recursive: true, force: true })
+})
+
+function write(path: string, contents: string, mode = 0o644) {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, contents, { mode })
+}
+
+function fixture(buildTools = ['36.0.0']) {
+  const root = mkdtempSync(join(tmpdir(), 'lemma-build-script-'))
+  fixtures.push(root)
+  const bin = join(root, 'bin')
+  const archive = join(root, 'archive')
+  const sdk = join(root, 'Android SDK')
+  const jdk = join(root, 'JDK')
+  const output = join(root, 'out', 'lemma test.apk')
+  const trace = join(root, 'trace')
+  const keystore = 'fixture signing key'
+  const signing = {
+    ANDROID_KEYSTORE_FILE: keystore,
+    ANDROID_KEYSTORE_PASSWORD: 'fixture-store-password',
+    ANDROID_KEY_ALIAS: 'fixture-alias',
+    ANDROID_KEY_PASSWORD: 'fixture-key-password',
+  }
+
+  function command(path: string, body: string) {
+    write(path, `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`, 0o755)
+  }
+
+  // Run the real shell entrypoint with local stand-ins for Git, npm, Gradle and the signing tools.
+  const withoutSigning = '[[ ! -v ANDROID_KEYSTORE_FILE && ! -v ANDROID_KEYSTORE_PASSWORD && ! -v ANDROID_KEY_ALIAS && ! -v ANDROID_KEY_PASSWORD ]]'
+  command(join(bin, 'git'), `
+${withoutSigning}
+echo "git $3" >> "$FIXTURE_TRACE"
+case "$3" in
+  init|checkout|rm) ;;
+  fetch) printf '%s\\n' "\${@: -1}" > "$2/pinned-web-source" ;;
+  rev-parse)
+    case "$4" in
+      --show-toplevel) printf '%s\\n' "$FIXTURE_REPO" ;;
+      HEAD) echo "$FIXTURE_REVISION" ;;
+      FETCH_HEAD) cat "$2/pinned-web-source" ;;
+      *:android/app/firebase.properties) echo '40fa0092da0e3107953b8b7531ad1755fcc8d545' ;;
+      *) exit 2 ;;
+    esac ;;
+  archive)
+    [[ " $* " == *' tests '* && " $* " == *' scripts/build-community-android.sh '* ]]
+    tar -cf - -C "$FIXTURE_ARCHIVE" android ;;
+  cat-file) echo 'applicationId=community-fixture' ;;
+  *) exit 2 ;;
+esac`)
+
+  command(join(bin, 'npm'), `
+${withoutSigning}
+echo "npm $*" >> "$FIXTURE_TRACE"
+if [[ $1 == ci ]]; then
+  mkdir -p node_modules/.bin
+  cp "$FIXTURE_VITEST" node_modules/.bin/vitest
+fi`)
+  command(join(bin, 'vitest'), `${withoutSigning}\necho "vitest $*" >> "$FIXTURE_TRACE"`)
+
+  command(join(jdk, 'bin', 'keytool'), `
+echo keytool >> "$FIXTURE_TRACE"
+[[ $# == 7 && $1 == -exportcert && $2 == -keystore && $3 == "$FIXTURE_KEYSTORE" ]]
+[[ $4 == -storepass:env && $5 == ANDROID_KEYSTORE_PASSWORD && $6 == -alias && $7 == fixture-alias ]]
+[[ $ANDROID_KEYSTORE_PASSWORD == fixture-store-password && ! -v ANDROID_KEY_PASSWORD ]]
+[[ \${FIXTURE_FAILURE:-} != keytool ]]
+printf '%s' "$FIXTURE_CERTIFICATE"`)
+
+  command(join(archive, 'android', 'gradlew'), `
+echo "gradlew $GITHUB_RUN_NUMBER $*" >> "$FIXTURE_TRACE"
+case "\${@: -1}" in
+  :app:assembleCanaryRelease)
+    [[ ! -e app/firebase.properties && $ANDROID_KEYSTORE_FILE == "$FIXTURE_KEYSTORE" ]]
+    [[ $ANDROID_KEYSTORE_PASSWORD == fixture-store-password && $ANDROID_KEY_ALIAS == fixture-alias && $ANDROID_KEY_PASSWORD == fixture-key-password ]]
+    variant=CanaryRelease
+    report=canaryRelease
+    apk=canary/release/app-canary-release.apk ;;
+  :app:assembleCommunityDebug)
+    ${withoutSigning}
+    [[ -f app/firebase.properties ]]
+    variant=CommunityDebug
+    report=communityDebug
+    apk=community/debug/app-community-debug.apk ;;
+  *) exit 2 ;;
+esac
+if [[ \${FIXTURE_FAILURE:-} == gradle ]]; then
+  echo 'fixture Gradle signing failure' >&2
+  exit 1
+fi
+apk=app/build/outputs/apk/$apk
+mkdir -p "$(dirname "$apk")" "app/build/test-results/test\${variant}UnitTest" app/build/reports
+printf '%s\\n' "$variant" > "$apk"
+touch "app/build/test-results/test\${variant}UnitTest/TEST-Fixture.xml" "app/build/reports/lint-results-$report.html"`)
+
+  for (const version of buildTools) command(join(sdk, 'build-tools', version, 'apksigner'), `
+echo "apksigner $1 $2 (${version})" >> "$FIXTURE_TRACE"
+[[ $# == 3 && $1 == verify && $2 == --print-certs && -f $3 && ! -e $FIXTURE_OUTPUT ]]
+[[ \${FIXTURE_FAILURE:-} != apksigner ]]
+printf 'Signer #1 certificate DN: %s\\n' "\${FIXTURE_SIGNER_DN:-CN=Canary Fixture}"
+printf 'Signer #1 certificate SHA-256 digest: %s\\n' "$FIXTURE_SIGNER_DIGEST"`)
+
+  write(join(archive, 'android', 'artifacts.lock'), '{"release":null}')
+  write(join(archive, 'android', 'buildSrc', 'lemma-artifacts.mjs'), 'export const readLock = JSON.parse\n')
+  mkdirSync(join(archive, 'android', 'app'))
+  write(join(root, keystore), 'fixture file, not an actual keystore')
+  write(trace, '')
+
+  function run(args: string[], overrides: NodeJS.ProcessEnv = {}, signer: Partial<typeof signing> = signing) {
+    const env = { ...process.env }
+    for (const name of Object.keys(signing)) delete env[name]
+    return spawnSync('bash', [script, ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        ...env, ...signer,
+        PATH: `${bin}:${process.env.PATH}`,
+        TMPDIR: root,
+        JAVA_HOME: jdk,
+        ANDROID_HOME: sdk,
+        GITHUB_RUN_NUMBER: '73',
+        FIXTURE_REPO: resolve('.'),
+        FIXTURE_ARCHIVE: archive,
+        FIXTURE_TRACE: trace,
+        FIXTURE_OUTPUT: output,
+        FIXTURE_VITEST: join(bin, 'vitest'),
+        FIXTURE_REVISION: androidRevision,
+        FIXTURE_KEYSTORE: join(root, keystore),
+        FIXTURE_CERTIFICATE: signingCertificate,
+        FIXTURE_SIGNER_DIGEST: signingDigest,
+        ...overrides,
+      },
+    })
+  }
+
+  return {
+    output, run, signing,
+    trace: () => readFileSync(trace, 'utf8'),
+    outputExists: () => [output, `${output}.sources.json`, `${output}.reports`].some(existsSync),
+  }
+}
+
+it('fails before staging when any canary signing variable is unset or empty', () => {
+  const f = fixture()
+  for (const name of Object.keys(f.signing) as (keyof typeof f.signing)[]) {
+    const unset: Partial<typeof f.signing> = { ...f.signing }
+    delete unset[name]
+    for (const signer of [unset, { ...f.signing, [name]: '' }]) {
+      const result = f.run([f.output, '--canary', '--checks'], {}, signer)
+      expect(result.status).toBe(2)
+      expect(result.stderr).toContain(`Canary signing requires ${name}`)
+    }
+  }
+  expect(f.trace()).toBe('')
+  expect(f.outputExists()).toBe(false)
+})
+
+it('rejects missing output, unknown options and repeated flags before staging', () => {
+  const f = fixture()
+  for (const args of [[], ['--canary'], [f.output, '--unknown'], [f.output, '--checks', '--checks']]) {
+    const result = f.run(args)
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('Usage:')
+  }
+  expect(f.trace()).toBe('')
+})
+
+it.each([['--canary', '--checks'], ['--checks', '--canary']])(
+  'builds and verifies canary release with %s %s', (...flags) => {
+    const f = fixture()
+    const result = f.run([f.output, ...flags])
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain(`Signer #1 certificate SHA-256 digest: ${signingDigest}`)
+    expect(f.trace()).toContain('vitest run tests/unit/android --exclude tests/unit/android/android-shell.test.ts')
+    expect(f.trace()).toContain('gradlew 73 --no-daemon :app:testCanaryReleaseUnitTest :app:lintCanaryRelease :app:checkDistributionManifests :app:assembleCanaryRelease')
+    expect(f.trace()).toContain('apksigner verify --print-certs')
+    expect(readFileSync(f.output, 'utf8').trim()).toBe('CanaryRelease')
+    expect(JSON.parse(readFileSync(`${f.output}.sources.json`, 'utf8')).android).toBe(androidRevision)
+    expect(existsSync(`${f.output}.reports/junit/TEST-Fixture.xml`)).toBe(true)
+    expect(existsSync(`${f.output}.reports/lint-results-canaryRelease.html`)).toBe(true)
+  },
+)
+
+it('builds canary without checks and defaults the run number to zero', () => {
+  const f = fixture(['9.0.0', '35.0.0'])
+  const result = f.run([f.output, '--canary'], { GITHUB_RUN_NUMBER: '' })
+  expect(result.status, result.stderr).toBe(0)
+  expect(f.trace()).toContain('gradlew 0 --no-daemon :app:assembleCanaryRelease\n')
+  expect(f.trace()).toContain('apksigner verify --print-certs (35.0.0)')
+  expect(f.trace()).not.toContain('vitest')
+  expect(existsSync(f.output)).toBe(true)
+  expect(existsSync(`${f.output}.reports`)).toBe(false)
+})
+
+it.each([
+  ['a missing signing certificate', { FIXTURE_FAILURE: 'keytool' }, /Could not read the requested canary signing certificate/],
+  ['a Gradle signing failure', { FIXTURE_FAILURE: 'gradle' }, /fixture Gradle signing failure/],
+  ['an APK apksigner cannot verify', { FIXTURE_FAILURE: 'apksigner' }, /signature verification failed/],
+  ['a different signer', { FIXTURE_SIGNER_DIGEST: 'b'.repeat(64) }, /does not match the requested signing key/],
+  ['an Android debug signer', { FIXTURE_SIGNER_DN: 'O=Android, CN=Android Debug, C=US' }, /signed with an Android debug certificate/],
+] as const)('publishes nothing for %s', (_, overrides, diagnostic) => {
+  const f = fixture()
+  const result = f.run([f.output, '--canary'], overrides)
+  expect(result.status).toBe(1)
+  expect(result.stderr).toMatch(diagnostic)
+  expect(f.outputExists()).toBe(false)
+})
+
+it('keeps the community debug command, run number and reports without signing', () => {
+  const f = fixture()
+  const result = f.run([f.output, '--checks'], {}, {})
+  expect(result.status, result.stderr).toBe(0)
+  expect(f.trace()).toContain('gradlew 0 --no-daemon :app:testCommunityDebugUnitTest :app:lintCommunityDebug :app:checkDistributionManifests :app:assembleCommunityDebug')
+  expect(f.trace()).not.toMatch(/keytool|apksigner/)
+  expect(readFileSync(f.output, 'utf8').trim()).toBe('CommunityDebug')
+  expect(existsSync(`${f.output}.reports/lint-results-communityDebug.html`)).toBe(true)
+})
