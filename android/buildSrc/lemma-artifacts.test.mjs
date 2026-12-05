@@ -5,10 +5,11 @@ import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import {test} from 'node:test';
 import {gzipSync} from 'node:zlib';
-import {decodeAttestationBundle, prepareArtifacts, readLock} from './lemma-artifacts.mjs';
+import {coversPinnedRelease, decodeAttestationBundle, prepareArtifacts, readLock} from './lemma-artifacts.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const revision = 'a'.repeat(40);
+const releaseTag = 'web-2026.12.05.2';
 
 function archive(files) {
     const entries = Object.entries(files).flatMap(([name, text]) => {
@@ -27,7 +28,7 @@ function archive(files) {
     return gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]));
 }
 
-async function fixture(t, extraWebFiles = {}) {
+async function fixture(t, {extraWebFiles = {}, recordHashes = {}} = {}) {
     const directory = await mkdtemp(join(tmpdir(), 'lemma-artifact-test-'));
     t.after(() => rm(directory, {recursive: true, force: true}));
     const capacitorAssets = join(directory, 'capacitor');
@@ -43,20 +44,23 @@ async function fixture(t, extraWebFiles = {}) {
         'contracts.tar.gz': archive({'contracts/manifest.json': '{}', 'contracts/v1/fixture.json': '[]'}),
         'LemmaTokens.kt': Buffer.from('object LemmaTokens {}'),
     };
-    const release = {tag: 'web-2026.12.04', bridgeVersion: 2,
-        sha256: Object.fromEntries(Object.entries(files).map(([name, data]) => [name, digest(data)]))};
+    const sha256 = Object.fromEntries(Object.entries(files).map(([name, data]) => [name, digest(data)]));
+    files['provenance.json'] = Buffer.from(JSON.stringify({schemaVersion: 1, kind: 'lemma-local-build', source: {revision},
+        artifacts: Object.fromEntries(Object.entries({...sha256, ...recordHashes}).map(([name, hash]) => [name, {sha256: hash}]))}));
+    sha256['provenance.json'] = digest(files['provenance.json']);
+    const release = {tag: releaseTag, bridgeVersion: 2, sha256};
     const lock = readLock(JSON.stringify({schemaVersion: 1, sourceRevision: revision, release}));
     const verified = [];
     return {
         lock, output, capacitorAssets, verified,
         async fetch(url, path) {
             const name = basename(path);
-            assert.equal(url.href, `https://github.com/Mymayankyadav/lemma/releases/download/web-2026.12.04/${name}`);
+            assert.equal(url.href, `https://github.com/Mymayankyadav/lemma/releases/download/${releaseTag}/${name}`);
             await writeFile(path, files[name]);
         },
-        async verify(path, sha256, sourceRevision) {
-            assert.equal(sha256, digest(files[basename(path)]));
-            assert.equal(sourceRevision, revision);
+        async verify(path, hashes) {
+            assert.equal(basename(path), 'provenance.json');
+            assert.deepEqual(hashes, Object.fromEntries(Object.entries(files).map(([name, data]) => [name, digest(data)])));
             verified.push(basename(path));
         },
     };
@@ -70,20 +74,44 @@ test('a wrong pinned SHA-256 fails before any verification or output', async t =
     assert.deepEqual(await readdir(dirname(input.output)), ['capacitor']);
 });
 
-test('invalid provenance fails before publishing any assets', async t => {
+test('a failed attestation fails before publishing any assets', async t => {
     const input = await fixture(t);
     const verify = async (...args) => {
         await input.verify(...args);
-        if (basename(args[0]) === 'contracts.tar.gz') throw new Error('source revision mismatch');
+        throw new Error('untrusted signer');
     };
-    await assert.rejects(prepareArtifacts({...input, verify}), /Provenance verification failed for contracts.tar.gz/);
+    await assert.rejects(prepareArtifacts({...input, verify}), /Provenance verification failed.*untrusted signer/);
     assert.deepEqual(await readdir(dirname(input.output)), ['capacitor']);
+});
+
+test('a signed record must match the pinned checkout and hashes', async t => {
+    const wrongRevision = await fixture(t);
+    wrongRevision.lock.sourceRevision = 'b'.repeat(40);
+    await assert.rejects(prepareArtifacts(wrongRevision), /Build record does not describe the pinned Core source revision/);
+    assert.deepEqual(wrongRevision.verified, ['provenance.json']);
+    assert.deepEqual(await readdir(dirname(wrongRevision.output)), ['capacitor']);
+
+    const wrongHash = await fixture(t, {recordHashes: {'contracts.tar.gz': '0'.repeat(64)}});
+    await assert.rejects(prepareArtifacts(wrongHash), /Build record does not describe the pinned artifact hashes/);
+    assert.deepEqual(wrongHash.verified, ['provenance.json']);
+    assert.deepEqual(await readdir(dirname(wrongHash.output)), ['capacitor']);
+});
+
+test('one verified SLSA statement must cover all four named release assets', async t => {
+    const {lock} = await fixture(t);
+    const {sha256} = lock.release;
+    const attestation = fields => ({verificationResult: {statement: {subject: fields}}});
+    const subjects = Object.entries(sha256).map(([name, digest]) => ({name, digest: {sha256: digest}}));
+    assert.equal(coversPinnedRelease([attestation(subjects)], sha256), true);
+    assert.equal(coversPinnedRelease([attestation(subjects.slice(0, 3)), attestation(subjects.slice(3))], sha256), false);
+    subjects[0].digest.sha256 = 'b'.repeat(64);
+    assert.equal(coversPinnedRelease([attestation(subjects)], sha256), false);
 });
 
 test('a verified release provides the Capacitor start page, bridge requirement, contracts and tokens', async t => {
     const input = await fixture(t);
     await prepareArtifacts(input);
-    assert.deepEqual(input.verified, ['lemma-web.tar.gz', 'contracts.tar.gz', 'LemmaTokens.kt']);
+    assert.deepEqual(input.verified, ['provenance.json']);
     const read = relative => readFile(join(input.output, relative), 'utf8');
     assert.equal(await read('assets/public/index.html'), await read('assets/public/lemma/index.html'));
     assert.equal(await read('assets/public/lemma/assets/start.js'), 'export {};');
@@ -96,9 +124,9 @@ test('a verified release provides the Capacitor start page, bridge requirement, 
 });
 
 test('a traversal entry fails even after digest and provenance checks', async t => {
-    const input = await fixture(t, {'lemma/../outside.txt': 'outside'});
+    const input = await fixture(t, {extraWebFiles: {'lemma/../outside.txt': 'outside'}});
     await assert.rejects(prepareArtifacts(input), /Invalid regular file in lemma archive/);
-    assert.equal(input.verified.length, 3);
+    assert.deepEqual(input.verified, ['provenance.json']);
     assert.deepEqual(await readdir(dirname(input.output)), ['capacitor']);
 });
 

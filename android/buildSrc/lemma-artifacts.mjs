@@ -9,6 +9,8 @@ import {gunzipSync} from 'node:zlib';
 const repository = 'Mymayankyadav/lemma';
 const workflow = `${repository}/.github/workflows/publish-artifacts.yml`;
 const artifactNames = ['lemma-web.tar.gz', 'contracts.tar.gz', 'LemmaTokens.kt'];
+const provenanceName = 'provenance.json';
+const releaseAssetNames = [...artifactNames, provenanceName];
 const maxArtifactBytes = 512 * 1024 * 1024;
 const maxBundleBytes = 4 * 1024 * 1024;
 const revisionPattern = /^[a-f0-9]{40}$/;
@@ -27,10 +29,10 @@ export function readLock(text) {
     const release = lock.release;
     if (release === null) return lock;
     if (!hasKeys(release, ['tag', 'bridgeVersion', 'sha256']) || typeof release.tag !== 'string' ||
-        !/^web-\d{4}\.\d{2}\.\d{2}$/.test(release.tag) ||
+        !/^web-\d{4}\.\d{2}\.\d{2}(?:\.(?:[2-9]|[1-9]\d+))?$/.test(release.tag) ||
         !Number.isSafeInteger(release.bridgeVersion) || release.bridgeVersion < 1 ||
-        !hasKeys(release.sha256, artifactNames) ||
-        artifactNames.some(name => typeof release.sha256[name] !== 'string' || !sha256Pattern.test(release.sha256[name]))) {
+        !hasKeys(release.sha256, releaseAssetNames) ||
+        releaseAssetNames.some(name => typeof release.sha256[name] !== 'string' || !sha256Pattern.test(release.sha256[name]))) {
         throw new Error('Invalid release tag, bridgeVersion, or asset hashes in artifacts.lock');
     }
     return lock;
@@ -90,8 +92,16 @@ export function decodeAttestationBundle(compressed) {
     return output.toString('utf8');
 }
 
-async function verifyProvenance(path, sha256, revision, directory) {
-    const url = new URL(`https://api.github.com/repos/${repository}/attestations/sha256:${sha256}`);
+export function coversPinnedRelease(verifiedAttestations, hashes) {
+    return Array.isArray(verifiedAttestations) && verifiedAttestations.some(attestation => {
+        const subjects = attestation?.verificationResult?.statement?.subject;
+        return Array.isArray(subjects) && releaseAssetNames.every(name =>
+            subjects.some(subject => subject?.name === name && subject.digest?.sha256 === hashes[name]));
+    });
+}
+
+async function verifyProvenance(path, hashes, directory) {
+    const url = new URL(`https://api.github.com/repos/${repository}/attestations/sha256:${hashes[provenanceName]}`);
     url.search = 'predicate_type=provenance&per_page=100';
     const responseFile = join(directory, 'attestations.json');
     const headersFile = join(directory, 'attestations.headers');
@@ -119,16 +129,19 @@ async function verifyProvenance(path, sha256, revision, directory) {
             }
             await writeFile(bundleFile, bundles.join('\n') + '\n');
             try {
-                execFileSync('gh', ['attestation', 'verify', path, '--bundle', bundleFile, '--hostname', 'github.com',
+                const verified = execFileSync('gh', ['attestation', 'verify', path, '--bundle', bundleFile, '--hostname', 'github.com',
                     '--repo', repository, '--signer-workflow', workflow, '--source-ref', 'refs/heads/main',
-                    '--source-digest', revision, '--deny-self-hosted-runners', '--predicate-type',
-                    'https://slsa.dev/provenance/v1'], {stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000});
+                    '--deny-self-hosted-runners', '--predicate-type', 'https://slsa.dev/provenance/v1', '--format', 'json'],
+                {stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: maxBundleBytes, timeout: 180_000});
+                if (!coversPinnedRelease(JSON.parse(verified), hashes)) {
+                    throw new Error('No verified SLSA statement covers every pinned release asset');
+                }
                 return;
             } catch (error) {
                 if (error.code === 'ENOENT') throw new Error('GitHub CLI with gh attestation verify is required');
                 const next = (await readFile(headersFile, 'utf8')).match(/^link:.*?<([^>]+)>;\s*rel="next"/im);
                 const cursor = next && new URL(next[1]).searchParams.get('after');
-                if (!cursor) throw new Error(String(error.stderr ?? '').trim() || 'GitHub CLI could not verify provenance');
+                if (!cursor) throw new Error(String(error.stderr ?? '').trim() || error.message);
                 page = new URL(url);
                 page.searchParams.set('after', cursor);
                 continue;
@@ -190,21 +203,30 @@ export async function prepareArtifacts({lock, output, capacitorAssets, fetch = d
     const temporary = await mkdtemp(join(parent, '.lemma-artifacts-'));
     const staged = join(temporary, 'verified');
     try {
-        for (const name of artifactNames) {
+        for (const name of releaseAssetNames) {
             const path = join(temporary, name);
             const url = new URL(`https://github.com/${repository}/releases/download/${release.tag}/${name}`);
-            await fetch(url, path, maxArtifactBytes);
+            const limit = name === provenanceName ? maxBundleBytes : maxArtifactBytes;
+            await fetch(url, path, limit);
             const size = (await stat(path)).size;
-            if (!size || size > maxArtifactBytes || await hash(path) !== release.sha256[name]) {
+            if (!size || size > limit || await hash(path) !== release.sha256[name]) {
                 throw new Error(`SHA-256 mismatch for ${name} in ${release.tag}`);
             }
         }
-        for (const name of artifactNames) {
-            try {
-                await verify(join(temporary, name), release.sha256[name], sourceRevision, temporary);
-            } catch (error) {
-                throw new Error(`Provenance verification failed for ${name}: ${error.message}`, {cause: error});
+        const recordPath = join(temporary, provenanceName);
+        try {
+            await verify(recordPath, release.sha256, temporary);
+            // A manual OS-L2w run can check out an older commit than the workflow invocation.
+            const record = JSON.parse(await readFile(recordPath, 'utf8'));
+            if (record?.schemaVersion !== 1 || record.kind !== 'lemma-local-build' || record.source?.revision !== sourceRevision) {
+                throw new Error('Build record does not describe the pinned Core source revision');
             }
+            if (!hasKeys(record.artifacts, artifactNames) ||
+                artifactNames.some(name => record.artifacts[name]?.sha256 !== release.sha256[name])) {
+                throw new Error('Build record does not describe the pinned artifact hashes');
+            }
+        } catch (error) {
+            throw new Error(`Provenance verification failed for ${release.tag}: ${error.message}`, {cause: error});
         }
 
         const assets = join(staged, 'assets');
