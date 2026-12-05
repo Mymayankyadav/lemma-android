@@ -5,6 +5,7 @@ import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Actio
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Preset;
 
+import java.nio.charset.StandardCharsets;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -22,6 +23,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /** Owner rules operations over the host's current B11 policy and native app session. */
 public final class RulesBridge {
@@ -58,15 +60,20 @@ public final class RulesBridge {
 
     public record Change(String target, String actionClass, Decision decision, Scope scope) {}
 
+    /** The configured site origin or group ID for a rule row, resolved by the native store. */
+    public record PolicyTarget(PolicyEditStatement.TargetKind kind, String value) {}
+
     /** Bounds for a B11 proof from trusted config. The ceiling includes the other applicable restrictions. */
-    public record Relaxation(String origin, Decision classDefault, Decision ceiling) {}
+    public record Relaxation(Decision classDefault, Decision ceiling) {}
 
-    /** The current effective rule for this target, action, and scope. Group and fixed rows have no relaxation. */
-    public record Rule(Change current, Source source, boolean signedHere, Relaxation relaxation) {}
+    /** The effective rule and its canonical target are supplied by the native store. */
+    public record Rule(Change current, Source source, boolean signedHere, PolicyTarget target, Relaxation relaxation) {}
 
-    /** The enrolled A5 rules key and the active browser session, distinct from the app sign-in session. */
-    public record SigningContext(String keyId, String phoneId, String browserSessionId, String policyRevision,
-        String defaultsRevision, Preset preset, long sessionExpiresAtEpochSecond) {}
+    public record BrowserSession(String id, Preset preset, long expiresAtEpochSecond) {}
+
+    /** Enrollment and policy revisions exist independently of an optional active B11 browser session. */
+    public record SigningContext(String keyId, String phoneId, String policyRevision, String defaultsRevision,
+        BrowserSession browserSession) {}
 
     public record Snapshot(String ownerId, String authSessionId, long revision, SigningContext signingContext,
         List<Rule> rules) {
@@ -78,26 +85,37 @@ public final class RulesBridge {
         }
     }
 
-    public record Proof(RulesRelaxationStatement statement, String signatureBase64) {}
-    public record Update(Change change, Proof proof) {}
+    public record PolicyEditProof(PolicyEditStatement statement, String signatureBase64) {}
+    public record SessionExceptionProof(RulesRelaxationStatement statement, String signatureBase64) {}
+    public record Update(Change change, PolicyEditProof policyEdit, SessionExceptionProof sessionException) {}
 
     public interface Store {
         /** Returns the authenticated owner's immutable snapshot, or null when signed out. */
         Snapshot snapshot();
 
         /**
-         * Apply the entire batch only if the owner, app and browser sessions, policy and rule state still
-         * match the expected snapshot and each proof is current at commit. A failed commit applies nothing.
-         * A signed update is for its exact origin and browser session, never a persistent authorization.
+         * Preparing a batch returns its fresh, never-reused policy revision without making the edits
+         * visible. Returns null if the snapshot is stale. The revision must be ready for signing
+         * before any proof is added to the batch.
          */
-        boolean applyIfCurrent(Snapshot expected, List<Update> updates);
+        String nextPolicyRevision(Snapshot expected, List<Change> changes);
+
+        /**
+         * Atomically apply the batch and publish the prepared policy revision only if the owner,
+         * sessions, policy and rules still match the expected snapshot and every proof is current.
+         * Policy-edit proofs bind the prior revision. Use the newly published revision for B11
+         * evaluation in the same active browser session. A failed commit applies nothing.
+         */
+        boolean applyIfCurrent(Snapshot expected, String nextPolicyRevision, List<Update> updates);
     }
 
     public interface Signer {
         boolean available();
 
-        /** Returns A5's signature or null on refusal. Checks the snapshot before opening the app lock. */
+        /** Each call checks the snapshot before opening the app lock and returns null on refusal. */
         CompletableFuture<String> sign(RulesRelaxationStatement statement, BooleanSupplier current);
+
+        CompletableFuture<String> signPolicyEdit(PolicyEditStatement statement, BooleanSupplier current);
     }
 
     private record RuleKey(String target, String actionClass, Scope scope) {
@@ -106,18 +124,24 @@ public final class RulesBridge {
         }
     }
 
-    private record PlannedChange(Change change, Relaxation relaxation) {}
+    private record PlannedChange(Change change, Rule prior) {
+        boolean loosens() {
+            return change.decision().ordinal() > prior.current().decision().ordinal();
+        }
+    }
 
     private static final class Transaction {
         final Snapshot snapshot;
+        final String nextPolicyRevision;
         final List<PlannedChange> changes;
         final Consumer<JSONObject> reply;
         final List<Update> updates = new ArrayList<>();
         int nextChange;
         CompletableFuture<String> pendingSignature;
 
-        Transaction(Snapshot snapshot, List<PlannedChange> changes, Consumer<JSONObject> reply) {
+        Transaction(Snapshot snapshot, String nextPolicyRevision, List<PlannedChange> changes, Consumer<JSONObject> reply) {
             this.snapshot = snapshot;
+            this.nextPolicyRevision = nextPolicyRevision;
             this.changes = changes;
             this.reply = reply;
         }
@@ -164,9 +188,7 @@ public final class RulesBridge {
     public boolean canSign(LifeBridge.OwnerSession owner) {
         try {
             Snapshot snapshot = store.snapshot();
-            return matchesOwner(owner, snapshot) && snapshot.signingContext() != null
-                && epochSeconds.getAsLong() < snapshot.signingContext().sessionExpiresAtEpochSecond()
-                && signer.available();
+            return matchesOwner(owner, snapshot) && snapshot.signingContext() != null && signer.available();
         } catch (RuntimeException failure) {
             return false;
         }
@@ -191,6 +213,7 @@ public final class RulesBridge {
 
         Snapshot snapshot;
         List<PlannedChange> planned;
+        String nextPolicyRevision;
         try {
             snapshot = store.snapshot();
             if (!matchesOwner(owner, snapshot)) {
@@ -198,17 +221,30 @@ public final class RulesBridge {
                 return;
             }
             planned = plan(snapshot, changes);
+            if (planned.isEmpty()) {
+                reply.accept(snapshot.equals(store.snapshot()) ? appliedResult(Collections.emptyList()) : failure("state_changed"));
+                return;
+            }
+            List<Change> edits = planned.stream().map(PlannedChange::change).collect(Collectors.toList());
+            nextPolicyRevision = store.nextPolicyRevision(snapshot, Collections.unmodifiableList(edits));
+            if (nextPolicyRevision == null) {
+                reply.accept(failure("state_changed"));
+                return;
+            }
+            SigningContext context = snapshot.signingContext();
+            if (!PolicyEditStatement.isRevision(nextPolicyRevision)
+                    || (context != null && nextPolicyRevision.equals(context.policyRevision()))) {
+                reply.accept(failure("unavailable"));
+                return;
+            }
         } catch (IllegalArgumentException invalid) {
             reply.accept(failure("invalid_request"));
-            return;
-        } catch (UnsupportedOperationException unsupported) {
-            reply.accept(failure("unsupported"));
             return;
         } catch (RuntimeException failure) {
             reply.accept(failure("unavailable"));
             return;
         }
-        active = new Transaction(snapshot, planned, reply);
+        active = new Transaction(snapshot, nextPolicyRevision, planned, reply);
         advance(active);
     }
 
@@ -226,62 +262,73 @@ public final class RulesBridge {
     }
 
     private void advance(Transaction transaction) {
-        CompletableFuture<String> pending = null;
-        RulesRelaxationStatement statement = null;
-        Change change = null;
-        JSONObject result = null;
-        try {
-            if (!isCurrent(transaction)) {
-                result = failure("state_changed");
-            }
-            while (result == null && pending == null && transaction.nextChange < transaction.changes.size()) {
-                PlannedChange item = transaction.changes.get(transaction.nextChange++);
-                change = item.change();
-                if (item.relaxation() == null) {
-                    transaction.updates.add(new Update(change, null));
-                } else if (!signer.available()) {
-                    result = failure("authentication_failed");
-                } else {
-                    statement = statement(transaction.snapshot, item, epochSeconds.getAsLong());
-                    pending = Objects.requireNonNull(signer.sign(statement, () -> isCurrent(transaction)));
-                }
-            }
-            if (result == null && pending == null) result = apply(transaction);
-        } catch (StaleSession expired) {
-            result = failure("state_changed");
-        } catch (RuntimeException failure) {
-            result = failure("unavailable");
-        }
-
-        if (result != null) {
-            finish(transaction, result);
-            return;
-        }
-        transaction.pendingSignature = pending;
-        Change signedChange = change;
-        RulesRelaxationStatement signedStatement = statement;
-        pending.whenComplete((signature, failure) -> signed(transaction, signedChange, signedStatement,
-            failure == null ? signature : null));
-    }
-
-    private synchronized void signed(Transaction transaction, Change change, RulesRelaxationStatement statement,
-        String signature) {
-        if (transaction != active) return;
-        transaction.pendingSignature = null;
         try {
             if (!isCurrent(transaction)) {
                 finish(transaction, failure("state_changed"));
                 return;
             }
-        } catch (RuntimeException unavailable) {
+            while (transaction.nextChange < transaction.changes.size()) {
+                PlannedChange item = transaction.changes.get(transaction.nextChange++);
+                if (item.loosens()) {
+                    signLoosening(transaction, item);
+                    return;
+                }
+                transaction.updates.add(new Update(item.change(), null, null));
+            }
+            finish(transaction, apply(transaction));
+        } catch (StaleSession expired) {
+            finish(transaction, failure("state_changed"));
+        } catch (RuntimeException failure) {
             finish(transaction, failure("unavailable"));
-            return;
         }
-        if (signature == null || signature.isEmpty()) {
+    }
+
+    private void signLoosening(Transaction transaction, PlannedChange item) {
+        SigningContext context = transaction.snapshot.signingContext();
+        if (context == null || !signer.available()) {
             finish(transaction, failure("authentication_failed"));
             return;
         }
-        transaction.updates.add(new Update(change, new Proof(statement, signature)));
+        long now = epochSeconds.getAsLong();
+        var edit = policyEdit(transaction.snapshot, item, now);
+        var exception = sessionException(transaction.snapshot, transaction.nextPolicyRevision, item, now);
+        awaitSignature(transaction, signer.signPolicyEdit(edit, () -> isCurrent(transaction)), signature -> {
+            PolicyEditProof proof = new PolicyEditProof(edit, signature);
+            if (exception == null) {
+                acceptUpdate(transaction, new Update(item.change(), proof, null));
+            } else if (!edit.isCurrent(epochSeconds.getAsLong())) {
+                finish(transaction, failure("state_changed"));
+            } else {
+                awaitSignature(transaction, signer.sign(exception, () -> isCurrent(transaction)), sessionSignature ->
+                    acceptUpdate(transaction, new Update(item.change(), proof,
+                        new SessionExceptionProof(exception, sessionSignature))));
+            }
+        });
+    }
+
+    private void awaitSignature(Transaction transaction, CompletableFuture<String> pending, Consumer<String> accept) {
+        transaction.pendingSignature = Objects.requireNonNull(pending);
+        pending.whenComplete((signature, error) -> signed(transaction, error == null ? signature : null, accept));
+    }
+
+    private synchronized void signed(Transaction transaction, String signature, Consumer<String> accept) {
+        if (transaction != active) return;
+        transaction.pendingSignature = null;
+        try {
+            if (!isCurrent(transaction)) {
+                finish(transaction, failure("state_changed"));
+            } else if (signature == null || signature.isEmpty()) {
+                finish(transaction, failure("authentication_failed"));
+            } else {
+                accept.accept(signature);
+            }
+        } catch (RuntimeException unavailable) {
+            finish(transaction, failure("unavailable"));
+        }
+    }
+
+    private void acceptUpdate(Transaction transaction, Update update) {
+        transaction.updates.add(update);
         advance(transaction);
     }
 
@@ -291,20 +338,23 @@ public final class RulesBridge {
 
     private JSONObject apply(Transaction transaction) {
         for (Update update : transaction.updates) {
-            Proof proof = update.proof();
+            PolicyEditProof proof = update.policyEdit();
             if (proof == null) continue;
             long now = epochSeconds.getAsLong();
-            if (now < proof.statement().issuedAtEpochSecond() || now >= proof.statement().expiresAtEpochSecond()) {
-                return failure("state_changed");
-            }
+            if (!proof.statement().isCurrent(now)) return failure("state_changed");
+            SessionExceptionProof exception = update.sessionException();
+            if (exception != null && (now < exception.statement().issuedAtEpochSecond()
+                    || now >= exception.statement().expiresAtEpochSecond())) return failure("state_changed");
             if (!signer.available()) return failure("authentication_failed");
         }
-        if (transaction.updates.isEmpty()) return success("applied", 0);
-        return store.applyIfCurrent(transaction.snapshot, Collections.unmodifiableList(transaction.updates))
-            ? success("applied", transaction.updates.size()) : failure("state_changed");
+        JSONObject result = appliedResult(transaction.updates);
+        if (store.applyIfCurrent(transaction.snapshot, transaction.nextPolicyRevision,
+                Collections.unmodifiableList(transaction.updates))) return result;
+        return failure("state_changed");
     }
 
     private void finish(Transaction transaction, JSONObject result) {
+        if (transaction != active) return;
         active = null;
         transaction.reply.accept(result);
     }
@@ -322,7 +372,8 @@ public final class RulesBridge {
             }
             String target = string(row, "target");
             String actionClass = string(row, "actionClass");
-            if (!TARGET.matcher(target).matches() || (action(actionClass) == null && !FIXED_ACTIONS.contains(actionClass))) {
+            if ((!PolicyEditStatement.isRuleId(target) && !TARGET.matcher(target).matches())
+                    || (action(actionClass) == null && !FIXED_ACTIONS.contains(actionClass))) {
                 throw new IllegalArgumentException("Unknown target or action");
             }
             Change change = new Change(target, actionClass, decision(string(row, "decision")),
@@ -346,31 +397,75 @@ public final class RulesBridge {
             if ((row.source() == Source.FIXED || FIXED_ACTIONS.contains(change.actionClass()))
                 && change.decision() != Decision.BLOCKED) throw new IllegalArgumentException("Rule remains blocked");
             if (change.decision() == previous) continue;
-            if (change.decision().ordinal() < previous.ordinal()) {
-                planned.add(new PlannedChange(change, null));
-                continue;
-            }
-            Relaxation relaxation = row.relaxation();
-            // B11 only recognizes an exact, time-bounded class exception for the active browser session.
-            if (snapshot.signingContext() == null || change.scope() != Scope.SESSION || relaxation == null
-                || action(change.actionClass()) == null || change.decision().ordinal() <= relaxation.classDefault().ordinal()
-                || change.decision().ordinal() > relaxation.ceiling().ordinal()) {
-                throw new UnsupportedOperationException("No B11 class exception for this change");
-            }
-            planned.add(new PlannedChange(change, relaxation));
+            planned.add(new PlannedChange(change, row));
         }
         return planned;
     }
 
-    private static RulesRelaxationStatement statement(Snapshot snapshot, PlannedChange item, long now) {
+    private static PolicyEditStatement policyEdit(Snapshot snapshot, PlannedChange item, long now) {
         SigningContext context = snapshot.signingContext();
-        if (now < 0 || now >= context.sessionExpiresAtEpochSecond()) throw new StaleSession();
-        long expires = now + Math.min(context.sessionExpiresAtEpochSecond() - now, MAX_PROOF_SECONDS);
         Change change = item.change();
-        Relaxation relaxation = item.relaxation();
+        PolicyTarget target = item.prior().target();
+        boolean session = change.scope() == Scope.SESSION;
+        long limit = session && context.browserSession() != null ? context.browserSession().expiresAtEpochSecond() : Long.MAX_VALUE;
+        return new PolicyEditStatement(context.keyId(), snapshot.ownerId(), context.phoneId(), context.policyRevision(),
+            context.defaultsRevision(), target.kind(), target.value(), action(change.actionClass()),
+            session ? PolicyEditStatement.Scope.SESSION : PolicyEditStatement.Scope.PERMANENT,
+            item.prior().current().decision(), change.decision(), now, expiration(now, limit));
+    }
+
+    private static RulesRelaxationStatement sessionException(Snapshot snapshot, String nextPolicyRevision,
+            PlannedChange item, long now) {
+        SigningContext context = snapshot.signingContext();
+        BrowserSession browser = context.browserSession();
+        Change change = item.change();
+        PolicyTarget target = item.prior().target();
+        Relaxation relaxation = item.prior().relaxation();
+        // The B11 proof covers a session exception above its installed class default.
+        if (browser == null || change.scope() != Scope.SESSION || target.kind() != PolicyEditStatement.TargetKind.SITE
+                || relaxation == null || change.decision().ordinal() <= relaxation.classDefault().ordinal()
+                || change.decision().ordinal() > relaxation.ceiling().ordinal()) return null;
         return new RulesRelaxationStatement(context.keyId(), snapshot.ownerId(), context.phoneId(),
-            context.browserSessionId(), context.policyRevision(), context.defaultsRevision(), relaxation.origin(),
-            action(change.actionClass()), context.preset(), relaxation.classDefault(), change.decision(), now, expires);
+            browser.id(), nextPolicyRevision, context.defaultsRevision(), target.value(),
+            action(change.actionClass()), browser.preset(), relaxation.classDefault(), change.decision(),
+            now, expiration(now, browser.expiresAtEpochSecond()));
+    }
+
+    private static long expiration(long now, long limit) {
+        if (now < 0 || now >= limit) throw new StaleSession();
+        return now + Math.min(limit - now, MAX_PROOF_SECONDS);
+    }
+
+    private static JSONObject appliedResult(List<Update> updates) {
+        JSONArray changes = new JSONArray();
+        for (Update update : updates) {
+            Change change = update.change();
+            Map<String, Object> row = new HashMap<>();
+            row.put("target", change.target());
+            row.put("actionClass", change.actionClass());
+            row.put("decision", change.decision().wireName());
+            row.put("scope", change.scope().wireName);
+            if (update.policyEdit() != null) {
+                row.put("policyEdit", wireProof(update.policyEdit().statement().signingBytes(), update.policyEdit().signatureBase64()));
+            }
+            if (update.sessionException() != null) {
+                row.put("sessionException", wireProof(update.sessionException().statement().signingBytes(),
+                    update.sessionException().signatureBase64()));
+            }
+            changes.put(new JSONObject(row));
+        }
+        Map<String, Object> fields = new HashMap<>();
+        fields.put("ok", true);
+        fields.put("applied", updates.size());
+        fields.put("changes", changes);
+        return new JSONObject(fields);
+    }
+
+    private static JSONObject wireProof(byte[] statement, String signature) {
+        Map<String, Object> fields = new HashMap<>();
+        fields.put("statement", new String(statement, StandardCharsets.US_ASCII));
+        fields.put("signatureBase64", signature);
+        return new JSONObject(fields);
     }
 
     private static final class StaleSession extends RuntimeException {}

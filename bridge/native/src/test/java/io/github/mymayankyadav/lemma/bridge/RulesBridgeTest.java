@@ -1,6 +1,8 @@
 package io.github.mymayankyadav.lemma.bridge;
 
 import io.github.mymayankyadav.lemma.bridge.RulesBridge.Change;
+import io.github.mymayankyadav.lemma.bridge.RulesBridge.BrowserSession;
+import io.github.mymayankyadav.lemma.bridge.RulesBridge.PolicyTarget;
 import io.github.mymayankyadav.lemma.bridge.RulesBridge.Relaxation;
 import io.github.mymayankyadav.lemma.bridge.RulesBridge.Rule;
 import io.github.mymayankyadav.lemma.bridge.RulesBridge.Scope;
@@ -17,6 +19,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
@@ -51,6 +54,7 @@ public final class RulesBridgeTest {
         int commits;
         List<Update> received = List.of();
         boolean rejectCommit;
+        String revisionOverride;
 
         @Override
         public Snapshot snapshot() {
@@ -63,7 +67,14 @@ public final class RulesBridgeTest {
         }
 
         @Override
-        public boolean applyIfCurrent(Snapshot expected, List<Update> updates) {
+        public String nextPolicyRevision(Snapshot expected, List<Change> changes) {
+            if (!expected.equals(current)) return null;
+            return revisionOverride == null ? String.format(java.util.Locale.ROOT, "%064x", expected.revision() + 1)
+                : revisionOverride;
+        }
+
+        @Override
+        public boolean applyIfCurrent(Snapshot expected, String nextPolicyRevision, List<Update> updates) {
             if (rejectCommit || !expected.equals(current)) return false;
             List<Rule> next = new ArrayList<>(current.rules());
             for (Update update : updates) {
@@ -73,19 +84,25 @@ public final class RulesBridgeTest {
                     Change existing = row.current();
                     if (change.target().equals(existing.target()) && change.actionClass().equals(existing.actionClass())
                         && change.scope() == existing.scope()) {
-                        next.set(i, new Rule(change, row.source(), update.proof() != null, row.relaxation()));
+                        next.set(i, new Rule(change, row.source(), update.policyEdit() != null, row.target(), row.relaxation()));
                     }
                 }
             }
-            current = new Snapshot(current.ownerId(), current.authSessionId(), current.revision() + 1,
-                current.signingContext(), next);
+            long revision = current.revision() + 1;
+            SigningContext context = current.signingContext();
+            if (context != null) {
+                context = new SigningContext(context.keyId(), context.phoneId(), nextPolicyRevision,
+                    context.defaultsRevision(), context.browserSession());
+            }
+            current = new Snapshot(current.ownerId(), current.authSessionId(), revision, context, next);
             received = List.copyOf(updates);
             commits++;
             return true;
         }
     }
 
-    private record Prompt(RulesRelaxationStatement statement, BooleanSupplier current, CompletableFuture<String> result) {}
+    private record Prompt(byte[] bytes, long expires, boolean policyEdit, BooleanSupplier current,
+        CompletableFuture<String> result) {}
 
     private static final class Signer implements RulesBridge.Signer {
         List<Prompt> prompts = new ArrayList<>();
@@ -98,8 +115,17 @@ public final class RulesBridgeTest {
 
         @Override
         public CompletableFuture<String> sign(RulesRelaxationStatement statement, BooleanSupplier current) {
+            return prompt(statement.signingBytes(), statement.expiresAtEpochSecond(), false, current);
+        }
+
+        @Override
+        public CompletableFuture<String> signPolicyEdit(PolicyEditStatement statement, BooleanSupplier current) {
+            return prompt(statement.signingBytes(), statement.expiresAtEpochSecond(), true, current);
+        }
+
+        private CompletableFuture<String> prompt(byte[] bytes, long expires, boolean policyEdit, BooleanSupplier current) {
             CompletableFuture<String> result = new CompletableFuture<>();
-            prompts.add(new Prompt(statement, current, result));
+            prompts.add(new Prompt(bytes, expires, policyEdit, current, result));
             return result;
         }
     }
@@ -120,7 +146,12 @@ public final class RulesBridgeTest {
         assertSuccess(replies, 1);
         assertTrue(signer.prompts.isEmpty());
         assertEquals(1, store.commits);
-        assertNull(store.received.get(0).proof());
+        assertNull(store.received.get(0).policyEdit());
+        assertNull(store.received.get(0).sessionException());
+        JSONObject edit = replies.get(0).getJSONArray("changes").getJSONObject(0);
+        assertEquals("blocked", edit.getString("decision"));
+        assertFalse(edit.has("policyEdit"));
+        assertFalse(edit.has("sessionException"));
         JSONObject view = bridge.get(OWNER).getJSONArray("rules").getJSONObject(0);
         assertEquals("blocked", view.getString("decision"));
         assertEquals("site", view.getString("source"));
@@ -140,30 +171,115 @@ public final class RulesBridgeTest {
         assertEquals(0, store.commits);
         assertTrue(replies.isEmpty());
 
-        Prompt prompt = signer.prompts.get(0);
-        byte[] expected = String.join("\n", "org.lemma.browser.rules/class-relaxation/v1", "key_a", "owner",
-            "phone_a", "browser_a", POLICY, DEFAULTS, ORIGIN, "read", "standard", "session-only", "allow",
+        Prompt policy = signer.prompts.get(0);
+        byte[] expectedPolicy = String.join("\n", "org.lemma.browser.rules/policy-edit/v1", "key_a", "owner",
+            "phone_a", POLICY, DEFAULTS, "site", ORIGIN, "read", "session", "ask-every-time", "allow",
             "1000", "1180", "").getBytes(StandardCharsets.US_ASCII);
-        assertArrayEquals(expected, prompt.statement().signingBytes());
+        assertTrue(policy.policyEdit());
+        assertArrayEquals(expectedPolicy, policy.bytes());
+        String nextPolicyRevision = "0".repeat(63) + "5";
+        byte[] expectedSession = String.join("\n", "org.lemma.browser.rules/class-relaxation/v1", "key_a", "owner",
+            "phone_a", "browser_a", nextPolicyRevision, DEFAULTS, ORIGIN, "read", "standard", "session-only", "allow",
+            "1000", "1180", "").getBytes(StandardCharsets.US_ASCII);
         var generator = KeyPairGenerator.getInstance("EC");
         generator.initialize(new ECGenParameterSpec("secp256r1"));
         var pair = generator.generateKeyPair();
-        Signature softwareFixture = Signature.getInstance("SHA256withECDSA");
-        softwareFixture.initSign(pair.getPrivate());
-        softwareFixture.update(prompt.statement().signingBytes());
-        prompt.result().complete(Base64.getEncoder().encodeToString(softwareFixture.sign()));
+        String policySignature = signature(pair, policy.bytes());
+        policy.result().complete(policySignature);
+        assertEquals(0, store.commits);
+        Prompt session = signer.prompts.get(1);
+        assertFalse(session.policyEdit());
+        assertArrayEquals(expectedSession, session.bytes());
+        String sessionSignature = signature(pair, session.bytes());
+        session.result().complete(sessionSignature);
 
         assertSuccess(replies, 1);
         assertEquals(1, store.commits);
-        var proof = store.received.get(0).proof();
-        assertEquals(prompt.statement(), proof.statement());
+        Update update = store.received.get(0);
+        assertArrayEquals(expectedPolicy, update.policyEdit().statement().signingBytes());
+        assertArrayEquals(expectedSession, update.sessionException().statement().signingBytes());
+        assertEquals(POLICY, update.policyEdit().statement().policyRevision());
+        assertEquals(nextPolicyRevision, store.current.signingContext().policyRevision());
+        assertEquals(store.current.signingContext().policyRevision(), update.sessionException().statement().policyRevision());
+        JSONObject edit = replies.get(0).getJSONArray("changes").getJSONObject(0);
+        assertWireProof(edit.getJSONObject("policyEdit"), expectedPolicy, policySignature);
+        assertWireProof(edit.getJSONObject("sessionException"), expectedSession, sessionSignature);
+        Signature softwareFixture = Signature.getInstance("SHA256withECDSA");
         softwareFixture.initVerify(pair.getPublic());
-        softwareFixture.update(expected);
-        assertTrue(softwareFixture.verify(Base64.getDecoder().decode(proof.signatureBase64())));
+        softwareFixture.update(expectedPolicy);
+        assertTrue(softwareFixture.verify(Base64.getDecoder().decode(update.policyEdit().signatureBase64())));
+        softwareFixture.initVerify(pair.getPublic());
+        softwareFixture.update(expectedSession);
+        assertTrue(softwareFixture.verify(Base64.getDecoder().decode(update.sessionException().signatureBase64())));
         JSONObject view = bridge.get(OWNER).getJSONArray("rules").getJSONObject(0);
         assertTrue(view.getBoolean("signedHere"));
         assertFalse(view.has("signatureBase64"));
         assertFalse(view.has("ownerId"));
+    }
+
+    @Test
+    public void restoringASiteRuleToItsClassDefaultSignsForPermanentAndSessionScopes() throws Exception {
+        for (Scope scope : Scope.values()) {
+            Rule row = rule("read", BLOCKED, scope, SESSION_ONLY, ALLOW);
+            store.current = scope == Scope.ALL
+                ? new Snapshot("owner", "auth_a", 1, new SigningContext("key_a", "phone_a", POLICY, DEFAULTS, null), List.of(row))
+                : snapshot(1_500, row);
+            assertTrue(bridge.canSign(OWNER));
+            int promptsBefore = signer.prompts.size();
+            List<JSONObject> replies = new ArrayList<>();
+            String editorScope = scope == Scope.ALL ? "all" : "session";
+            bridge.set(OWNER, request(change("read", "session-only", editorScope)), replies::add);
+            assertEquals(promptsBefore + 1, signer.prompts.size());
+            Prompt prompt = signer.prompts.get(promptsBefore);
+            assertTrue(prompt.policyEdit());
+            prompt.result().complete("policy-proof");
+            assertSuccess(replies, 1);
+            var update = store.received.get(0);
+            assertEquals(BLOCKED, update.policyEdit().statement().from());
+            assertEquals(SESSION_ONLY, update.policyEdit().statement().to());
+            assertEquals(scope == Scope.ALL ? PolicyEditStatement.Scope.PERMANENT : PolicyEditStatement.Scope.SESSION,
+                update.policyEdit().statement().scope());
+            assertNull(update.sessionException());
+            assertEquals(promptsBefore + 1, signer.prompts.size());
+        }
+    }
+
+    @Test
+    public void looseningAGroupSignsOnlyThePolicyEditInBothScopes() throws Exception {
+        String group = "-commerce";
+        for (Scope scope : Scope.values()) {
+            String editorScope = scope == Scope.ALL ? "all" : "session";
+            store.current = snapshot(1_500, new Rule(new Change(group, "navigate", BLOCKED, scope),
+                Source.GROUP, false, new PolicyTarget(PolicyEditStatement.TargetKind.GROUP, group), null));
+            int promptsBefore = signer.prompts.size();
+            List<JSONObject> replies = new ArrayList<>();
+            bridge.set(OWNER, request(change("navigate", "allow", editorScope).put("target", group)), replies::add);
+            assertEquals(promptsBefore + 1, signer.prompts.size());
+            signer.prompts.get(promptsBefore).result().complete("group-proof");
+            assertSuccess(replies, 1);
+            var update = store.received.get(0);
+            assertEquals(PolicyEditStatement.TargetKind.GROUP, update.policyEdit().statement().targetKind());
+            assertEquals(group, update.policyEdit().statement().target());
+            assertEquals(scope == Scope.ALL ? PolicyEditStatement.Scope.PERMANENT : PolicyEditStatement.Scope.SESSION,
+                update.policyEdit().statement().scope());
+            assertNull(update.sessionException());
+            assertEquals(promptsBefore + 1, signer.prompts.size());
+        }
+    }
+
+    @Test
+    public void aNonAdvancingOrInvalidRevisionCannotOpenTheAppLock() throws Exception {
+        store.current = snapshot(1_500, rule("read", SESSION_ONLY, Scope.SESSION, SESSION_ONLY, ALLOW));
+        List<JSONObject> replies = new ArrayList<>();
+        JSONObject options = request(change("read", "allow", "session"));
+        for (String invalid : List.of(POLICY, "invalid")) {
+            store.revisionOverride = invalid;
+            bridge.set(OWNER, options, replies::add);
+        }
+        assertEquals(2, replies.size());
+        for (JSONObject reply : replies) assertFailure(reply, "unavailable");
+        assertTrue(signer.prompts.isEmpty());
+        assertEquals(0, store.commits);
     }
 
     @Test
@@ -194,28 +310,25 @@ public final class RulesBridgeTest {
     }
 
     @Test
-    public void rejectsFixedActionsUntrustedFieldsAndUnsupportedRelaxationsBeforeOpeningAppLock() throws Exception {
+    public void rejectsFixedActionsAndUntrustedFieldsBeforeOpeningAppLock() throws Exception {
         store.current = snapshot(1_500,
             rule("read", ASK_EVERY_TIME, Scope.SESSION, SESSION_ONLY, ALLOW),
             rule("read", SESSION_ONLY, Scope.ALL, SESSION_ONLY, ALLOW),
             rule("download", BLOCKED, Scope.SESSION, BLOCKED, ASK_EVERY_TIME),
-            new Rule(new Change(TARGET, "send", BLOCKED, Scope.SESSION), Source.FIXED, false, null));
+            new Rule(new Change(TARGET, "send", BLOCKED, Scope.SESSION), Source.FIXED, false,
+                new PolicyTarget(PolicyEditStatement.TargetKind.SITE, ORIGIN), null));
         List<JSONObject> replies = new ArrayList<>();
         bridge.set(OWNER, request(change("send", "allow", "session")), replies::add);
         bridge.set(OWNER, request(change("read", "allow", "session").put("ownerId", "other")), replies::add);
         bridge.set(OWNER, request(change("read", "allow", "session"), change("read", "blocked", "session")), replies::add);
-        bridge.set(OWNER, request(change("read", "allow", "all")), replies::add);
-        bridge.set(OWNER, request(change("read", "session-only", "session")), replies::add);
-        bridge.set(OWNER, request(change("download", "allow", "session")), replies::add);
         JSONArray oversized = new JSONArray();
         for (int index = 0; index < 65; index++) {
             oversized.put(change("read", "allow", "session").put("target", "test-" + index + ".invalid"));
         }
         bridge.set(OWNER, new JSONObject(Map.of("changes", oversized)), replies::add);
 
-        for (int index = 0; index < 3; index++) assertFailure(replies.get(index), "invalid_request");
-        for (int index = 3; index < 6; index++) assertFailure(replies.get(index), "unsupported");
-        assertFailure(replies.get(6), "invalid_request");
+        assertEquals(4, replies.size());
+        for (JSONObject reply : replies) assertFailure(reply, "invalid_request");
         assertTrue(signer.prompts.isEmpty());
         assertEquals(0, store.commits);
     }
@@ -238,6 +351,7 @@ public final class RulesBridgeTest {
         bridge.set(OWNER, options, replies::add);
         store.rejectCommit = true;
         signer.prompts.get(1).result().complete("proof");
+        signer.prompts.get(2).result().complete("session-proof");
         assertFailure(replies.get(2), "state_changed");
         assertEquals(0, store.commits);
     }
@@ -254,11 +368,13 @@ public final class RulesBridgeTest {
         assertTrue(signer.prompts.isEmpty());
         signer.available = true;
         bridge.set(OWNER, options, replies::add);
-        assertEquals(1_300, signer.prompts.get(0).statement().expiresAtEpochSecond());
+        assertEquals(1_300, signer.prompts.get(0).expires());
         now.set(1_001);
         signer.prompts.get(0).result().complete("old-proof");
+        signer.prompts.get(1).result().complete("old-exception");
         now.set(1_300);
-        signer.prompts.get(1).result().complete("current-proof");
+        signer.prompts.get(2).result().complete("current-proof");
+        signer.prompts.get(3).result().complete("current-exception");
         assertFailure(replies.get(1), "state_changed");
         assertEquals(0, store.commits);
     }
@@ -319,13 +435,14 @@ public final class RulesBridgeTest {
 
     private static Snapshot snapshot(long sessionExpiry, Rule... rules) {
         return new Snapshot("owner", "auth_a", 4,
-            new SigningContext("key_a", "phone_a", "browser_a", POLICY, DEFAULTS, Preset.STANDARD, sessionExpiry),
+            new SigningContext("key_a", "phone_a", POLICY, DEFAULTS,
+                new BrowserSession("browser_a", Preset.STANDARD, sessionExpiry)),
             List.of(rules));
     }
 
     private static Rule rule(String action, Decision decision, Scope scope, Decision classDefault, Decision ceiling) {
         return new Rule(new Change(TARGET, action, decision, scope), scope == Scope.ALL ? Source.SITE : Source.SESSION,
-            false, new Relaxation(ORIGIN, classDefault, ceiling));
+            false, new PolicyTarget(PolicyEditStatement.TargetKind.SITE, ORIGIN), new Relaxation(classDefault, ceiling));
     }
 
     private static JSONObject change(String action, String decision, String scope) {
@@ -336,11 +453,25 @@ public final class RulesBridgeTest {
         return new JSONObject(Map.of("changes", new JSONArray(List.of(changes))));
     }
 
+    private static String signature(KeyPair pair, byte[] bytes) throws Exception {
+        Signature signature = Signature.getInstance("SHA256withECDSA");
+        signature.initSign(pair.getPrivate());
+        signature.update(bytes);
+        return Base64.getEncoder().encodeToString(signature.sign());
+    }
+
+    private static void assertWireProof(JSONObject proof, byte[] bytes, String signature) throws Exception {
+        assertEquals(new String(bytes, StandardCharsets.US_ASCII), proof.getString("statement"));
+        assertEquals(signature, proof.getString("signatureBase64"));
+        assertEquals(2, proof.length());
+    }
+
     private static void assertSuccess(List<JSONObject> replies, int applied) throws Exception {
         assertEquals(1, replies.size());
         assertTrue(replies.get(0).getBoolean("ok"));
         assertEquals(applied, replies.get(0).getInt("applied"));
-        assertEquals(2, replies.get(0).length());
+        assertEquals(applied, replies.get(0).getJSONArray("changes").length());
+        assertEquals(3, replies.get(0).length());
     }
 
     private static void assertFailure(JSONObject reply, String error) throws Exception {

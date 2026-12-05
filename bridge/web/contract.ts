@@ -50,6 +50,26 @@ export interface RuleChange {
   readonly scope: (typeof RULE_SCOPES)[number];
 }
 
+export interface RuleProof {
+  /** The exact ASCII statement signed by the phone, including the final LF. */
+  readonly statement: string;
+  readonly signatureBase64: string;
+}
+
+type UnsignedRuleChange = RuleChange & {
+  readonly policyEdit?: never;
+  readonly sessionException?: never;
+};
+
+export type AppliedRuleChange = UnsignedRuleChange | (RuleChange & {
+  readonly policyEdit: RuleProof;
+  readonly sessionException?: never;
+}) | (RuleChange & {
+  readonly scope: 'session';
+  readonly policyEdit: RuleProof;
+  readonly sessionException: RuleProof;
+});
+
 export interface RuleView {
   readonly target: string;
   readonly actionClass: RuleAction;
@@ -103,7 +123,7 @@ interface LifeRequests {
   siteForget: {readonly site: string};
   siteStatus: undefined;
   rulesGet: undefined;
-  rulesSet: {readonly changes: readonly RuleChange[]};
+  rulesSet: {readonly changes: readonly UnsignedRuleChange[]};
   lookupWindowStart: {
     readonly clientId: string;
     readonly sources: readonly string[];
@@ -146,7 +166,7 @@ interface LifeResponses {
   siteForget: Acknowledgement;
   siteStatus: {readonly sites: readonly {readonly site: string; readonly connected: boolean}[]};
   rulesGet: {readonly rules: readonly RuleView[]};
-  rulesSet: {readonly applied: number};
+  rulesSet: {readonly applied: number; readonly changes: readonly AppliedRuleChange[]};
   lookupWindowStart: Acknowledgement;
   lookupStop: Acknowledgement;
   lookupStatus: {readonly window: LookupWindow | null};

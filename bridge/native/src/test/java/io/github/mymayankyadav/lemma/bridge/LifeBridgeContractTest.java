@@ -31,6 +31,7 @@ import org.junit.Test;
 
 public final class LifeBridgeContractTest {
     private static final long NOW = 1_800_000_000L;
+    private static final String MOCK_SIGNATURE = "MAYCAQECAQE=";
     private static final LifeBridge.OwnerSession OWNER = new LifeBridge.OwnerSession("fixture-owner", "fixture-app-session");
 
     @Test
@@ -58,12 +59,19 @@ public final class LifeBridgeContractTest {
             assertEquals(name, structured(expected), structured(replies.get(0)));
 
             if (method == LifeBridge.Method.RULES_SET) {
-                boolean applied = expected.optBoolean("ok");
-                boolean loosening = "allow".equals(request.getJSONArray("changes").getJSONObject(0).getString("decision"));
+                boolean applied = expected.optInt("applied", 0) > 0;
+                JSONObject change = applied ? expected.getJSONArray("changes").getJSONObject(0) : new JSONObject();
+                boolean policyProof = change.has("policyEdit");
+                boolean sessionProof = change.has("sessionException");
                 assertEquals(name + " store writes", applied ? 1 : 0, host.ruleWrites);
-                assertEquals(name + " app locks", loosening && (applied || scenario.equals("auth_refused")) ? 1 : 0,
-                    host.prompts);
-                if (applied) assertEquals(name + " proof presence", loosening, host.updates.get(0).proof() != null);
+                assertEquals(name + " policy app locks", policyProof || scenario.equals("auth_refused") ? 1 : 0,
+                    host.policyPrompts);
+                assertEquals(name + " B11 app locks", sessionProof ? 1 : 0, host.sessionPrompts);
+                if (applied) {
+                    assertEquals(name + " policy proof presence", policyProof, host.updates.get(0).policyEdit() != null);
+                    assertEquals(name + " session proof presence", sessionProof,
+                        host.updates.get(0).sessionException() != null);
+                }
             }
             if (method == LifeBridge.Method.INTAKE_SET) {
                 assertEquals(name + " store writes", expected.optBoolean("ok") ? 1 : 0, host.intakeWrites);
@@ -147,25 +155,37 @@ public final class LifeBridgeContractTest {
             LifeBridge.NotificationAccess, RulesBridge.Store, RulesBridge.Signer {
         final String scenario;
         final RulesBridge rules = new RulesBridge(this, this, () -> NOW);
-        final RulesBridge.Snapshot snapshot = new RulesBridge.Snapshot(
-            OWNER.ownerId(), OWNER.sessionId(), 1,
-            new RulesBridge.SigningContext("fixture-key", "fixture-phone", "fixture-browser",
-                "a".repeat(64), "b".repeat(64), Preset.STANDARD, NOW + 300),
-            List.of(new RulesBridge.Rule(
-                new RulesBridge.Change("example.invalid", "read", Decision.SESSION_ONLY, RulesBridge.Scope.SESSION),
-                RulesBridge.Source.SESSION, false,
-                new RulesBridge.Relaxation("https://example.invalid", Decision.SESSION_ONLY, Decision.ALLOW))));
+        RulesBridge.Snapshot snapshot;
         LifeBridge.IntakeSettings settings = new LifeBridge.IntakeSettings(false, false, List.of());
         LifeBridge.OwnerSession current = OWNER;
         List<RulesBridge.Update> updates = List.of();
         int intakeWrites;
         int notificationSettingsOpened;
         int restrictedSettingsOpened;
-        int prompts;
+        int policyPrompts;
+        int sessionPrompts;
         int ruleWrites;
 
         FixtureHost(String scenario) {
             this.scenario = scenario;
+            boolean group = scenario.startsWith("group_relax_");
+            boolean restore = scenario.startsWith("site_restore_");
+            boolean permanent = scenario.endsWith("_all");
+            RulesBridge.Scope scope = permanent ? RulesBridge.Scope.ALL : RulesBridge.Scope.SESSION;
+            RulesBridge.Source source = group ? RulesBridge.Source.GROUP
+                : permanent ? RulesBridge.Source.SITE : RulesBridge.Source.SESSION;
+            RulesBridge.BrowserSession browser = permanent ? null
+                : new RulesBridge.BrowserSession("fixture-browser", Preset.STANDARD, NOW + 300);
+            String target = group ? "_commerce" : "example.invalid";
+            RulesBridge.PolicyTarget policyTarget = group
+                ? new RulesBridge.PolicyTarget(PolicyEditStatement.TargetKind.GROUP, target)
+                : new RulesBridge.PolicyTarget(PolicyEditStatement.TargetKind.SITE, "https://example.invalid");
+            snapshot = new RulesBridge.Snapshot(OWNER.ownerId(), OWNER.sessionId(), 1,
+                new RulesBridge.SigningContext("fixture-key", "fixture-phone", "a".repeat(64), "b".repeat(64), browser),
+                List.of(new RulesBridge.Rule(
+                    new RulesBridge.Change(target, "read", group || restore ? Decision.BLOCKED : Decision.SESSION_ONLY, scope),
+                    source, false, policyTarget,
+                    group ? null : new RulesBridge.Relaxation(Decision.SESSION_ONLY, Decision.ALLOW))));
         }
 
         @Override public LifeBridge.OwnerSession currentOwner() {
@@ -192,20 +212,38 @@ public final class LifeBridgeContractTest {
         @Override public RulesBridge.Snapshot snapshot() { return currentOwner() == null ? null : snapshot; }
         @Override public boolean available() { return true; }
 
-        @Override public boolean applyIfCurrent(RulesBridge.Snapshot expected, List<RulesBridge.Update> changes) {
+        @Override public String nextPolicyRevision(RulesBridge.Snapshot expected, List<RulesBridge.Change> changes) {
+            return expected.equals(snapshot()) ? "c".repeat(64) : null;
+        }
+
+        @Override public boolean applyIfCurrent(RulesBridge.Snapshot expected, String nextPolicyRevision,
+                List<RulesBridge.Update> changes) {
             if (!expected.equals(snapshot())) return false;
             updates = changes;
             ruleWrites++;
+            RulesBridge.SigningContext signing = expected.signingContext();
+            snapshot = new RulesBridge.Snapshot(expected.ownerId(), expected.authSessionId(), expected.revision() + 1,
+                new RulesBridge.SigningContext(signing.keyId(), signing.phoneId(), nextPolicyRevision, signing.defaultsRevision(),
+                    signing.browserSession()), expected.rules());
             return true;
         }
 
         @Override public CompletableFuture<String> sign(RulesRelaxationStatement statement, BooleanSupplier current) {
             assertTrue(current.getAsBoolean());
             assertEquals("https://example.invalid", statement.origin());
+            assertEquals("c".repeat(64), statement.policyRevision());
             assertEquals(Decision.SESSION_ONLY, statement.from());
             assertEquals(Decision.ALLOW, statement.to());
-            prompts++;
-            return CompletableFuture.completedFuture(scenario.equals("auth_refused") ? null : "fixture-approval");
+            sessionPrompts++;
+            return CompletableFuture.completedFuture(MOCK_SIGNATURE);
+        }
+
+        @Override public CompletableFuture<String> signPolicyEdit(PolicyEditStatement statement, BooleanSupplier current) {
+            assertTrue(current.getAsBoolean());
+            assertEquals(OWNER.ownerId(), statement.ownerId());
+            assertEquals("a".repeat(64), statement.policyRevision());
+            policyPrompts++;
+            return CompletableFuture.completedFuture(scenario.equals("auth_refused") ? null : MOCK_SIGNATURE);
         }
     }
 }

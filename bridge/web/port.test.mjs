@@ -8,7 +8,29 @@ import {LIFE_METHODS} from './requests.ts';
 const fixtures = JSON.parse(readFileSync(new URL('../contract/fixtures.json', import.meta.url), 'utf8')).cases;
 const unsupported = {ok: false, error: 'unsupported'};
 const invalidRequest = {ok: false, error: 'invalid_request'};
+const unavailable = {ok: false, error: 'unavailable'};
 const nativeOptions = {enabled: () => true, ownerSession: () => 'fixture-session'};
+const policyRevision = 'a'.repeat(64);
+const defaultsRevision = 'b'.repeat(64);
+const signatureBase64 = 'MAYCAQECAQE=';
+
+function policyEdit(targetKind, target, scope, decision) {
+  const statement = [
+    'org.lemma.browser.rules/policy-edit/v1', 'fixture-key', 'fixture-owner', 'fixture-phone',
+    policyRevision, defaultsRevision, targetKind, target, 'read', scope, 'blocked', decision,
+    '1800000000', '1800000300', '',
+  ].join('\n');
+  return {statement, signatureBase64};
+}
+
+const sessionException = {
+  statement: [
+    'org.lemma.browser.rules/class-relaxation/v1', 'fixture-key', 'fixture-owner', 'fixture-phone',
+    'fixture-browser', 'c'.repeat(64), defaultsRevision, 'https://fixture.invalid', 'read', 'standard',
+    'session-only', 'allow', '1800000000', '1800000300', '',
+  ].join('\n'),
+  signatureBase64,
+};
 
 function capabilityResponse(overrides = {}) {
   return {
@@ -175,15 +197,83 @@ test('unexpected and sensitive request fields never reach the transport', async 
     assert.deepEqual(await life.rulesSet({
       changes: [{target: 'https://fixture.example', actionClass: 'read', decision: 'allow', scope: 'session', signature: 'discard'}],
     }), invalidRequest);
+    assert.deepEqual(await life.rulesSet({
+      changes: [{
+        target: 'fixture.invalid', actionClass: 'read', decision: 'allow', scope: 'session',
+        policyEdit: policyEdit('site', 'https://fixture.invalid', 'session', 'allow'),
+      }],
+    }), invalidRequest);
+    assert.deepEqual(await life.rulesSet({
+      changes: [{target: 'fixture.invalid', actionClass: 'read', decision: 'allow', scope: 'session', sessionException}],
+    }), invalidRequest);
     assert.deepEqual(calls, []);
   });
 });
 
+test('rulesSet returns each applied change with its exact proofs or unsigned tightening', async () => {
+  const tighten = {target: 'fixture.invalid', actionClass: 'read', decision: 'blocked', scope: 'all'};
+  const group = {target: 'commerce', actionClass: 'read', decision: 'session-only', scope: 'all'};
+  const session = {target: 'fixture.invalid', actionClass: 'read', decision: 'allow', scope: 'session'};
+  const unchanged = {target: 'other.invalid', actionClass: 'read', decision: 'blocked', scope: 'all'};
+  const request = {changes: [tighten, unchanged, group, session]};
+  const response = {
+    ok: true, applied: 3, changes: [
+      tighten,
+      {...group, policyEdit: policyEdit('group', 'commerce', 'permanent', 'session-only')},
+      {...session, policyEdit: policyEdit('site', 'https://fixture.invalid', 'session', 'allow'), sessionException},
+    ],
+  };
+  const {host, calls} = createHost(method => method === 'lifeCapabilities' ? capabilityResponse() : response);
+  await withWindow(host, async () => {
+    const {life} = extendPlatformPort(createCore(), nativeOptions);
+    assert.deepEqual(await life.rulesSet(request), response);
+    assert.deepEqual(calls.at(-1), {method: 'rulesSet', request});
+  });
+});
+
+test('rulesSet accepts an empty applied list when all requested changes are unchanged', async () => {
+  const request = {changes: [{target: 'fixture.invalid', actionClass: 'read', decision: 'blocked', scope: 'all'}]};
+  const response = {ok: true, applied: 0, changes: []};
+  const {host, calls} = createHost(method => method === 'lifeCapabilities' ? capabilityResponse() : response);
+  await withWindow(host, async () => {
+    const {life} = extendPlatformPort(createCore(), nativeOptions);
+    assert.deepEqual(await life.rulesSet(request), response);
+    assert.deepEqual(calls.at(-1), {method: 'rulesSet', request});
+  });
+});
+
+test('rulesSet refuses malformed proofs and changes outside the approved request', async () => {
+  const change = {target: 'fixture.invalid', actionClass: 'read', decision: 'allow', scope: 'session'};
+  const permanentChange = {...change, scope: 'all'};
+  const edit = policyEdit('site', 'https://fixture.invalid', 'session', 'allow');
+  const responses = [
+    {ok: true, applied: 1},
+    {ok: true, applied: 2, changes: [change]},
+    {ok: true, applied: 1, changes: [{...change, target: 'other.invalid'}]},
+    {ok: true, applied: 1, changes: [{...change, sessionException}]},
+    {ok: true, applied: 1, changes: [{...change, policyEdit: sessionException}]},
+    {ok: true, applied: 1, changes: [{...change, policyEdit: {...edit, statement: edit.statement.trimEnd()}}]},
+    {ok: true, applied: 1, changes: [{...change, policyEdit: {...edit, signatureBase64: 'invalid!'}}]},
+    {
+      ok: true, applied: 1, changes: [{
+        ...permanentChange, policyEdit: policyEdit('site', 'https://fixture.invalid', 'permanent', 'allow'), sessionException,
+      }],
+    },
+  ];
+  for (const response of responses) {
+    const {host} = createHost(method => method === 'lifeCapabilities' ? capabilityResponse() : response);
+    await withWindow(host, async () => {
+      const {life} = extendPlatformPort(createCore(), nativeOptions);
+      assert.deepEqual(await life.rulesSet({changes: [change, permanentChange]}), unavailable);
+    });
+  }
+});
+
 test('requests retain the validated values while capability discovery is pending', async () => {
   let negotiate;
-  const {host, calls} = createHost(method => {
+  const {host, calls} = createHost((method, request) => {
     if (method === 'lifeCapabilities') return new Promise(resolve => { negotiate = resolve; });
-    return {ok: true, applied: 1};
+    return {ok: true, applied: 1, changes: request.changes};
   });
   await withWindow(host, async () => {
     const {life} = extendPlatformPort(createCore(), nativeOptions);
@@ -191,7 +281,10 @@ test('requests retain the validated values while capability discovery is pending
     const pending = life.rulesSet({changes: [change]});
     change.decision = 'allow';
     negotiate(capabilityResponse());
-    assert.deepEqual(await pending, {ok: true, applied: 1});
+    assert.deepEqual(await pending, {
+      ok: true, applied: 1,
+      changes: [{target: 'https://fixture.example', actionClass: 'read', decision: 'blocked', scope: 'session'}],
+    });
     assert.equal(calls[1].request.changes[0].decision, 'blocked');
   });
 });
@@ -210,12 +303,17 @@ test('an opt-out during discovery prevents dispatch', async () => {
 });
 
 test('requests and replies are retired when the workspace owner changes', async () => {
-  const rule = {target: 'example.invalid', actionClass: 'read', decision: 'blocked', scope: 'session'};
+  const rule = {target: 'fixture.invalid', actionClass: 'read', decision: 'allow', scope: 'session'};
   for (const switchDuring of ['lifeCapabilities', 'rulesSet']) {
     let ownerSession = 'fixture-old-session';
     const {host, calls} = createHost(method => {
       if (method === switchDuring) ownerSession = 'fixture-new-session';
-      return method === 'lifeCapabilities' ? capabilityResponse() : {ok: true, applied: 1};
+      return method === 'lifeCapabilities' ? capabilityResponse() : {
+        ok: true, applied: 1,
+        changes: [{
+          ...rule, policyEdit: policyEdit('site', 'https://fixture.invalid', 'session', 'allow'), sessionException,
+        }],
+      };
     });
     await withWindow(host, async () => {
       const {life} = extendPlatformPort(createCore(), {enabled: () => true, ownerSession: () => ownerSession});

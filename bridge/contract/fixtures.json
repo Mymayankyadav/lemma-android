@@ -135,13 +135,47 @@
       "name": "tightening applies without an app lock",
       "method": "rulesSet",
       "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"blocked","scope":"session"}]},
-      "result": {"ok":true,"applied":1}
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"blocked","scope":"session"}]}
     },
     {
       "name": "loosening applies with an authenticated proof",
       "method": "rulesSet",
       "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"allow","scope":"session"}]},
-      "result": {"ok":true,"applied":1}
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"allow","scope":"session","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nsite\nhttps://example.invalid\nread\nsession\nsession-only\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="},"sessionException":{"statement":"org.lemma.browser.rules/class-relaxation/v1\nfixture-key\nfixture-owner\nfixture-phone\nfixture-browser\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nhttps://example.invalid\nread\nstandard\nsession-only\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]}
+    },
+    {
+      "name": "restore a permanent site rule to its default",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"all"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"all","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nsite\nhttps://example.invalid\nread\npermanent\nblocked\nsession-only\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "site_restore_all"
+    },
+    {
+      "name": "restore a session site rule to its default",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"session"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"session","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nsite\nhttps://example.invalid\nread\nsession\nblocked\nsession-only\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "site_restore_session"
+    },
+    {
+      "name": "loosen a permanent group rule",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"all"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"all","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ngroup\n_commerce\nread\npermanent\nblocked\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "group_relax_all"
+    },
+    {
+      "name": "loosen a session group rule",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"session"}]},
+      "result": {"ok":true,"applied":1,"changes":[{"target":"_commerce","actionClass":"read","decision":"allow","scope":"session","policyEdit":{"statement":"org.lemma.browser.rules/policy-edit/v1\nfixture-key\nfixture-owner\nfixture-phone\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ngroup\n_commerce\nread\nsession\nblocked\nallow\n1800000000\n1800000300\n","signatureBase64":"MAYCAQECAQE="}}]},
+      "scenario": "group_relax_session"
+    },
+    {
+      "name": "unchanged rule returns no applied edits",
+      "method": "rulesSet",
+      "request": {"changes":[{"target":"example.invalid","actionClass":"read","decision":"session-only","scope":"session"}]},
+      "result": {"ok":true,"applied":0,"changes":[]}
     },
     {
       "name": "app lock refusal discards a relaxation",

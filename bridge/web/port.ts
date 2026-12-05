@@ -4,11 +4,16 @@ import {
   LIFE_ERRORS,
   LIFE_PERMISSIONS,
   LIFE_PLUGIN_NAME,
+  RULE_ACTIONS,
+  RULE_DECISIONS,
+  RULE_SCOPES,
+  type AppliedRuleChange,
   type LifeBridge,
   type LifeCapabilities,
   type LifeFailure,
   type LifeMethod,
   type LifeResult,
+  type RuleProof,
 } from './contract.ts';
 import {LIFE_METHODS, readLifeRequest, type WireObject} from './requests.ts';
 
@@ -57,6 +62,9 @@ const unsupported = Object.freeze({ok: false, error: 'unsupported'} as const);
 const unavailable = Object.freeze({ok: false, error: 'unavailable'} as const);
 const invalidRequest = Object.freeze({ok: false, error: 'invalid_request'} as const);
 const stateChanged = Object.freeze({ok: false, error: 'state_changed'} as const);
+const POLICY_EDIT_DOMAIN = 'org.lemma.browser.rules/policy-edit/v1';
+const SESSION_EXCEPTION_DOMAIN = 'org.lemma.browser.rules/class-relaxation/v1';
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -99,11 +107,63 @@ function sameTransport(current: Transport | undefined, initial: Transport): curr
     && current.send === initial.send;
 }
 
+function readRuleProof(value: unknown, domain: string): RuleProof | undefined {
+  if (!isRecord(value)) return undefined;
+  const {statement, signatureBase64} = value;
+  if (typeof statement !== 'string' || /[^\x20-\x7e\n]/.test(statement)
+    || typeof signatureBase64 !== 'string' || signatureBase64.length < 12
+    || signatureBase64.length > 96 || signatureBase64.length % 4 !== 0
+    || !BASE64.test(signatureBase64)) return undefined;
+  // Each version carries fourteen ASCII lines with a final LF. Keep the signed bytes intact.
+  const lines = statement.split('\n');
+  if (lines.length !== 15 || lines[0] !== domain || lines[14] !== '') return undefined;
+  return {statement, signatureBase64};
+}
+
+function readAppliedChanges(response: Record<string, unknown>, request: WireObject): LifeResult<'rulesSet'> {
+  const {applied, changes} = response;
+  if (typeof applied !== 'number' || !Array.isArray(changes) || applied !== changes.length
+    || !Array.isArray(request.changes) || applied > request.changes.length) return unavailable;
+
+  const remaining = [...request.changes];
+  const accepted: AppliedRuleChange[] = [];
+  for (const change of changes) {
+    if (!isRecord(change)) return unavailable;
+    const {target, policyEdit, sessionException} = change;
+    const actionClass = RULE_ACTIONS.find(action => action === change.actionClass);
+    const decision = RULE_DECISIONS.find(value => value === change.decision);
+    const scope = RULE_SCOPES.find(value => value === change.scope);
+    if (typeof target !== 'string' || !actionClass || !decision || !scope) return unavailable;
+    const index = remaining.findIndex(current => isRecord(current) && current.target === target
+      && current.actionClass === actionClass && current.decision === decision && current.scope === scope);
+    if (index === -1) return unavailable;
+    remaining.splice(index, 1);
+
+    const appliedChange = {target, actionClass, decision, scope};
+    if (policyEdit === undefined && sessionException === undefined) {
+      accepted.push(appliedChange);
+      continue;
+    }
+
+    const edit = readRuleProof(policyEdit, POLICY_EDIT_DOMAIN);
+    if (!edit) return unavailable;
+    if (sessionException === undefined) {
+      accepted.push({...appliedChange, policyEdit: edit});
+      continue;
+    }
+
+    const exception = readRuleProof(sessionException, SESSION_EXCEPTION_DOMAIN);
+    if (scope !== 'session' || !exception) return unavailable;
+    accepted.push({...appliedChange, scope, policyEdit: edit, sessionException: exception});
+  }
+  return {ok: true, applied, changes: accepted};
+}
+
 async function dispatch(transport: Transport, method: LifeMethod, body: WireObject): Promise<WireSuccess | LifeFailure> {
   try {
     const response = await transport.send.call(transport.capacitor, LIFE_PLUGIN_NAME, method, body);
     if (!isRecord(response)) return unavailable;
-    if (response.ok === true) return { ...response, ok: true };
+    if (response.ok === true) return method === 'rulesSet' ? readAppliedChanges(response, body) : {...response, ok: true};
     const error = LIFE_ERRORS.find(candidate => candidate === response.error);
     return response.ok === false && error ? {ok: false, error} : unavailable;
   } catch {
