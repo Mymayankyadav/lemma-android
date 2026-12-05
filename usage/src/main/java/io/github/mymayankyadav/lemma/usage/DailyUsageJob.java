@@ -41,18 +41,20 @@ public final class DailyUsageJob extends JobService {
 
     @Override
     public boolean onStartJob(JobParameters params) {
-        if (!(getApplication() instanceof UsageHost host)) return false;
+        if (!UsageStatsSource.supported() || !(getApplication() instanceof UsageHost host)) return false;
         String owner = host.usageOwnerId();
         if (owner == null || owner.isEmpty()) return false;
         UsageConsent consent = new UsageConsent(this, owner);
-        if (!consent.enabled()) return false;
+        String epoch = consent.epoch();
+        if (epoch == null) return false;
         Set<String> included = consent.apps();
         UsageSync sync = new UsageSync(host, new UsageStatsSource(this),
-            () -> consent.enabled() && consent.apps().equals(included));
+            () -> epoch.equals(consent.epoch()) && consent.apps().equals(included));
         running = params;
         pending = worker.submit(() -> {
             ZoneId zone = ZoneId.systemDefault();
-            UsageSync.Result result = sync.syncYesterday(owner, LocalDate.now(zone), zone, included);
+            UsageSync.Result result = sync.syncPendingDays(owner, LocalDate.now(zone), zone, included,
+                consent.cursor(epoch));
             main.post(() -> {
                 if (running != params) return;
                 running = null;

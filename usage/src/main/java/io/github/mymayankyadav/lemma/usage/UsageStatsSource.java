@@ -6,6 +6,7 @@ import android.app.usage.UsageStatsManager;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Process;
 import java.io.IOException;
 import java.util.List;
@@ -18,8 +19,13 @@ final class UsageStatsSource implements UsageSync.Source {
         this.context = context.getApplicationContext();
     }
 
+    static boolean supported() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P;
+    }
+
     @Override
     public boolean hasUsageAccess() {
+        if (!supported()) return false;
         AppOpsManager ops = context.getSystemService(AppOpsManager.class);
         return ops != null && ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(),
             context.getPackageName()) == AppOpsManager.MODE_ALLOWED;
@@ -37,23 +43,30 @@ final class UsageStatsSource implements UsageSync.Source {
             if (Thread.currentThread().isInterrupted()) throw new IOException("Usage job stopped");
             switch (raw.getEventType()) {
                 case UsageEvents.Event.ACTIVITY_RESUMED ->
-                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.RESUMED, raw.getPackageName());
+                    lifecycle(totals, raw, ForegroundUsage.Event.RESUMED);
                 case UsageEvents.Event.ACTIVITY_PAUSED ->
-                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.PAUSED, raw.getPackageName());
+                    lifecycle(totals, raw, ForegroundUsage.Event.PAUSED);
+                case UsageEvents.Event.ACTIVITY_STOPPED ->
+                    lifecycle(totals, raw, ForegroundUsage.Event.STOPPED);
                 case UsageEvents.Event.SCREEN_INTERACTIVE ->
-                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.SCREEN_ON, null);
+                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.SCREEN_ON, null, null);
                 case UsageEvents.Event.SCREEN_NON_INTERACTIVE ->
-                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.SCREEN_OFF, null);
+                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.SCREEN_OFF, null, null);
                 case UsageEvents.Event.KEYGUARD_HIDDEN ->
-                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.UNLOCKED, null);
+                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.UNLOCKED, null, null);
                 case UsageEvents.Event.KEYGUARD_SHOWN ->
-                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.LOCKED, null);
+                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.LOCKED, null, null);
                 case UsageEvents.Event.DEVICE_SHUTDOWN, UsageEvents.Event.DEVICE_STARTUP ->
-                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.RESET, null);
+                    totals.accept(raw.getTimeStamp(), ForegroundUsage.Event.RESET, null, null);
                 default -> { }
             }
         }
         return totals.finish();
+    }
+
+    private static void lifecycle(ForegroundUsage totals, UsageEvents.Event raw, ForegroundUsage.Event state) {
+        // The class only pairs lifecycle events in memory. Output keys come from app or category totals.
+        totals.accept(raw.getTimeStamp(), state, raw.getPackageName(), raw.getClassName());
     }
 
     private String categoryOf(String app) {

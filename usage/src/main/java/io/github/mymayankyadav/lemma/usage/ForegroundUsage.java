@@ -13,13 +13,13 @@ import java.util.function.Function;
 
 /** Reduces lifecycle events in timestamp order. Each active app and category count an interval once. */
 final class ForegroundUsage {
-    enum Event { RESUMED, PAUSED, SCREEN_ON, SCREEN_OFF, UNLOCKED, LOCKED, RESET }
+    enum Event { RESUMED, PAUSED, STOPPED, SCREEN_ON, SCREEN_OFF, UNLOCKED, LOCKED, RESET }
 
     private final long start;
     private final long end;
     private final Function<String, String> categoryOf;
     private final Map<String, String> categoryCache = new HashMap<>();
-    private final Map<String, Integer> active = new HashMap<>();
+    private final Map<String, Set<String>> active = new HashMap<>();
     private final Map<String, Long> categoryMillis = new TreeMap<>();
     private final Map<String, Long> listedMillis = new TreeMap<>();
     private long cursor;
@@ -34,15 +34,18 @@ final class ForegroundUsage {
         for (String app : listed) listedMillis.put(app, 0L);
     }
 
-    void accept(long time, Event event, String app) {
+    void accept(long time, Event event, String app, String activity) {
         if (time >= end) return;
         advance(Math.max(start, time));
         switch (event) {
             case RESUMED -> {
-                if (app != null) active.merge(app, 1, Integer::sum);
+                if (app != null) active.computeIfAbsent(app, key -> new HashSet<>()).add(activity);
             }
-            case PAUSED -> {
-                if (app != null) active.computeIfPresent(app, (key, count) -> count == 1 ? null : count - 1);
+            case PAUSED, STOPPED -> {
+                if (app != null) active.computeIfPresent(app, (key, activities) -> {
+                    activities.remove(activity);
+                    return activities.isEmpty() ? null : activities;
+                });
             }
             case SCREEN_ON -> interactive = true;
             case SCREEN_OFF -> interactive = false;

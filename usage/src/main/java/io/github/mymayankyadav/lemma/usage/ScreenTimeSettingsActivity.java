@@ -13,6 +13,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.text.Collator;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -73,13 +74,15 @@ public final class ScreenTimeSettingsActivity extends Activity {
 
     private void refresh() {
         boolean signedIn = current();
-        boolean enabled = signedIn && consent.enabled();
+        boolean supported = UsageStatsSource.supported();
+        boolean enabled = signedIn && supported && consent.enabled();
         boolean access = enabled && source.hasUsageAccess();
-        toggle.setEnabled(signedIn);
+        toggle.setEnabled(signedIn && supported);
         toggle.setText(enabled ? "Turn Screen time off" : "Turn Screen time on");
         permission.setEnabled(enabled);
         choose.setEnabled(enabled);
         if (!signedIn) status.setText("Sign in to set up Screen time.");
+        else if (!supported) status.setText("Screen time requires Android 9 or later.");
         else if (!enabled) status.setText("Screen time is off.");
         else if (!access) status.setText("Allow Usage Access in Android settings.");
         else if (DailyUsageJob.schedule(this)) status.setText("Daily Screen time sync is scheduled.");
@@ -87,9 +90,9 @@ public final class ScreenTimeSettingsActivity extends Activity {
     }
 
     private void toggle() {
-        if (!current()) return;
+        if (!current() || !UsageStatsSource.supported()) return;
         boolean enable = !consent.enabled();
-        consent.setEnabled(enable);
+        consent.setEnabled(enable, LocalDate.now());
         if (!enable) DailyUsageJob.cancel(this);
         refresh();
         if (enable && !source.hasUsageAccess()) askForAccess();

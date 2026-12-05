@@ -21,6 +21,8 @@ public final class UsageSyncTest {
 
     private final List<List<UsageHost.Row>> writes = new ArrayList<>();
     private final Fixture source = new Fixture();
+    private final List<LocalDate> uploaded = new ArrayList<>();
+    private final Pending cursor = new Pending(DAY);
     private String owner = "owner-a";
     private boolean enabled;
     private boolean failWrite;
@@ -30,8 +32,8 @@ public final class UsageSyncTest {
         @Override public void upsertUsageDay(String expectedOwner, LocalDate day, List<Row> rows)
             throws IOException {
             assertEquals(owner, expectedOwner);
-            assertEquals(DAY, day);
             if (failWrite) throw new IOException();
+            uploaded.add(day);
             writes.add(rows);
         }
     };
@@ -93,9 +95,70 @@ public final class UsageSyncTest {
         assertEquals(1, writes.size());
     }
 
+    @Test public void retryAfterMidnightSendsTheDeferredDayBeforeTheNewCompletedDay() {
+        enabled = true;
+        failWrite = true;
+        assertEquals(RETRY, run());
+        assertEquals(DAY, cursor.nextDay());
+        assertTrue(uploaded.isEmpty());
+
+        failWrite = false;
+        assertEquals(SYNCED, sync.syncPendingDays(owner, DAY.plusDays(2), ZONE, Set.of("example.listed"), cursor));
+        assertEquals(List.of(DAY, DAY.plusDays(1)), uploaded);
+        assertEquals(DAY.plusDays(2), cursor.nextDay());
+        assertEquals(SYNCED, sync.syncPendingDays(owner, DAY.plusDays(2), ZONE, Set.of("example.listed"), cursor));
+        assertEquals(2, uploaded.size());
+    }
+
+    @Test public void cursorSkipsALocalDateWithNoElapsedTime() {
+        enabled = true;
+        LocalDate skipped = LocalDate.of(2011, 12, 30);
+        cursor.day = skipped;
+        assertEquals(SYNCED, sync.syncPendingDays(owner, skipped.plusDays(1), ZoneId.of("Pacific/Apia"),
+            Set.of("example.listed"), cursor));
+        assertEquals(skipped.plusDays(1), cursor.nextDay());
+        assertEquals(0, source.reads);
+        assertTrue(writes.isEmpty());
+    }
+
+    @Test public void catchUpBeginsWithinTheEventWindow() {
+        enabled = true;
+        cursor.day = DAY.minusWeeks(3);
+        assertEquals(SYNCED, run());
+        assertEquals(List.of(DAY.minusDays(2), DAY.minusDays(1), DAY), uploaded);
+    }
+
+    @Test public void stopWithoutPauseEndsAnActivityAndKeepsItsForegroundSibling() {
+        ForegroundUsage totals = new ForegroundUsage(0, 60 * MINUTE, Set.of("example.listed"), app -> "maps");
+        totals.accept(0, RESUMED, "example.listed", "First");
+        totals.accept(5 * MINUTE, RESUMED, "example.listed", "Second");
+        totals.accept(8 * MINUTE, STOPPED, "example.listed", "First");
+        totals.accept(12 * MINUTE, STOPPED, "example.listed", "Second");
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 12),
+            new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 12)), totals.finish());
+    }
+
     private UsageSync.Result run() {
-        return sync.syncYesterday("owner-a", DAY.plusDays(1), ZONE,
-            Set.of("example.listed", "example.unused"));
+        return sync.syncPendingDays("owner-a", DAY.plusDays(1), ZONE,
+            Set.of("example.listed", "example.unused"), cursor);
+    }
+
+    private static final class Pending implements UsageSync.Cursor {
+        LocalDate day;
+
+        Pending(LocalDate day) {
+            this.day = day;
+        }
+
+        @Override public LocalDate nextDay() {
+            return day;
+        }
+
+        @Override public boolean acknowledge(LocalDate expected, LocalDate next) {
+            assertEquals(day, expected);
+            day = next;
+            return true;
+        }
     }
 
     private static final class Fixture implements UsageSync.Source {
@@ -122,17 +185,17 @@ public final class UsageSyncTest {
             ForegroundUsage totals = new ForegroundUsage(start, end, apps,
                 app -> app.equals("example.player") ? "audio" : "social");
             // Two social apps overlap at midnight. Their category counts elapsed time once.
-            totals.accept(start - MINUTE, RESUMED, "example.listed");
-            totals.accept(start + 4 * MINUTE, RESUMED, "example.other");
-            totals.accept(start + 6 * MINUTE, SCREEN_OFF, null);
-            totals.accept(start + 8 * MINUTE, LOCKED, null);
-            totals.accept(start + 10 * MINUTE, SCREEN_ON, null);
-            totals.accept(start + 12 * MINUTE, UNLOCKED, null);
-            totals.accept(start + 15 * MINUTE, PAUSED, "example.listed");
-            totals.accept(start + 22 * MINUTE, RESET, null);
+            totals.accept(start - MINUTE, RESUMED, "example.listed", null);
+            totals.accept(start + 4 * MINUTE, RESUMED, "example.other", null);
+            totals.accept(start + 6 * MINUTE, SCREEN_OFF, null, null);
+            totals.accept(start + 8 * MINUTE, LOCKED, null, null);
+            totals.accept(start + 10 * MINUTE, SCREEN_ON, null, null);
+            totals.accept(start + 12 * MINUTE, UNLOCKED, null, null);
+            totals.accept(start + 15 * MINUTE, PAUSED, "example.listed", null);
+            totals.accept(start + 22 * MINUTE, RESET, null, null);
             // The final session crosses midnight and stops at the sought day's end.
-            totals.accept(end - 7 * MINUTE, RESUMED, "example.player");
-            totals.accept(end + 9 * MINUTE, PAUSED, "example.player");
+            totals.accept(end - 7 * MINUTE, RESUMED, "example.player", null);
+            totals.accept(end + 9 * MINUTE, PAUSED, "example.player", null);
             afterRead.run();
             return totals.finish();
         }

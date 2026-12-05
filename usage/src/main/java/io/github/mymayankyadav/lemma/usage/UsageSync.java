@@ -13,6 +13,11 @@ final class UsageSync {
         List<UsageHost.Row> rows(long lookback, long start, long end, Set<String> listed) throws IOException;
     }
 
+    interface Cursor {
+        LocalDate nextDay();
+        boolean acknowledge(LocalDate expected, LocalDate next);
+    }
+
     enum Result { SYNCED, DISABLED, PERMISSION_REQUIRED, RETRY }
 
     private final UsageHost host;
@@ -25,14 +30,35 @@ final class UsageSync {
         this.enabled = enabled;
     }
 
-    Result syncYesterday(String owner, LocalDate today, ZoneId zone, Set<String> listed) {
+    Result syncPendingDays(String owner, LocalDate today, ZoneId zone, Set<String> listed, Cursor cursor) {
         if (!isCurrent(owner)) return Result.DISABLED;
-        LocalDate day = today.minusDays(1);
+        LocalDate next = cursor.nextDay();
+        if (next == null) return Result.DISABLED;
+
+        // UsageStats retains a short rolling event history. Avoid replaying old dates as zeroes.
+        LocalDate oldest = today.minusDays(3);
+        LocalDate day = next.isBefore(oldest) ? oldest : next;
+        while (day.isBefore(today)) {
+            Result result = syncDay(owner, day, zone, listed);
+            if (result != Result.SYNCED) return result;
+            if (!isCurrent(owner)) return Result.DISABLED;
+            LocalDate following = day.plusDays(1);
+            if (!cursor.acknowledge(next, following)) return Result.RETRY;
+            next = following;
+            day = following;
+        }
+        return Result.SYNCED;
+    }
+
+    private Result syncDay(String owner, LocalDate day, ZoneId zone, Set<String> listed) {
+        if (!isCurrent(owner)) return Result.DISABLED;
+        long start = midnight(day, zone);
+        long end = midnight(day.plusDays(1), zone);
+        if (start >= end) return Result.SYNCED;
         try {
             if (!source.hasUsageAccess()) return Result.PERMISSION_REQUIRED;
             if (!isCurrent(owner)) return Result.DISABLED;
-            List<UsageHost.Row> rows = source.rows(midnight(day.minusDays(2), zone), midnight(day, zone),
-                midnight(today, zone), listed);
+            List<UsageHost.Row> rows = source.rows(midnight(day.minusDays(2), zone), start, end, listed);
             if (!isCurrent(owner)) return Result.DISABLED;
             if (!source.hasUsageAccess()) return Result.PERMISSION_REQUIRED;
             if (!isCurrent(owner)) return Result.DISABLED;
