@@ -8,4 +8,7 @@
     <instrumentation android:name="io.github.mymayankyadav.lemma.gateway.keys.KeyInstrumentation"
         android:targetPackage="io.github.mymayankyadav.lemma.a5fixture"
         android:label="Lemma A5 Keystore checks"/>
+    <instrumentation android:name="io.github.mymayankyadav.lemma.gateway.keys.ApprovalInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.a5fixture"
+        android:label="Lemma A18 approval checks"/>
 </manifest>

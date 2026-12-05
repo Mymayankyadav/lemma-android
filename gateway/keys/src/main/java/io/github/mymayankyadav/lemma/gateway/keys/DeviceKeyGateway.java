@@ -112,6 +112,25 @@ public final class DeviceKeyGateway {
         return new SignedDeviceResult(context, result, signature);
     }
 
+    void requireCurrentRegistration(Registration registration) throws GeneralSecurityException {
+        requireEnabled();
+        if (registration == null || registration.gateway != this
+                || !registration.deviceKey.equals(AppDevicePublicKey.encode(keys.ensurePublicKey()))) {
+            throw new InvalidKeyException("Expected this gateway's current device registration");
+        }
+    }
+
+    UUID registerApprovalCompanion(Registration device, String accessToken, byte[] approvalSpki)
+            throws GeneralSecurityException, IOException {
+        requireCurrentRegistration(device);
+        String publicKey = AppDevicePublicKey.encode(approvalSpki);
+        if (device.deviceKey.equals(publicKey)) throw new InvalidKeyException("The approval key must be separate");
+        UUID id = registrationClient.register(device.accountId, accessToken, "a18:" + publicKey,
+            "a18:" + device.deviceId);
+        if (id == null || id.equals(device.deviceId)) throw new IOException("Invalid approval registration receipt");
+        return id;
+    }
+
     private void requireEnabled() {
         if (!enabled) throw new IllegalStateException("Gateway device keys are disabled");
     }
