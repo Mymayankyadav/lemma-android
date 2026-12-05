@@ -76,6 +76,7 @@ public final class ScreenTimeSettingsActivity extends Activity {
         boolean signedIn = current();
         boolean supported = UsageStatsSource.supported();
         boolean enabled = signedIn && supported && consent.enabled();
+        boolean scheduled = enabled && DailyUsageJob.schedule(this);
         boolean access = enabled && source.hasUsageAccess();
         toggle.setEnabled(signedIn && supported);
         toggle.setText(enabled ? "Turn Screen time off" : "Turn Screen time on");
@@ -85,7 +86,7 @@ public final class ScreenTimeSettingsActivity extends Activity {
         else if (!supported) status.setText("Screen time requires Android 9 or later.");
         else if (!enabled) status.setText("Screen time is off.");
         else if (!access) status.setText("Allow Usage Access in Android settings.");
-        else if (DailyUsageJob.schedule(this)) status.setText("Daily Screen time sync is scheduled.");
+        else if (scheduled) status.setText("Daily Screen time sync is scheduled.");
         else status.setText("Daily Screen time sync could not be scheduled.");
     }
 
