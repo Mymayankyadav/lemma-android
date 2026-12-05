@@ -44,6 +44,7 @@ final class MailVault {
     private static final Map<Path, Set<Runnable>> ACCOUNT_LISTENERS = new HashMap<>();
     private static final String INDEX_PREFIX = "index-";
     private static final String BODY_PREFIX = "body-";
+    private static final String TEMP_PREFIX = "sealed-";
     private final Path root;
     private final String scope;
     private final Key key;
@@ -72,8 +73,7 @@ final class MailVault {
             synchronized (STORAGE_LOCK) {
                 write(AUTH, plain.array(), null);
                 replaced = true;
-                clearFiles(INDEX_PREFIX);
-                clearFiles(BODY_PREFIX);
+                clearCachedMail();
             }
         } finally {
             Arrays.fill(plain.array(), (byte) 0);
@@ -215,7 +215,7 @@ final class MailVault {
 
     void purgeExpired(Instant now) throws IOException {
         synchronized (STORAGE_LOCK) {
-            purgeBodyFiles(root, FileTime.from(now.minus(BODY_TTL)));
+            purgeCacheFiles(root, FileTime.from(now.minus(BODY_TTL)));
         }
     }
 
@@ -225,13 +225,15 @@ final class MailVault {
             if (!Files.isDirectory(cache, LinkOption.NOFOLLOW_LINKS)) return;
             FileTime oldest = FileTime.from(now.minus(BODY_TTL));
             try (DirectoryStream<Path> scopes = Files.newDirectoryStream(cache)) {
-                for (Path scope : scopes) purgeBodyFiles(scope, oldest);
+                for (Path scope : scopes) purgeCacheFiles(scope, oldest);
             }
         }
     }
 
-    private static void purgeBodyFiles(Path directory, FileTime oldest) throws IOException {
+    private static void purgeCacheFiles(Path directory, FileTime oldest) throws IOException {
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        // Active writes hold STORAGE_LOCK, so any temporary files here are from interrupted writes.
+        clearFiles(directory, TEMP_PREFIX);
         try (DirectoryStream<Path> bodies = Files.newDirectoryStream(directory, BODY_PREFIX + "*")) {
             for (Path entry : bodies) {
                 if (Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)
@@ -247,17 +249,22 @@ final class MailVault {
         try {
             synchronized (STORAGE_LOCK) {
                 disconnected = Files.deleteIfExists(root.resolve(AUTH));
-                clearFiles(INDEX_PREFIX);
-                clearFiles(BODY_PREFIX);
+                clearCachedMail();
             }
         } finally {
             if (disconnected) notifyAccountChanged();
         }
     }
 
-    private void clearFiles(String prefix) throws IOException {
-        if (!Files.isDirectory(root)) return;
-        try (DirectoryStream<Path> entries = Files.newDirectoryStream(root, prefix + "*")) {
+    private void clearCachedMail() throws IOException {
+        clearFiles(root, TEMP_PREFIX);
+        clearFiles(root, INDEX_PREFIX);
+        clearFiles(root, BODY_PREFIX);
+    }
+
+    private static void clearFiles(Path directory, String prefix) throws IOException {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory, prefix + "*")) {
             for (Path entry : entries) Files.deleteIfExists(entry);
         }
     }
@@ -270,7 +277,7 @@ final class MailVault {
         byte[] iv = cipher.getIV();
         if (iv.length != IV_BYTES) throw new GeneralSecurityException("Invalid AES-GCM IV");
         byte[] encrypted = cipher.doFinal(plain);
-        Path temporary = Files.createTempFile(root, "sealed-", ".tmp");
+        Path temporary = Files.createTempFile(root, TEMP_PREFIX, ".tmp");
         try {
             ByteBuffer sealed = ByteBuffer.allocate(IV_BYTES + encrypted.length).put(iv).put(encrypted);
             sealed.flip();

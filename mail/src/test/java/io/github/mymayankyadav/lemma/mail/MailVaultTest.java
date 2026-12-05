@@ -124,6 +124,37 @@ public final class MailVaultTest {
         assertEquals(body, current.readBody(currentRevision, POINTER, expiry));
     }
 
+    @Test public void maintenanceAndLoginChangesRemoveAbandonedEncryptedWrites() throws Exception {
+        Path root = files.newFolder().toPath();
+        SecretKey key = KeyGenerator.getInstance("AES").generateKey();
+        MailVault vault = new MailVault(root, "owner-a", ENDPOINT, () -> key);
+        String revision = saveLogin(vault, "first-fixture-value");
+        MailBody body = new MailBody("fixture body", false);
+        assertTrue(vault.cacheBody(revision, POINTER, body, NOW));
+
+        Path stored;
+        try (var paths = Files.walk(root)) {
+            stored = paths.filter(path -> path.getFileName().toString().startsWith("body-"))
+                .findFirst().orElseThrow();
+        }
+        byte[] sealed = Files.readAllBytes(stored);
+        Path interrupted = stored.resolveSibling("sealed-interrupted.tmp");
+        Files.write(interrupted, sealed);
+
+        MailVault.purgeExpired(root, NOW);
+
+        assertFalse(Files.exists(interrupted));
+        assertEquals(body, vault.readBody(revision, POINTER, NOW));
+
+        Files.write(interrupted, sealed);
+        saveLogin(vault, "second-fixture-value");
+        assertFalse(Files.exists(interrupted));
+
+        Files.write(interrupted, sealed);
+        vault.disconnect();
+        assertFalse(Files.exists(interrupted));
+    }
+
     @Test public void replacedOrDisconnectedLoginCannotPublishAnInflightBody() throws Exception {
         Path root = files.newFolder().toPath();
         SecretKey key = KeyGenerator.getInstance("AES").generateKey();

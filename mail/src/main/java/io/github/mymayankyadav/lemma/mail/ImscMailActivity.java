@@ -246,11 +246,11 @@ public final class ImscMailActivity extends Activity {
                         return;
                     }
                     body = imap.body(credential, message.pointer());
+                    ImscMailJob.scheduleCacheExpiry(this);
                     if (!current() || !vault.cacheBody(revision, message.pointer(), body, Instant.now())) {
                         discardOpenedBody();
                         return;
                     }
-                    ImscMailJob.scheduleCacheExpiry(this);
                 }
                 MailBody result = body;
                 finish("", () -> showBody(revision, message.subject(), result));
