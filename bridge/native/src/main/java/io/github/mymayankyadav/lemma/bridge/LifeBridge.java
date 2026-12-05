@@ -16,7 +16,7 @@ import org.json.JSONObject;
 
 /** Dispatches a closed set of Life calls against the app's native owner session. */
 public final class LifeBridge {
-    public static final int BRIDGE_VERSION = 2;
+    public static final int BRIDGE_VERSION = LifeBridgeFacade.BRIDGE_VERSION;
     private static final int MAX_INTAKE_APPS = 100;
     private static final Pattern PACKAGE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+");
 
@@ -49,7 +49,9 @@ public final class LifeBridge {
         MEMORY_SIGNALS("memorySignals", "enabled", "categories"),
         MAIL_IMAP_STATUS("mailImapStatus"),
         MAIL_IMAP_CONNECT("mailImapConnect", "host", "port", "user"),
-        DEVICE_REVOKE_SELF("deviceRevokeSelf");
+        DEVICE_REVOKE_SELF("deviceRevokeSelf"),
+        SET_SECURE_WINDOW("setSecureWindow", "enabled"),
+        CONFIRM_APP_LOCK("confirmAppLock");
 
         private final String wireName;
         private final List<String> requestKeys;
@@ -61,6 +63,26 @@ public final class LifeBridge {
 
         public String wireName() {
             return wireName;
+        }
+
+        static Method fromWireName(String wireName) {
+            for (Method method : values()) {
+                if (method.wireName.equals(wireName)) return method;
+            }
+            return null;
+        }
+
+        String securityResultField() {
+            return switch (this) {
+                case SET_SECURE_WINDOW -> "ok";
+                case CONFIRM_APP_LOCK -> "authenticated";
+                default -> null;
+            };
+        }
+
+        JSONObject failure(String error) {
+            String field = securityResultField();
+            return field == null ? LifeBridge.failure(error) : securityResult(field, false);
         }
 
         private boolean allowsKeys(JSONObject request) {
@@ -99,6 +121,11 @@ public final class LifeBridge {
         boolean openRestrictedSettingsHelp();
     }
 
+    interface AppSecurity {
+        void setSecureWindow(boolean enabled, Consumer<Boolean> complete);
+        void confirmAppLock(Consumer<Boolean> complete);
+    }
+
     /** Installed by the app in native code. Requests carry no account or session identity. */
     public interface Host {
         /** A thread-safe read so Capacitor can bind the owner before posting to the UI thread. */
@@ -115,27 +142,30 @@ public final class LifeBridge {
 
     private final Host host;
     private final NotificationAccess notificationAccess;
+    private final AppSecurity appSecurity;
     private final BooleanSupplier enabled;
     private final RulesBridge rules;
     private final IntakeStore intake;
 
-    LifeBridge(Host host, RulesBridge rules, NotificationAccess notificationAccess, BooleanSupplier enabled) {
+    LifeBridge(Host host, RulesBridge rules, NotificationAccess notificationAccess, AppSecurity appSecurity,
+            BooleanSupplier enabled) {
         this.host = Objects.requireNonNull(host);
         this.notificationAccess = Objects.requireNonNull(notificationAccess);
+        this.appSecurity = Objects.requireNonNull(appSecurity);
         this.enabled = Objects.requireNonNull(enabled);
         this.rules = rules;
         intake = host.intake();
     }
 
     public void dispatch(Method method, JSONObject request, OwnerSession owner, Consumer<JSONObject> reply) {
-        if (request == null || !method.allowsKeys(request)) {
-            reply.accept(failure("invalid_request"));
-            return;
-        }
         try {
+            if (request == null || !method.allowsKeys(request)) {
+                reply.accept(method.failure("invalid_request"));
+                return;
+            }
             boolean active = enabled.getAsBoolean();
             if (active && !Objects.equals(owner, host.currentOwner())) {
-                reply.accept(failure("state_changed"));
+                reply.accept(method.failure("state_changed"));
                 return;
             }
             if (method == Method.LIFE_CAPABILITIES) {
@@ -143,7 +173,7 @@ public final class LifeBridge {
                 return;
             }
             if (!active) {
-                reply.accept(failure("unsupported"));
+                reply.accept(method.failure("unsupported"));
                 return;
             }
             switch (method) {
@@ -154,10 +184,22 @@ public final class LifeBridge {
                 }
                 case INTAKE_SETTINGS, INTAKE_SET, OPEN_NOTIFICATION_ACCESS, OPEN_RESTRICTED_SETTINGS_HELP ->
                     reply.accept(dispatchIntake(method, request, owner));
+                case SET_SECURE_WINDOW, CONFIRM_APP_LOCK -> dispatchSecurity(method, request, reply);
                 default -> reply.accept(failure("unsupported"));
             }
         } catch (RuntimeException | JSONException unavailable) {
-            reply.accept(failure("unavailable"));
+            reply.accept(method.failure("unavailable"));
+        }
+    }
+
+    private void dispatchSecurity(Method method, JSONObject request, Consumer<JSONObject> reply) {
+        Consumer<Boolean> complete = accepted -> reply.accept(
+            securityResult(method.securityResultField(), Boolean.TRUE.equals(accepted)));
+        if (method == Method.SET_SECURE_WINDOW) {
+            if (request.opt("enabled") instanceof Boolean setting) appSecurity.setSecureWindow(setting, complete);
+            else complete.accept(false);
+        } else {
+            appSecurity.confirmAppLock(complete);
         }
     }
 
@@ -233,6 +275,14 @@ public final class LifeBridge {
     static JSONObject failure(String error) {
         try {
             return new JSONObject().put("ok", false).put("error", error);
+        } catch (JSONException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private static JSONObject securityResult(String field, boolean accepted) {
+        try {
+            return new JSONObject().put(field, accepted);
         } catch (JSONException impossible) {
             throw new AssertionError(impossible);
         }

@@ -10,6 +10,10 @@ const unsupported = {ok: false, error: 'unsupported'};
 const invalidRequest = {ok: false, error: 'invalid_request'};
 const unavailable = {ok: false, error: 'unavailable'};
 const nativeOptions = {enabled: () => true, ownerSession: () => 'fixture-session'};
+const securityMethods = [
+  {method: 'setSecureWindow', request: {enabled: true}, field: 'ok'},
+  {method: 'confirmAppLock', request: undefined, field: 'authenticated'},
+];
 const policyRevision = 'a'.repeat(64);
 const defaultsRevision = 'b'.repeat(64);
 const signatureBase64 = 'MAYCAQECAQE=';
@@ -87,14 +91,16 @@ function createCore() {
   };
 }
 
-test('the web facade forwards all 29 declared methods and consumes the shared wire fixtures', async t => {
-  assert.equal(LIFE_METHODS.length, 29);
+test('the web facade forwards all 31 declared methods and consumes the shared wire fixtures', async t => {
+  assert.equal(LIFE_METHODS.length, 31);
   assert.deepEqual(new Set(fixtures.map(fixture => fixture.method)), new Set(LIFE_METHODS));
   for (const fixture of fixtures) {
     await t.test(fixture.name, async () => {
       const request = fixture.request ?? {};
       const {host, calls} = createHost(method => {
-        if (method === 'lifeCapabilities' && fixture.method !== method) return capabilityResponse();
+        if (method === 'lifeCapabilities' && fixture.method !== method) {
+          return capabilityResponse({enabled: fixture.scenario !== 'disabled'});
+        }
         return fixture.result;
       });
       await withWindow(host, async () => {
@@ -103,9 +109,15 @@ test('the web facade forwards all 29 declared methods and consumes the shared wi
         assert.deepEqual(result, fixture.result);
         // The web edge rejects malformed JSON before a phone call. The native suite
         // exercises the same malformed cases against the platform boundary directly.
+        if (fixture.scenario === 'invalid_security_request') {
+          assert.deepEqual(calls, []);
+          return;
+        }
         if (result.ok === false && result.error === 'invalid_request' && calls.length === 0) return;
         const expected = [{method: 'lifeCapabilities', request: {}}];
-        if (fixture.method !== 'lifeCapabilities') expected.push({method: fixture.method, request});
+        if (fixture.method !== 'lifeCapabilities' && fixture.scenario !== 'disabled') {
+          expected.push({method: fixture.method, request});
+        }
         assert.deepEqual(calls, expected);
       });
     });
@@ -167,8 +179,8 @@ test('the adapter requires one registered promise header for the plugin and the 
   });
 });
 
-test('only the exact enabled v2 handshake dispatches a Life operation', async () => {
-  for (const value of [1, 3, '2', null]) {
+test('only the exact enabled v3 handshake dispatches a Life operation', async () => {
+  for (const value of [1, 2, 4, '3', null]) {
     const {host, calls} = createHost(() => capabilityResponse({bridgeVersion: value}));
     await withWindow(host, async () => {
       const {life} = extendPlatformPort(createCore(), nativeOptions);
@@ -183,6 +195,83 @@ test('only the exact enabled v2 handshake dispatches a Life operation', async ()
       assert.deepEqual(await life.rulesGet(), unsupported);
       assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities']);
     });
+  }
+});
+
+test('both security methods require their own promise headers in Life discovery', async () => {
+  const {host, calls, methods} = createHost();
+  const {life} = extendPlatformPort(createCore(), nativeOptions);
+  await withWindow(host, async () => {
+    for (const {method, request, field} of securityMethods) {
+      const entry = methods.find(entry => entry.name === method);
+      assert.equal(entry.rtype, 'promise');
+      entry.rtype = 'callback';
+      assert.deepEqual(await life[method](request), {[field]: false});
+      entry.rtype = 'promise';
+    }
+  });
+  assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities', 'lifeCapabilities']);
+});
+
+test('security methods accept only one own boolean field in the reply', async () => {
+  for (const {method, request, field} of securityMethods) {
+    const success = {[field]: true};
+    const failure = {[field]: false};
+    let readAccessor = false;
+    const accessor = {get [field]() { readAccessor = true; return true; }};
+    const badResponses = [
+      true, null, {}, [success], {...success, extra: true}, {[field]: 'true'},
+      {...success, [Symbol('extra')]: true}, Object.create(success), accessor,
+    ];
+    for (const [response, expected] of [[success, success], [failure, failure], ...badResponses.map(value => [value, failure])]) {
+      const {host, calls} = createHost(name => name === 'lifeCapabilities' ? capabilityResponse() : response);
+      await withWindow(host, async () => {
+        const {life} = extendPlatformPort(createCore(), nativeOptions);
+        assert.deepEqual(await life[method](request), expected);
+      });
+      assert.deepEqual(calls.at(-1), {method, request: request ?? {}});
+    }
+    assert.equal(readAccessor, false);
+  }
+});
+
+test('security methods resolve false when discovery or native dispatch fails', async () => {
+  const hostileCapabilities = {get browser() { throw new Error('fixture capability unavailable'); }};
+  for (const {method, request, field} of securityMethods) {
+    const failureScenarios = [
+      {reply: () => Promise.reject(new Error('fixture handshake unavailable')), calls: ['lifeCapabilities']},
+      {reply: () => capabilityResponse({capabilities: hostileCapabilities}), calls: ['lifeCapabilities']},
+      {
+        reply: name => name === 'lifeCapabilities'
+          ? capabilityResponse()
+          : Promise.reject(new Error('fixture transport unavailable')),
+        calls: ['lifeCapabilities', method],
+      },
+    ];
+    for (const scenario of failureScenarios) {
+      const {host, calls} = createHost(scenario.reply);
+      await withWindow(host, async () => {
+        const {life} = extendPlatformPort(createCore(), nativeOptions);
+        assert.deepEqual(await life[method](request), {[field]: false});
+      });
+      assert.deepEqual(calls.map(call => call.method), scenario.calls);
+    }
+  }
+});
+
+test('security successes are retired if the workspace owner changes during dispatch', async () => {
+  for (const {method, request, field} of securityMethods) {
+    let ownerSession = 'fixture-old-session';
+    const {host, calls} = createHost(name => {
+      if (name === 'lifeCapabilities') return capabilityResponse();
+      ownerSession = 'fixture-new-session';
+      return {[field]: true};
+    });
+    await withWindow(host, async () => {
+      const {life} = extendPlatformPort(createCore(), {...nativeOptions, ownerSession: () => ownerSession});
+      assert.deepEqual(await life[method](request), {[field]: false});
+    });
+    assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities', method]);
   }
 });
 

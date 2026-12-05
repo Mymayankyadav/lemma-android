@@ -91,6 +91,18 @@ public class LemmaNativePlugin extends Plugin {
         });
     }
 
+    // ---- app security --------------------------------------------------------------------------------------------
+
+    @PluginMethod
+    public void setSecureWindow(PluginCall call) {
+        AppSecurityBridge.setSecureWindow(getBridge(), call);
+    }
+
+    @PluginMethod
+    public void confirmAppLock(PluginCall call) {
+        AppSecurityBridge.confirmAppLock(getBridge(), call);
+    }
+
     // ---- session -------------------------------------------------------------------------------------------------
 
     @PluginMethod

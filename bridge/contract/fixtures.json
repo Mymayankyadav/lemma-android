@@ -6,7 +6,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 2,
+        "bridgeVersion": 3,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -31,7 +31,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 2,
+        "bridgeVersion": 3,
         "enabled": false,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -57,7 +57,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 2,
+        "bridgeVersion": 3,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -325,6 +325,94 @@
       "method": "deviceRevokeSelf",
       "request": {},
       "result": {"ok":false,"error":"unsupported"}
+    },
+    {
+      "name": "screen protection enabled",
+      "method": "setSecureWindow",
+      "request": {"enabled":true},
+      "result": {"ok":true}
+    },
+    {
+      "name": "screen protection disabled",
+      "method": "setSecureWindow",
+      "request": {"enabled":false},
+      "result": {"ok":true}
+    },
+    {
+      "name": "screen protection requires the enabled setting",
+      "method": "setSecureWindow",
+      "request": {},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "screen protection refuses a string setting",
+      "method": "setSecureWindow",
+      "request": {"enabled":"true"},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "screen protection refuses a null setting",
+      "method": "setSecureWindow",
+      "request": {"enabled":null},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "screen protection refuses additional fields",
+      "method": "setSecureWindow",
+      "request": {"enabled":true,"window":"fixture"},
+      "result": {"ok":false},
+      "scenario": "invalid_security_request"
+    },
+    {
+      "name": "default-off bridge refuses screen protection",
+      "method": "setSecureWindow",
+      "request": {"enabled":true},
+      "result": {"ok":false},
+      "scenario": "disabled"
+    },
+    {
+      "name": "screen protection failure yields a plain boolean status",
+      "method": "setSecureWindow",
+      "request": {"enabled":true},
+      "result": {"ok":false},
+      "scenario": "security_runtime_failure"
+    },
+    {
+      "name": "app lock accepts system authentication",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":true}
+    },
+    {
+      "name": "app lock cancellation returns false",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":false},
+      "scenario": "lock_cancelled"
+    },
+    {
+      "name": "app lock exception returns false",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":false},
+      "scenario": "security_runtime_failure"
+    },
+    {
+      "name": "default-off bridge refuses app lock confirmation",
+      "method": "confirmAppLock",
+      "request": {},
+      "result": {"authenticated":false},
+      "scenario": "disabled"
+    },
+    {
+      "name": "app lock confirmation refuses any supplied fields",
+      "method": "confirmAppLock",
+      "request": {"credential":"fixture"},
+      "result": {"authenticated":false},
+      "scenario": "invalid_security_request"
     },
     {
       "name": "mail passwords are not bridge fields",

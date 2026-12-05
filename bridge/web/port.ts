@@ -13,6 +13,7 @@ import {
   type LifeFailure,
   type LifeMethod,
   type LifeResult,
+  type LifeSecurityMethod,
   type RuleProof,
 } from './contract.ts';
 import {LIFE_METHODS, readLifeRequest, type WireObject} from './requests.ts';
@@ -62,12 +63,25 @@ const unsupported = Object.freeze({ok: false, error: 'unsupported'} as const);
 const unavailable = Object.freeze({ok: false, error: 'unavailable'} as const);
 const invalidRequest = Object.freeze({ok: false, error: 'invalid_request'} as const);
 const stateChanged = Object.freeze({ok: false, error: 'state_changed'} as const);
+const securityResponseFields = {setSecureWindow: 'ok', confirmAppLock: 'authenticated'} as const;
 const POLICY_EDIT_DOMAIN = 'org.lemma.browser.rules/policy-edit/v1';
 const SESSION_EXCEPTION_DOMAIN = 'org.lemma.browser.rules/class-relaxation/v1';
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isSecurityMethod(method: LifeMethod): method is LifeSecurityMethod {
+  return Object.hasOwn(securityResponseFields, method);
+}
+
+function securityResult(method: LifeSecurityMethod, success: boolean): LifeResult<LifeSecurityMethod> {
+  return method === 'setSecureWindow' ? {ok: success} : {authenticated: success};
+}
+
+function methodFailure(method: LifeMethod, failure: LifeFailure): LifeResult<LifeMethod> {
+  return isSecurityMethod(method) ? securityResult(method, false) : failure;
 }
 
 function advertised(capacitor: LifeCapacitor, method: LifeMethod): boolean {
@@ -159,7 +173,11 @@ function readAppliedChanges(response: Record<string, unknown>, request: WireObje
   return {ok: true, applied, changes: accepted};
 }
 
-async function dispatch(transport: Transport, method: LifeMethod, body: WireObject): Promise<WireSuccess | LifeFailure> {
+async function dispatch(
+  transport: Transport,
+  method: Exclude<LifeMethod, LifeSecurityMethod>,
+  body: WireObject,
+): Promise<WireSuccess | LifeFailure> {
   try {
     const response = await transport.send.call(transport.capacitor, LIFE_PLUGIN_NAME, method, body);
     if (!isRecord(response)) return unavailable;
@@ -169,6 +187,28 @@ async function dispatch(transport: Transport, method: LifeMethod, body: WireObje
   } catch {
     return unavailable;
   }
+}
+
+async function dispatchSecurity(
+  transport: Transport,
+  method: LifeSecurityMethod,
+  body: WireObject,
+): Promise<LifeResult<LifeSecurityMethod>> {
+  try {
+    const response = await transport.send.call(transport.capacitor, LIFE_PLUGIN_NAME, method, body);
+    const key = securityResponseFields[method];
+    if (isRecord(response)) {
+      const prototype = Object.getPrototypeOf(response);
+      const keys = Reflect.ownKeys(response);
+      if ((prototype === Object.prototype || prototype === null) && keys.length === 1 && keys[0] === key) {
+        const field = Object.getOwnPropertyDescriptor(response, key);
+        return securityResult(method, field?.enumerable === true && field.value === true);
+      }
+    }
+  } catch {
+    // A rejected or invalid native reply fails closed.
+  }
+  return securityResult(method, false);
 }
 
 async function capabilities(transport: Transport): Promise<LifeResult<'lifeCapabilities'>> {
@@ -195,26 +235,31 @@ export function extendPlatformPort<Native extends object, Capabilities extends C
 ): PlatformPortWithLife<Native, Capabilities> {
   async function invoke(method: LifeMethod, input?: unknown): Promise<LifeResult<LifeMethod>> {
     const transport = getTransport(core, options, 'lifeCapabilities');
-    if (!transport) return unsupported;
+    if (!transport) return methodFailure(method, unsupported);
     const argumentsOnWire = readLifeRequest(method, input);
-    if (!argumentsOnWire) return invalidRequest;
+    if (!argumentsOnWire) return methodFailure(method, invalidRequest);
     const status = await capabilities(transport);
-    if (!status.ok) return status;
+    if (!status.ok) return methodFailure(method, status);
     const current = getTransport(core, options, method);
-    if (!sameTransport(current, transport)) return unsupported;
-    if (current.ownerSession !== transport.ownerSession) return stateChanged;
+    if (!sameTransport(current, transport)) return methodFailure(method, unsupported);
+    if (current.ownerSession !== transport.ownerSession) return methodFailure(method, stateChanged);
     if (method === 'lifeCapabilities') return status;
-    if (!status.enabled) return unsupported;
+    if (!status.enabled) return methodFailure(method, unsupported);
     // The matching contract version determines each method's success payload.
-    const result = await dispatch(current, method, argumentsOnWire);
+    const result = isSecurityMethod(method)
+      ? await dispatchSecurity(current, method, argumentsOnWire)
+      : await dispatch(current, method, argumentsOnWire) as LifeResult<LifeMethod>;
     const settled = getTransport(core, options, method);
-    if (!sameTransport(settled, current)) return unsupported;
-    return settled.ownerSession === current.ownerSession ? result as LifeResult<LifeMethod> : stateChanged;
+    if (!sameTransport(settled, current)) return methodFailure(method, unsupported);
+    return settled.ownerSession === current.ownerSession ? result : methodFailure(method, stateChanged);
   }
 
-  const life = Object.fromEntries(LIFE_METHODS.map(method =>
-    [method, (input?: unknown) => invoke(method, input)],
-  )) as LifeBridge;
+  const life = Object.fromEntries(LIFE_METHODS.map(method => [
+    method,
+    isSecurityMethod(method)
+      ? (input?: unknown) => invoke(method, input).catch(() => securityResult(method, false))
+      : (input?: unknown) => invoke(method, input),
+  ])) as LifeBridge;
   return {
     version: core.version,
     discover: () => core.discover(),
