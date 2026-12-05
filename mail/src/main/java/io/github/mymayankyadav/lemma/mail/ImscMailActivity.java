@@ -69,13 +69,16 @@ public final class ImscMailActivity extends Activity {
         scroll.addView(content);
         setContentView(scroll);
         refresh();
-        if (vault != null) worker.execute(() -> {
-            try {
-                vault.purgeExpired(Instant.now());
-            } catch (IOException ignored) {
-                // A later body read will enforce the encrypted expiry again.
-            }
-        });
+        if (vault != null) {
+            ImscMailJob.scheduleCacheExpiry(this);
+            worker.execute(() -> {
+                try {
+                    vault.purgeExpired(Instant.now());
+                } catch (IOException ignored) {
+                    // A later body read will enforce the encrypted expiry again.
+                }
+            });
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -210,6 +213,7 @@ public final class ImscMailActivity extends Activity {
                     body = imap.body(credential, message.pointer());
                     if (!current()) return;
                     vault.cacheBody(message.pointer(), body, Instant.now());
+                    ImscMailJob.scheduleCacheExpiry(this);
                 }
                 MailBody result = body;
                 finish("", null, () -> {

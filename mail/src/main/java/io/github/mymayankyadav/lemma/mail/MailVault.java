@@ -7,6 +7,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -32,7 +33,7 @@ final class MailVault {
     private static final int MAX_LOGIN_BYTES = 6 * MAX_FIELD + 16;
     private static final String AUTH = "account";
     private static final int MAX_INDEX_BYTES = 256 * 1024;
-    private static final Object ACCOUNT_LOCK = new Object();
+    private static final Object STORAGE_LOCK = new Object();
     private static final String INDEX_PREFIX = "index-";
     private static final String BODY_PREFIX = "body-";
     private final Path root;
@@ -59,7 +60,7 @@ final class MailVault {
         try {
             plain.putInt(user.length).put(user);
             for (char character : credential.password) plain.putChar(character);
-            synchronized (ACCOUNT_LOCK) {
+            synchronized (STORAGE_LOCK) {
                 write(AUTH, plain.array(), null);
                 clearFiles(INDEX_PREFIX);
             }
@@ -112,7 +113,7 @@ final class MailVault {
     }
 
     boolean saveIndex(String revision, MailIndexState index) throws IOException, GeneralSecurityException {
-        synchronized (ACCOUNT_LOCK) {
+        synchronized (STORAGE_LOCK) {
             if (!revision.equals(accountRevision())) return false;
             byte[] bytes = index.encode();
             try {
@@ -126,20 +127,22 @@ final class MailVault {
     }
 
     MailBody readBody(MailMessage.Pointer item, Instant now) throws IOException, GeneralSecurityException {
-        String slot = bodySlot(item);
-        byte[] plain = read(slot, MAX_CACHE_BYTES);
-        if (plain == null) return null;
-        try {
-            ByteBuffer decoded = ByteBuffer.wrap(plain);
-            if (decoded.remaining() < Long.BYTES + 1) throw new IOException("Invalid cached body");
-            if (decoded.getLong() <= now.toEpochMilli()) {
-                Files.deleteIfExists(root.resolve(slot));
-                return null;
+        synchronized (STORAGE_LOCK) {
+            String slot = bodySlot(item);
+            byte[] plain = read(slot, MAX_CACHE_BYTES);
+            if (plain == null) return null;
+            try {
+                ByteBuffer decoded = ByteBuffer.wrap(plain);
+                if (decoded.remaining() < Long.BYTES + 1) throw new IOException("Invalid cached body");
+                if (decoded.getLong() <= now.toEpochMilli()) {
+                    Files.deleteIfExists(root.resolve(slot));
+                    return null;
+                }
+                boolean html = decoded.get() != 0;
+                return new MailBody(StandardCharsets.UTF_8.decode(decoded).toString(), html);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
             }
-            boolean html = decoded.get() != 0;
-            return new MailBody(StandardCharsets.UTF_8.decode(decoded).toString(), html);
-        } finally {
-            Arrays.fill(plain, (byte) 0);
         }
     }
 
@@ -149,7 +152,9 @@ final class MailVault {
         try {
             plain.putLong(now.plus(BODY_TTL).toEpochMilli()).put((byte) (body.html() ? 1 : 0)).put(text);
             if (plain.capacity() > MAX_CACHE_BYTES) throw new IOException("Body is too large to cache");
-            write(bodySlot(item), plain.array(), now);
+            synchronized (STORAGE_LOCK) {
+                write(bodySlot(item), plain.array(), now);
+            }
         } finally {
             Arrays.fill(text, (byte) 0);
             Arrays.fill(plain.array(), (byte) 0);
@@ -157,17 +162,36 @@ final class MailVault {
     }
 
     void purgeExpired(Instant now) throws IOException {
-        if (!Files.isDirectory(root)) return;
-        FileTime oldest = FileTime.from(now.minus(BODY_TTL));
-        try (DirectoryStream<Path> bodies = Files.newDirectoryStream(root, BODY_PREFIX + "*")) {
+        synchronized (STORAGE_LOCK) {
+            purgeBodyFiles(root, FileTime.from(now.minus(BODY_TTL)));
+        }
+    }
+
+    /** Body timestamps are enough to prune accounts that are signed out or disconnected. */
+    static void purgeExpired(Path cache, Instant now) throws IOException {
+        synchronized (STORAGE_LOCK) {
+            if (!Files.isDirectory(cache, LinkOption.NOFOLLOW_LINKS)) return;
+            FileTime oldest = FileTime.from(now.minus(BODY_TTL));
+            try (DirectoryStream<Path> scopes = Files.newDirectoryStream(cache)) {
+                for (Path scope : scopes) purgeBodyFiles(scope, oldest);
+            }
+        }
+    }
+
+    private static void purgeBodyFiles(Path directory, FileTime oldest) throws IOException {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        try (DirectoryStream<Path> bodies = Files.newDirectoryStream(directory, BODY_PREFIX + "*")) {
             for (Path entry : bodies) {
-                if (Files.getLastModifiedTime(entry).compareTo(oldest) <= 0) Files.deleteIfExists(entry);
+                if (Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)
+                    && Files.getLastModifiedTime(entry, LinkOption.NOFOLLOW_LINKS).compareTo(oldest) <= 0) {
+                    Files.deleteIfExists(entry);
+                }
             }
         }
     }
 
     void disconnect() throws IOException {
-        synchronized (ACCOUNT_LOCK) {
+        synchronized (STORAGE_LOCK) {
             Files.deleteIfExists(root.resolve(AUTH));
             clearFiles(INDEX_PREFIX);
             clearBodies();
@@ -175,7 +199,9 @@ final class MailVault {
     }
 
     void clearBodies() throws IOException {
-        clearFiles(BODY_PREFIX);
+        synchronized (STORAGE_LOCK) {
+            clearFiles(BODY_PREFIX);
+        }
     }
 
     private void clearFiles(String prefix) throws IOException {

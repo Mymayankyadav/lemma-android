@@ -95,4 +95,31 @@ public final class MailVaultTest {
         assertNull(vault.readBody(POINTER, NOW));
         assertFalse(vault.hasAccount());
     }
+
+    @Test public void offlineMaintenanceDeletesExpiredBodiesAcrossAccounts() throws Exception {
+        Path root = files.newFolder().toPath();
+        SecretKey key = KeyGenerator.getInstance("AES").generateKey();
+        MailVault signedOut = new MailVault(root, "previous-owner", ENDPOINT, () -> key);
+        MailVault current = new MailVault(root, "current-owner",
+            new MailHost.Server("localhost", 143, true), () -> key);
+        MailBody body = new MailBody("synthetic body", false);
+        try (MailCredential login = new MailCredential("fixture-account", "fixture-secret".toCharArray())) {
+            signedOut.saveAccount(login);
+        }
+        signedOut.cacheBody(POINTER, body, NOW);
+        Path expiredFile;
+        try (var paths = Files.walk(root)) {
+            expiredFile = paths.filter(p -> p.getFileName().toString().startsWith("body-"))
+                .findFirst().orElseThrow();
+        }
+        Instant expiry = NOW.plus(MailVault.BODY_TTL);
+        current.cacheBody(POINTER, body, expiry.minusSeconds(1));
+
+        MailVault.purgeExpired(root, expiry);
+
+        assertFalse(Files.exists(expiredFile));
+        assertTrue(signedOut.hasAccount());
+        assertEquals(body, current.readBody(POINTER, expiry));
+    }
+
 }

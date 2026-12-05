@@ -13,6 +13,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.time.Instant;
 import java.util.HashMap;
@@ -25,12 +27,15 @@ import java.util.concurrent.TimeUnit;
 public final class ImscMailJob extends JobService {
     private static final int PERIODIC = 0x4c4d49;
     private static final int ON_OPEN = 0x4c4d4f;
+    private static final int CACHE_EXPIRY = 0x4c4d45;
+    private static final long PERIOD = TimeUnit.HOURS.toMillis(4);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Map<Integer, Running> running = new HashMap<>();
 
-    /** Called by a signed-in host on app open. The local connection must already be enabled. */
+    /** Refreshes the enabled inbox and checks its cache when the host opens. */
     public static void onAppOpened(Context context) {
+        scheduleCacheExpiry(context);
         schedule(context, PERIODIC);
         schedule(context, ON_OPEN);
     }
@@ -39,15 +44,19 @@ public final class ImscMailJob extends JobService {
         schedule(context, PERIODIC);
     }
 
+    static void scheduleCacheExpiry(Context context) {
+        schedule(context, CACHE_EXPIRY);
+    }
+
     private static void schedule(Context context, int id) {
-        Connection connection = connected(context);
-        if (connection == null) return;
+        if (id == PERIODIC ? connected(context) == null : !Files.isDirectory(cachePath(context))) return;
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (scheduler == null || scheduler.getPendingJob(id) != null) return;
-        JobInfo.Builder config = new JobInfo.Builder(id, new ComponentName(context, ImscMailJob.class))
-            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+        JobInfo.Builder config = new JobInfo.Builder(id, new ComponentName(context, ImscMailJob.class));
+        if (id == ON_OPEN) config.setMinimumLatency(0);
+        else config.setPeriodic(PERIOD).setPersisted(true);
         if (id == PERIODIC) {
-            config.setPeriodic(TimeUnit.HOURS.toMillis(4)).setPersisted(true);
+            config.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 config.setRequiredNetwork(new NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -66,11 +75,9 @@ public final class ImscMailJob extends JobService {
 
     @Override public boolean onStartJob(JobParameters params) {
         int id = params.getJobId();
-        if (id != PERIODIC && id != ON_OPEN) return false;
-        Connection connection = connected(this);
-        if (connection == null || (id == PERIODIC && !wifi())) return false;
+        if (id != PERIODIC && id != ON_OPEN && id != CACHE_EXPIRY) return false;
         Future<?> future = worker.submit(() -> {
-            boolean retry = sync(connection, id);
+            boolean retry = runJob(id);
             main.post(() -> {
                 Running work = running.get(id);
                 if (work == null || work.params() != params) return;
@@ -80,6 +87,21 @@ public final class ImscMailJob extends JobService {
         });
         running.put(id, new Running(params, future));
         return true;
+    }
+
+    private boolean runJob(int id) {
+        try {
+            MailVault.purgeExpired(cachePath(this), Instant.now());
+        } catch (IOException unavailable) {
+            if (id == CACHE_EXPIRY) return true;
+        }
+        if (id == CACHE_EXPIRY) return false;
+        NetworkCapabilities network = activeNetwork();
+        if (network == null || (id == PERIODIC && !network.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))) {
+            return false;
+        }
+        Connection connection = connected(this);
+        return connection != null && sync(connection, id);
     }
 
     private boolean sync(Connection connection, int id) {
@@ -96,10 +118,17 @@ public final class ImscMailJob extends JobService {
     }
 
     private boolean wifi() {
-        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
-        if (manager == null) return false;
-        NetworkCapabilities network = manager.getNetworkCapabilities(manager.getActiveNetwork());
+        NetworkCapabilities network = activeNetwork();
         return network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+    }
+
+    private NetworkCapabilities activeNetwork() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        return manager == null ? null : manager.getNetworkCapabilities(manager.getActiveNetwork());
+    }
+
+    private static Path cachePath(Context context) {
+        return context.getNoBackupFilesDir().toPath().resolve("imsc-mail");
     }
 
     @Override public boolean onStopJob(JobParameters params) {
@@ -120,8 +149,7 @@ public final class ImscMailJob extends JobService {
         String owner = host.mailOwnerId();
         MailHost.Server server = host.imscServer();
         if (owner == null || owner.isEmpty() || server == null) return null;
-        MailVault vault = new MailVault(context.getNoBackupFilesDir().toPath().resolve("imsc-mail"),
-            owner, server, AndroidMailKey::get);
+        MailVault vault = new MailVault(cachePath(context), owner, server, AndroidMailKey::get);
         return vault.hasAccount() ? new Connection(host, owner, server, vault) : null;
     }
 
