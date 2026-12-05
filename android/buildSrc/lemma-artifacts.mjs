@@ -7,7 +7,7 @@ import {pathToFileURL} from 'node:url';
 import {gunzipSync} from 'node:zlib';
 
 const repository = 'Mymayankyadav/lemma';
-const workflow = `${repository}/.github/workflows/publish-artifacts.yml`;
+const signerIdentity = `https://github.com/${repository}/.github/workflows/publish-artifacts.yml@refs/heads/main`;
 const artifactNames = ['lemma-web.tar.gz', 'contracts.tar.gz', 'LemmaTokens.kt'];
 const provenanceName = 'provenance.json';
 const releaseAssetNames = [...artifactNames, provenanceName];
@@ -130,7 +130,7 @@ async function verifyProvenance(path, hashes, directory) {
             await writeFile(bundleFile, bundles.join('\n') + '\n');
             try {
                 const verified = execFileSync('gh', ['attestation', 'verify', path, '--bundle', bundleFile, '--hostname', 'github.com',
-                    '--repo', repository, '--signer-workflow', workflow, '--source-ref', 'refs/heads/main',
+                    '--repo', repository, '--cert-identity', signerIdentity, '--source-ref', 'refs/heads/main',
                     '--deny-self-hosted-runners', '--predicate-type', 'https://slsa.dev/provenance/v1', '--format', 'json'],
                 {stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: maxBundleBytes, timeout: 180_000});
                 if (!coversPinnedRelease(JSON.parse(verified), hashes)) {
