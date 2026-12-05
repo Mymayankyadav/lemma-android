@@ -1,10 +1,17 @@
+import com.android.build.api.artifact.SingleArtifact
+import groovy.xml.XmlSlurper
+
 apply plugin: 'com.android.application'
 apply from: rootProject.file('gradle/artifacts.gradle.kts')
 
-// N123 · Lemma for Android (Capacitor), installed from GitHub Releases (no Play Console). versionCode stays above
-// every earlier TWA build. Release signing uses the Owner's own key (ANDROID_KEYSTORE_FILE, ANDROID_KEYSTORE_PASSWORD,
-// ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD, set by CI from secrets) and is skipped without it.
-def keystoreFile = System.getenv('ANDROID_KEYSTORE_FILE')
+// N123 · Keep versionCode above every earlier TWA build. Release signing uses the key supplied by private CI.
+def signingEnvironment = [
+    'ANDROID_KEYSTORE_FILE',
+    'ANDROID_KEYSTORE_PASSWORD',
+    'ANDROID_KEY_ALIAS',
+    'ANDROID_KEY_PASSWORD',
+].collectEntries { name -> [(name): providers.environmentVariable(name).orNull] }
+def keystoreFile = signingEnvironment.ANDROID_KEYSTORE_FILE ? file(signingEnvironment.ANDROID_KEYSTORE_FILE) : null
 def runNumber = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '0')
 
 // N163 · Firebase Cloud Messaging from four public values (no Google services plugin). Blank values turn FCM off.
@@ -23,10 +30,6 @@ android {
         versionCode 200000 + runNumber
         versionName "2.0." + runNumber
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField 'String', 'FCM_APPLICATION_ID', "\"${firebaseValue('applicationId')}\""
-        buildConfigField 'String', 'FCM_API_KEY', "\"${firebaseValue('apiKey')}\""
-        buildConfigField 'String', 'FCM_PROJECT_ID', "\"${firebaseValue('projectId')}\""
-        buildConfigField 'String', 'FCM_SENDER_ID', "\"${firebaseValue('senderId')}\""
         buildConfigField 'boolean', 'ATTESTED_WEB_RELEASE', lemmaAttestedWeb.toString()
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -38,7 +41,24 @@ android {
     productFlavors {
         community {
             dimension "distribution"
+            buildConfigField 'String', 'FCM_APPLICATION_ID', "\"${firebaseValue('applicationId')}\""
+            buildConfigField 'String', 'FCM_API_KEY', "\"${firebaseValue('apiKey')}\""
+            buildConfigField 'String', 'FCM_PROJECT_ID', "\"${firebaseValue('projectId')}\""
+            buildConfigField 'String', 'FCM_SENDER_ID', "\"${firebaseValue('senderId')}\""
         }
+        canary {
+            dimension "distribution"
+            applicationIdSuffix ".canary"
+            buildConfigField 'String', 'FCM_APPLICATION_ID', '""'
+            buildConfigField 'String', 'FCM_API_KEY', '""'
+            buildConfigField 'String', 'FCM_PROJECT_ID', '""'
+            buildConfigField 'String', 'FCM_SENDER_ID', '""'
+        }
+    }
+    sourceSets {
+        // Both distributions need the bridge scripts injected by LemmaNativePlugin.
+        canary.assets.srcDir 'src/community/assets'
+        test.java.srcDir rootProject.file('../tests/android/java')
     }
     buildFeatures {
         buildConfig = true
@@ -46,10 +66,10 @@ android {
     signingConfigs {
         release {
             if (keystoreFile) {
-                storeFile file(keystoreFile)
-                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
-                keyAlias System.getenv('ANDROID_KEY_ALIAS')
-                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+                storeFile keystoreFile
+                storePassword signingEnvironment.ANDROID_KEYSTORE_PASSWORD
+                keyAlias signingEnvironment.ANDROID_KEY_ALIAS
+                keyPassword signingEnvironment.ANDROID_KEY_PASSWORD
             }
         }
     }
@@ -70,6 +90,126 @@ android {
         unitTests.returnDefaultValues = true
         unitTests.all {
             systemProperty 'lemma.checkout', rootProject.projectDir.parentFile.absolutePath
+        }
+    }
+}
+
+def validateCanarySigning = tasks.register('validateCanaryReleaseSigning') {
+    doLast {
+        def missing = signingEnvironment.findAll { name, value -> !value?.trim() }.keySet()
+        if (missing) {
+            throw new GradleException("Canary release requires ${missing.join(', ')}")
+        }
+        if (!keystoreFile.isFile() || !keystoreFile.canRead()) {
+            throw new GradleException('ANDROID_KEYSTORE_FILE must point to a readable keystore file')
+        }
+    }
+}
+
+def checkDistributionManifests = tasks.register('checkDistributionManifests') {
+    group = 'verification'
+    description = 'Checks the merged community debug and canary release manifests.'
+}
+
+tasks.configureEach {
+    if (name in ['validateSigningCanaryRelease', 'packageCanaryRelease', 'signCanaryReleaseBundle']) {
+        dependsOn validateCanarySigning
+    }
+    if (name == 'check') {
+        dependsOn checkDistributionManifests
+    }
+}
+
+// Keep aggregate packaging tasks on the community distribution. AGP wires its task groups during evaluation.
+afterEvaluate {
+    [
+        assemble: 'assembleCanary',
+        assembleRelease: 'assembleCanaryRelease',
+        bundle: 'bundleCanary',
+        bundleRelease: 'bundleCanaryRelease',
+    ].each { aggregateName, canaryTaskName ->
+        def canaryTask = tasks.named(canaryTaskName)
+        tasks.named(aggregateName) { aggregate ->
+            def dependencies = aggregate.dependsOn.findAll { it != canaryTask }.collect { dependency ->
+                dependency instanceof Iterable ? dependency.findAll { it != canaryTask } : dependency
+            }
+            aggregate.setDependsOn(dependencies)
+        }
+    }
+}
+
+androidComponents {
+    beforeVariants(selector().withFlavor('distribution', 'canary').withBuildType('debug')) { variant ->
+        variant.enable = false
+    }
+    onVariants(selector().all()) { variant ->
+        if (!(variant.name in ['communityDebug', 'canaryRelease'])) return
+
+        def mergedManifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST.INSTANCE)
+        def canary = variant.name == 'canaryRelease'
+        def resources = "src/${canary ? 'canary' : 'main'}/res"
+        def strings = file("${resources}/values/strings.xml")
+        def shortcuts = file("${resources}/xml/shortcuts.xml")
+        checkDistributionManifests.configure {
+            inputs.file(mergedManifest).withPropertyName("${variant.name}Manifest")
+            inputs.file(strings).withPropertyName("${variant.name}Strings")
+            inputs.file(shortcuts).withPropertyName("${variant.name}Shortcuts")
+            doLast {
+                def androidNamespace = 'http://schemas.android.com/apk/res/android'
+                def manifest = new XmlSlurper().parse(mergedManifest.get().asFile)
+                    .declareNamespace(android: androidNamespace)
+                def application = manifest.application
+                def activity = application.activity.find {
+                    it.'@android:name'.text() == 'io.github.mymayankyadav.lemma.MainActivity'
+                }
+                def applicationId = canary ? 'io.github.mymayankyadav.lemma.canary' : 'io.github.mymayankyadav.lemma'
+                def label = canary ? 'Lemma Canary' : 'Lemma'
+                def stringValues = new XmlSlurper().parse(strings).string
+                def shortcutIntents = new XmlSlurper().parse(shortcuts)
+                    .declareNamespace(android: androidNamespace).shortcut.intent
+                def icon = canary ? '@mipmap/ic_launcher_canary' : '@mipmap/ic_launcher'
+                def allFilters = application.'**'.findAll { it.name() == 'intent-filter' }
+                def callbacks = allFilters.findAll { filter -> filter.data.any { it.'@android:host'.text() == 'auth' } }
+                def appLinks = allFilters.findAll { filter ->
+                    filter.data.any { it.'@android:host'.text() == 'mymayankyadav.github.io' }
+                }
+                def fileProvider = application.provider.find { it.'@android:name'.text() == 'androidx.core.content.FileProvider' }
+
+                assert manifest.@package.text() == applicationId
+                assert application.'@android:label'.text() == '@string/app_name'
+                assert activity.'@android:label'.text() == '@string/title_activity_main'
+                assert stringValues.find { it.@name.text() == 'app_name' }.text() == label
+                assert stringValues.find { it.@name.text() == 'title_activity_main' }.text() == label
+                assert stringValues.find { it.@name.text() == 'package_name' }.text() == applicationId
+                assert stringValues.find { it.@name.text() == 'custom_url_scheme' }.text() == applicationId
+                assert application.'@android:icon'.text() == icon
+                assert application.'@android:roundIcon'.text() == (canary ? icon : '@mipmap/ic_launcher_round')
+                assert fileProvider.'@android:authorities'.text() == "${applicationId}.fileprovider"
+                assert !shortcutIntents.isEmpty()
+                assert shortcutIntents.every { intent ->
+                    intent.'@android:targetPackage'.text() == (canary ? '@string/package_name' : applicationId) &&
+                        intent.'@android:targetClass'.text() == activity.'@android:name'.text()
+                }
+                assert activity.'intent-filter'.any { filter ->
+                    filter.action.any { it.'@android:name'.text() == 'android.intent.action.MAIN' } &&
+                        filter.category.any { it.'@android:name'.text() == 'android.intent.category.LAUNCHER' }
+                }
+                assert callbacks.size() == 1
+                assert callbacks[0].data.size() == 1
+                assert callbacks[0].data.'@android:scheme'.text() == applicationId
+                assert callbacks[0].data.'@android:path'.text() == '/callback'
+                assert callbacks[0].action.'@android:name'.text() == 'android.intent.action.VIEW'
+                assert callbacks[0].category.collect { it.'@android:name'.text() }.toSet() ==
+                    ['android.intent.category.DEFAULT', 'android.intent.category.BROWSABLE'].toSet()
+                assert appLinks.size() == (canary ? 0 : 1)
+                if (canary) {
+                    assert allFilters.every { it.'@android:autoVerify'.text() != 'true' }
+                } else {
+                    assert appLinks[0].'@android:autoVerify'.text() == 'true'
+                    assert appLinks[0].data.'@android:scheme'.text() == 'https'
+                    assert appLinks[0].data.'@android:pathPrefix'.text() == '/lemma'
+                }
+            }
         }
     }
 }
