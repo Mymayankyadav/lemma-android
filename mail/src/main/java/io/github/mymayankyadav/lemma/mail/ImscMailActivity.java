@@ -23,7 +23,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import org.json.JSONException;
 
 public final class ImscMailActivity extends Activity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -39,6 +38,7 @@ public final class ImscMailActivity extends Activity {
     private Button disconnect;
     private List<MailMessage> messages = Collections.emptyList();
     private boolean busy;
+    private boolean openedInbox;
     private volatile boolean closed;
 
     @Override protected void onCreate(Bundle state) {
@@ -87,6 +87,11 @@ public final class ImscMailActivity extends Activity {
         super.onResume();
         if (!current()) messages = Collections.emptyList();
         refresh();
+        if (current() && vault.hasAccount() && !busy && !openedInbox) {
+            openedInbox = true;
+            ImscMailJob.schedulePeriodic(this);
+            sync();
+        }
     }
 
     private boolean current() {
@@ -157,7 +162,10 @@ public final class ImscMailActivity extends Activity {
                 if (!current()) return;
                 vault.saveAccount(credential);
                 vault.clearBodies();
-                finish("IMSc login saved on this phone.", Collections.emptyList(), null);
+                finish("IMSc login saved on this phone.", Collections.emptyList(), () -> {
+                    ImscMailJob.schedulePeriodic(this);
+                    sync();
+                });
             }
         });
     }
@@ -165,25 +173,16 @@ public final class ImscMailActivity extends Activity {
     private void sync() {
         if (!current() || busy) return;
         start("Reading inbox index…", () -> {
-            List<MailMessage> read;
-            Instant now = Instant.now();
-            try (MailCredential credential = vault.readAccount()) {
-                if (credential == null || !current()) {
-                    finish("Connect IMSc mail first.", Collections.emptyList(), null);
-                    return;
-                }
-                read = imap.index(credential, now);
-            }
-            try {
-                for (MailMessage message : read) {
-                    ImapReadClient.checkRunning();
-                    if (!current()) return;
-                    LifeMailIndex.upsert(host.mailIndexSession(), owner, message, Instant.now());
-                }
-                finish("Inbox index synced.", read, null);
-            } catch (IOException | JSONException unavailable) {
-                finish("Inbox opened. Lemma could not sync its index.", read, null);
-            }
+            MailIndexSync task = new MailIndexSync(vault, imap);
+            MailIndexSync.Result result = task.run(this::current,
+                message -> LifeMailIndex.upsert(host.mailIndexSession(), owner, message, Instant.now()),
+                Instant.now());
+            String message = switch (result.status()) {
+                case SYNCED -> "Inbox index synced.";
+                case DISABLED -> "Connect IMSc mail first.";
+                case RETRY -> "The inbox index could not be refreshed.";
+            };
+            finish(message, result.recent(), null);
         });
     }
 
@@ -228,6 +227,7 @@ public final class ImscMailActivity extends Activity {
         start("Disconnecting IMSc mail…", () -> {
             if (!current()) return;
             vault.disconnect();
+            ImscMailJob.cancel(this);
             finish("IMSc mail disconnected.", Collections.emptyList(), null);
         });
     }

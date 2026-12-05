@@ -11,17 +11,26 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -29,6 +38,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
@@ -75,7 +86,7 @@ public final class ImapReadClientTest {
     @Test public void indexOnlyFetchesEnvelopeAndBodyUsesPeekInAReadOnlyMailbox() throws Exception {
         try (Fixture server = new Fixture(2, false); MailCredential credential = login()) {
             ImapReadClient reader = server.client("localhost");
-            List<MailMessage> rows = reader.index(credential, NOW);
+            List<MailMessage> rows = reader.index(credential, NOW, null).rows();
             assertEquals(1, rows.size());
             MailMessage item = rows.get(0);
             assertEquals(SUBJECT, item.subject());
@@ -108,6 +119,94 @@ public final class ImapReadClientTest {
         }
     }
 
+    @Test public void retriesAnUnacknowledgedScanAndThenSyncsOnlyNewUids() throws Exception {
+        Inbox initial = new Inbox(77, 43, 42, "05-Dec-2026");
+        Inbox newer = new Inbox(77, 45, 44, "05-Dec-2026");
+        Inbox reset = new Inbox(81, 4, 3, "05-Dec-2026");
+        try (Fixture server = new Fixture(List.of(initial, initial, newer, newer, reset), false);
+             MailCredential credential = login()) {
+            MailVault vault = testVault(server);
+            vault.saveAccount(credential);
+            String revision = vault.accountRevision();
+            MailIndexSync sync = new MailIndexSync(vault, server.client("localhost"));
+            MailIndexSync.Result rejected = sync.run(() -> true, row -> {
+                throw new IOException("Synthetic index failure");
+            }, NOW);
+            assertEquals(MailIndexSync.Status.RETRY, rejected.status());
+            assertNull(vault.readIndex(revision));
+
+            List<Long> uploaded = new ArrayList<>();
+            MailIndexSync.Writer writer = row -> uploaded.add(row.pointer().uid());
+            assertEquals(MailIndexSync.Status.SYNCED, sync.run(() -> true, writer, NOW).status());
+            assertEquals(42, vault.readIndex(revision).uid());
+            MailIndexSync.Result incremental = sync.run(() -> true, writer, NOW);
+            assertEquals(MailIndexSync.Status.SYNCED, incremental.status());
+            assertEquals(List.of(42L, 44L), uploaded);
+            assertEquals(List.of(44L, 42L), incremental.recent().stream().map(row -> row.pointer().uid()).toList());
+            assertEquals(44, vault.readIndex(revision).uid());
+
+            assertEquals(incremental, sync.run(() -> true, writer, NOW));
+            MailIndexSync.Result replaced = sync.run(() -> true, writer, NOW);
+            assertEquals(MailIndexSync.Status.SYNCED, replaced.status());
+            assertEquals(81, vault.readIndex(revision).validity());
+            assertEquals(List.of(3L), replaced.recent().stream().map(row -> row.pointer().uid()).toList());
+
+            server.done();
+            assertEquals(List.of(42L, 44L, 3L), uploaded);
+            assertEquals(3, server.commands.stream().filter(line -> line.startsWith("SEARCH SINCE")).count());
+            assertEquals(1, server.commands.stream().filter(line -> line.startsWith("UID FETCH 43:44 ")).count());
+            assertFalse(server.commands.stream().anyMatch(line -> line.contains("BODY")));
+        }
+    }
+
+    @Test public void indexSkipsMailOutsideTheInitialThirtyDays() throws Exception {
+        try (Fixture server = new Fixture(List.of(new Inbox(77, 43, 42, "05-Nov-2026")), false);
+             MailCredential credential = login()) {
+            ImapReadClient.Scan first = server.client("localhost").index(credential, NOW, null);
+            assertTrue(first.rows().isEmpty());
+            assertEquals(42, first.highWater());
+            server.done();
+            String date = DateTimeFormatter.ofPattern("d-MMM-uuuu", Locale.US)
+                .withZone(ZoneId.systemDefault()).format(NOW.minus(ImapReadClient.INITIAL_WINDOW).minus(Duration.ofDays(2)))
+                .toUpperCase(Locale.ROOT);
+            assertTrue(server.commands.stream().anyMatch(line -> line.contains("SINCE " + date)));
+        }
+    }
+
+    @Test public void initialSyncDoesNotLoseEligibleMailAcrossTimeZones() throws Exception {
+        Instant now = Instant.parse("2026-12-05T20:00:00Z");
+        Inbox inbox = new Inbox(77, 43, 42, "05-Nov-2026", "21:00:00 +0000");
+        TimeZone original = TimeZone.getDefault();
+        try (Fixture server = new Fixture(List.of(inbox), false); MailCredential credential = login()) {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Kolkata"));
+            ImapReadClient.Scan first = server.client("localhost").index(credential, now, null);
+            assertEquals(List.of(42L), first.rows().stream().map(row -> row.pointer().uid()).toList());
+            assertEquals(42, first.highWater());
+            server.done();
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test public void disconnectDuringAnUploadInvalidatesThePendingCheckpoint() throws Exception {
+        try (Fixture server = new Fixture(1, false); MailCredential credential = login()) {
+            MailVault vault = testVault(server);
+            vault.saveAccount(credential);
+            String revision = vault.accountRevision();
+            MailIndexSync sync = new MailIndexSync(vault, server.client("localhost"));
+            MailIndexSync.Result result = sync.run(() -> true, row -> vault.disconnect(), NOW);
+            assertEquals(MailIndexSync.Status.DISABLED, result.status());
+            assertTrue(result.recent().isEmpty());
+            assertNull(vault.readIndex(revision));
+            server.done();
+        }
+    }
+
+    private static MailVault testVault(Fixture server) throws Exception {
+        SecretKey key = KeyGenerator.getInstance("AES").generateKey();
+        return new MailVault(TEMP.newFolder().toPath(), "fixture-owner", server.endpoint("localhost"), () -> key);
+    }
+
     @Test public void packagedAngusHasOnlyImapProviders() {
         assertThrows(ClassNotFoundException.class, () -> Class.forName("org.eclipse.angus.mail.smtp.SMTPTransport"));
         assertThrows(ClassNotFoundException.class, () -> Class.forName("org.eclipse.angus.mail.pop3.POP3Store"));
@@ -118,7 +217,7 @@ public final class ImapReadClientTest {
     @Test public void wrongTlsHostnameNeverReceivesTheLogin() throws Exception {
         try (Fixture server = new Fixture(1, true); MailCredential credential = login()) {
             ImapReadClient reader = server.client("127.0.0.1");
-            assertThrows(MessagingException.class, () -> reader.index(credential, NOW));
+            assertThrows(MessagingException.class, () -> reader.index(credential, NOW, null));
             server.done();
             assertFalse(server.commands.stream().anyMatch(line -> line.equals("LOGIN")));
         }
@@ -135,22 +234,34 @@ public final class ImapReadClientTest {
         return new MailCredential("fixture-user", "trial-password".toCharArray());
     }
 
+    private record Inbox(long validity, long next, long uid, String date, String time) {
+        Inbox(long validity, long next, long uid, String date) {
+            this(validity, next, uid, date, "01:20:00 +0000");
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
+        private static final DateTimeFormatter IMAP_DATE = new DateTimeFormatterBuilder()
+            .parseCaseInsensitive().appendPattern("d-MMM-uuuu").toFormatter(Locale.US);
         private final SSLServerSocket socket;
         private final ExecutorService worker = Executors.newSingleThreadExecutor();
         private final Future<?> future;
         final List<String> commands = new CopyOnWriteArrayList<>();
 
         Fixture(int connections, boolean rejectsCertificate) throws IOException {
+            this(Collections.nCopies(connections, new Inbox(77, 43, 42, "05-Dec-2026")), rejectsCertificate);
+        }
+
+        Fixture(List<Inbox> connections, boolean rejectsCertificate) throws IOException {
             socket = (SSLServerSocket) tls.getServerSocketFactory().createServerSocket(0, 4,
                 InetAddress.getByName("127.0.0.1"));
             socket.setSoTimeout(10000);
             future = worker.submit(() -> {
-                for (int i = 0; i < connections; i++) {
+                for (Inbox inbox : connections) {
                     try (SSLSocket client = (SSLSocket) socket.accept()) {
                         client.setSoTimeout(7000);
-                        serve(client);
-                    } catch (SSLHandshakeException refused) {
+                        serve(client, inbox);
+                    } catch (SSLHandshakeException | SocketException refused) {
                         if (!rejectsCertificate) throw refused;
                     }
                 }
@@ -158,12 +269,16 @@ public final class ImapReadClientTest {
             });
         }
 
-        ImapReadClient client(String host) {
-            SSLSocketFactory trust = tls.getSocketFactory();
-            return new ImapReadClient(new MailHost.Server(host, socket.getLocalPort(), false), trust);
+        MailHost.Server endpoint(String host) {
+            return new MailHost.Server(host, socket.getLocalPort(), false);
         }
 
-        private void serve(SSLSocket client) throws IOException {
+        ImapReadClient client(String host) {
+            SSLSocketFactory trust = tls.getSocketFactory();
+            return new ImapReadClient(endpoint(host), trust);
+        }
+
+        private void serve(SSLSocket client, Inbox inbox) throws IOException {
             BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(),
                 StandardCharsets.US_ASCII));
             OutputStream out = client.getOutputStream();
@@ -184,17 +299,29 @@ public final class ImapReadClientTest {
                     send(out, "* CAPABILITY IMAP4rev1 UNSELECT\r\n" + tag + " OK capability\r\n");
                 } else if (command.equals("EXAMINE INBOX")) {
                     send(out, "* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* 0 RECENT\r\n"
-                        + "* OK [UIDVALIDITY 77] validity\r\n* OK [UIDNEXT 43] next\r\n"
+                        + "* OK [UIDVALIDITY " + inbox.validity() + "] validity\r\n"
+                        + "* OK [UIDNEXT " + inbox.next() + "] next\r\n"
                         + tag + " OK [READ-ONLY] examine\r\n");
-                } else if (command.startsWith("SEARCH ")) {
-                    send(out, "* SEARCH 1\r\n" + tag + " OK search\r\n");
+                } else if (command.startsWith("SEARCH SINCE ")) {
+                    LocalDate since = LocalDate.parse(command.split(" ")[2], IMAP_DATE);
+                    LocalDate received = LocalDate.parse(inbox.date(), IMAP_DATE);
+                    send(out, (received.isBefore(since) ? "* SEARCH" : "* SEARCH 1") + "\r\n"
+                        + tag + " OK search\r\n");
                 } else if (command.startsWith("FETCH ") && command.contains("ENVELOPE")) {
-                    send(out, "* 1 FETCH (UID 42 INTERNALDATE \"05-Dec-2026 01:20:00 +0000\" RFC822.SIZE 120"
+                    send(out, "* 1 FETCH (UID " + inbox.uid() + " INTERNALDATE \"" + inbox.date()
+                        + " " + inbox.time() + "\" RFC822.SIZE 120"
                         + " ENVELOPE (\"Sat, 5 Dec 2026 01:20:00 +0000\" \"" + SUBJECT
                         + "\" NIL NIL NIL NIL NIL NIL NIL \"<fixture@example.invalid>\"))\r\n"
                         + tag + " OK fetch\r\n");
                 } else if (command.startsWith("UID FETCH ")) {
-                    send(out, "* 1 FETCH (UID 42)\r\n" + tag + " OK uid\r\n");
+                    String[] range = command.split(" ")[2].split(":");
+                    long low = Long.parseLong(range[0]);
+                    long high = range.length == 1 ? low
+                        : range[1].equals("*") ? inbox.next() - 1 : Long.parseLong(range[1]);
+                    if (low <= inbox.uid() && inbox.uid() <= high) {
+                        send(out, "* 1 FETCH (UID " + inbox.uid() + ")\r\n");
+                    }
+                    send(out, tag + " OK uid\r\n");
                 } else if (command.startsWith("FETCH ") && command.contains("BODYSTRUCTURE")) {
                     send(out, "* 1 FETCH (BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"US-ASCII\") NIL NIL"
                         + " \"7BIT\" " + BODY.length() + " 1 NIL NIL NIL NIL) "

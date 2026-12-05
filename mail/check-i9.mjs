@@ -8,7 +8,7 @@ const ignored = new Set(['.git', '.gradle', 'build', 'node_modules', 'assets']);
 const secret = /\b(?:MailCredential|password|readAccount|saveAccount)\b/i;
 const exportsOrNetwork = /\b(?:WebView|JavascriptInterface|PluginMethod|JSONObject|JSONArray|HttpURLConnection|URLConnection|Log|Socket|putExtra|setResult|printStackTrace)\b/;
 const mutation = /\b(?:READ_WRITE|Transport|SMTPTransport|setFlag|setFlags|appendMessages|copyMessages|moveMessages|expunge)\b/;
-const authorized = new Set(['ImscMailActivity.java', 'MailCredential.java', 'MailVault.java', 'ImapReadClient.java']);
+const authorized = new Set(['ImscMailActivity.java', 'MailCredential.java', 'MailVault.java', 'ImapReadClient.java', 'MailIndexSync.java']);
 
 function sources(dir) {
   const entries = readdirSync(dir, { withFileTypes: true });

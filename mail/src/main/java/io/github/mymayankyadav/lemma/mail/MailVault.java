@@ -1,11 +1,13 @@
 package io.github.mymayankyadav.lemma.mail;
 
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -16,6 +18,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Base64;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
@@ -28,6 +31,9 @@ final class MailVault {
     private static final int MAX_CACHE_BYTES = 3 * MailBody.MAX_TEXT_BYTES + 32;
     private static final int MAX_LOGIN_BYTES = 6 * MAX_FIELD + 16;
     private static final String AUTH = "account";
+    private static final int MAX_INDEX_BYTES = 256 * 1024;
+    private static final Object ACCOUNT_LOCK = new Object();
+    private static final String INDEX_PREFIX = "index-";
     private static final String BODY_PREFIX = "body-";
     private final Path root;
     private final String scope;
@@ -53,7 +59,10 @@ final class MailVault {
         try {
             plain.putInt(user.length).put(user);
             for (char character : credential.password) plain.putChar(character);
-            write(AUTH, plain.array(), null);
+            synchronized (ACCOUNT_LOCK) {
+                write(AUTH, plain.array(), null);
+                clearFiles(INDEX_PREFIX);
+            }
         } finally {
             Arrays.fill(plain.array(), (byte) 0);
         }
@@ -78,6 +87,41 @@ final class MailVault {
             return new MailCredential(new String(user, StandardCharsets.UTF_8), password);
         } finally {
             Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    /** The account file's random IV changes on every atomic login replacement. */
+    String accountRevision() throws IOException {
+        byte[] iv = new byte[IV_BYTES];
+        try (DataInputStream input = new DataInputStream(Files.newInputStream(root.resolve(AUTH)))) {
+            input.readFully(iv);
+        } catch (NoSuchFileException disconnected) {
+            return null;
+        }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(iv);
+    }
+
+    MailIndexState readIndex(String revision) throws IOException, GeneralSecurityException {
+        byte[] bytes = read(INDEX_PREFIX + revision, MAX_INDEX_BYTES);
+        if (bytes == null) return null;
+        try {
+            return MailIndexState.decode(bytes);
+        } finally {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
+
+    boolean saveIndex(String revision, MailIndexState index) throws IOException, GeneralSecurityException {
+        synchronized (ACCOUNT_LOCK) {
+            if (!revision.equals(accountRevision())) return false;
+            byte[] bytes = index.encode();
+            try {
+                if (bytes.length > MAX_INDEX_BYTES) throw new IOException("IMSc index cache is too large");
+                write(INDEX_PREFIX + revision, bytes, null);
+                return true;
+            } finally {
+                Arrays.fill(bytes, (byte) 0);
+            }
         }
     }
 
@@ -123,14 +167,21 @@ final class MailVault {
     }
 
     void disconnect() throws IOException {
-        Files.deleteIfExists(root.resolve(AUTH));
-        clearBodies();
+        synchronized (ACCOUNT_LOCK) {
+            Files.deleteIfExists(root.resolve(AUTH));
+            clearFiles(INDEX_PREFIX);
+            clearBodies();
+        }
     }
 
     void clearBodies() throws IOException {
+        clearFiles(BODY_PREFIX);
+    }
+
+    private void clearFiles(String prefix) throws IOException {
         if (!Files.isDirectory(root)) return;
-        try (DirectoryStream<Path> bodies = Files.newDirectoryStream(root, BODY_PREFIX + "*")) {
-            for (Path entry : bodies) Files.deleteIfExists(entry);
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(root, prefix + "*")) {
+            for (Path entry : entries) Files.deleteIfExists(entry);
         }
     }
 

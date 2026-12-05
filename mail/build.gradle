@@ -12,6 +12,7 @@ repositories {
 android {
     namespace 'io.github.mymayankyadav.lemma.mail'
     compileSdk 36
+    packaging.resources.merges += ['/META-INF/LICENSE.md', '/META-INF/NOTICE.md']
     defaultConfig {
         minSdk 26
     }

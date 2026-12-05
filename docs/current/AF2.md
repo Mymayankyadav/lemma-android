@@ -6,9 +6,9 @@ This PR builds A13 Health Connect, A14 screen time and A12 IMSc mail in that ord
 | --- | --- |
 | [A13](A13.md) | Nine tests cover the AndroidX aggregate fixture, date bounds, optional access, denied permissions and revocation. Android lint and AAR build passed. |
 | [A14](A14.md) | Nine tests cover usage events, permission denial, concurrent foreground activities, skipped dates and a retry across midnight. Android lint and AAR build passed. |
-| [A12](A12.md) | Seven tests cover the local TLS IMAP fixture, read-only PEEK, the IMAP-only Angus package, and the encrypted credential and body cache. I9 source search, Android lint and AAR build passed. |
+| [A12](A12.md) | Eleven tests cover the local TLS IMAP fixture, read-only PEEK, the IMAP-only Angus package, encrypted storage, and the 30-day first sync and incremental UID checkpoint. I9 source search, Android lint and a forced AAR rebuild passed. |
 
-A temporary APK built with the three libraries, Java 21 and merged dependency notices. Its manifest contains the Health Connect permissions and rationale activity and the Usage Access permission. The APK's DEX contains the Angus IMAP provider. The community APK check rejects that fixture's `PACKAGE_USAGE_STATS` permission.
+A temporary APK built with the three libraries, Java 21 and merged dependency notices. Its manifest contains the Health Connect permissions and rationale activity, the Usage Access permission and the periodic IMAP job. The APK's DEX contains the Angus IMAP provider. The community APK check rejects that fixture's `PACKAGE_USAGE_STATS` permission.
 
 The current AF2 scope excludes the Android apps' Gradle settings, build staging, session adapters and navigation. The intended APK needs those changes and the D13 Usage Access policy update. The existing `pr-gate` runs web and JVM units, Android lint and the packaged APK checks when its path filter matches. The existing `full-e2e` runs the installed package and WebView smoke. Control needs to add the three library paths and I9 to the checks.
 

@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Properties;
@@ -23,6 +24,7 @@ import org.eclipse.angus.mail.imap.IMAPSSLStore;
 import org.eclipse.angus.mail.imap.IMAPStore;
 
 final class ImapReadClient {
+    static final Duration INITIAL_WINDOW = Duration.ofDays(30);
     static final Duration INDEX_RETENTION = Duration.ofDays(90);
     private static final int FETCH_PAGE = 100;
     private final MailHost.Server server;
@@ -37,17 +39,33 @@ final class ImapReadClient {
         this.tls = tls;
     }
 
-    List<MailMessage> index(MailCredential credential, Instant now) throws IOException, MessagingException {
+    record Scan(String account, long validity, long after, long highWater, List<MailMessage> rows) {}
+
+    Scan index(MailCredential credential, Instant now, MailIndexState previous)
+        throws IOException, MessagingException {
         return withInbox(credential, folder -> {
             long validity = folder.getUIDValidity();
             if (validity < 1) throw new IOException("IMAP server did not supply UID validity");
             String account = account(credential);
-            Instant cutoff = now.minus(INDEX_RETENTION);
-            Message[] matches = folder.search(new ReceivedDateTerm(ComparisonTerm.GE, Date.from(cutoff)));
+            long next = folder.getUIDNext();
+            long ceiling = next > 0 ? next - 1 : Long.MAX_VALUE;
+            boolean incremental = previous != null && previous.matches(account, validity);
+            long after = incremental ? previous.uid() : 0;
+            if (ceiling < after) throw new IOException("IMAP UID sequence moved backwards");
+            if (ceiling == after) return new Scan(account, validity, after, after, Collections.emptyList());
+
+            Instant cutoff = now.minus(incremental ? INDEX_RETENTION : INITIAL_WINDOW);
+            // IMAP SINCE ignores time and compares dates in each message's INTERNALDATE offset.
+            // Pad the provider's calendar query across offsets, then apply the exact instant below.
+            Date candidateDate = Date.from(cutoff.minus(Duration.ofDays(2)));
+            Message[] matches = incremental
+                ? folder.getMessagesByUID(after + 1, next > 0 ? ceiling : UIDFolder.LASTUID)
+                : folder.search(new ReceivedDateTerm(ComparisonTerm.GE, candidateDate));
             FetchProfile fields = new FetchProfile();
             fields.add(FetchProfile.Item.ENVELOPE);
             fields.add(UIDFolder.FetchProfileItem.UID);
             List<MailMessage> rows = new ArrayList<>();
+            long observed = after;
             for (int end = matches.length; end > 0; end -= FETCH_PAGE) {
                 checkRunning();
                 int start = Math.max(0, end - FETCH_PAGE);
@@ -55,14 +73,17 @@ final class ImapReadClient {
                 for (int i = end - 1; i >= start; i--) {
                     Message message = matches[i];
                     if (message.isExpunged()) continue;
-                    Date received = message.getReceivedDate();
                     long uid = folder.getUID(message);
-                    if (received == null || !received.toInstant().isAfter(cutoff) || uid < 1) continue;
+                    if (uid < 1) throw new IOException("IMAP server did not supply message UID");
+                    if (uid <= after || uid > ceiling) continue;
+                    observed = Math.max(observed, uid);
+                    Date received = message.getReceivedDate();
+                    if (received == null || !received.toInstant().isAfter(cutoff)) continue;
                     rows.add(new MailMessage(new MailMessage.Pointer(account, validity, uid),
                         credential.filterSubject(message.getSubject()), received.toInstant()));
                 }
             }
-            return rows;
+            return new Scan(account, validity, after, next > 0 ? ceiling : observed, rows);
         });
     }
 
