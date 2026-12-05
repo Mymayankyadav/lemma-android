@@ -17,6 +17,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class ApprovalTest {
     private static final UUID ACCOUNT = UUID.fromString("00000000-0000-4000-8000-000000000001");
@@ -34,10 +35,21 @@ public final class ApprovalTest {
 
     private static void checkBiometricAvailability() throws Exception {
         int unavailable = BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE;
-        check(AndroidApprovalKeys.needsGuard(unavailable, true, 33), "temporary sensor outage bypassed the guard");
-        expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, false, 33));
-        expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, true, 30));
-        check(!AndroidApprovalKeys.needsGuard(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED, true, 36),
+        var probes = new AtomicInteger();
+        check(AndroidApprovalKeys.needsGuard(unavailable, true, 33, probes::incrementAndGet),
+            "temporary sensor outage bypassed the guard");
+        check(probes.get() == 0, "modern Keystore needs no extra probe");
+        for (int sdk : new int[]{30, 31, 32}) {
+            check(AndroidApprovalKeys.needsGuard(unavailable, true, sdk, probes::incrementAndGet),
+                "legacy sensor outage rejected a measured enrollment");
+            expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> {
+                throw new InvalidKeyException("No biometric SID");
+            }));
+        }
+        check(probes.get() == 3, "legacy device did not check current enrollment");
+        expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, false, 33, probes::incrementAndGet));
+        check(!AndroidApprovalKeys.needsGuard(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED, true, 36,
+                probes::incrementAndGet),
             "biometric removal confused with sensor outage");
     }
 

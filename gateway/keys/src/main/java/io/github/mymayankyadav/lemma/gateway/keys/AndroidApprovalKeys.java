@@ -24,6 +24,7 @@ import java.util.Objects;
 final class AndroidApprovalKeys {
     static final String APPROVAL_ALIAS = "lemma.a18.local.v1.approval";
     static final String GUARD_ALIAS = "lemma.a18.local.v1.enrollment-guard";
+    private static final String PROBE_ALIAS = "lemma.a18.local.v1.enrollment-probe";
     static final int BIOMETRIC = KeyProperties.AUTH_BIOMETRIC_STRONG;
     static final int CREDENTIAL = KeyProperties.AUTH_DEVICE_CREDENTIAL;
     private static final Object KEY_LOCK = new Object();
@@ -58,7 +59,7 @@ final class AndroidApprovalKeys {
                 }
             }
             if (!hasSecureLock()) throw new InvalidKeyException("Approval keys require a secure device lock");
-            boolean strongBiometrics = needsGuard(false);
+            boolean strongBiometrics = needsGuard(store, false);
             if (!Files.exists(marker)) Files.createFile(marker);
             // The marker survives a deleted alias or an interrupted enrollment. A later retry is explicit.
             store.deleteEntry(APPROVAL_ALIAS);
@@ -116,7 +117,7 @@ final class AndroidApprovalKeys {
         if (!store.containsAlias(APPROVAL_ALIAS)) throw new ApprovalEnrollmentRequiredException();
         if (!hasSecureLock()) throw invalidate(store);
         boolean guarded = store.containsAlias(GUARD_ALIAS);
-        if (guarded != needsGuard(guarded)) throw invalidate(store);
+        if (guarded != needsGuard(store, guarded)) throw invalidate(store);
         var key = AndroidDeviceKeys.loadPrivateKey(store, APPROVAL_ALIAS);
         try {
             AndroidDeviceKeys.checkedSigningKey(key, APPROVAL_ALIAS, guarded ? BIOMETRIC | CREDENTIAL : CREDENTIAL);
@@ -153,22 +154,41 @@ final class AndroidApprovalKeys {
         return keyguard.isDeviceSecure();
     }
 
-    private boolean needsGuard(boolean guarded) throws InvalidKeyException {
+    private boolean needsGuard(KeyStore store, boolean guarded) throws GeneralSecurityException {
         var manager = context.getSystemService(BiometricManager.class);
         if (manager == null) throw new InvalidKeyException("Biometric enrollment state is unavailable");
         return needsGuard(manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG), guarded,
-            Build.VERSION.SDK_INT);
+            Build.VERSION.SDK_INT, () -> probeLegacyEnrollment(store));
     }
 
-    static boolean needsGuard(int status, boolean guarded, int sdk) throws InvalidKeyException {
+    static boolean needsGuard(int status, boolean guarded, int sdk, EnrollmentProbe legacyProbe)
+            throws GeneralSecurityException {
         if (status == BiometricManager.BIOMETRIC_SUCCESS) return true;
         if (status == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
                 || status == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE) return false;
-        // Android 13+ invalidates a biometric-only key when the authenticator SID set is empty.
-        // If a sensor is temporarily unavailable, let the existing Keystore guard establish
-        // enrollment validity and let the system prompt offer the credential.
-        if (status == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE && guarded && sdk >= 33) return true;
+        if (status == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE && guarded) {
+            // Older Keystore versions can consider a per-use guard usable when the SID set is empty.
+            // Key generation requires a current biometric SID even on those versions.
+            if (sdk < 33) legacyProbe.requireEnrollment();
+            return true;
+        }
         throw new InvalidKeyException("Strong biometric enrollment state is unavailable");
+    }
+
+    @FunctionalInterface
+    interface EnrollmentProbe {
+        void requireEnrollment() throws GeneralSecurityException;
+    }
+
+    private void probeLegacyEnrollment(KeyStore store) throws GeneralSecurityException {
+        store.deleteEntry(PROBE_ALIAS);
+        try {
+            AndroidDeviceKeys.generateSigningKey(context, store, PROBE_ALIAS, BIOMETRIC);
+        } catch (IllegalStateException e) {
+            throw new InvalidKeyException("Could not confirm a current strong biometric enrollment", e);
+        } finally {
+            store.deleteEntry(PROBE_ALIAS);
+        }
     }
 
     private Path enrollmentMarker() {
