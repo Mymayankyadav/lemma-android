@@ -46,10 +46,7 @@ final class SupabaseAppDevices implements DeviceKeyGateway.RegistrationClient {
 
     @Override
     public UUID register(UUID accountId, String accessToken, String deviceKey, String label) throws IOException {
-        String token = headerValue(accessToken);
-        UUID authenticatedAccount = responseId(request("GET", "/auth/v1/user", token, null));
-        if (!authenticatedAccount.equals(accountId)) throw new IOException("The Supabase session belongs to another account");
-
+        String token = authenticate(accountId, accessToken);
         try {
             byte[] body = new JSONObject().put("p_key", deviceKey).put("p_label", label)
                 .put("p_platform", "android").toString().getBytes(StandardCharsets.UTF_8);
@@ -61,6 +58,30 @@ final class SupabaseAppDevices implements DeviceKeyGateway.RegistrationClient {
         } catch (JSONException e) {
             throw new IOException("Could not encode app_devices registration", e);
         }
+    }
+
+    @Override
+    public UUID registerApproval(UUID accountId, String accessToken, UUID deviceId, String deviceKey, String approvalKey)
+            throws IOException {
+        String token = authenticate(accountId, accessToken);
+        try {
+            byte[] body = new JSONObject().put("p_device_id", deviceId.toString()).put("p_device_key", deviceKey)
+                .put("p_approval_key", approvalKey).toString().getBytes(StandardCharsets.UTF_8);
+            var receipt = request("POST", "/rest/v1/rpc/register_app_device_approval", token, body);
+            if (!deviceId.toString().equals(receipt.opt("device_id")) || !approvalKey.equals(receipt.opt("approval_key"))) {
+                throw new IOException("Invalid approval key registration receipt");
+            }
+            return responseId(receipt);
+        } catch (JSONException e) {
+            throw new IOException("Could not encode approval key registration", e);
+        }
+    }
+
+    private String authenticate(UUID accountId, String accessToken) throws IOException {
+        String token = headerValue(accessToken);
+        UUID authenticatedAccount = responseId(request("GET", "/auth/v1/user", token, null));
+        if (!authenticatedAccount.equals(accountId)) throw new IOException("The Supabase session belongs to another account");
+        return token;
     }
 
     private JSONObject request(String method, String path, String accessToken, byte[] body) throws IOException {

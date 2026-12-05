@@ -17,6 +17,11 @@ public final class DeviceKeyGateway {
     @FunctionalInterface
     interface RegistrationClient {
         UUID register(UUID accountId, String accessToken, String deviceKey, String label) throws IOException;
+
+        default UUID registerApproval(UUID accountId, String accessToken, UUID deviceId, String deviceKey,
+                String approvalKey) throws IOException {
+            throw new IOException("Approval key registration is unavailable");
+        }
     }
 
     interface KeyOperations {
@@ -120,13 +125,13 @@ public final class DeviceKeyGateway {
         }
     }
 
-    UUID registerApprovalCompanion(Registration device, String accessToken, byte[] approvalSpki)
+    UUID registerApprovalKey(Registration device, String accessToken, byte[] approvalSpki)
             throws GeneralSecurityException, IOException {
         requireCurrentRegistration(device);
         String publicKey = AppDevicePublicKey.encode(approvalSpki);
         if (device.deviceKey.equals(publicKey)) throw new InvalidKeyException("The approval key must be separate");
-        UUID id = registrationClient.register(device.accountId, accessToken, "a18:" + publicKey,
-            "a18:" + device.deviceId);
+        UUID id = registrationClient.registerApproval(device.accountId, accessToken, device.deviceId, device.deviceKey,
+            publicKey);
         if (id == null || id.equals(device.deviceId)) throw new IOException("Invalid approval registration receipt");
         return id;
     }

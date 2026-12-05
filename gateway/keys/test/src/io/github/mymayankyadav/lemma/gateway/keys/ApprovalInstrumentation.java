@@ -64,14 +64,20 @@ public final class ApprovalInstrumentation extends Instrumentation {
         var context = getTargetContext();
         check("io.github.mymayankyadav.lemma.a5fixture".equals(context.getPackageName()), "Fixture UID only");
         var a5Keys = new AndroidDeviceKeys(context, true);
-        var devices = new DeviceKeyGateway(true, a5Keys, (account, token, publicKey, label) -> {
-            check(ACCOUNT.equals(account) && TOKEN.equals(token), "wrong registration session");
-            if (publicKey.startsWith("a18:p256v1:")) {
-                check(label.equals("a18:" + DEVICE), "approval record did not bind its parent");
+        var devices = new DeviceKeyGateway(true, a5Keys, new DeviceKeyGateway.RegistrationClient() {
+            @Override public UUID register(UUID account, String token, String publicKey, String label) {
+                check(ACCOUNT.equals(account) && TOKEN.equals(token), "wrong registration session");
+                check(label.equals("Fixture phone") && publicKey.startsWith("p256v1:"), "wrong A5 registration");
+                return DEVICE;
+            }
+
+            @Override public UUID registerApproval(UUID account, String token, UUID deviceId, String deviceKey,
+                    String approvalKey) {
+                check(ACCOUNT.equals(account) && TOKEN.equals(token), "wrong approval session");
+                check(DEVICE.equals(deviceId) && deviceKey.startsWith("p256v1:"), "approval did not bind its device");
+                check(approvalKey.startsWith("p256v1:") && !approvalKey.equals(deviceKey), "wrong approval key");
                 return APPROVAL;
             }
-            check(label.equals("Fixture phone") && publicKey.startsWith("p256v1:"), "wrong A5 registration");
-            return DEVICE;
         });
         var device = devices.register(ACCOUNT, TOKEN, "Fixture phone");
         var gateway = new ApprovalKeyGateway(context, devices, true);
@@ -87,6 +93,7 @@ public final class ApprovalInstrumentation extends Instrumentation {
                 expect(IllegalStateException.class, () -> new ApprovalKeyGateway(context, devices).enroll(device, TOKEN));
                 expect(java.security.InvalidKeyException.class, () -> gateway.enroll(device, TOKEN));
                 check(!store.containsAlias(APPROVAL_ALIAS), "approval alias exists without a secure lock");
+                RegistrationInstrumentationChecks.checkApprovalTransport();
             }
             case "credential" -> {
                 check(hasLock && !strong, "fixture needs a PIN and no strong biometrics");
@@ -130,7 +137,7 @@ public final class ApprovalInstrumentation extends Instrumentation {
                     check(signed.keyId().equals(registration.keyId()), "signature used a different key");
                     check(LocalKeyRegistration.verifySignature(registration.publicKey(), frame.signingBytes(),
                         Base64.getDecoder().decode(signed.signatureDerBase64())), "invalid signature from the system prompt");
-                    checkKey(store, strong ? BIOMETRIC | CREDENTIAL : CREDENTIAL, registration);
+                    checkKey(store, store.containsAlias(GUARD_ALIAS) ? BIOMETRIC | CREDENTIAL : CREDENTIAL, registration);
                 }
             }
             default -> throw new AssertionError("Unknown A18 fixture mode: " + mode);

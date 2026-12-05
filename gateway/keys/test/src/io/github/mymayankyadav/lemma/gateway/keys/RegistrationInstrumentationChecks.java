@@ -39,6 +39,36 @@ final class RegistrationInstrumentationChecks {
 
     private RegistrationInstrumentationChecks() {}
 
+    static void checkApprovalTransport() throws Exception {
+        UUID approval = UUID.fromString("00000000-0000-4000-8000-000000000018");
+        String deviceKey = "p256v1:fixture-device";
+        String approvalKey = "p256v1:fixture-approval";
+        String receipt = "{\"id\":\"" + approval + "\",\"device_id\":\"" + DEVICE + "\",\"approval_key\":\""
+            + approvalKey + "\"}";
+        var connections = new ScriptedConnections(owner(ACCOUNT), new Response(200, receipt));
+        var client = new SupabaseAppDevices(ORIGIN, API_KEY, connections);
+        check(approval.equals(client.registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, deviceKey, approvalKey)), "receipt ID");
+        checkRequest(connections.requests.get(0), "GET", "/auth/v1/user");
+        var request = connections.requests.get(1);
+        checkRequest(request, "POST", "/rest/v1/rpc/register_app_device_approval");
+        var rpc = new JSONObject(request.requestBody.toString(StandardCharsets.UTF_8.name()));
+        check(rpc.length() == 3 && rpc.getString("p_device_id").equals(DEVICE.toString())
+            && rpc.getString("p_device_key").equals(deviceKey) && rpc.getString("p_approval_key").equals(approvalKey),
+            "approval key registration RPC fields");
+
+        var wrongOwner = new ScriptedConnections(owner(OTHER_ACCOUNT));
+        expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, wrongOwner)
+            .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, deviceKey, approvalKey));
+        check(wrongOwner.requests.size() == 1, "wrong owner reached the approval endpoint");
+        var missing = new ScriptedConnections(owner(ACCOUNT), new Response(404, ""));
+        expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, missing)
+            .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, deviceKey, approvalKey));
+        check(missing.requests.size() == 2, "missing approval endpoint fell back to an app_devices insert");
+        var badReceipt = new ScriptedConnections(owner(ACCOUNT), new Response(200, receipt.replace(approvalKey, deviceKey)));
+        expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, badReceipt)
+            .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, deviceKey, approvalKey));
+    }
+
     static SignedDeviceResult run(AndroidDeviceKeys keys) throws Exception {
         var receipt = new Response(200, "{\"id\":\"" + DEVICE + "\",\"label\":\"" + LABEL + "\",\"platform\":\"android\"}");
         var connections = new ScriptedConnections(owner(ACCOUNT), receipt, owner(ACCOUNT), receipt);

@@ -1,5 +1,7 @@
 package io.github.mymayankyadav.lemma.gateway.keys;
 
+import android.hardware.biometrics.BiometricManager;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,8 +27,18 @@ public final class ApprovalTest {
     public static void main(String[] args) throws Exception {
         for (String line : Files.readAllLines(Path.of(args[0]))) checkVector(line.split("\\t"));
         checkCancellation();
+        checkBiometricAvailability();
         checkRegistration();
         System.out.println("A18 host checks passed for canonical frames, tampering, cancellation and registration");
+    }
+
+    private static void checkBiometricAvailability() throws Exception {
+        int unavailable = BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE;
+        check(AndroidApprovalKeys.needsGuard(unavailable, true, 33), "temporary sensor outage bypassed the guard");
+        expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, false, 33));
+        expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, true, 30));
+        check(!AndroidApprovalKeys.needsGuard(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED, true, 36),
+            "biometric removal confused with sensor outage");
     }
 
     private static void checkVector(String[] fields) throws Exception {
@@ -82,6 +94,22 @@ public final class ApprovalTest {
         check(!request.isPending() && queue.size() == 1 && results.isEmpty(), "cancellation queued more than once");
         queue.remove().run();
         check(results.equals(List.of(ApprovalSigner.Refusal.DECLINED)), "cancellation did not return declined");
+
+        results.clear();
+        var proof = new ApprovalSigner.Signed("key", "signature");
+        var queuedProof = new ApprovalSigningRequest(queue::add, results::add);
+        queuedProof.finish(proof);
+        queuedProof.cancel();
+        check(queue.size() == 1, "cancelling a queued proof posted a second callback");
+        queue.remove().run();
+        check(results.equals(List.of(ApprovalSigner.Refusal.DECLINED)), "queued proof was delivered after cancellation");
+
+        results.clear();
+        var deliveredProof = new ApprovalSigningRequest(queue::add, results::add);
+        deliveredProof.finish(proof);
+        queue.remove().run();
+        deliveredProof.cancel();
+        check(queue.isEmpty() && results.equals(List.of(proof)), "completed proof was delivered more than once");
     }
 
     private static void checkRegistration() throws Exception {
@@ -94,24 +122,38 @@ public final class ApprovalTest {
             @Override public byte[] sign(byte[] payload) { throw new AssertionError("Registration tried to sign"); }
         };
         String rootKey = AppDevicePublicKey.encode(device);
-        String approvalKey = "a18:" + AppDevicePublicKey.encode(approval);
-        var registrationClient = (DeviceKeyGateway.RegistrationClient) (account, token, key, label) -> {
-            check(account.equals(ACCOUNT) && token.equals("fixture-token"), "registration account or token");
-            if (key.equals(rootKey)) {
-                check(label.equals("Fixture phone"), "A5 label changed");
+        String approvalKey = AppDevicePublicKey.encode(approval);
+        var registrationClient = new DeviceKeyGateway.RegistrationClient() {
+            @Override public UUID register(UUID account, String token, String key, String label) {
+                check(account.equals(ACCOUNT) && token.equals("fixture-token"), "device registration session");
+                check(key.equals(rootKey) && label.equals("Fixture phone"), "A5 registration changed");
                 return DEVICE;
             }
-            check(key.equals(approvalKey) && key.length() <= 64, "approval public key encoding");
-            check(label.equals("a18:" + DEVICE) && label.length() == 40, "approval row parent label");
-            return APPROVAL;
+
+            @Override public UUID registerApproval(UUID account, String token, UUID deviceId, String deviceKey,
+                    String key) {
+                check(account.equals(ACCOUNT) && token.equals("fixture-token"), "approval registration session");
+                check(deviceId.equals(DEVICE) && deviceKey.equals(rootKey), "approval parent device");
+                check(key.equals(approvalKey), "approval public key encoding");
+                return APPROVAL;
+            }
         };
         var gateway = new DeviceKeyGateway(true, keys, registrationClient);
         var otherGateway = new DeviceKeyGateway(true, keys, registrationClient);
         var registration = gateway.register(ACCOUNT, "fixture-token", "Fixture phone");
-        check(gateway.registerApprovalCompanion(registration, "fixture-token", approval).equals(APPROVAL), "receipt");
-        check(gateway.registerApprovalCompanion(registration, "fixture-token", approval).equals(APPROVAL), "retry");
-        expectInvalid(() -> otherGateway.registerApprovalCompanion(registration, "fixture-token", approval));
-        expectInvalid(() -> gateway.registerApprovalCompanion(registration, "fixture-token", device));
+        check(gateway.registerApprovalKey(registration, "fixture-token", approval).equals(APPROVAL), "receipt");
+        check(gateway.registerApprovalKey(registration, "fixture-token", approval).equals(APPROVAL), "retry");
+        expectInvalid(() -> otherGateway.registerApprovalKey(registration, "fixture-token", approval));
+        expectInvalid(() -> gateway.registerApprovalKey(registration, "fixture-token", device));
+
+        var unsupported = new DeviceKeyGateway(true, keys, registrationClient::register);
+        var existing = unsupported.register(ACCOUNT, "fixture-token", "Fixture phone");
+        try {
+            unsupported.registerApprovalKey(existing, "fixture-token", approval);
+            throw new AssertionError("Enrollment succeeded against a device-only server");
+        } catch (IOException expected) {
+            check(expected.getMessage().equals("Approval key registration is unavailable"), "unknown failure");
+        }
     }
 
     private static void expectInvalid(Checked check) throws Exception {

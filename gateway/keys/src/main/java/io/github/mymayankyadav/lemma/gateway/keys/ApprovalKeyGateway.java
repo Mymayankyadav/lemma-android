@@ -70,7 +70,7 @@ public final class ApprovalKeyGateway {
         requireEnabled();
         devices.requireCurrentRegistration(device);
         ECPublicKey publicKey = keys.enroll(replace);
-        UUID registrationId = devices.registerApprovalCompanion(device, accessToken, publicKey.getEncoded());
+        UUID registrationId = devices.registerApprovalKey(device, accessToken, publicKey.getEncoded());
         keys.requireCurrent(publicKey);
         return new Registration(this, device, registrationId, publicKey);
     }
