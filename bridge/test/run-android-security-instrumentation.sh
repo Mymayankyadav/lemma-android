@@ -42,7 +42,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-git -C "$checkout" archive HEAD android capacitor.config.json package.json package-lock.json | tar -xf - -C "$stage"
+git -C "$checkout" archive HEAD android app/browser capacitor.config.json package.json package-lock.json | tar -xf - -C "$stage"
 cd "$stage"
 npm ci
 

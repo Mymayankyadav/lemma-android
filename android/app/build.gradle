@@ -226,6 +226,7 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
+    implementation project(':browser-host')
     // N163: Firebase Cloud Messaging only (Owner, 14 Nov 2026), started from firebase.properties, no Google services plugin.
     implementation 'com.google.firebase:firebase-messaging:24.1.0'
     testImplementation "junit:junit:$junitVersion"

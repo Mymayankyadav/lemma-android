@@ -10,6 +10,11 @@ android {
         minSdk 26
         testInstrumentationRunner 'io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation'
     }
+    flavorDimensions 'distribution'
+    productFlavors {
+        community { dimension 'distribution' }
+        canary { dimension 'distribution' }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -21,6 +26,12 @@ kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
 }
 
+androidComponents {
+    beforeVariants(selector().withFlavor('distribution', 'community')) { variant ->
+        variant.enableAndroidTest = false
+    }
+}
+
 dependencies {
-    implementation project(':browser-shell')
+    canaryImplementation project(':browser-shell')
 }

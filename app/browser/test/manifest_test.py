@@ -1,4 +1,5 @@
 from argparse import ArgumentParser
+from dataclasses import dataclass, field
 from os import environ
 from pathlib import Path
 import re
@@ -10,50 +11,140 @@ from xml.etree import ElementTree
 ANDROID = '{http://schemas.android.com/apk/res/android}'
 BROWSER = 'io.github.mymayankyadav.lemma.browser.BrowserActivity'
 SOURCE = Path(__file__).resolve().parents[1] / 'src/main'
+APP_ID = 'io.github.mymayankyadav.lemma'
 
 
 def attributes(element, child, attribute='name'):
     return {entry.attrib[ANDROID + attribute] for entry in element.findall(child)}
 
 
-def check_packaged_browser(apk: Path):
+@dataclass
+class ManifestNode:
+    name: str
+    attributes: dict = field(default_factory=dict)
+    children: list = field(default_factory=list)
+
+    def named(self, name):
+        return [child for child in self.children if child.name == name]
+
+
+def compiled_manifest(text):
+    root = ManifestNode('root')
+    stack = [(-1, root)]
+    for raw_line in text.splitlines():
+        line = raw_line.lstrip()
+        indent = len(raw_line) - len(line)
+        if line.startswith('E: '):
+            while stack[-1][0] >= indent:
+                stack.pop()
+            node = ManifestNode(line.split()[1])
+            stack[-1][1].children.append(node)
+            stack.append((indent, node))
+        elif line.startswith('A: '):
+            attribute = re.match(r'A: (?:http://schemas.android.com/apk/res/android:)?(\w+)'
+                                 r'(?:\(0x[\da-f]+\))?=(?:"([^"]*)"|([^ ]+))', line)
+            if attribute:
+                name, string, value = attribute.groups()
+                stack[-1][1].attributes[name] = string if string is not None else value
+    manifests = root.named('manifest')
+    if len(manifests) != 1:
+        raise ValueError('Expected one compiled manifest')
+    return manifests[0]
+
+
+def compiled_resources(text):
+    resources = {}
+    entry = None
+    for line in text.splitlines():
+        resource = re.match(r'\s*resource (0x[\da-f]+) (\S+)', line)
+        if resource:
+            identity, name = resource.groups()
+            entry = {'name': name, 'values': []}
+            resources['@' + identity] = entry
+        elif entry is not None:
+            value = re.match(r'\s*\([^)]*\) (.+)', line)
+            if value:
+                entry['values'].append(value.group(1))
+    return resources
+
+
+def check_packaged_browser(apk: Path, expected_enabled=None):
     sdk = environ.get('ANDROID_HOME') or environ.get('ANDROID_SDK_ROOT')
     if not sdk:
         raise SystemExit('Set ANDROID_HOME to the Android SDK')
     aapt2 = Path(sdk) / 'build-tools/36.0.0/aapt2'
-    manifest = check_output([aapt2, 'dump', 'xmltree', apk, '--file', 'AndroidManifest.xml'], text=True)
-    package = re.search(r'^\s*A: package="([^"]+)"', manifest, re.MULTILINE)
-    if package is None:
+    manifest = compiled_manifest(check_output(
+        [aapt2, 'dump', 'xmltree', apk, '--file', 'AndroidManifest.xml'], text=True))
+    resources = compiled_resources(check_output([aapt2, 'dump', 'resources', apk], text=True))
+    application_id = manifest.attributes.get('package')
+    if not application_id:
         raise SystemExit(f'Unable to read the manifest package from {apk}')
-    application_id = package.group(1)
+    if expected_enabled is None:
+        if application_id == APP_ID + '.canary':
+            expected_enabled = True
+        elif application_id == APP_ID:
+            expected_enabled = False
 
-    components = {'activity': [], 'activity-alias': []}
-    entry = None
-    for raw_line in manifest.splitlines():
-        line = raw_line.strip()
-        if line.startswith('E: '):
-            tag = line.split()[1]
-            entry = {} if tag in components else None
-            if entry is not None:
-                components[tag].append(entry)
-        elif entry is not None:
-            attribute = re.match(r'A: http://schemas.android.com/apk/res/android:(\w+)\(0x[\da-f]+\)='
-                                 r'(?:"([^"]*)"|([^ ]+))', line)
-            if attribute:
-                name, string, value = attribute.groups()
-                entry[name] = string if string is not None else value
+    applications = manifest.named('application')
+    if len(applications) != 1:
+        raise SystemExit(f'{apk.name} has no single application')
+    application = applications[0]
 
     alias_name = application_id + '.LemmaBrowserLauncher'
-    activity = next((item for item in components['activity'] if item.get('name') == BROWSER), None)
-    alias = next((item for item in components['activity-alias'] if item.get('name') == alias_name), None)
+    activity = next((item for item in application.named('activity') if item.attributes.get('name') == BROWSER), None)
+    alias = next((item for item in application.named('activity-alias') if item.attributes.get('name') == alias_name), None)
     missing = [name for name, entry in [(BROWSER, activity), (alias_name, alias)] if entry is None]
     if missing:
         raise SystemExit(f'{apk.name} is missing packaged browser components {", ".join(missing)}')
-    if alias.get('targetActivity') != BROWSER:
+    if alias.attributes.get('targetActivity') != BROWSER:
         raise SystemExit(f'{apk.name} has a browser launcher alias with the wrong target')
-    if activity.get('taskAffinity') != application_id + '.browser' or activity.get('supportsPictureInPicture') != 'true':
+    if any(activity.attributes.get(name) != value for name, value in {
+        'taskAffinity': application_id + '.browser', 'supportsPictureInPicture': 'true',
+        'resizeableActivity': 'true', 'launchMode': '2', 'documentLaunchMode': '3',
+    }.items()):
         raise SystemExit(f'{apk.name} did not package the browser task and picture-in-picture declaration')
-    print(f'Packaged browser manifest passed for {apk.name}', flush=True)
+
+    enabled = []
+    for component in (activity, alias):
+        if component.attributes.get('exported') != 'true':
+            raise SystemExit(f'{apk.name} has a non-exported browser component')
+        flag = resources.get(component.attributes.get('enabled'), {})
+        if flag.get('name') != 'bool/lemma_browser_enabled' or not flag.get('values'):
+            raise SystemExit(f'{apk.name} does not gate both browser components with the browser resource')
+        values = set(flag['values'])
+        if len(values) != 1 or not values <= {'true', 'false'}:
+            raise SystemExit(f'{apk.name} has inconsistent browser enablement across resource configurations')
+        enabled.append(values.pop() == 'true')
+        if resources.get(component.attributes.get('label'), {}).get('values') != ['"Lemma Browser"']:
+            raise SystemExit(f'{apk.name} does not label the browser as Lemma Browser')
+        icon = resources.get(component.attributes.get('icon'), {})
+        if icon.get('name') != 'mipmap/lemma_browser_launcher' or not icon.get('values'):
+            raise SystemExit(f'{apk.name} is missing its browser launcher icon')
+    if enabled[0] != enabled[1] or (expected_enabled is not None and enabled[0] != expected_enabled):
+        raise SystemExit(f'{apk.name} browser enablement is {enabled}; expected {expected_enabled}')
+
+    def values(node, tag, attribute='name'):
+        return {child.attributes.get(attribute) for child in node.named(tag)}
+
+    browser_filters = activity.named('intent-filter')
+    if len(browser_filters) != 1 or not (
+        values(browser_filters[0], 'action') == {'android.intent.action.VIEW'}
+        and values(browser_filters[0], 'category') == {'android.intent.category.DEFAULT', 'android.intent.category.BROWSABLE'}
+        and values(browser_filters[0], 'data', 'scheme') == {'http', 'https'}
+        and all(set(data.attributes) == {'scheme'} for data in browser_filters[0].named('data'))
+    ):
+        raise SystemExit(f'{apk.name} did not package unconstrained HTTP and HTTPS browser intents')
+    launcher_filters = alias.named('intent-filter')
+    if len(launcher_filters) != 1 or not (
+        values(launcher_filters[0], 'action') == {'android.intent.action.MAIN'}
+        and values(launcher_filters[0], 'category') == {'android.intent.category.LAUNCHER'}
+        and not launcher_filters[0].named('data')
+    ):
+        raise SystemExit(f'{apk.name} did not package the browser launcher intent')
+    minimum = manifest.named('uses-sdk')
+    if len(minimum) != 1 or minimum[0].attributes.get('minSdkVersion') != '26':
+        raise SystemExit(f'{apk.name} must have the pinned Kit minimum SDK 26')
+    print(f'Packaged browser manifest passed for {apk.name} (enabled={str(enabled[0]).lower()})', flush=True)
 
 
 class BrowserManifestTest(unittest.TestCase):
@@ -102,11 +193,25 @@ class BrowserManifestTest(unittest.TestCase):
         self.assertEqual('false', resources.findtext('bool[@name="lemma_browser_enabled"]'))
         self.assertEqual('Lemma Browser', resources.findtext('string[@name="lemma_browser_name"]'))
 
+    def test_app_enables_the_browser_only_in_canary(self):
+        app = Path(__file__).resolve().parents[3] / 'android/app/src'
+        overrides = {}
+        for file in app.glob('*/res/values*/*.xml'):
+            value = ElementTree.parse(file).findtext('bool[@name="lemma_browser_enabled"]')
+            if value is not None:
+                overrides.setdefault(file.relative_to(app).parts[0], set()).add(value)
+        self.assertEqual({'canary': {'true'}}, overrides)
+
 
 if __name__ == '__main__':
     parser = ArgumentParser()
     parser.add_argument('--apk', type=Path, help='Verify that a browser build packages the activity and launcher')
+    enabled = parser.add_mutually_exclusive_group()
+    enabled.add_argument('--expect-enabled', dest='expected_enabled', action='store_const', const=True,
+                         help='Require enabled browser components (automatic for the canary app)')
+    enabled.add_argument('--expect-disabled', dest='expected_enabled', action='store_const', const=False,
+                         help='Require disabled browser components (automatic for the Community app)')
     args, test_args = parser.parse_known_args()
     if args.apk is not None:
-        check_packaged_browser(args.apk)
+        check_packaged_browser(args.apk, args.expected_enabled)
     unittest.main(argv=[__file__, *test_args])

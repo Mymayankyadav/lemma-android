@@ -1,5 +1,22 @@
+diff --git a/browser-core/lookup-profiles.gradle b/browser-core/lookup-profiles.gradle
+index d30cef292283ef064f30ff3d79296d95eeaa679f..3c52f1da108920ef13a4b4a593daa1a58c4baba7 100644
+--- a/browser-core/lookup-profiles.gradle
++++ b/browser-core/lookup-profiles.gradle
+@@ -108,9 +108,10 @@ def lintLookupProfiles = tasks.register('lintLookupProfiles') {
+     group = 'verification'
+     description = 'Enforce the lookup-only browser profile boundary in production sources.'
+     dependsOn testLookupProfileLint
+-    inputs.files(sourceFiles(rootProject.projectDir))
++    def kitRoot = projectDir.parentFile
++    inputs.files(sourceFiles(kitRoot))
+     doLast {
+-        def results = scan(rootProject.projectDir)
++        def results = scan(kitRoot)
+         def missingAdapters = lookupAdapters - results.keySet()
+         if (missingAdapters) {
+             throw new GradleException("Lookup adapters missing from production scan: ${missingAdapters.join(', ')}")
 diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b336737e2 100644
+index 5978c7cd81830861f690804269110ef6f9f98d0a..cc4cac161a8aa5e859cbbbfe54b14b2c21a760ed 100644
 --- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
 +++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
 @@ -4,6 +4,7 @@ package org.lemma.browser.shell
@@ -18,7 +35,7 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
      private val pageTitle = TextView(activity).apply {
          maxLines = 1
          ellipsize = TextUtils.TruncateAt.END
-@@ -115,6 +117,32 @@ class ManualTabView private constructor(
+@@ -115,6 +117,29 @@ class ManualTabView private constructor(
          return SelectedTab(page.tabId ?: return null, page.location ?: return null)
      }
 
@@ -27,11 +44,8 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
 +        val location = webAddress(address)?.toASCIIString() ?: return
 +        if (privateMode || closed) return
 +        val selected = tabs.snapshot.selected
-+        if (pages[selected]?.canReuseStartPage != true) {
-+            if (tabs.snapshot.tabs.size == MAX_TABS) {
-+                showNotice(R.string.external_address_capacity)
-+                return
-+            }
++        // At capacity, keep the existing sessions and navigate the selected one.
++        if (pages[selected]?.canReuseStartPage != true && tabs.snapshot.tabs.size < MAX_TABS) {
 +            update { tabs.open() }
 +            if (tabs.snapshot.selected == selected) return
 +        }
@@ -51,7 +65,7 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
      init {
          orientation = VERTICAL
          isSaveFromParentEnabled = false
-@@ -128,11 +156,11 @@ class ManualTabView private constructor(
+@@ -128,11 +153,11 @@ class ManualTabView private constructor(
          }
          addView(pageTitle)
          addView(viewport, LayoutParams(MATCH_PARENT, 0, 1f))
@@ -68,7 +82,7 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
              gravity = Gravity.CENTER_VERTICAL
              addView(address, LayoutParams(0, WRAP_CONTENT, 1f))
              addView(tabsButton)
-@@ -143,6 +171,7 @@ class ManualTabView private constructor(
+@@ -143,6 +168,7 @@ class ManualTabView private constructor(
                  setOnClickListener { openMenu(this) }
              })
          })
@@ -76,7 +90,7 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
          closePopup.visibility = GONE
          update { tabs.initialize() }
          if (restoreFailed) showNotice(R.string.tab_restore_failed)
-@@ -233,7 +262,7 @@ class ManualTabView private constructor(
+@@ -233,7 +259,7 @@ class ManualTabView private constructor(
          address.error = null
          hideFind()
          clearAddressFocus()
@@ -85,7 +99,7 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
      }
 
      private fun refreshAddress() {
-@@ -380,6 +409,14 @@ class ManualTabView private constructor(
+@@ -380,6 +406,14 @@ class ManualTabView private constructor(
          var title: String = resources.getString(R.string.tab_loading)
          var location: String? = null
              private set
@@ -100,7 +114,7 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
 
          fun open(): BrowserPage? = try {
              val page = if (privateMode) {
-@@ -400,6 +437,7 @@ class ManualTabView private constructor(
+@@ -400,6 +434,7 @@ class ManualTabView private constructor(
          }
 
          override fun onLocation(location: String) {
@@ -108,15 +122,3 @@ index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b
              val address = webAddress(location)?.toASCIIString()
              val changed = this.location != address
              this.location = address
-diff --git a/browser-shell/src/main/res/values/strings.xml b/browser-shell/src/main/res/values/strings.xml
-index 4074f9b9b5a8d8a6173f72bec739ac296c30a288..c924afc8ac62ca786bbb2f14856c98532730de04 100644
---- a/browser-shell/src/main/res/values/strings.xml
-+++ b/browser-shell/src/main/res/values/strings.xml
-@@ -22,6 +22,7 @@
-     <string name="page_menu">Menu</string>
-     <string name="close_popup">Close pop-up</string>
-     <string name="popup_capacity">Close a tab to open this pop-up</string>
-+    <string name="external_address_capacity">Close a tab to open this link</string>
-     <string name="reload_page">Reload</string>
-     <string name="desktop_site">Desktop site</string>
-     <string name="share_page">Share</string>

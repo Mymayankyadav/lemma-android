@@ -2,13 +2,11 @@ package io.github.mymayankyadav.lemma.browser
 
 import android.app.Activity
 import android.app.PictureInPictureParams
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
-import android.net.Uri
 import android.os.Bundle
 import android.widget.Button
 import org.lemma.browser.shell.ManualTabView
@@ -21,7 +19,7 @@ class BrowserActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val launch = BrowserIntent.parse(intent?.action, intent?.dataString)
-        if (launch == null || !isAvailable(this)) {
+        if (launch == null || !BrowserEntry.isAvailable(this)) {
             finish()
             return
         }
@@ -77,25 +75,10 @@ class BrowserActivity : Activity() {
         private const val START_PAGE = "about:blank"
 
         @JvmStatic
-        fun isAvailable(context: Context): Boolean = context.resources.getBoolean(R.bool.lemma_browser_enabled)
+        fun isAvailable(context: Context): Boolean = BrowserEntry.isAvailable(context)
 
         /** Opens the same task as the launcher and the Android default-browser intent. */
         @JvmStatic
-        fun open(context: Context, url: String?): Boolean {
-            if (!isAvailable(context)) return false
-            val intent = Intent(context, BrowserActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (url == null) {
-                intent.action = Intent.ACTION_MAIN
-            } else {
-                val address = BrowserIntent.webAddress(url) ?: return false
-                intent.setAction(Intent.ACTION_VIEW).data = Uri.parse(address)
-            }
-            return try {
-                context.startActivity(intent)
-                true
-            } catch (_: ActivityNotFoundException) {
-                false
-            }
-        }
+        fun open(context: Context, url: String?): Boolean = BrowserEntry.open(context, url)
     }
 }

@@ -1,0 +1,107 @@
+[
+  {
+    "name": "canary opens the HTTPS address with its query and fragment",
+    "browserEnabled": true,
+    "request": {"url": "https://example.invalid/article?term=one%20two#details"},
+    "result": {"ok": true},
+    "launches": ["https://example.invalid/article?term=one%20two#details"]
+  },
+  {
+    "name": "canary opens an HTTP address",
+    "browserEnabled": true,
+    "request": {"url": "http://example.invalid/"},
+    "result": {"ok": true},
+    "launches": ["http://example.invalid/"]
+  },
+  {
+    "name": "omitting the optional address opens the personal browser",
+    "browserEnabled": true,
+    "request": {},
+    "result": {"ok": true},
+    "launches": [null]
+  },
+  {
+    "name": "community refuses a well-shaped browser request by default",
+    "browserEnabled": false,
+    "request": {"url": "https://example.invalid/"},
+    "result": {"ok": false, "error": "unsupported"},
+    "launches": []
+  },
+  {
+    "name": "the Life flag alone does not enable the browser",
+    "lifeEnabled": true,
+    "browserEnabled": false,
+    "request": {"url": "https://example.invalid/"},
+    "result": {"ok": false, "error": "unsupported"},
+    "launches": []
+  },
+  {
+    "name": "a site selector cannot redirect to the personal browser",
+    "browserEnabled": true,
+    "request": {"site": "connected-fixture", "url": "https://example.invalid/"},
+    "result": {"ok": false, "error": "unsupported"},
+    "launches": []
+  },
+  {
+    "name": "a non-web scheme is refused",
+    "browserEnabled": true,
+    "request": {"url": "javascript:blocked"},
+    "result": {"ok": false, "error": "invalid_request"},
+    "launches": []
+  },
+  {
+    "name": "an HTTPS URL without a host is refused",
+    "browserEnabled": true,
+    "request": {"url": "https:/missing-host"},
+    "result": {"ok": false, "error": "invalid_request"},
+    "launches": []
+  },
+  {
+    "name": "a null address is not an omitted field",
+    "browserEnabled": true,
+    "webRejects": true,
+    "request": {"url": null},
+    "result": {"ok": false, "error": "invalid_request"},
+    "launches": []
+  },
+  {
+    "name": "extraneous fields are refused before dispatch",
+    "browserEnabled": true,
+    "webRejects": true,
+    "request": {"url": "https://example.invalid/", "code": "fixture"},
+    "result": {"ok": false, "error": "invalid_request"},
+    "launches": []
+  },
+  {
+    "name": "a missing activity reports an unavailable launch",
+    "browserEnabled": true,
+    "activity": "missing",
+    "request": {"url": "https://example.invalid/"},
+    "result": {"ok": false, "error": "unavailable"},
+    "launches": ["https://example.invalid/"]
+  },
+  {
+    "name": "a denied activity start reports an unavailable launch",
+    "browserEnabled": true,
+    "activity": "denied",
+    "request": {"url": "https://example.invalid/"},
+    "result": {"ok": false, "error": "unavailable"},
+    "launches": ["https://example.invalid/"]
+  },
+  {
+    "name": "an owner change before launch prevents dispatch",
+    "browserEnabled": true,
+    "workspace": "changed",
+    "request": {"url": "https://example.invalid/"},
+    "result": {"ok": false, "error": "state_changed"},
+    "launches": []
+  },
+  {
+    "name": "the native workspace refusal prevents dispatch",
+    "browserEnabled": true,
+    "workspace": "untrusted",
+    "request": {"url": "https://example.invalid/"},
+    "result": {"ok": false, "error": "unsupported"},
+    "launches": []
+  }
+]
