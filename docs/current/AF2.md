@@ -25,7 +25,19 @@ Open **Canary phone data** from the app drawer to reach Health Connect, Screen t
 
 `scripts/build-community-android.sh --checks` now stages the three libraries and runs their unit tests and lint, the I9 scanner, both app flavors' JVM tests/lint, and merged-manifest checks. Canary host checks do not require a signing key. The manifest check verifies the API levels, private native settings, job-service permission, Health privacy activity and permission alias, and Community's absence of AF2 permissions/components. `verify-community-android.mjs` also refuses Health or Usage permissions before installing an emulator APK.
 
-The test suites cover AndroidX Health Connect fixtures and denied permissions, Usage event fixtures and category/listed-app totals, a local TLS IMAP server including STARTTLS and PEEK, encrypted storage/expiry, exact authenticated writer payloads, account/session changes, and bridge dispatch/refusal behavior. `tests/android/af2-core-contract.mjs` runs actual Core SQL in isolated PGlite from a supplied Core checkout; it never connects to production. It exercises the mail command and daily writers when present and explicitly reports an older Core checkout without the daily writers.
+The test suites cover AndroidX Health Connect fixtures and denied permissions, Usage event fixtures and category/listed-app totals, a local TLS IMAP server including STARTTLS and PEEK, encrypted storage/expiry, exact authenticated writer payloads, account/session changes, and bridge dispatch/refusal behavior. `tests/android/af2-core-contract.mjs` passed all three writers against the actual OS-F1 SQL at `86972d2b6b96705e8996ec400d9f694a4d2a23d9` in isolated PGlite 0.5.13. It verifies daily upsert/replacement, exact mail receipts and replay, date/row bounds, owner RLS and refusal of anonymous and OAuth-client writes. It never connects to production.
+
+| Member Done | Verification |
+| --- | --- |
+| A13: sleep, steps and exercise only after opt-in; optional background/history permissions; privacy activity; one daily row | `HealthConnectSourceTest`, `HealthConsentTest`, `HealthSettingsTest`, `HealthSyncTest`, `DailyHealthJobTest`, `CanaryHealthModuleTest`, `CanaryHealthHostContractTest`, merged manifests and the actual Core health writer fixture. No heart-rate collection was added. |
+| A14: Usage Access only after opt-in; daily category and listed-app minutes | `UsageConsentTest`, `UsageSyncTest`, `CanaryUsageHostTest`, merged manifests and the actual Core usage writer fixture. Fixtures cover denied/revoked access, midnight, locked/screen-off intervals and a 25-hour day. No in-app content is collected. |
+| A12: read-only IMAP/PEEK, no SMTP providers, shared mail index, encrypted seven-day bodies and native-only credentials | `ImapReadClientTest`, `MailVaultTest`, `CanaryMailHostTest`, the five I9 boundary tests and the actual Core mail-command fixture. There is no sending path. |
+
+The clean `build-community-android.sh --checks` run passed at `9788e742f7642f106d916fd816490312f332992b`: all 744 Gradle tasks executed successfully, along with all 68 Android web/build-script tests and the I9 source scan. It passed 145 Community JVM tests, 159 Canary JVM tests and 53 library JVM tests (Health 19, Usage 15, Mail 19), with no skipped tests. All five lint reports and all 66 JUnit reports were copied to the output report directory. The merged-manifest and flavor-classpath checks passed. Separate strict-verification runs also passed Canary resource merging and project/external D8 tasks without a signing key. The final Community APK permission/size checker passed at 62,877,618 bytes against the 73,400,320-byte budget, with no AF2 permissions. Its SHA-256 is `e27b763c8600d5bd1fc138e6e4aba9819e6baf7efe793f7f65eaca75ea35ae54`.
+
+The pinned `web-2026.12.06.2` artifact from Core `a64318e74d6c380bcccff302e819fa1b900d148d` passed provenance and hash verification. Its bundle has no phone-data setup callers, so the Canary-only native launcher supplies the complete opt-in path. The three existing Canary shortcuts are unchanged, and the new launcher's lower priority preserves the default activity used for dynamic shortcuts.
+
+Fresh self-review: three rounds by `/root/af2_self_review`, who authored none of the implementation. All five findings were fixed: missing integrated dependency checksums, an unpinned Core destination, an unintended notification-consent expansion, replacement of an existing shortcut, and Community's session-race error instead of `unsupported`. The reviewer independently verified every new checksum, all 98 bridge/I9/gate tests, and all three actual Core SQL writer fixtures. The final review at `9788e742f7642f106d916fd816490312f332992b` found no remaining code blockers.
 
 ```sh
 bash scripts/build-community-android.sh build/lemma-community-debug.apk --checks
@@ -34,4 +46,8 @@ node --test mail/check-i9.test.mjs bridge/web/port.test.mjs scripts/ci/test/gate
 AF2_CORE_CHECKOUT=/path/to/core PGLITE_MODULE=/path/to/pglite/dist/index.js node tests/android/af2-core-contract.mjs
 ```
 
-The integrated build and fresh full-diff self-review are running in this continuation. Their final results will be recorded before Ready. Device tests are not runnable here (no KVM); the prescribed `full-e2e` emulator check follows review. Per the latest Control note, the Owner checks real authenticated uploads and the IMSc mailbox on the POCO after OS-F1 and AF2 merge.
+## Completion
+
+Nothing left in the AF2 builder scope. A13, A14 and A12 are complete in this one PR. The final commit after the tested source head records these verification results and the native setup instructions only.
+
+Local device verification: device tests not runnable here (no KVM). The prescribed `full-e2e` emulator check follows review. Per Control's 6 December 08:35 UTC note, the Owner checks real authenticated uploads and the IMSc mailbox on the POCO after OS-F1 and AF2 merge; the host-contract tests and actual Core SQL fixtures above meet the builder's upload Done.
