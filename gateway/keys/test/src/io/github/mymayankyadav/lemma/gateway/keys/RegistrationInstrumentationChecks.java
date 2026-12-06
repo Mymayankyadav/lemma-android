@@ -26,11 +26,17 @@ final class RegistrationInstrumentationChecks {
     private static final UUID ACCOUNT = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     private static final UUID OTHER_ACCOUNT = UUID.fromString("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
     private static final UUID DEVICE = UUID.fromString("22222222-2222-4222-8222-222222222222");
+    private static final UUID ENROLLMENT = UUID.fromString("00000000-0000-4000-8000-000000000018");
+    private static final UUID NEXT_ENROLLMENT = UUID.fromString("00000000-0000-4000-8000-000000000019");
     private static final UUID SESSION = UUID.fromString("33333333-3333-4333-8333-333333333333");
     private static final UUID COMMAND = UUID.fromString("11111111-1111-4111-8111-111111111111");
     private static final UUID COMMAND_V2 = UUID.fromString("00000000-0000-4000-8000-000000000102");
     private static final UUID SESSION_V2 = UUID.fromString("00000000-0000-4000-8000-000000000101");
     private static final String LABEL = "Fixture phone";
+    private static final String DEVICE_KEY = "p256v1:A2sX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKW";
+    private static final String APPROVAL_KEY = "p256v1:A3zyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4";
+    private static final String NEXT_APPROVAL_KEY = "p256v1:Al7L5NGmMwpEyPfvlR1L8WXmxrch762phftBZhvG5_1s";
+    private static final String CREATED_AT = "2026-12-06T07:55:00.123456+00:00";
     // Core 2ed68a65593d, v1/device-result.fixtures.json valid[1] and v2/device-tab-command.fixtures.json validResults[0].
     private static final String RESULT_V1 = "{\"protocol_version\":1,\"command_id\":\"" + COMMAND
         + "\",\"completed_at\":\"2026-12-03T10:00:00Z\",\"outcome\":\"refused\",\"payload\":{\"code\":\"denied\"}}";
@@ -38,6 +44,139 @@ final class RegistrationInstrumentationChecks {
         + "\"protocol_version\":2,\"result\":{\"outcome\":\"done\",\"receipt\":{\"kind\":\"opened\",\"tab_ref\":\"fixture-new-tab\"}}}";
 
     private RegistrationInstrumentationChecks() {}
+
+    static void checkApprovalTransport() throws Exception {
+        String firstReceipt = approvalReceipt(ENROLLMENT, APPROVAL_KEY, 1);
+        String nextReceipt = approvalReceipt(NEXT_ENROLLMENT, NEXT_APPROVAL_KEY, 2);
+        String stale = "{\"code\":\"P0001\",\"details\":null,\"hint\":null,\"message\":\"stale approval enrollment\"}";
+        var connections = new ScriptedConnections(owner(ACCOUNT), new Response(200, firstReceipt),
+            owner(ACCOUNT), new Response(200, firstReceipt), owner(ACCOUNT), new Response(200, nextReceipt),
+            owner(ACCOUNT), new Response(400, stale));
+        var client = new SupabaseAppDevices(ORIGIN, API_KEY, connections);
+        check(ENROLLMENT.equals(client.registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, APPROVAL_KEY, 1)),
+            "first enrollment ID");
+        check(ENROLLMENT.equals(client.registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, APPROVAL_KEY, 1)),
+            "safe retry changed the enrollment ID");
+        check(NEXT_ENROLLMENT.equals(client.registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, NEXT_APPROVAL_KEY, 2)),
+            "replacement enrollment ID");
+        expect(DeviceKeyGateway.StaleApprovalEnrollmentException.class,
+            () -> client.registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, APPROVAL_KEY, 1));
+        checkApprovalRequest(connections, 0, APPROVAL_KEY, 1);
+        checkApprovalRequest(connections, 2, APPROVAL_KEY, 1);
+        checkApprovalRequest(connections, 4, NEXT_APPROVAL_KEY, 2);
+        checkApprovalRequest(connections, 6, APPROVAL_KEY, 1);
+        check(Arrays.equals(connections.requests.get(1).requestBody.toByteArray(),
+            connections.requests.get(3).requestBody.toByteArray()), "safe retry changed the request bytes");
+
+        long largeRevision = 9_007_199_254_740_993L;
+        var bigint = new ScriptedConnections(owner(ACCOUNT), new Response(200,
+            approvalReceipt(NEXT_ENROLLMENT, NEXT_APPROVAL_KEY, largeRevision)));
+        check(NEXT_ENROLLMENT.equals(new SupabaseAppDevices(ORIGIN, API_KEY, bigint)
+            .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, NEXT_APPROVAL_KEY, largeRevision)),
+            "bigint revision lost precision");
+        checkApprovalRequest(bigint, 0, NEXT_APPROVAL_KEY, largeRevision);
+
+        var wrongOwner = new ScriptedConnections(owner(OTHER_ACCOUNT));
+        expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, wrongOwner)
+            .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, APPROVAL_KEY, 1));
+        check(wrongOwner.requests.size() == 1, "wrong owner reached the approval endpoint");
+        var missing = new ScriptedConnections(owner(ACCOUNT), new Response(404, ""));
+        expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, missing)
+            .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, APPROVAL_KEY, 1));
+        check(missing.requests.size() == 2, "missing approval endpoint fell back to an app_devices insert");
+        String nested = "null";
+        for (int depth = 0; depth < 32; depth++) nested = "[" + nested + "]";
+        for (String refusal : List.of(
+                "{\"message\":\"device key differs\"}",
+                "{\"message\":\"stale approval enrollment\",\"details\":" + nested + "}")) {
+            var rejected = new ScriptedConnections(owner(ACCOUNT), new Response(400, refusal));
+            var error = expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, rejected)
+                .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, NEXT_APPROVAL_KEY, APPROVAL_KEY, 1));
+            check(!(error instanceof DeviceKeyGateway.StaleApprovalEnrollmentException), "unexpected error triggered stale recovery");
+        }
+        var invalidatedAfterAuth = new ScriptedConnections(owner(ACCOUNT));
+        expect(ApprovalEnrollmentRequiredException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, invalidatedAfterAuth)
+            .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, APPROVAL_KEY, 1,
+                () -> { throw new ApprovalEnrollmentRequiredException(); }));
+        checkRequest(invalidatedAfterAuth.requests.get(0), "GET", "/auth/v1/user");
+        check(invalidatedAfterAuth.requests.size() == 1, "auth did not recheck the local key before writing");
+
+        for (String invalid : List.of(
+                firstReceipt.replace("\"enrollment_id\"", "\"id\""),
+                firstReceipt.replace(ENROLLMENT.toString(), "invalid-id"),
+                firstReceipt.replace(DEVICE.toString(), COMMAND.toString()),
+                firstReceipt.replace(APPROVAL_KEY, NEXT_APPROVAL_KEY),
+                firstReceipt.replace("\"revision\":1", "\"revision\":2"),
+                firstReceipt.replace("\"revision\":1", "\"revision\":\"1\""),
+                firstReceipt.replace("\"revision\":1", "\"revision\":1.5"),
+                firstReceipt.replace("\"revision\":1", "\"revision\":9223372036854775808"),
+                firstReceipt.replace("\"revision\":1", "\"revision\":0x1"),
+                firstReceipt.replace("\"revision\":1", "\"revision\":2,\"revision\":1"),
+                firstReceipt.replace("\"revision\":1", "\"rev\\u0069sion\":2,\"revision\":1"),
+                firstReceipt.replace("\"revision\"", "'revision'"),
+                firstReceipt.replace(",\"revision\"", ";\"revision\""),
+                firstReceipt.replace("\"enrollment_id\"", "\"\\enrollment_id\""),
+                firstReceipt.replace(",\"revision\":1", ""),
+                firstReceipt.replace(",\"created_at\":\"" + CREATED_AT + "\"", ""),
+                firstReceipt.replace(CREATED_AT, "not-a-timestamp"),
+                "[" + firstReceipt + "]", firstReceipt + "{}", firstReceipt + " /* extra */")) {
+            var badReceipt = new ScriptedConnections(owner(ACCOUNT), new Response(200, invalid));
+            expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, badReceipt)
+                .registerApproval(ACCOUNT, ACCESS_TOKEN, DEVICE, DEVICE_KEY, APPROVAL_KEY, 1));
+        }
+        checkActiveApprovalTransport();
+    }
+
+    private static void checkActiveApprovalTransport() throws Exception {
+        String row = "{\"device_id\":\"" + DEVICE + "\",\"approval_key\":\"" + NEXT_APPROVAL_KEY + "\",\"revision\":2}";
+        var connections = new ScriptedConnections(owner(ACCOUNT), new Response(200, "[" + row + "]"),
+            owner(ACCOUNT), new Response(200, "[]"));
+        var client = new SupabaseAppDevices(ORIGIN, API_KEY, connections);
+        check(new DeviceKeyGateway.ActiveApproval(2, NEXT_APPROVAL_KEY).equals(client.activeApproval(ACCOUNT, ACCESS_TOKEN, DEVICE)),
+            "incorrect active approval key");
+        check(client.activeApproval(ACCOUNT, ACCESS_TOKEN, DEVICE) == null, "empty lookup returned an active approval key");
+        for (int index = 0; index < connections.requests.size(); index += 2) {
+            var lookup = connections.requests.get(index + 1);
+            checkRequest(connections.requests.get(index), "GET", "/auth/v1/user");
+            checkRequest(lookup, "GET", "/rest/v1/app_device_approval_keys?device_id=eq." + DEVICE
+                + "&retired_at=is.null&select=device_id,approval_key,revision&limit=2");
+            check(lookup.requestBody.size() == 0, "active approval lookup attempted a write");
+        }
+        var wrongOwner = new ScriptedConnections(owner(OTHER_ACCOUNT));
+        expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, wrongOwner)
+            .activeApproval(ACCOUNT, ACCESS_TOKEN, DEVICE));
+        check(wrongOwner.requests.size() == 1, "wrong owner reached the active approval lookup");
+
+        for (String invalid : List.of(row, "[" + row + "," + row + "]",
+                "[" + row.replace(DEVICE.toString(), COMMAND.toString()) + "]",
+                "[" + row.replace(NEXT_APPROVAL_KEY, "malformed-key") + "]",
+                "[" + row.replace("\"revision\":2", "\"revision\":0") + "]",
+                "[" + row.replace("\"revision\":2", "\"revision\":1,\"revision\":2") + "]")) {
+            var badResponse = new ScriptedConnections(owner(ACCOUNT), new Response(200, invalid));
+            expect(IOException.class, () -> new SupabaseAppDevices(ORIGIN, API_KEY, badResponse)
+                .activeApproval(ACCOUNT, ACCESS_TOKEN, DEVICE));
+        }
+    }
+
+    private static String approvalReceipt(UUID enrollment, String approvalKey, long revision) {
+        return "{\"enrollment_id\":\"" + enrollment + "\",\"device_id\":\"" + DEVICE + "\",\"approval_key\":\""
+            + approvalKey + "\",\"revision\":" + revision + ",\"created_at\":\"" + CREATED_AT + "\"}";
+    }
+
+    private static void checkApprovalRequest(ScriptedConnections connections, int index, String key, long revision)
+            throws Exception {
+        var authenticate = connections.requests.get(index);
+        checkRequest(authenticate, "GET", "/auth/v1/user");
+        check(authenticate.requestBody.size() == 0, "auth GET has no body");
+        var register = connections.requests.get(index + 1);
+        checkRequest(register, "POST", "/rest/v1/rpc/register_app_device_approval");
+        check("application/json; charset=UTF-8".equals(register.getRequestProperty("Content-Type")), "JSON request body");
+        var rpc = new JSONObject(register.requestBody.toString(StandardCharsets.UTF_8.name()));
+        Object sentRevision = rpc.opt("p_revision");
+        check(rpc.length() == 4 && DEVICE.toString().equals(rpc.opt("p_device_id")) && DEVICE_KEY.equals(rpc.opt("p_device_key"))
+            && key.equals(rpc.opt("p_approval_key")) && (sentRevision instanceof Integer || sentRevision instanceof Long)
+            && ((Number) sentRevision).longValue() == revision, "exact OS-L40 registration RPC fields");
+    }
 
     static SignedDeviceResult run(AndroidDeviceKeys keys) throws Exception {
         var receipt = new Response(200, "{\"id\":\"" + DEVICE + "\",\"label\":\"" + LABEL + "\",\"platform\":\"android\"}");
@@ -138,11 +277,11 @@ final class RegistrationInstrumentationChecks {
     @FunctionalInterface
     private interface Attempt { void run() throws Exception; }
 
-    private static void expect(Class<? extends Exception> type, Attempt attempt) throws Exception {
+    private static <T extends Exception> T expect(Class<T> type, Attempt attempt) throws Exception {
         try {
             attempt.run();
         } catch (Exception error) {
-            if (type.isInstance(error)) return;
+            if (type.isInstance(error)) return type.cast(error);
             throw error;
         }
         throw new AssertionError("Expected " + type.getSimpleName());
@@ -182,6 +321,9 @@ final class RegistrationInstrumentationChecks {
         @Override public boolean usingProxy() { return false; }
         @Override public int getResponseCode() { return response.status(); }
         @Override public InputStream getInputStream() { return new ByteArrayInputStream(utf8(response.body())); }
+        @Override public InputStream getErrorStream() {
+            return response.status() >= 400 ? new ByteArrayInputStream(utf8(response.body())) : null;
+        }
         @Override public OutputStream getOutputStream() { return requestBody; }
         @Override public String getCipherSuite() { throw new AssertionError("Fixture must stay offline"); }
         @Override public Certificate[] getLocalCertificates() { throw new AssertionError("Fixture must stay offline"); }

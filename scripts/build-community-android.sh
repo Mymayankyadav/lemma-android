@@ -89,10 +89,11 @@ git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma
 test "$(git -C "$stage" rev-parse FETCH_HEAD)" = "$upstream"
 git -C "$stage" checkout --detach --quiet "$upstream"
 git -C "$stage" rm -r --quiet android
-git -C "$repo" archive "$android_source" android health usage mail bridge beta/host/src/main beta/web \
+git -C "$repo" archive "$android_source" android app/browser health usage mail bridge beta/host/src/main beta/web \
   capacitor.config.json package.json package-lock.json tests \
   scripts/android-icons.mjs scripts/android-web.mjs scripts/build-community-android.sh scripts/generate-icons.mjs \
   scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
+bash "$stage/app/browser/prepare-kit.sh" "$stage/android/.gradle/browser-kit" --online > /dev/null
 
 # The upstream public Firebase client config is for the community app.
 if [[ $canary == false ]]; then
@@ -152,6 +153,14 @@ if [[ $canary == true ]]; then
     exit 1
   fi
   printf 'Signer #1 certificate SHA-256 digest: %s\n' "$certificate_digest"
+fi
+
+if [[ $checks == true ]]; then
+  browser_expectation=--expect-disabled
+  if [[ $canary == true ]]; then
+    browser_expectation=--expect-enabled
+  fi
+  bash "$stage/app/browser/test/check.sh" --apk "$apk" "$browser_expectation"
 fi
 
 # Read the archived lock used by Gradle to identify the web assets in the APK.

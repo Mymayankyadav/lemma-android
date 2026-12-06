@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="lemma_browser_enabled">false</bool>
+    <string name="lemma_browser_name">Lemma Browser</string>
+    <string name="lemma_browser_picture_in_picture">Picture in picture</string>
+    <color name="lemma_browser_icon_background">#263B37</color>
+</resources>

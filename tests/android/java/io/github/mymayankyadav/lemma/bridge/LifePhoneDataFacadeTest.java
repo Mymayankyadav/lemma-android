@@ -3,9 +3,11 @@ package io.github.mymayankyadav.lemma.bridge;
 import static org.junit.Assert.*;
 
 import android.app.Activity;
+import android.content.res.Resources;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
+import io.github.mymayankyadav.lemma.R;
 import io.github.mymayankyadav.lemma.lifedata.PhoneDataProvider;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,13 +43,27 @@ public final class LifePhoneDataFacadeTest {
         final AtomicBoolean current = new AtomicBoolean(true);
         PhoneDataProvider backend;
         boolean enabled = true;
+        boolean browserEnabled;
         boolean guardMustNotRun;
-        @Override protected void withCurrentSession(Bridge bridge, BiConsumer<Activity, BooleanSupplier> action,
+        @SuppressWarnings("deprecation")
+        final Activity activity = new Activity() {
+            private final Resources resources = new Resources(null, null, null) {
+                @Override public boolean getBoolean(int id) {
+                    if (id == R.bool.lemma_life_enabled) return enabled;
+                    if (id == io.github.mymayankyadav.lemma.browser.R.bool.lemma_browser_enabled) {
+                        return browserEnabled;
+                    }
+                    throw new AssertionError("Unexpected resource " + id);
+                }
+            };
+
+            @Override public Resources getResources() { return resources; }
+        };
+        @Override void withWorkspace(Bridge bridge, BiConsumer<Activity, BooleanSupplier> action,
                 Consumer<String> refuse) {
             if (guardMustNotRun) fail("Phone data without a provider should bypass the session guard");
-            action.accept(null, current::get);
+            action.accept(activity, current::get);
         }
-        @Override protected boolean lifeEnabled(Activity activity) { return enabled; }
         @Override protected PhoneDataProvider phoneDataProvider(Activity activity) { return backend; }
     }
 
@@ -136,5 +152,23 @@ public final class LifePhoneDataFacadeTest {
         facade.intakeSet(intake);
         assertEquals("unsupported", intake.value.getString("error"));
         assertTrue(backend.methods.isEmpty());
+    }
+
+    @Test public void advertisesTheCanaryBrowserAlongsideTheInstalledPhoneModules() throws Exception {
+        Facade facade = new Facade();
+        facade.backend = new Backend();
+        facade.enabled = false;
+        facade.browserEnabled = true;
+
+        Reply reply = new Reply("lifeCapabilities", new JSObject());
+        facade.lifeCapabilities(reply);
+
+        assertEquals(1, reply.replies);
+        assertTrue(reply.value.getBoolean("enabled"));
+        JSONObject values = reply.value.getJSONObject("capabilities");
+        for (String name : List.of("browser", "health", "usage", "imap")) {
+            assertTrue(name, values.getJSONObject(name).getBoolean("available"));
+        }
+        assertFalse(values.getJSONObject("activityIntake").getBoolean("available"));
     }
 }

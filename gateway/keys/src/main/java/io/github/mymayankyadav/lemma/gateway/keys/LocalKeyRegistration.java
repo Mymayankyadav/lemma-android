@@ -140,7 +140,11 @@ final class LocalKeyRegistration {
     }
 
     static String keyId(byte[] spki) throws GeneralSecurityException {
-        byte[] digest = MessageDigest.getInstance("SHA-256").digest(spki);
+        return sha256Hex(spki);
+    }
+
+    static String sha256Hex(byte[] bytes) throws GeneralSecurityException {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
         var fingerprint = new StringBuilder(digest.length * 2);
         for (byte value : digest) {
             fingerprint.append(Character.forDigit((value & 0xf0) >>> 4, 16));

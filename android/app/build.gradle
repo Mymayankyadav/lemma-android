@@ -198,7 +198,8 @@ androidComponents {
                     'android.permission.health.READ_SLEEP', 'android.permission.health.READ_EXERCISE',
                     'android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND', 'android.permission.health.READ_HEALTH_DATA_HISTORY']
                 assert phonePermissions.every { permissions.contains(it) == canary }
-                assert manifest.'uses-sdk'.'@android:minSdkVersion'.text() == (canary ? '26' : '24')
+                def expectedMinSdk = canary ? '26' : rootProject.ext.minSdkVersion.toString()
+                assert manifest.'uses-sdk'.'@android:minSdkVersion'.text() == expectedMinSdk
                 assert application.'@android:name'.text() == (canary
                     ? 'io.github.mymayankyadav.lemma.lifedata.CanaryLemmaApplication'
                     : 'io.github.mymayankyadav.lemma.LemmaApplication')
@@ -284,6 +285,7 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
+    implementation project(':browser-host')
     // N163: Firebase Cloud Messaging only (Owner, 14 Nov 2026), started from firebase.properties, no Google services plugin.
     implementation 'com.google.firebase:firebase-messaging:24.1.0'
     testImplementation "junit:junit:$junitVersion"
