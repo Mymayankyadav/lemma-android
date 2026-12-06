@@ -1,5 +1,7 @@
 # AF2 · Phone data
 
+Continuation: `chat-328567#wgz3` is completing the existing PR #14 from `61ba92d`, following Control's 6 December wiring note. The remaining work is Canary-only packaging, signed-in native hosts and bridge dispatch, module checks in the build script, and the authenticated Core writer contract fixtures. The Owner's installed POCO upload and real IMSc mailbox checks follow the merge as Control specifies.
+
 This PR builds A13 Health Connect, A14 screen time and A12 IMSc mail in that order. Each library builds from its own directory under the AF2 scope.
 
 | Member | Verification |
