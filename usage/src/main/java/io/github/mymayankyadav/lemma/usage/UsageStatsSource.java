@@ -9,7 +9,6 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Process;
 import java.io.IOException;
-import java.util.List;
 import java.util.Set;
 
 final class UsageStatsSource implements UsageSync.Source {
@@ -32,7 +31,7 @@ final class UsageStatsSource implements UsageSync.Source {
     }
 
     @Override
-    public List<UsageHost.Row> rows(long lookback, long start, long end, Set<String> listed) throws IOException {
+    public UsageSync.Capture capture(long lookback, long start, long end, Set<String> listed) throws IOException {
         return UsageEventWindow.collect(lookback, start, end, listed, this::categoryOf,
             System.currentTimeMillis(), this::readEvents);
     }

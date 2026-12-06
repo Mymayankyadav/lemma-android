@@ -2,6 +2,8 @@ package io.github.mymayankyadav.lemma.usage;
 
 import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.*;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import java.util.List;
 import java.util.Set;
@@ -21,7 +23,7 @@ public final class UsageEventWindowTest {
             new Sample(65 * MINUTE, PAUSED, APP), new Sample(66 * MINUTE, STOPPED, APP),
             new Sample(80 * MINUTE, RESUMED, "example.nextday"),
             new Sample(90 * MINUTE, STOPPED, "example.nextday"));
-        List<UsageHost.Row> rows = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+        UsageSync.Capture captured = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
             app -> app.equals(APP) ? "maps" : "news", 120 * MINUTE, (from, until, totals) -> {
                 assertEquals(-MINUTE, from);
                 assertEquals(120 * MINUTE, until);
@@ -32,18 +34,31 @@ public final class UsageEventWindowTest {
                 }
             });
         assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 59),
-            new UsageHost.Row(UsageHost.Dimension.APP, APP, 59)), rows);
+            new UsageHost.Row(UsageHost.Dimension.APP, APP, 59)), captured.rows());
+        assertTrue(captured.hasHistory());
     }
 
     @Test public void oldDayQueriesUseAtMostOneAdditionalDayOfContext() throws Exception {
         long day = TimeUnit.DAYS.toMillis(1);
-        List<UsageHost.Row> rows = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+        UsageSync.Capture captured = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
             app -> "maps", END + 3 * day, (from, until, totals) -> {
                 assertEquals(END + day, until);
                 totals.accept(0, RESUMED, APP, "Main");
                 totals.accept(10 * MINUTE, STOPPED, APP, "Main");
             });
         assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 10),
-            new UsageHost.Row(UsageHost.Dimension.APP, APP, 10)), rows);
+            new UsageHost.Row(UsageHost.Dimension.APP, APP, 10)), captured.rows());
+        assertTrue(captured.hasHistory());
+    }
+
+    @Test public void emptyOrOnlyLaterEventsCannotAttestToTheDaysHistory() throws Exception {
+        for (boolean laterEvents : List.of(false, true)) {
+            UsageSync.Capture captured = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+                app -> "maps", END + 3 * MINUTE, (from, until, totals) -> {
+                    if (laterEvents) totals.accept(END + MINUTE, RESUMED, APP, "Main");
+                });
+            assertFalse(captured.hasHistory());
+            assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.APP, APP, 0)), captured.rows());
+        }
     }
 }

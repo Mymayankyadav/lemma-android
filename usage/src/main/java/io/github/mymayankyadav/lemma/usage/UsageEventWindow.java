@@ -1,7 +1,6 @@
 package io.github.mymayankyadav.lemma.usage;
 
 import java.io.IOException;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -13,14 +12,15 @@ final class UsageEventWindow {
         void read(long from, long until, ForegroundUsage totals) throws IOException;
     }
 
-    static List<UsageHost.Row> collect(long lookback, long start, long end, Set<String> listed,
+    static UsageSync.Capture collect(long lookback, long start, long end, Set<String> listed,
             Function<String, String> categoryOf, long now, Query query) throws IOException {
         // A same-class handoff near midnight may be resolved by the next activity's later pause.
         // Never query future events or more than one additional day, and never persist this context.
         long contextEnd = Math.min(now, end + TimeUnit.DAYS.toMillis(1));
         ForegroundUsage totals = new ForegroundUsage(start, end, listed, categoryOf);
         query.read(lookback, contextEnd, totals);
-        return totals.finish();
+        boolean hasHistory = totals.hasHistory();
+        return new UsageSync.Capture(totals.finish(), hasHistory);
     }
 
     private UsageEventWindow() {}

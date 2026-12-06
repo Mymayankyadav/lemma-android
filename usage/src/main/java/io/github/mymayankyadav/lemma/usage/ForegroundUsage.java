@@ -41,6 +41,10 @@ final class ForegroundUsage {
         transitions.add(new Transition(time, event, app == null ? null : new Activity(app, activity)));
     }
 
+    boolean hasHistory() {
+        return transitions.stream().anyMatch(transition -> transition.time() < end);
+    }
+
     List<UsageHost.Row> finish() {
         int[] requiredAfterResume = requiredInstancesAfterResumes();
         for (int i = 0; i < transitions.size(); i++) {

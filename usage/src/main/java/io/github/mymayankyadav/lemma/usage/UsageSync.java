@@ -13,16 +13,21 @@ final class UsageSync {
     private static final int EVENT_HISTORY_DAYS = 3;
     private static final int WRITER_HISTORY_DAYS = 30;
 
+    record Capture(List<UsageHost.Row> rows, boolean hasHistory) {}
+
     interface Source {
         boolean hasUsageAccess();
-        List<UsageHost.Row> rows(long lookback, long start, long end, Set<String> listed) throws IOException;
+        Capture capture(long lookback, long start, long end, Set<String> listed) throws IOException;
     }
 
     interface PendingDays {
         LocalDate nextDay();
         LocalDate firstDay();
         List<UsageHost.Row> rows(LocalDate day) throws IOException;
-        boolean save(LocalDate day, List<UsageHost.Row> rows);
+        boolean save(LocalDate day, List<UsageHost.Row> rows, boolean hasHistory);
+        default boolean save(LocalDate day, List<UsageHost.Row> rows) {
+            return save(day, rows, true);
+        }
         boolean acknowledge(LocalDate expected, LocalDate day, List<UsageHost.Row> written);
         boolean pruneBefore(LocalDate oldest);
         boolean discard(LocalDate today);
@@ -60,10 +65,10 @@ final class UsageSync {
                 if (start >= end) continue;
                 blocked = blocked(owner, today, pending);
                 if (blocked != null) return blocked;
-                List<UsageHost.Row> rows = source.rows(midnight(day.minusDays(2), now.getZone()), start, end, listed);
+                Capture captured = source.capture(midnight(day.minusDays(2), now.getZone()), start, end, listed);
                 blocked = blocked(owner, today, pending);
                 if (blocked != null) return blocked;
-                if (!pending.save(day, rows)) return Result.RETRY;
+                if (!pending.save(day, captured.rows(), captured.hasHistory())) return Result.RETRY;
             }
             return upload(owner, now, listed, pending, next, uploadStart);
         } catch (SecurityException denied) {

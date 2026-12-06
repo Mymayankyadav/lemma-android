@@ -334,7 +334,7 @@ public final class UsageSyncTest {
         ForegroundUsage.Event[] kinds = {RESUMED, PAUSED, RESUMED, STOPPED, PAUSED, STOPPED};
         UsageSync.Source lifecycle = new UsageSync.Source() {
             @Override public boolean hasUsageAccess() { return true; }
-            @Override public List<UsageHost.Row> rows(long lookback, long start, long until, Set<String> listed)
+            @Override public UsageSync.Capture capture(long lookback, long start, long until, Set<String> listed)
                     throws IOException {
                 return UsageEventWindow.collect(lookback, start, until, listed, app -> "maps", observedAt[0],
                     (from, through, totals) -> {
@@ -362,6 +362,48 @@ public final class UsageSyncTest {
 
         assertEquals(SYNCED, sync.syncPendingDays(OWNER, midnight.plusMinutes(13), consent.apps(), pending()));
         assertEquals(2, writes.size());
+    }
+
+    @Test public void emptyEventRefreshPreservesPendingAndAcknowledgedDaysBeyondTheEventWindow()
+            throws IOException {
+        for (boolean alreadyAcknowledged : List.of(false, true)) {
+            enableFrom(DAY);
+            consent.setApps(Set.of("example.listed"));
+            uploaded.clear();
+            writes.clear();
+            uploadOwner = alreadyAcknowledged ? OWNER : null;
+            boolean[] emptyResponse = {false};
+            UsageSync.Source platform = new UsageSync.Source() {
+                @Override public boolean hasUsageAccess() { return true; }
+                @Override public UsageSync.Capture capture(long lookback, long start, long end, Set<String> listed)
+                        throws IOException {
+                    return UsageEventWindow.collect(lookback, start, end, listed, app -> "maps", end + MINUTE,
+                        (from, until, totals) -> {
+                            if (!emptyResponse[0]) {
+                                totals.accept(start, RESUMED, "example.listed", "Main");
+                                totals.accept(start + 42 * MINUTE, STOPPED, "example.listed", "Main");
+                            }
+                        });
+                }
+            };
+            UsageSync sync = new UsageSync(host, platform);
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, DAY.plusDays(1).atTime(12, 0).atZone(ZONE),
+                consent.apps(), pending()));
+            restart();
+            uploadOwner = null;
+            emptyResponse[0] = true;
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, DAY.plusDays(2).atTime(12, 0).atZone(ZONE),
+                consent.apps(), pending()));
+            restart();
+            // By recovery, the known day has left the raw-event refresh window.
+            uploadOwner = OWNER;
+            emptyResponse[0] = false;
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, DAY.plusDays(4).atTime(12, 0).atZone(ZONE),
+                consent.apps(), pending()));
+            assertEquals(1, uploaded.stream().filter(DAY::equals).count());
+            assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 42),
+                new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 42)), writes.get(uploaded.indexOf(DAY)));
+        }
     }
 
     @Test public void uncertainCorrectionMustRetryEvenWhenTotalsReturnToTheLastAcknowledgedValue()
@@ -490,12 +532,12 @@ public final class UsageSyncTest {
             return granted;
         }
 
-        @Override public List<UsageHost.Row> rows(long lookback, long start, long end, Set<String> apps)
+        @Override public UsageSync.Capture capture(long lookback, long start, long end, Set<String> apps)
             throws IOException {
             reads++;
             assertTrue("Outside the event history", start >= oldestEventStart);
             if (unavailable) throw new IOException();
-            if (empty) return List.of();
+            if (empty) return new UsageSync.Capture(List.of(), true);
             this.start = start;
             this.end = end;
             assertTrue(lookback < start - TimeUnit.HOURS.toMillis(24));
@@ -514,7 +556,7 @@ public final class UsageSyncTest {
             totals.accept(end - 7 * MINUTE, RESUMED, "example.player", null);
             totals.accept(end + 9 * MINUTE, PAUSED, "example.player", null);
             afterRead.run();
-            return totals.finish();
+            return new UsageSync.Capture(totals.finish(), true);
         }
     }
 }
