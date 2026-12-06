@@ -155,6 +155,26 @@ public final class MailVaultTest {
         assertFalse(Files.exists(interrupted));
     }
 
+    @Test public void disconnectRemovesTheSyncScheduleOnlyAfterTheLastLogin() throws Exception {
+        Path root = files.newFolder().toPath();
+        SecretKey key = KeyGenerator.getInstance("AES").generateKey();
+        MailVault first = new MailVault(root, "first-owner", ENDPOINT, () -> key);
+        MailVault second = new MailVault(root, "second-owner", ENDPOINT, () -> key);
+        saveLogin(first, "first-fixture-value");
+        saveLogin(second, "second-fixture-value");
+        AtomicInteger cancellations = new AtomicInteger();
+
+        second.disconnect();
+        MailVault.runWhenNoAccounts(root, cancellations::incrementAndGet);
+        assertFalse(second.hasAccount());
+        assertTrue(first.hasAccount());
+        assertEquals(0, cancellations.get());
+
+        first.disconnect();
+        MailVault.runWhenNoAccounts(root, cancellations::incrementAndGet);
+        assertEquals(1, cancellations.get());
+    }
+
     @Test public void replacedOrDisconnectedLoginCannotPublishAnInflightBody() throws Exception {
         Path root = files.newFolder().toPath();
         SecretKey key = KeyGenerator.getInstance("AES").generateKey();

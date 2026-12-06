@@ -48,7 +48,7 @@ public final class ImscMailJob extends JobService {
         schedule(context, CACHE_EXPIRY);
     }
 
-    private static void schedule(Context context, int id) {
+    private static synchronized void schedule(Context context, int id) {
         if (id == PERIODIC ? connected(context) == null : !Files.isDirectory(cachePath(context))) return;
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (scheduler == null || scheduler.getPendingJob(id) != null) return;
@@ -66,11 +66,17 @@ public final class ImscMailJob extends JobService {
         scheduler.schedule(config.build());
     }
 
-    static void cancel(Context context) {
+    static synchronized void cancelIfUnused(Context context) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (scheduler == null) return;
-        scheduler.cancel(PERIODIC);
-        scheduler.cancel(ON_OPEN);
+        try {
+            MailVault.runWhenNoAccounts(cachePath(context), () -> {
+                scheduler.cancel(PERIODIC);
+                scheduler.cancel(ON_OPEN);
+            });
+        } catch (IOException unavailable) {
+            // Leave the jobs registered when a storage error prevents checking all logins.
+        }
     }
 
     @Override public boolean onStartJob(JobParameters params) {

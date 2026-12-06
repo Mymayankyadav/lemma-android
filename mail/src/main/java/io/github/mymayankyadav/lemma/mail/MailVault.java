@@ -59,6 +59,22 @@ final class MailVault {
         return Files.isRegularFile(root.resolve(AUTH));
     }
 
+    static void runWhenNoAccounts(Path cache, Runnable action) throws IOException {
+        synchronized (STORAGE_LOCK) {
+            if (Files.isDirectory(cache, LinkOption.NOFOLLOW_LINKS)) {
+                try (DirectoryStream<Path> scopes = Files.newDirectoryStream(cache)) {
+                    for (Path scope : scopes) {
+                        if (Files.isDirectory(scope, LinkOption.NOFOLLOW_LINKS)
+                            && Files.isRegularFile(scope.resolve(AUTH), LinkOption.NOFOLLOW_LINKS)) {
+                            return;
+                        }
+                    }
+                }
+            }
+            action.run();
+        }
+    }
+
     void saveAccount(MailCredential credential) throws IOException, GeneralSecurityException {
         byte[] user = credential.user.getBytes(StandardCharsets.UTF_8);
         if (user.length < 1 || user.length > MAX_FIELD * 4

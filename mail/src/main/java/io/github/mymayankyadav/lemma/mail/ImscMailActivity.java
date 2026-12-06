@@ -284,7 +284,7 @@ public final class ImscMailActivity extends Activity {
         start("Disconnecting IMSc mail…", () -> {
             if (!current()) return;
             vault.disconnect();
-            ImscMailJob.cancel(this);
+            ImscMailJob.cancelIfUnused(this);
             finish("IMSc mail disconnected.", null);
         });
     }
