@@ -1,57 +1,66 @@
 # AF2 · Phone data: Health Connect, screen time and IMSc mail
 
-## Rework continuation · 6 December 2026
+PR #14 continues on `task/AF2-phone-data`. Builder `chat-638291#v4k9` addresses all findings in `R-AF2-7394f78-1` on `7394f7835f04f199100467b6aaae80dd98eac1af`. A13, A14 and A12 remain one complete bundle, in that order, with the Canary packaging and hosts required by Control's 6 December 08:15 UTC note.
 
-Builder `chat-638291#v4k9` continues PR #14 for order `R-AF2-7394f78-1` on head `7394f7835f04f199100467b6aaae80dd98eac1af`. The rework covers retained owner-bound daily usage totals across token expiry, pause/resume/stop accounting, and credential-bearing IMAP subject redaction. A13, A14 and A12 remain one bundle, with fresh whole-diff self-review and verification required before the next Ready. The evidence below records the previous continuation and will be refreshed as this round completes.
+## Rework
 
-AF2 continues PR #14 on `task/AF2-phone-data`, completing A13, A14 and A12 in that order. The existing libraries are now integrated under Control's 6 December wiring instructions. The builder for this continuation is `chat-328567#wgz3`.
+| Finding | Change | Regression evidence |
+| --- | --- | --- |
+| B2: expired native sessions lost completed screen-time days | Daily collection uses the stored first-party owner with the same consent and Usage Access checks, independently of token freshness and network availability. Completed aggregate rows are saved privately before upload. A fresh matching session and exact Core acknowledgement are required to drain the queue. | `UsageSyncTest.sevenCompletedDaysSurviveTokenExpiryAndRestartWithRollingEvents` retains seven dates across recreated workers even when the source only retains recent events. Additional fixtures cover expiry during acknowledgement, failed writes, logout/account changes, opt-out/revocation, changed app selections and Core's UTC date bound. |
+| B1: a stale pause consumed a later stop | The reducer uses later lifecycle events to decide whether a resume reuses a paused activity or belongs to a separate same-class activity. The subsequent stop closes the correct interval. | `ForegroundUsageTest` verifies 9 minutes for the reported 0–5 and 6–10 intervals, 19 minutes for the same-class handoff, and 12 minutes for overlapping instances. Both app and category rows are asserted. The old reducer reproduces the 59- and 60-minute failures. |
+| B5: verification codes in IMAP subjects reached Core | The native module screens the full decoded subject before constructing a mail row or RPC. Recognized credential subjects become `(Redacted subject)`; Unicode screening happens before truncation. | `ImapReadClientTest.redactsCredentialSubjectsBeforeTheyReachIndexCommands` runs the actual local IMAP index path under implicit TLS and STARTTLS, checks MIME-encoded/branded/standalone codes and the resulting RPC, and preserves ordinary subjects. Separate fixtures cover the stored credential and a sensitive label after the length limit. |
+
+The queued usage data contains dates and category/selected-app minute totals only. Raw events and activity class names are never persisted. The storage is owner/consent-epoch bound, private to the application and excluded from backup. Opt-out, sign-out/account switch and observed permission revocation clear affected pending data and invalidate old workers. Removed selected-app rows are filtered before uploading saved totals. Data is pruned only when it falls outside Core's 30-day writer window.
 
 ## Installed behavior
 
 | Distribution | Packaging and behavior |
 | --- | --- |
-| Community | API 24 minimum, the existing application and identity, no Health/Usage/IMSc dependency, no Health Connect or Usage Access permissions, and `unsupported` for their Life bridge calls. |
-| Canary | API 26 minimum, all three libraries through `canaryImplementation`, a Canary application that supplies the signed-in hosts, native settings, and persisted jobs. Screen-time collection requires API 28. |
+| Community | API 24 minimum; no Health, Usage or IMSc module or associated Health/Usage permissions; the AF2 Life bridge calls return `unsupported`. |
+| Canary | API 26 minimum; all three libraries through `canaryImplementation`; account-bound native settings, hosts and persisted jobs. Screen-time collection requires API 28. |
 
-`LemmaApplication` initializes the flavor's native services on process creation. Canary restores each opted-in periodic job there. `SessionStore` notifies the installed provider after save, token refresh or clear; consented catch-up work can then use a fresh short-lived session. The app never stores a native refresh token. Job workers check the active owner, consent and system permissions before collection and again before upload. The shared HTTPS client pins the trusted Core origin and checks the owner and Auth session before sending and before acknowledging a response. It refuses expired, anonymous and OAuth-client sessions, mismatched origin/issuer/audience/owner claims, redirected responses, and malformed acknowledgements.
+Open **Canary phone data** from the app drawer to reach Health Connect, Screen time and IMSc mail. The hub and native settings bind themselves to the initiating signed-in owner. Merely opening settings does not opt in. The existing Canary shortcuts and default activity priority are preserved.
 
-`LifeBridgeFacade` exposes Health, Usage and IMSc status/settings through the existing version 3 contract only on Canary. The installed provider controls those capabilities; the shared Activity notification-intake flag stays off. The facade retains the origin/frame/session guard and discards asynchronous replies after a session change. Native setup activities bind themselves to the initiating owner. Visiting a settings screen does not enable collection. Health, background access, history access, Usage Access and the IMSc connection remain explicit user choices.
+`LemmaApplication` initializes the flavor provider after process recreation. `SessionStore` save/refresh/clear events notify the hosts. The shared HTTP client pins Core's HTTPS origin and rechecks the current first-party session before sending and before acknowledging a write. Expired, anonymous, OAuth-client, mismatched-owner and malformed sessions cannot write. The new stored-owner accessor is used only to preserve local screen-time collection after token expiry.
 
-Open **Canary phone data** from the app drawer to reach Health Connect, Screen time and IMSc mail settings. The hub checks the current Lemma account again when a source is selected. When signed out, choose **Open Lemma** to sign in, then reopen **Canary phone data**.
+`LifeBridgeFacade` dispatches the seven existing Health, Usage and IMSc methods only on Canary, preserving the origin/frame/session guard and refusing stale asynchronous responses. The shared notification-intake flag remains off.
 
-## Members
+## Every member's Done
 
-- [A13](A13.md): Health Connect aggregates sleep, steps and exercise into a single completed local-day row. `CanaryHealthHost` calls `life_upsert_health_day` and sends missing metrics as JSON nulls. The privacy/rationale activity is packaged only in Canary. Optional background and history permissions stay separate. The cursor resumes only after acknowledgment and advances past days outside Core's 30-day write window.
-- [A14](A14.md): Screen time uses UsageStatsManager and uploads only category totals and explicitly listed package names. `CanaryUsageHost` sends the whole day's rows to `life_upsert_usage_day`, which replaces that day transactionally. The row contract supports a 25-hour day. Permission denial, opt-out and account changes prevent reads/uploads.
-- [A12](A12.md): IMSc uses the documented `banyan.imsc.res.in:143` endpoint with mandatory, hostname-verified STARTTLS before authentication. The native module alone receives and stores the login, encrypted with Android Keystore. IMAP stays read-only, text bodies use `BODY.PEEK` and an encrypted seven-day cache, and the build strips SMTP/POP3 providers. Metadata uses `life_command` on `life_mail_messages`, with a matching `applied` receipt required before advancing the encrypted UID cursor.
-
-## Verification
-
-`scripts/build-community-android.sh --checks` now stages the three libraries and runs their unit tests and lint, the I9 scanner, both app flavors' JVM tests/lint, and merged-manifest checks. Canary host checks do not require a signing key. The manifest check verifies the API levels, private native settings, job-service permission, Health privacy activity and permission alias, and Community's absence of AF2 permissions/components. `verify-community-android.mjs` also refuses Health or Usage permissions before installing an emulator APK.
-
-The test suites cover AndroidX Health Connect fixtures and denied permissions, Usage event fixtures and category/listed-app totals, a local TLS IMAP server including STARTTLS and PEEK, encrypted storage/expiry, exact authenticated writer payloads, account/session changes, and bridge dispatch/refusal behavior. `tests/android/af2-core-contract.mjs` passed all three writers against the actual OS-F1 SQL at `86972d2b6b96705e8996ec400d9f694a4d2a23d9` in isolated PGlite 0.5.13. It verifies daily upsert/replacement, exact mail receipts and replay, date/row bounds, owner RLS and refusal of anonymous and OAuth-client writes. It never connects to production.
-
-| Member Done | Verification |
+| Member and Done line | Implementation and evidence |
 | --- | --- |
-| A13: sleep, steps and exercise only after opt-in; optional background/history permissions; privacy activity; one daily row | `HealthConnectSourceTest`, `HealthConsentTest`, `HealthSettingsTest`, `HealthSyncTest`, `DailyHealthJobTest`, `CanaryHealthModuleTest`, `CanaryHealthHostContractTest`, merged manifests and the actual Core health writer fixture. No heart-rate collection was added. |
-| A14: Usage Access only after opt-in; daily category and listed-app minutes | `UsageConsentTest`, `UsageSyncTest`, `CanaryUsageHostTest`, merged manifests and the actual Core usage writer fixture. Fixtures cover denied/revoked access, midnight, locked/screen-off intervals and a 25-hour day. No in-app content is collected. |
-| A12: read-only IMAP/PEEK, no SMTP providers, shared mail index, encrypted seven-day bodies and native-only credentials | `ImapReadClientTest`, `MailVaultTest`, `CanaryMailHostTest`, the five I9 boundary tests and the actual Core mail-command fixture. There is no sending path. |
+| A13: sleep, steps and exercise only after Health opt-in | `HealthConsent`, `HealthConnectSource` and `HealthSync`; `HealthConnectSourceTest` uses the AndroidX aggregate fixture, and `HealthSyncTest` covers denial, revocation, account changes, retries and local-day bounds. Raw records stay in Health Connect; no heart rate is collected. |
+| A13: optional background/history permissions and privacy activity | Separate controls in `HealthSettingsActivity`, feature availability and denial tests in `HealthSettingsTest`/`CanaryHealthModuleTest`, plus the Health manifest's privacy/rationale activity and permission alias. |
+| A13: one daily row uploaded | `CanaryHealthHost` sends `life_upsert_health_day` with explicit nulls for unavailable metrics; `CanaryHealthHostContractTest` checks payload and auth. `DailyHealthJobTest` checks acknowledgement/cursors. Actual Core SQL fixture evidence is recorded below. |
+| A14: Usage Access only after opt-in | `ScreenTimeSettingsActivity`, `UsageSettings` and `UsageConsentTest`; opening the screen does not request access or enable collection. |
+| A14: daily category and listed-app minute rows | `DailyUsageJob`, `ForegroundUsage`, owner-bound persisted `UsageConsent.PendingDays` and `UsageSync`; fixtures cover 25-hour days, overlapping apps, screen-off/lock periods, midnight, denied/revoked permissions and all rework cases above. No in-app content is collected. |
+| A14: one row per day/dimension/key | `CanaryUsageHostTest` checks the whole-day `life_upsert_usage_day` payload, empty replacement, bounds, duplicate rejection and exact receipt. `LifeDataSessionClientTest` verifies that expiry preserves local identity while blocking all three phone-data writers. |
+| A12: read-only IMAP with BODY.PEEK and no SMTP | `ImapReadClient` requires hostname-verified TLS/STARTTLS, opens INBOX read-only and enables PEEK. The Angus packaging includes only IMAP providers. `ImapReadClientTest` uses a local TLS/STARTTLS server and checks upgrade refusal, envelope-only indexing, PEEK and provider exclusions. |
+| A12: Gmail-compatible index rows | `LifeMailIndex` writes `life_mail_messages` through `life_command`; a matching applied operation receipt is required before the encrypted UID cursor advances. `CanaryMailHostTest` and the local IMAP fixture cover payload/auth, incremental UIDs, UIDVALIDITY changes and failed acknowledgements. |
+| A12: encrypted seven-day bodies on demand and native-only password | `ImscMailActivity` accepts the password in its secure native dialog; `MailVault` uses Android Keystore AES-GCM storage. `MailVaultTest` covers encryption, tampering, account isolation, expiry, replacement and disconnect. Five I9 boundary tests cover the native/web bridges, Canary and shared assets. No sending path exists. |
 
-The clean `build-community-android.sh --checks` run passed at `9788e742f7642f106d916fd816490312f332992b`: all 744 Gradle tasks executed successfully, along with all 68 Android web/build-script tests and the I9 source scan. It passed 145 Community JVM tests, 159 Canary JVM tests and 53 library JVM tests (Health 19, Usage 15, Mail 19), with no skipped tests. All five lint reports and all 66 JUnit reports were copied to the output report directory. The merged-manifest and flavor-classpath checks passed. Separate strict-verification runs also passed Canary resource merging and project/external D8 tasks without a signing key. The final Community APK permission/size checker passed at 62,877,618 bytes against the 73,400,320-byte budget, with no AF2 permissions. Its SHA-256 is `e27b763c8600d5bd1fc138e6e4aba9819e6baf7efe793f7f65eaca75ea35ae54`.
+Member notes: [A13](A13.md), [A14](A14.md), [A12](A12.md).
 
-The pinned `web-2026.12.06.2` artifact from Core `a64318e74d6c380bcccff302e819fa1b900d148d` passed provenance and hash verification. Its bundle has no phone-data setup callers, so the Canary-only native launcher supplies the complete opt-in path. The three existing Canary shortcuts are unchanged, and the new launcher's lower priority preserves the default activity used for dynamic shortcuts.
+## Tests run in this continuation
 
-Fresh self-review: three rounds by `/root/af2_self_review`, who authored none of the implementation. All five findings were fixed: missing integrated dependency checksums, an unpinned Core destination, an unintended notification-consent expansion, replacement of an existing shortcut, and Community's session-race error instead of `unsupported`. The reviewer independently verified every new checksum, all 98 bridge/I9/gate tests, and all three actual Core SQL writer fixtures. The final review at `9788e742f7642f106d916fd816490312f332992b` found no remaining code blockers.
+- The dependency-free Node bridge, I9 and gate suites pass all 98 tests with a writable workspace `TMPDIR`.
+- The production foreground reducer passes all 16 standalone Java fixture methods (13 inherited accounting/sync fixtures plus the three new regressions). The original reducer reproduces both targeted incorrect totals. The scratch runner supplies only JUnit's annotation/assertion surface; this is a pure-Java check, not the Gradle Android suite.
+- The production mail subject filter passes 35 standalone Java assertions, including the prior OTP leak reproduction. These do not substitute for the local IMAP Gradle fixture.
+- All 25 checked-in Usage fixture methods pass in a standalone Java runner: 2 consent tests, 20 sync/accounting/retention tests and 3 reducer regressions. It compiles the production Usage host, consent, settings, sync, daily job and reducer with Java 17 source/target and minimal Android/JUnit surfaces. The Canary host/session contract tests are committed for Gradle; they were not run with substituted JSON/session implementations.
+- `node mail/check-i9.mjs`, `bash -n scripts/build-community-android.sh` and `git diff --check` pass.
 
-```sh
-bash scripts/build-community-android.sh build/lemma-community-debug.apk --checks
-node android/scripts/check-community-apk.mjs build/lemma-community-debug.apk
-node --test mail/check-i9.test.mjs bridge/web/port.test.mjs scripts/ci/test/gate-rules.mjs scripts/ci/test/merge-rules.mjs
-AF2_CORE_CHECKOUT=/path/to/core PGLITE_MODULE=/path/to/pglite/dist/index.js node tests/android/af2-core-contract.mjs
-```
+### Suites unavailable here
+
+`bash scripts/build-community-android.sh <apk> --checks` cannot run in this environment: the Android SDK, Gradle distribution and project npm/Gradle dependencies are absent, and only about 36 MB of disk was free at inspection. This includes both app-flavor JVM/lint suites, the Health/Usage/Mail Gradle suites (including the local IMAP server), Android web/build tests, merged-manifest checks and APK packaging. No build was produced, so the packaged APK permission/size check cannot run either. No downloads were retried.
+
+`node tests/android/af2-core-contract.mjs` was not rerun: this environment has neither PGlite nor a Core fixture checkout. The writer contract is unchanged. The ordered reviewer independently passed all three real Core writer fixtures at the reviewed prior head against Core `2ac2d270a5c7528f7dd155930554c41b8ee2a05e`, as recorded in the Rework verdict. The same verdict records the complete prior Android build, all 357 JVM tests, 68 web/build tests, five lint reports and packaged-APK checks passing. Those are prior-head results, not results for this continuation.
+
+Device tests not runnable here (no KVM). Per the Builder environment exception, unavailable suites are listed for CI's `pr-gate`; the prescribed `full-e2e` emulator check follows review.
+
+## Self-review
+
+A fresh subagent who authored none of the code is reviewing the whole diff against main under `REVIEW.md`. The final round count and fixes will be recorded before Ready.
 
 ## Completion
 
-Nothing left in the AF2 builder scope. A13, A14 and A12 are complete in this one PR. Commits after the tested source head update only these verification notes and the native setup instructions.
-
-Local device verification: device tests not runnable here (no KVM). The prescribed `full-e2e` emulator check follows review. Per Control's 6 December wiring note, the Owner checks real authenticated uploads and the IMSc mailbox on the POCO after OS-F1 and AF2 merge; the host-contract tests and actual Core SQL fixtures above meet the builder's upload Done.
+The three Rework findings are implemented with regression tests. Final available checks and fresh whole-diff self-review are in progress. Per the Control note, the Owner checks real authenticated uploads and the IMSc mailbox on the POCO after OS-F1 and AF2 merge.

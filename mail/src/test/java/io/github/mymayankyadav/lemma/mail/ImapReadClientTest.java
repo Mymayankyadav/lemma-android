@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import jakarta.mail.MessagingException;
 import jakarta.mail.Provider;
 import jakarta.mail.Session;
+import jakarta.mail.internet.MimeUtility;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -119,6 +120,45 @@ public final class ImapReadClientTest {
             assertTrue(server.commands.stream().anyMatch(line -> line.contains("BODY.PEEK[1]")));
             assertFalse(server.commands.stream().anyMatch(line -> line.contains("BODY.PEEK[2]")
                 || line.contains("BODY.PEEK[]")));
+        }
+    }
+
+    @Test public void redactsCredentialSubjectsBeforeTheyReachIndexCommands() throws Exception {
+        record Subject(String header, String secret) {}
+        List<Subject> subjects = List.of(
+            new Subject("Your OTP is 728436", "728436"),
+            new Subject(MimeUtility.encodeText("Verifi\u200Bcation\u00A0code: Z5J8K3", "UTF-8", "B"), "Z5J8K3"),
+            new Subject("341827 is your Example code", "341827"),
+            new Subject("Your Example code is 792461", "792461"),
+            new Subject("528416", "528416"),
+            new Subject("Your Example code is ready for review in 2026", null));
+        List<Inbox> inboxes = new ArrayList<>();
+        for (Subject subject : subjects) {
+            int uid = 42 + inboxes.size();
+            inboxes.add(new Inbox(77, uid + 1, uid, "05-Dec-2026", "01:20:00 +0000", subject.header()));
+        }
+
+        for (Fixture.TlsMode mode : List.of(Fixture.TlsMode.IMAPS, Fixture.TlsMode.STARTTLS)) {
+            try (Fixture server = new Fixture(inboxes, mode, false); MailCredential credential = login()) {
+                MailVault vault = testVault(server);
+                vault.saveAccount(credential);
+                MailIndexSync sync = new MailIndexSync(vault, server.client("localhost"));
+                List<JSONObject> commands = new ArrayList<>();
+                for (int i = 0; i < subjects.size(); i++) {
+                    Subject subject = subjects.get(i);
+                    String expected = subject.secret() == null ? subject.header() : "(Redacted subject)";
+                    MailIndexSync.Result result = sync.run(() -> true, row -> commands.add(LifeMailIndex.request(row)), NOW);
+                    assertEquals(MailIndexSync.Status.SYNCED, result.status());
+                    assertEquals(i + 1, commands.size());
+                    MailMessage message = result.recent().get(0);
+                    assertEquals(inboxes.get(i).uid(), message.pointer().uid());
+                    assertEquals(expected, message.subject());
+                    JSONObject command = commands.get(i);
+                    assertEquals(expected, command.getJSONObject("p").getJSONObject("patch").getString("subject"));
+                    if (subject.secret() != null) assertFalse(command.toString().contains(subject.secret()));
+                }
+                server.done();
+            }
         }
     }
 
@@ -297,9 +337,18 @@ public final class ImapReadClientTest {
     }
 
     @Test public void rejectsCredentialTextInAnOtherwiseValidSubject() {
-        try (MailCredential credential = login()) {
-            assertEquals("(Redacted subject)", credential.filterSubject("An unsafe trial-password subject"));
+        try (MailCredential credential = new MailCredential("fixture-user", "fixture secret".toCharArray())) {
+            assertEquals("(Redacted subject)", credential.filterSubject("An unsafe fixture secret subject"));
+            assertEquals("(Redacted subject)", credential.filterSubject("An unsafe fixture\nsecret subject"));
             assertEquals("Synthetic notice", credential.filterSubject("  Synthetic\nnotice "));
+        }
+    }
+
+    @Test public void screensTheFullSubjectBeforeTruncatingIt() {
+        try (MailCredential credential = login()) {
+            String prefix = "123456 " + "x".repeat(240);
+            assertEquals("(Redacted subject)", credential.filterSubject(prefix + " is your one\u2011time code"));
+            assertEquals(prefix.substring(0, 240), credential.filterSubject(prefix));
         }
     }
 
@@ -307,7 +356,11 @@ public final class ImapReadClientTest {
         return new MailCredential("fixture-user", "trial-password".toCharArray());
     }
 
-    private record Inbox(long validity, long next, long uid, String date, String time) {
+    private record Inbox(long validity, long next, long uid, String date, String time, String subject) {
+        Inbox(long validity, long next, long uid, String date, String time) {
+            this(validity, next, uid, date, time, SUBJECT);
+        }
+
         Inbox(long validity, long next, long uid, String date) {
             this(validity, next, uid, date, "01:20:00 +0000");
         }
@@ -428,7 +481,7 @@ public final class ImapReadClientTest {
                 } else if (command.startsWith("FETCH ") && command.contains("ENVELOPE")) {
                     send(out, "* 1 FETCH (UID " + inbox.uid() + " INTERNALDATE \"" + inbox.date()
                         + " " + inbox.time() + "\" RFC822.SIZE 120"
-                        + " ENVELOPE (\"Sat, 5 Dec 2026 01:20:00 +0000\" \"" + SUBJECT
+                        + " ENVELOPE (\"Sat, 5 Dec 2026 01:20:00 +0000\" \"" + inbox.subject()
                         + "\" NIL NIL NIL NIL NIL NIL NIL \"<fixture@example.invalid>\"))\r\n"
                         + tag + " OK fetch\r\n");
                 } else if (command.startsWith("UID FETCH ")) {
