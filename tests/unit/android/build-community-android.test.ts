@@ -112,8 +112,10 @@ touch "app/build/test-results/test\${variant}UnitTest/TEST-Fixture.xml" "app/bui
 echo "apksigner $1 $2 (${version})" >> "$FIXTURE_TRACE"
 [[ $# == 3 && $1 == verify && $2 == --print-certs && -f $3 && ! -e $FIXTURE_OUTPUT ]]
 [[ \${FIXTURE_FAILURE:-} != apksigner ]]
-printf 'Signer #1 certificate DN: %s\\n' "\${FIXTURE_SIGNER_DN:-CN=Canary Fixture}"
-printf 'Signer #1 certificate SHA-256 digest: %s\\n' "$FIXTURE_SIGNER_DIGEST"`)
+signer=\${FIXTURE_SIGNER:-Signer #1}
+printf '%s certificate DN: %s\\n' "$signer" "\${FIXTURE_SIGNER_DN:-CN=Canary Fixture}"
+printf '%s certificate SHA-256 digest: %s\\n' "$signer" "$FIXTURE_SIGNER_DIGEST"
+if [[ -n \${FIXTURE_SECOND_SIGNER:-} ]]; then printf '%s\\n' "$FIXTURE_SECOND_SIGNER"; fi`)
 
   write(join(archive, 'android', 'artifacts.lock'), '{"release":null}')
   write(join(archive, 'android', 'buildSrc', 'lemma-artifacts.mjs'), 'export const readLock = JSON.parse\n')
@@ -218,12 +220,33 @@ it('builds canary without checks and keeps the caller run number', () => {
   expect(existsSync(`${f.output}.reports`)).toBe(false)
 })
 
+// Build-tools 37 names the signer by scheme. The first canary run failed on it with build-tools 37.0.0 on the runner.
+it.each([
+  ['build-tools 36', 'Signer #1', signingDigest],
+  ['build-tools 37', 'V3.0 Signer:', signingDigest],
+  ['build-tools 37 with signers numbered', 'V2 Signer #1:', signingDigest],
+  ['an upper-case digest', 'V3.0 Signer:', signingDigest.toUpperCase()],
+])('reads the signing certificate from apksigner output of %s', (_, signer, digest) => {
+  const f = fixture(['36.0.0', '37.0.0'])
+  const result = f.run([f.output, '--canary'], { FIXTURE_SIGNER: signer, FIXTURE_SIGNER_DIGEST: digest })
+  expect(result.status, result.stderr).toBe(0)
+  expect(f.trace()).toContain('apksigner verify --print-certs (37.0.0)')
+  expect(result.stdout).toContain(`Signer #1 certificate SHA-256 digest: ${signingDigest}`)
+  expect(readFileSync(f.output, 'utf8').trim()).toBe('CanaryRelease')
+})
+
 it.each([
   ['a missing signing certificate', { FIXTURE_FAILURE: 'keytool' }, /Could not read the requested canary signing certificate/],
   ['a Gradle signing failure', { FIXTURE_FAILURE: 'gradle' }, /fixture Gradle signing failure/],
   ['an APK apksigner cannot verify', { FIXTURE_FAILURE: 'apksigner' }, /signature verification failed/],
   ['a different signer', { FIXTURE_SIGNER_DIGEST: 'b'.repeat(64) }, /does not match the requested signing key/],
   ['an Android debug signer', { FIXTURE_SIGNER_DN: 'O=Android, CN=Android Debug, C=US' }, /signed with an Android debug certificate/],
+  ['a build-tools 37 debug signer', { FIXTURE_SIGNER: 'V3.0 Signer:', FIXTURE_SIGNER_DN: 'C=US, O=Android, CN=Android Debug' }, /signed with an Android debug certificate/],
+  ['a build-tools 37 different signer', { FIXTURE_SIGNER: 'V3.0 Signer:', FIXTURE_SIGNER_DIGEST: 'b'.repeat(64) }, /does not match the requested signing key/],
+  ['a second signer with another certificate', {
+    FIXTURE_SIGNER: 'V2 Signer #1:', FIXTURE_SECOND_SIGNER: `V2 Signer #2: certificate SHA-256 digest: ${'c'.repeat(64)}`,
+  }, /does not match the requested signing key/],
+  ['apksigner output without a certificate digest', { FIXTURE_SIGNER_DIGEST: '' }, /does not match the requested signing key/],
 ] as const)('publishes nothing for %s', (_, overrides, diagnostic) => {
   const f = fixture()
   const result = f.run([f.output, '--canary'], overrides)
