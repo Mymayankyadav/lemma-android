@@ -35,7 +35,7 @@ public final class CanaryUsageHostTest {
 
     private final List<Request> requests = new ArrayList<>();
     private SessionStore.Session active = session(OWNER, false);
-    private LifeDataSessionClient.Reply reply = new LifeDataSessionClient.Reply(200, "{}");
+    private LifeDataSessionClient.Reply reply = receipt(DAY, 2);
     private final CanaryUsageHost host = new CanaryUsageHost(new LifeDataSessionClient(
         () -> active, () -> NOW, (url, key, token, body) -> {
             try {
@@ -48,6 +48,7 @@ public final class CanaryUsageHostTest {
 
     @Test public void serializesBothDimensionsInOneAuthenticatedReplaceRequest() throws IOException, JSONException {
         assertEquals(OWNER, host.usageOwnerId());
+        assertEquals(OWNER, host.usageCollectionOwnerId());
 
         host.upsertUsageDay(OWNER, DAY, List.of(CATEGORY, APP));
 
@@ -65,6 +66,7 @@ public final class CanaryUsageHostTest {
     }
 
     @Test public void emptyRowsAreAnAcknowledgedDayReplacement() throws IOException, JSONException {
+        reply = receipt(DAY, 0);
         host.upsertUsageDay(OWNER, DAY, List.of());
 
         assertEquals(1, requests.size());
@@ -86,6 +88,7 @@ public final class CanaryUsageHostTest {
         assertThrows(IOException.class, () -> host.upsertUsageDay(OWNER, DAY, List.of(APP)));
         active = session(OWNER, true);
         assertNull(host.usageOwnerId());
+        assertNull(host.usageCollectionOwnerId());
         assertThrows(IOException.class, () -> host.upsertUsageDay(OWNER, DAY, List.of(APP)));
         assertTrue(requests.isEmpty());
     }
@@ -95,6 +98,19 @@ public final class CanaryUsageHostTest {
 
         assertThrows(IOException.class, () -> host.upsertUsageDay(OWNER, DAY, List.of(APP)));
         assertEquals(1, requests.size());
+    }
+
+    @Test public void successfulHttpResponseMustAcknowledgeTheMatchingDateAndRowCount() {
+        for (LifeDataSessionClient.Reply mismatch : List.of(receipt(DAY.minusDays(1), 1), receipt(DAY, 2),
+                new LifeDataSessionClient.Reply(200, "{}"))) {
+            reply = mismatch;
+            assertThrows(IOException.class, () -> host.upsertUsageDay(OWNER, DAY, List.of(APP)));
+        }
+        assertEquals(3, requests.size());
+    }
+
+    private static LifeDataSessionClient.Reply receipt(LocalDate day, int count) {
+        return new LifeDataSessionClient.Reply(200, "{\"day\":\"" + day + "\",\"row_count\":" + count + "}");
     }
 
     private static void assertRow(JSONObject row, String dimension, String key, int minutes) throws JSONException {

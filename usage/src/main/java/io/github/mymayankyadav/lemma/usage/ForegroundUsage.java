@@ -18,6 +18,7 @@ final class ForegroundUsage {
     private final long start;
     private final long end;
     private final Function<String, String> categoryOf;
+    private final List<Transition> transitions = new ArrayList<>();
     private final Map<String, String> categoryCache = new HashMap<>();
     private final Map<Activity, Integer> active = new HashMap<>();
     private final Map<Activity, Integer> pendingPauses = new HashMap<>();
@@ -37,24 +38,42 @@ final class ForegroundUsage {
 
     void accept(long time, Event event, String app, String activity) {
         if (time >= end) return;
-        advance(Math.max(start, time));
-        switch (event) {
+        transitions.add(new Transition(time, event, app == null ? null : new Activity(app, activity)));
+    }
+
+    List<UsageHost.Row> finish() {
+        int[] requiredAfterResume = requiredInstancesAfterResumes();
+        for (int i = 0; i < transitions.size(); i++) {
+            apply(transitions.get(i), requiredAfterResume[i]);
+        }
+        transitions.clear();
+        advance(end);
+        List<UsageHost.Row> rows = new ArrayList<>();
+        addRows(rows, UsageHost.Dimension.CATEGORY, categoryMillis);
+        addRows(rows, UsageHost.Dimension.APP, listedMillis);
+        return Collections.unmodifiableList(rows);
+    }
+
+    private void apply(Transition transition, int requiredAfterResume) {
+        advance(Math.max(start, transition.time()));
+        Activity activity = transition.activity();
+        switch (transition.event()) {
             case RESUMED -> {
-                if (app != null) {
-                    active.merge(new Activity(app, activity), 1, Integer::sum);
+                if (activity != null) {
+                    int resumed = active.getOrDefault(activity, 0);
+                    int paused = pendingPauses.getOrDefault(activity, 0);
+                    if (resumed + paused >= requiredAfterResume) decrement(pendingPauses, activity);
+                    active.put(activity, resumed + 1);
                 }
             }
             case PAUSED -> {
-                if (app != null) {
-                    Activity key = new Activity(app, activity);
-                    if (decrement(active, key)) pendingPauses.merge(key, 1, Integer::sum);
+                if (activity != null && decrement(active, activity)) {
+                    pendingPauses.merge(activity, 1, Integer::sum);
                 }
             }
             case STOPPED -> {
-                if (app != null) {
-                    Activity key = new Activity(app, activity);
-                    // Another instance of the same class can resume before the paused instance stops.
-                    if (!decrement(pendingPauses, key)) decrement(active, key);
+                if (activity != null && !decrement(pendingPauses, activity)) {
+                    decrement(active, activity);
                 }
             }
             case SCREEN_ON -> interactive = true;
@@ -68,15 +87,38 @@ final class ForegroundUsage {
         }
     }
 
-    List<UsageHost.Row> finish() {
-        advance(end);
-        List<UsageHost.Row> rows = new ArrayList<>();
-        addRows(rows, UsageHost.Dimension.CATEGORY, categoryMillis);
-        addRows(rows, UsageHost.Dimension.APP, listedMillis);
-        return Collections.unmodifiableList(rows);
+    private int[] requiredInstancesAfterResumes() {
+        // Public usage events identify the class. Reuse a paused instance on RESUMED unless later
+        // events for that class need an additional instance to account for a pause or stop.
+        int[] requiredAfterResume = new int[transitions.size()];
+        Map<Activity, ActivityRequirements> requirements = new HashMap<>();
+        for (int i = transitions.size() - 1; i >= 0; i--) {
+            Transition transition = transitions.get(i);
+            if (transition.event() == Event.RESET) requirements.clear();
+            Activity activity = transition.activity();
+            if (activity == null) continue;
+            ActivityRequirements after = requirements.getOrDefault(activity, ActivityRequirements.NONE);
+            ActivityRequirements before = switch (transition.event()) {
+                case RESUMED -> {
+                    requiredAfterResume[i] = after.live();
+                    yield new ActivityRequirements(Math.max(0, after.resumed() - 1), Math.max(0, after.live() - 1));
+                }
+                case PAUSED -> new ActivityRequirements(after.resumed() + 1, Math.max(after.live(), after.resumed() + 1));
+                case STOPPED -> new ActivityRequirements(after.resumed(), after.live() + 1);
+                default -> after;
+            };
+            requirements.put(activity, before);
+        }
+        return requiredAfterResume;
     }
 
     private record Activity(String app, String name) {}
+
+    private record Transition(long time, Event event, Activity activity) {}
+
+    private record ActivityRequirements(int resumed, int live) {
+        private static final ActivityRequirements NONE = new ActivityRequirements(0, 0);
+    }
 
     private static boolean decrement(Map<Activity, Integer> counts, Activity activity) {
         Integer count = counts.get(activity);

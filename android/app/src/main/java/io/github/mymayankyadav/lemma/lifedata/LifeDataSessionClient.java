@@ -63,6 +63,16 @@ public final class LifeDataSessionClient {
         return session == null ? null : session.ownerId;
     }
 
+    /** Owner of the stored first-party session, even when its token needs renewal. For local use only. */
+    public String storedOwnerId() {
+        try {
+            SessionStore.Session session = sessions.get();
+            return firstPartyClaims(session) == null ? null : session.ownerId;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
     /** Returns only after Core acknowledges the request and the same owner session is still active. */
     public JSONObject write(String expectedOwner, String rpc, JSONObject parameters) throws IOException {
         if (!("life_upsert_health_day".equals(rpc) || "life_upsert_usage_day".equals(rpc)
@@ -91,24 +101,31 @@ public final class LifeDataSessionClient {
     }
 
     static boolean usable(SessionStore.Session session, long now) {
+        if (session == null || session.expiresAt <= now + 30_000L) return false;
+        JSONObject claims = firstPartyClaims(session);
+        return claims != null && claims.optLong("exp", 0) > now / 1000L + 30;
+    }
+
+    private static JSONObject firstPartyClaims(SessionStore.Session session) {
         if (session == null || session.url == null || session.ownerId == null || session.ownerId.trim().isEmpty()
                 || session.key == null || session.key.trim().isEmpty()
                 || session.accessToken == null || session.accessToken.length() > 32 * 1024
-                || session.expiresAt <= now + 30_000L) return false;
+                || session.expiresAt <= 0) return null;
         try {
             URI origin = URI.create(session.url);
-            if (!CORE_ORIGIN.equals(origin) && !CORE_ROOT.equals(origin)) return false;
+            if (!CORE_ORIGIN.equals(origin) && !CORE_ROOT.equals(origin)) return null;
             JSONObject claims = claims(session);
-            return session.ownerId.equals(claims.optString("sub"))
+            boolean firstParty = session.ownerId.equals(claims.optString("sub"))
                 && "authenticated".equals(claims.optString("role"))
                 && "authenticated".equals(claims.optString("aud"))
                 && CORE_ISSUER.equals(claims.optString("iss"))
                 && !claims.optString("session_id").trim().isEmpty()
                 && !claims.has("client_id")
                 && Boolean.FALSE.equals(claims.opt("is_anonymous"))
-                && claims.optLong("exp", 0) > now / 1000L + 30;
+                && claims.optLong("exp", 0) > 0;
+            return firstParty ? claims : null;
         } catch (IllegalArgumentException | JSONException malformed) {
-            return false;
+            return null;
         }
     }
 

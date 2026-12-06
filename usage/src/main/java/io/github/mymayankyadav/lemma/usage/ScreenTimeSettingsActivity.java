@@ -49,7 +49,7 @@ public final class ScreenTimeSettingsActivity extends Activity {
         content.setPadding(padding, padding, padding, padding);
         TextView disclosure = new TextView(this);
         disclosure.setText("When you turn on Screen time, Lemma syncs daily minutes by app category "
-            + "and separate totals for any apps you choose.");
+            + "and separate totals for any apps you choose. Pending daily totals stay on this phone until they sync.");
         content.addView(disclosure);
         status = new TextView(this);
         content.addView(status);
@@ -81,7 +81,7 @@ public final class ScreenTimeSettingsActivity extends Activity {
         boolean enabled = signedIn && supported && settings.enabled();
         boolean scheduled = signedIn && supported && UsageSettings.restore(this);
         boolean access = enabled && settings.access();
-        if (access) settings.schedulePendingSync(this);
+        if (enabled) settings.schedulePendingSync(this);
         toggle.setEnabled(signedIn && supported);
         toggle.setText(enabled ? "Turn Screen time off" : "Turn Screen time on");
         permission.setEnabled(enabled);

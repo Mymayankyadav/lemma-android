@@ -51,7 +51,7 @@ public final class LifeDataSessionClientTest {
         assertEquals(1, calls.get());
     }
 
-    @Test public void rejectsSignedOutExpiredMismatchedAndOauthSessionsBeforeTransport() throws Exception {
+    @Test public void rejectsSignedOutMismatchedAndOauthSessionsForCollectionAndTransport() throws Exception {
         SessionStore.Session valid = session(OWNER, "session-one");
         JSONObject oauth = claims(OWNER, "session-one").put("client_id", "oauth-client");
         JSONObject nullClient = claims(OWNER, "session-one").put("client_id", JSONObject.NULL);
@@ -59,19 +59,19 @@ public final class LifeDataSessionClientTest {
         JSONObject wrongAudience = claims(OWNER, "session-one").put("aud", "other");
         JSONObject missingAnonymous = claims(OWNER, "session-one");
         missingAnonymous.remove("is_anonymous");
-        JSONObject expired = claims(OWNER, "session-one").put("exp", NOW / 1000 + 30);
+        JSONObject missingExpiry = claims(OWNER, "session-one");
+        missingExpiry.remove("exp");
         JSONObject anonymous = claims(OWNER, "session-one").put("is_anonymous", true);
         JSONObject noSession = claims(OWNER, "session-one").put("session_id", "");
         JSONObject wrongRole = claims(OWNER, "session-one").put("role", "service_role");
         SessionStore.Session[] refused = {null,
-            session(claims(OWNER, "session-one"), OWNER, valid.url, NOW + 30_000),
             session(claims(OTHER, "session-one"), OWNER, valid.url, valid.expiresAt),
             session(oauth, OWNER, valid.url, valid.expiresAt),
             session(nullClient, OWNER, valid.url, valid.expiresAt),
             session(wrongIssuer, OWNER, valid.url, valid.expiresAt),
             session(wrongAudience, OWNER, valid.url, valid.expiresAt),
             session(missingAnonymous, OWNER, valid.url, valid.expiresAt),
-            session(expired, OWNER, valid.url, valid.expiresAt),
+            session(missingExpiry, OWNER, valid.url, valid.expiresAt),
             session(anonymous, OWNER, valid.url, valid.expiresAt),
             session(noSession, OWNER, valid.url, valid.expiresAt),
             session(wrongRole, OWNER, valid.url, valid.expiresAt),
@@ -81,7 +81,27 @@ public final class LifeDataSessionClientTest {
                 throw new AssertionError("A refused session reached the network");
             });
             assertNull(client.currentSession());
+            assertNull(client.storedOwnerId());
             assertThrows(IOException.class, () -> client.write(OWNER, "life_upsert_health_day", new JSONObject()));
+        }
+    }
+
+    @Test public void expiryKeepsTheStoredOwnerAndBlocksEveryPhoneDataWriter() throws Exception {
+        JSONObject expired = claims(OWNER, "s").put("exp", NOW / 1000 - 86_400);
+        SessionStore.Session[] sessions = {
+            session(expired, OWNER, CORE_ORIGIN, NOW + 3_600_000),
+            session(claims(OWNER, "s"), OWNER, CORE_ORIGIN, NOW + 30_000),
+            session(expired, OWNER, CORE_ORIGIN, NOW - 86_400_000)
+        };
+        for (SessionStore.Session value : sessions) {
+            LifeDataSessionClient client = new LifeDataSessionClient(() -> value, () -> NOW, (uri, key, token, body) -> {
+                throw new AssertionError("An expired session reached the network");
+            });
+            assertEquals(OWNER, client.storedOwnerId());
+            assertNull(client.ownerId());
+            for (String rpc : new String[] {"life_upsert_usage_day", "life_upsert_health_day", "life_command"}) {
+                assertThrows(IOException.class, () -> client.write(OWNER, rpc, new JSONObject()));
+            }
         }
     }
 
@@ -91,6 +111,10 @@ public final class LifeDataSessionClientTest {
                 "https:relative", "not a URL"}) {
             SessionStore.Session value = session(claims(OWNER, "s"), OWNER, url, NOW + 3_600_000);
             assertFalse(LifeDataSessionClient.usable(value, NOW));
+            LifeDataSessionClient client = new LifeDataSessionClient(() -> value, () -> NOW, (uri, key, token, body) -> {
+                throw new AssertionError("An untrusted origin reached the network");
+            });
+            assertNull(client.storedOwnerId());
         }
         assertTrue(LifeDataSessionClient.usable(session(claims(OWNER, "s"), OWNER,
             CORE_ORIGIN + "/", NOW + 3_600_000), NOW));

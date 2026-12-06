@@ -4,12 +4,16 @@ import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.*;
 import static io.github.mymayankyadav.lemma.usage.UsageSync.Result.*;
 import static org.junit.Assert.*;
 
+import android.content.SharedPreferences;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
@@ -18,31 +22,41 @@ public final class UsageSyncTest {
     private static final ZoneId ZONE = ZoneId.of("America/New_York");
     private static final LocalDate DAY = LocalDate.of(2026, 11, 1);
     private static final long MINUTE = TimeUnit.MINUTES.toMillis(1);
+    private static final String OWNER = "owner-a";
+    private static final Set<String> APPS = Set.of("example.listed", "example.unused");
 
     private final List<List<UsageHost.Row>> writes = new ArrayList<>();
     private final Fixture source = new Fixture();
     private final List<LocalDate> uploaded = new ArrayList<>();
-    private final Pending cursor = new Pending(DAY);
-    private String owner = "owner-a";
-    private boolean enabled;
+    private final Map<String, Object> persisted = new HashMap<>();
+    private SharedPreferences preferences = UsageConsentTest.preferences(persisted);
+    private UsageConsent consent = new UsageConsent(preferences, OWNER);
+    private String collectionOwner = OWNER;
+    private String uploadOwner = OWNER;
     private boolean failWrite;
+    private Runnable afterWrite = () -> {};
     private final UsageHost host = new UsageHost() {
-        @Override public String usageOwnerId() { return owner; }
+        @Override public String usageOwnerId() { return uploadOwner; }
+
+        @Override public String usageCollectionOwnerId() { return collectionOwner; }
 
         @Override public void upsertUsageDay(String expectedOwner, LocalDate day, List<Row> rows)
             throws IOException {
-            assertEquals(owner, expectedOwner);
+            assertEquals(uploadOwner, expectedOwner);
             if (failWrite) throw new IOException();
             uploaded.add(day);
             writes.add(rows);
+            afterWrite.run();
         }
     };
-    private final UsageSync sync = new UsageSync(host, source, () -> enabled);
 
     @Test public void offAndMismatchedOwnerAvoidUsageAccessAndEvents() {
-        assertEquals(DISABLED, run());
-        enabled = true;
-        owner = "owner-b";
+        enableFrom(DAY);
+        UsageSync.PendingDays beforeOptOut = pending();
+        consent.setEnabled(false, DAY.plusDays(1));
+        assertEquals(DISABLED, sync(DAY.plusDays(1).atTime(12, 0).atZone(ZONE), beforeOptOut));
+        enableFrom(DAY);
+        collectionOwner = "owner-b";
         assertEquals(DISABLED, run());
         assertEquals(0, source.permissionChecks);
         assertEquals(0, source.reads);
@@ -50,7 +64,7 @@ public final class UsageSyncTest {
     }
 
     @Test public void deniedPermissionAvoidsUsageEventsAndUpload() {
-        enabled = true;
+        enableFrom(DAY);
         source.granted = false;
         assertEquals(PERMISSION_REQUIRED, run());
         assertEquals(1, source.permissionChecks);
@@ -59,7 +73,7 @@ public final class UsageSyncTest {
     }
 
     @Test public void dailyRowsUseTheFullLocalDayAndExcludeUnlistedPackages() {
-        enabled = true;
+        enableFrom(DAY);
         assertEquals(SYNCED, run());
         assertEquals(1, source.reads);
         assertEquals(Instant.parse("2026-11-01T04:00:00Z").toEpochMilli(), source.start);
@@ -72,22 +86,29 @@ public final class UsageSyncTest {
     }
 
     @Test public void permissionOrConsentRevokedDuringUsageReadDiscardsRows() {
-        enabled = true;
+        enableFrom(DAY);
         source.afterRead = () -> source.granted = false;
         assertEquals(PERMISSION_REQUIRED, run());
         source.granted = true;
-        source.afterRead = () -> enabled = false;
+        source.afterRead = () -> consent.setEnabled(false, DAY.plusDays(1));
         assertEquals(DISABLED, run());
         assertTrue(writes.isEmpty());
     }
 
-    @Test public void aCompletedDayWithNoRowsStillReplacesEarlierServerData() {
-        enabled = true;
+    @Test public void aCompletedDayWithNoRowsStillReplacesEarlierServerData() throws IOException {
+        enableFrom(DAY);
         source.empty = true;
+        uploadOwner = null;
+
+        assertEquals(SYNCED, run());
+        assertEquals(DAY, pending().nextDay());
+        assertEquals(List.of(), pending().rows(DAY));
+        uploadOwner = OWNER;
 
         assertEquals(SYNCED, run());
         assertEquals(List.of(DAY), uploaded);
         assertEquals(List.of(List.of()), writes);
+        assertEquals(1, source.reads);
     }
 
     @Test public void aFull25HourDayFitsTheWriterMinuteLimit() {
@@ -101,7 +122,7 @@ public final class UsageSyncTest {
     }
 
     @Test public void unavailableEventsAndUnacknowledgedWriteCanRetry() {
-        enabled = true;
+        enableFrom(DAY);
         source.unavailable = true;
         assertEquals(RETRY, run());
         assertTrue(writes.isEmpty());
@@ -115,36 +136,189 @@ public final class UsageSyncTest {
     }
 
     @Test public void retryAfterMidnightSendsTheDeferredDayBeforeTheNewCompletedDay() {
-        enabled = true;
+        enableFrom(DAY);
         failWrite = true;
         assertEquals(RETRY, run());
-        assertEquals(DAY, cursor.nextDay());
+        assertEquals(DAY, pending().nextDay());
         assertTrue(uploaded.isEmpty());
 
         failWrite = false;
-        assertEquals(SYNCED, sync.syncPendingDays(owner, DAY.plusDays(2), ZONE, Set.of("example.listed"), cursor));
+        assertEquals(SYNCED, run(DAY.plusDays(2)));
         assertEquals(List.of(DAY, DAY.plusDays(1)), uploaded);
-        assertEquals(DAY.plusDays(2), cursor.nextDay());
-        assertEquals(SYNCED, sync.syncPendingDays(owner, DAY.plusDays(2), ZONE, Set.of("example.listed"), cursor));
+        assertEquals(DAY.plusDays(2), pending().nextDay());
+        assertEquals(SYNCED, run(DAY.plusDays(2)));
         assertEquals(2, uploaded.size());
+        assertEquals(2, source.reads);
     }
 
     @Test public void cursorSkipsALocalDateWithNoElapsedTime() {
-        enabled = true;
         LocalDate skipped = LocalDate.of(2011, 12, 30);
-        cursor.day = skipped;
-        assertEquals(SYNCED, sync.syncPendingDays(owner, skipped.plusDays(1), ZoneId.of("Pacific/Apia"),
-            Set.of("example.listed"), cursor));
-        assertEquals(skipped.plusDays(1), cursor.nextDay());
+        enableFrom(skipped);
+        assertEquals(SYNCED, sync(skipped.plusDays(1).atTime(12, 0).atZone(ZoneId.of("Pacific/Apia")), pending()));
+        assertEquals(skipped.plusDays(1), pending().nextDay());
         assertEquals(0, source.reads);
         assertTrue(writes.isEmpty());
     }
 
     @Test public void catchUpBeginsWithinTheEventWindow() {
-        enabled = true;
-        cursor.day = DAY.minusWeeks(3);
+        enableFrom(DAY.minusWeeks(3));
         assertEquals(SYNCED, run());
         assertEquals(List.of(DAY.minusDays(2), DAY.minusDays(1), DAY), uploaded);
+    }
+
+    @Test public void sevenCompletedDaysSurviveTokenExpiryAndRestartWithRollingEvents() throws IOException {
+        enableFrom(DAY);
+        uploadOwner = null;
+        List<LocalDate> completed = new ArrayList<>();
+        for (int days = 1; days <= 7; days++) {
+            LocalDate today = DAY.plusDays(days);
+            source.oldestEventStart = today.minusDays(3).atStartOfDay(ZONE).toInstant().toEpochMilli();
+            assertEquals(SYNCED, run(today));
+            completed.add(today.minusDays(1));
+            assertEquals(DAY, pending().nextDay());
+            assertTrue(uploaded.isEmpty());
+            // Recreate both the preferences view and the job's owner-scoped state.
+            restart();
+        }
+        assertEquals(7, source.reads);
+        assertEquals(7, persisted.keySet().stream().filter(key -> key.startsWith("pending.")).count());
+        assertTrue(persisted.entrySet().stream().filter(entry -> entry.getKey().startsWith("pending."))
+            .map(entry -> entry.getValue().toString())
+            .allMatch(rows -> !rows.contains("example.other") && !rows.contains("example.player")));
+
+        uploadOwner = OWNER;
+        assertEquals(SYNCED, run(DAY.plusDays(7)));
+        assertEquals(completed, uploaded);
+        assertTrue(writes.stream().allMatch(rows -> rows.size() == 4));
+        assertEquals(DAY.plusDays(7), pending().nextDay());
+        assertNull(pending().rows(DAY));
+        assertEquals(7, source.reads);
+        assertFalse(persisted.keySet().stream().anyMatch(key -> key.startsWith("pending.")));
+    }
+
+    @Test public void acknowledgmentCannotAdvanceTheCursorIfTheTokenExpiresDuringUpload() throws IOException {
+        enableFrom(DAY);
+        afterWrite = () -> uploadOwner = null;
+
+        assertEquals(SYNCED, run());
+        assertEquals(List.of(DAY), uploaded);
+        assertEquals(DAY, pending().nextDay());
+        assertNotNull(pending().rows(DAY));
+
+        restart();
+        uploadOwner = OWNER;
+        afterWrite = () -> {};
+        assertEquals(SYNCED, run());
+        assertEquals(List.of(DAY, DAY), uploaded);
+        assertEquals(DAY.plusDays(1), pending().nextDay());
+        assertNull(pending().rows(DAY));
+        assertEquals(1, source.reads);
+    }
+
+    @Test public void logoutPurgesPendingRowsAndStaleJobsCannotRecreateThem() throws IOException {
+        enableFrom(DAY);
+        uploadOwner = null;
+        assertEquals(SYNCED, run());
+        UsageSync.PendingDays signedIn = pending();
+        List<UsageHost.Row> saved = signedIn.rows(DAY);
+        assertNotNull(saved);
+
+        collectionOwner = null;
+        assertTrue(UsageConsent.setCollectionOwner(preferences, null, DAY.plusDays(1)));
+        assertNull(signedIn.rows(DAY));
+        assertFalse(signedIn.save(DAY, saved));
+        assertFalse(signedIn.acknowledge(DAY, DAY));
+
+        restart();
+        collectionOwner = OWNER;
+        uploadOwner = OWNER;
+        LocalDate returned = DAY.plusDays(2);
+        assertTrue(UsageConsent.setCollectionOwner(preferences, OWNER, returned));
+        assertTrue(consent.enabled());
+        assertEquals(APPS, consent.apps());
+        assertEquals(returned, pending().nextDay());
+        assertEquals(SYNCED, run(returned));
+        assertTrue(uploaded.isEmpty());
+    }
+
+    @Test public void switchingAccountsWhileCollectingDiscardsThePreviousOwnersWork() throws IOException {
+        enableFrom(DAY);
+        uploadOwner = null;
+        assertEquals(SYNCED, run());
+        UsageSync.PendingDays first = pending();
+        assertNotNull(first.rows(DAY));
+        source.afterRead = () -> {
+            collectionOwner = "owner-b";
+            uploadOwner = collectionOwner;
+            UsageConsent.setCollectionOwner(preferences, collectionOwner, DAY.plusDays(2));
+        };
+
+        assertEquals(DISABLED, run(DAY.plusDays(2)));
+        assertNull(first.rows(DAY));
+        assertNull(first.rows(DAY.plusDays(1)));
+        assertTrue(uploaded.isEmpty());
+        assertFalse(new UsageConsent(preferences, "owner-b").enabled());
+    }
+
+    @Test public void optOutAndPermissionRevocationPurgePreviouslyCollectedDays() throws IOException {
+        enableFrom(DAY);
+        uploadOwner = null;
+        assertEquals(SYNCED, run());
+        UsageSync.PendingDays permitted = pending();
+        assertNotNull(permitted.rows(DAY));
+        source.granted = false;
+        uploadOwner = OWNER;
+
+        assertEquals(PERMISSION_REQUIRED, run());
+        assertNull(permitted.rows(DAY));
+        assertNull(permitted.nextDay());
+        assertEquals(DAY.plusDays(1), pending().nextDay());
+        assertTrue(uploaded.isEmpty());
+
+        source.granted = true;
+        uploadOwner = null;
+        assertEquals(SYNCED, run(DAY.plusDays(2)));
+        UsageSync.PendingDays optedIn = pending();
+        assertNotNull(optedIn.rows(DAY.plusDays(1)));
+        consent.setEnabled(false, DAY.plusDays(2));
+        assertNull(optedIn.rows(DAY.plusDays(1)));
+        assertNull(optedIn.nextDay());
+    }
+
+    @Test public void pendingRowsUseTheCurrentAppListAtUpload() {
+        enableFrom(DAY);
+        uploadOwner = null;
+        assertEquals(SYNCED, run());
+        consent.setApps(Set.of("example.unused", "example.new"));
+        uploadOwner = OWNER;
+
+        assertEquals(SYNCED, run());
+        assertEquals(List.of(List.of(
+            new UsageHost.Row(UsageHost.Dimension.CATEGORY, "audio", 7),
+            new UsageHost.Row(UsageHost.Dimension.CATEGORY, "social", 16),
+            new UsageHost.Row(UsageHost.Dimension.APP, "example.unused", 0))), writes);
+        assertEquals(1, source.reads);
+    }
+
+    @Test public void cachedDaysRespectTheInclusiveWriterWindowInUtc() throws IOException {
+        LocalDate expired = DAY.minusDays(1);
+        enableFrom(expired);
+        UsageSync.PendingDays pending = pending();
+        assertTrue(pending.save(expired, List.of()));
+        assertTrue(pending.save(DAY, List.of()));
+        LocalDate today = DAY.plusDays(29);
+        ZonedDateTime now = today.atTime(23, 0).atZone(ZONE);
+        uploadOwner = null;
+
+        assertEquals(SYNCED, sync(now, pending));
+        assertNull(pending.rows(expired));
+        assertEquals(List.of(), pending.rows(DAY));
+        assertEquals(expired, pending.nextDay());
+
+        uploadOwner = OWNER;
+        assertEquals(SYNCED, sync(now, pending));
+        assertEquals(List.of(DAY, today.minusDays(3), today.minusDays(2), today.minusDays(1)), uploaded);
+        assertEquals(today, pending.nextDay());
     }
 
     @Test public void stopWithoutPauseEndsAnActivityAndKeepsItsForegroundSibling() {
@@ -185,33 +359,38 @@ public final class UsageSyncTest {
             new UsageHost.Row(UsageHost.Dimension.APP, app, 19)), totals.finish());
     }
 
-    private UsageSync.Result run() {
-        return sync.syncPendingDays("owner-a", DAY.plusDays(1), ZONE,
-            Set.of("example.listed", "example.unused"), cursor);
+    private void enableFrom(LocalDate firstDay) {
+        consent.setEnabled(true, firstDay.plusDays(1));
+        UsageConsent.setCollectionOwner(preferences, OWNER, firstDay.plusDays(1));
+        consent.setApps(APPS);
     }
 
-    private static final class Pending implements UsageSync.Cursor {
-        LocalDate day;
+    private UsageSync.PendingDays pending() {
+        return consent.pendingDays(consent.epoch(), consent.apps());
+    }
 
-        Pending(LocalDate day) {
-            this.day = day;
-        }
+    private void restart() {
+        preferences = UsageConsentTest.preferences(persisted);
+        consent = new UsageConsent(preferences, OWNER);
+    }
 
-        @Override public LocalDate nextDay() {
-            return day;
-        }
+    private UsageSync.Result run() {
+        return run(DAY.plusDays(1));
+    }
 
-        @Override public boolean acknowledge(LocalDate expected, LocalDate next) {
-            assertEquals(day, expected);
-            day = next;
-            return true;
-        }
+    private UsageSync.Result run(LocalDate today) {
+        return sync(today.atTime(12, 0).atZone(ZONE), pending());
+    }
+
+    private UsageSync.Result sync(ZonedDateTime now, UsageSync.PendingDays pending) {
+        return new UsageSync(host, source).syncPendingDays(OWNER, now, consent.apps(), pending);
     }
 
     private static final class Fixture implements UsageSync.Source {
         boolean granted = true;
         boolean unavailable;
         boolean empty;
+        long oldestEventStart = Long.MIN_VALUE;
         Runnable afterRead = () -> {};
         int permissionChecks;
         int reads;
@@ -226,6 +405,7 @@ public final class UsageSyncTest {
         @Override public List<UsageHost.Row> rows(long lookback, long start, long end, Set<String> apps)
             throws IOException {
             reads++;
+            assertTrue("Outside the event history", start >= oldestEventStart);
             if (unavailable) throw new IOException();
             if (empty) return List.of();
             this.start = start;

@@ -8,8 +8,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
-import java.time.LocalDate;
-import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -28,10 +27,12 @@ public final class DailyUsageJob extends JobService {
 
     private record Pending(JobParameters params, Future<?> work) {}
 
+    @SuppressWarnings("deprecation")
     static boolean schedule(Context context) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (scheduler == null) return false;
-        if (scheduler.getPendingJob(DAILY_ID) != null) return true;
+        JobInfo scheduled = scheduler.getPendingJob(DAILY_ID);
+        if (scheduled != null && scheduled.getNetworkType() == JobInfo.NETWORK_TYPE_NONE) return true;
         return scheduler.schedule(job(context, DAILY_ID).setPersisted(true)
             .setPeriodic(TimeUnit.DAYS.toMillis(1))
             .build()) == JobScheduler.RESULT_SUCCESS;
@@ -40,13 +41,12 @@ public final class DailyUsageJob extends JobService {
     static void scheduleCatchUp(Context context) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (scheduler != null && scheduler.getPendingJob(CATCH_UP_ID) == null) {
-            scheduler.schedule(job(context, CATCH_UP_ID).build());
+            scheduler.schedule(job(context, CATCH_UP_ID).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build());
         }
     }
 
     private static JobInfo.Builder job(Context context, int id) {
-        return new JobInfo.Builder(id, new ComponentName(context, DailyUsageJob.class))
-            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+        return new JobInfo.Builder(id, new ComponentName(context, DailyUsageJob.class));
     }
 
     static void cancel(Context context) {
@@ -60,19 +60,17 @@ public final class DailyUsageJob extends JobService {
     @Override
     public boolean onStartJob(JobParameters params) {
         if (!UsageStatsSource.supported() || !(getApplication() instanceof UsageHost host)) return false;
-        String owner = host.usageOwnerId();
+        String owner = host.usageCollectionOwnerId();
         if (owner == null || owner.isEmpty()) return false;
         UsageConsent consent = new UsageConsent(this, owner);
         String epoch = consent.epoch();
         if (epoch == null) return false;
         Set<String> included = consent.apps();
-        UsageSync sync = new UsageSync(host, new UsageStatsSource(this),
-            () -> epoch.equals(consent.epoch()) && consent.apps().equals(included));
+        UsageSync sync = new UsageSync(host, new UsageStatsSource(this));
         int id = params.getJobId();
         Future<?> work = worker.submit(() -> {
-            ZoneId zone = ZoneId.systemDefault();
-            UsageSync.Result result = sync.syncPendingDays(owner, LocalDate.now(zone), zone, included,
-                consent.cursor(epoch));
+            UsageSync.Result result = sync.syncPendingDays(owner, ZonedDateTime.now(), included,
+                consent.pendingDays(epoch, included));
             main.post(() -> {
                 Pending running = pending.get(id);
                 if (running == null || running.params() != params) return;

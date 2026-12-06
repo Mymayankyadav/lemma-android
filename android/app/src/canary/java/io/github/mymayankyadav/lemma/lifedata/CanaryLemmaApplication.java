@@ -41,7 +41,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
     @Override public void phoneDataSessionChanged() {
         if (health == null || usage == null || mail == null) return;
         restore(CanaryHealthModule::onSessionChanged);
-        restore(CanaryUsageModule::onSessionChanged);
+        restore(CanaryUsageModule::restore);
         restore(CanaryMailModule::onSessionChanged);
     }
 
@@ -53,6 +53,8 @@ public final class CanaryLemmaApplication extends LemmaApplication
     }
 
     @Override public String usageOwnerId() { return usage == null ? null : usage.usageOwnerId(); }
+
+    @Override public String usageCollectionOwnerId() { return usage == null ? null : usage.usageCollectionOwnerId(); }
 
     @Override public void upsertUsageDay(String owner, LocalDate day, List<UsageHost.Row> rows) throws IOException {
         if (usage == null) throw new IOException("Usage host is unavailable");

@@ -2,14 +2,20 @@ package io.github.mymayankyadav.lemma.usage;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.io.IOException;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 final class UsageConsent {
     private static final String ENABLED_PREFIX = "enabled.";
+    private static final String COLLECTION_OWNER = "collectionOwner";
     private static final Object CONSENT_LOCK = new Object();
 
     private final SharedPreferences prefs;
@@ -32,8 +38,32 @@ final class UsageConsent {
         return context.getSharedPreferences("lemma.usage.consent", Context.MODE_PRIVATE);
     }
 
-    static boolean hasAnyOptIn(SharedPreferences preferences) {
-        return preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith(ENABLED_PREFIX));
+    static boolean setCollectionOwner(SharedPreferences prefs, String owner, LocalDate today) {
+        synchronized (CONSENT_LOCK) {
+            String previous = prefs.getString(COLLECTION_OWNER, null);
+            if (Objects.equals(previous, owner)) return false;
+            SharedPreferences.Editor edit = prefs.edit();
+            if (previous != null) {
+                UsageConsent oldConsent = new UsageConsent(prefs, previous);
+                String epoch = oldConsent.epoch();
+                if (epoch != null) {
+                    oldConsent.removePending(edit, epoch);
+                    edit.putString(ENABLED_PREFIX + previous, UUID.randomUUID().toString());
+                }
+                edit.remove("nextDay." + previous);
+            }
+            if (owner == null) {
+                edit.remove(COLLECTION_OWNER);
+            } else {
+                edit.putString(COLLECTION_OWNER, owner);
+                if (prefs.getString(ENABLED_PREFIX + owner, null) != null
+                        && prefs.getString("nextDay." + owner, null) == null) {
+                    edit.putString("nextDay." + owner, today.toString());
+                }
+            }
+            edit.apply();
+            return true;
+        }
     }
 
     String epoch() {
@@ -43,6 +73,8 @@ final class UsageConsent {
     void setEnabled(boolean enabled, LocalDate today) {
         synchronized (CONSENT_LOCK) {
             SharedPreferences.Editor edit = prefs.edit();
+            String previous = epoch();
+            if (previous != null) removePending(edit, previous);
             if (enabled) {
                 edit.putString(ENABLED_PREFIX + owner, UUID.randomUUID().toString());
                 edit.putString("nextDay." + owner, today.minusDays(1).toString());
@@ -53,20 +85,8 @@ final class UsageConsent {
         }
     }
 
-    UsageSync.Cursor cursor(String epoch) {
-        return new UsageSync.Cursor() {
-            @Override public LocalDate nextDay() {
-                String day = prefs.getString("nextDay." + owner, null);
-                return epoch.equals(epoch()) && day != null ? LocalDate.parse(day) : null;
-            }
-
-            @Override public boolean acknowledge(LocalDate expected, LocalDate next) {
-                synchronized (CONSENT_LOCK) {
-                    if (!expected.equals(nextDay())) return false;
-                    return prefs.edit().putString("nextDay." + owner, next.toString()).commit();
-                }
-            }
-        };
+    UsageSync.PendingDays pendingDays(String epoch, Set<String> listed) {
+        return new PendingDays(epoch, listed);
     }
 
     Set<String> apps() {
@@ -74,6 +94,98 @@ final class UsageConsent {
     }
 
     void setApps(Set<String> apps) {
-        prefs.edit().putStringSet("apps." + owner, new HashSet<>(apps)).apply();
+        synchronized (CONSENT_LOCK) {
+            prefs.edit().putStringSet("apps." + owner, new HashSet<>(apps)).apply();
+        }
+    }
+
+    private Set<String> pendingKeys(String epoch) {
+        String prefix = "pending." + epoch + ".";
+        return prefs.getAll().keySet().stream().filter(key -> key.startsWith(prefix)).collect(Collectors.toSet());
+    }
+
+    private void removePending(SharedPreferences.Editor edit, String epoch) {
+        pendingKeys(epoch).forEach(edit::remove);
+    }
+
+    private final class PendingDays implements UsageSync.PendingDays {
+        private final String epoch;
+        private final Set<String> listed;
+        private final String prefix;
+
+        PendingDays(String epoch, Set<String> listed) {
+            this.epoch = epoch;
+            this.listed = new HashSet<>(listed);
+            this.prefix = "pending." + epoch + ".";
+        }
+
+        @Override public LocalDate nextDay() {
+            synchronized (CONSENT_LOCK) {
+                String day = prefs.getString("nextDay." + owner, null);
+                return owner.equals(prefs.getString(COLLECTION_OWNER, null)) && epoch.equals(epoch())
+                    && listed.equals(apps()) && day != null ? LocalDate.parse(day) : null;
+            }
+        }
+
+        @Override public List<UsageHost.Row> rows(LocalDate day) throws IOException {
+            String encoded = prefs.getString(prefix + day, null);
+            if (encoded == null) return null;
+            if (encoded.isEmpty()) return List.of();
+            List<UsageHost.Row> rows = new ArrayList<>();
+            try {
+                for (String line : encoded.split("\n")) {
+                    String[] columns = line.split("\t", -1);
+                    if (columns.length != 3) throw new IOException("Invalid stored screen-time row");
+                    rows.add(new UsageHost.Row(UsageHost.Dimension.valueOf(columns[0]), columns[1],
+                        Integer.parseInt(columns[2])));
+                }
+            } catch (IllegalArgumentException malformed) {
+                throw new IOException("Invalid stored screen-time row", malformed);
+            }
+            return rows;
+        }
+
+        @Override public boolean save(LocalDate day, List<UsageHost.Row> rows) {
+            String encoded = rows.stream().map(row -> row.dimension().name() + "\t" + row.key() + "\t" + row.minutes())
+                .collect(Collectors.joining("\n"));
+            synchronized (CONSENT_LOCK) {
+                LocalDate next = nextDay();
+                return next != null && !day.isBefore(next) && prefs.edit().putString(prefix + day, encoded).commit();
+            }
+        }
+
+        @Override public boolean acknowledge(LocalDate expected, LocalDate day) {
+            synchronized (CONSENT_LOCK) {
+                if (!expected.equals(nextDay()) || day.isBefore(expected)) return false;
+                return prefs.edit().remove(prefix + day)
+                    .putString("nextDay." + owner, day.plusDays(1).toString()).commit();
+            }
+        }
+
+        @Override public boolean pruneBefore(LocalDate oldest) {
+            synchronized (CONSENT_LOCK) {
+                if (nextDay() == null) return false;
+                Set<String> obsolete = pendingKeys(epoch).stream()
+                    .filter(key -> LocalDate.parse(key.substring(prefix.length())).isBefore(oldest))
+                    .collect(Collectors.toSet());
+                if (obsolete.isEmpty()) return true;
+                SharedPreferences.Editor edit = prefs.edit();
+                obsolete.forEach(edit::remove);
+                return edit.commit();
+            }
+        }
+
+        @Override public boolean discard(LocalDate today) {
+            synchronized (CONSENT_LOCK) {
+                LocalDate next = nextDay();
+                if (next == null) return false;
+                Set<String> keys = pendingKeys(epoch);
+                if (keys.isEmpty()) return true;
+                SharedPreferences.Editor edit = prefs.edit();
+                keys.forEach(edit::remove);
+                if (next.isBefore(today)) edit.putString("nextDay." + owner, today.toString());
+                return edit.putString(ENABLED_PREFIX + owner, UUID.randomUUID().toString()).commit();
+            }
+        }
     }
 }

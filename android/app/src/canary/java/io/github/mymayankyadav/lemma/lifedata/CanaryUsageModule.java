@@ -31,9 +31,6 @@ public final class CanaryUsageModule {
 
     public static void restore(Context context) {
         UsageSettings.restore(context);
-    }
-
-    public static void onSessionChanged(Context context) {
         String owner = owner(context);
         if (supported() && owner != null) new UsageSettings(context, owner).schedulePendingSync(context);
     }

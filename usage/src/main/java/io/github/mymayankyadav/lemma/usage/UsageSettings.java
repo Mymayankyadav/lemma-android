@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.usage;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import java.time.LocalDate;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
@@ -28,11 +29,14 @@ public final class UsageSettings {
         return UsageStatsSource.supported();
     }
 
-    public static boolean restore(Context context) {
-        if (!supported()) return false;
-        if (UsageConsent.hasAnyOptIn(UsageConsent.preferences(context))) return DailyUsageJob.schedule(context);
-        DailyUsageJob.cancel(context);
-        return false;
+    public static synchronized boolean restore(Context context) {
+        if (!supported() || !(context.getApplicationContext() instanceof UsageHost host)) return false;
+        String owner = host.usageCollectionOwnerId();
+        SharedPreferences prefs = UsageConsent.preferences(context);
+        boolean enabled = owner != null && new UsageConsent(prefs, owner).enabled();
+        boolean changed = UsageConsent.setCollectionOwner(prefs, enabled ? owner : null, LocalDate.now());
+        if (changed || !enabled) DailyUsageJob.cancel(context);
+        return enabled && DailyUsageJob.schedule(context);
     }
 
     public boolean enabled() {
@@ -50,8 +54,12 @@ public final class UsageSettings {
     public void schedulePendingSync(Context context) {
         String epoch = consent.epoch();
         if (epoch == null) return;
-        LocalDate day = consent.cursor(epoch).nextDay();
-        if (day != null && day.isBefore(LocalDate.now()) && access()) DailyUsageJob.scheduleCatchUp(context);
+        LocalDate today = LocalDate.now();
+        UsageSync.PendingDays pending = consent.pendingDays(epoch, apps());
+        LocalDate day = pending.nextDay();
+        if (day == null) return;
+        if (!access()) pending.discard(today);
+        else if (day.isBefore(today)) DailyUsageJob.scheduleCatchUp(context);
     }
 
     public Set<String> apps() {

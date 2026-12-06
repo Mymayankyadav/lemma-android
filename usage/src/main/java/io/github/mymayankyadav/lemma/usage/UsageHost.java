@@ -10,7 +10,11 @@ public interface UsageHost {
     int MAX_MINUTES_PER_ROW = 1500;
     int MAX_KEY_LENGTH = 200;
 
+    /** Signed-in owner with a fresh session suitable for settings and uploads. */
     String usageOwnerId();
+
+    /** Owner of the stored session, including when its access token expires. Local collection only. */
+    String usageCollectionOwnerId();
 
     /**
      * Replace the day's rows in one write. The server key includes owner, day, dimension and key.

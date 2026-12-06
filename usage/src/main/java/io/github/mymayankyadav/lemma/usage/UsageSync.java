@@ -3,77 +3,117 @@ package io.github.mymayankyadav.lemma.usage;
 import java.io.IOException;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Set;
-import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 
 final class UsageSync {
+    private static final int EVENT_HISTORY_DAYS = 3;
+    private static final int WRITER_HISTORY_DAYS = 30;
+
     interface Source {
         boolean hasUsageAccess();
         List<UsageHost.Row> rows(long lookback, long start, long end, Set<String> listed) throws IOException;
     }
 
-    interface Cursor {
+    interface PendingDays {
         LocalDate nextDay();
-        boolean acknowledge(LocalDate expected, LocalDate next);
+        List<UsageHost.Row> rows(LocalDate day) throws IOException;
+        boolean save(LocalDate day, List<UsageHost.Row> rows);
+        boolean acknowledge(LocalDate expected, LocalDate day);
+        boolean pruneBefore(LocalDate oldest);
+        boolean discard(LocalDate today);
     }
 
     enum Result { SYNCED, DISABLED, PERMISSION_REQUIRED, RETRY }
 
     private final UsageHost host;
     private final Source source;
-    private final BooleanSupplier enabled;
 
-    UsageSync(UsageHost host, Source source, BooleanSupplier enabled) {
+    UsageSync(UsageHost host, Source source) {
         this.host = host;
         this.source = source;
-        this.enabled = enabled;
     }
 
-    Result syncPendingDays(String owner, LocalDate today, ZoneId zone, Set<String> listed, Cursor cursor) {
-        if (!isCurrent(owner)) return Result.DISABLED;
-        LocalDate next = cursor.nextDay();
+    Result syncPendingDays(String owner, ZonedDateTime now, Set<String> listed, PendingDays pending) {
+        LocalDate today = now.toLocalDate();
+        LocalDate oldest = now.withZoneSameInstant(ZoneOffset.UTC).toLocalDate().minusDays(WRITER_HISTORY_DAYS);
+        LocalDate next = pending.nextDay();
         if (next == null) return Result.DISABLED;
-
-        // UsageStats retains a short rolling event history. Avoid replaying old dates as zeroes.
-        LocalDate oldest = today.minusDays(3);
-        LocalDate day = next.isBefore(oldest) ? oldest : next;
-        while (day.isBefore(today)) {
-            Result result = syncDay(owner, day, zone, listed);
-            if (result != Result.SYNCED) return result;
-            if (!isCurrent(owner)) return Result.DISABLED;
-            LocalDate following = day.plusDays(1);
-            if (!cursor.acknowledge(next, following)) return Result.RETRY;
-            next = following;
-            day = following;
-        }
-        return Result.SYNCED;
-    }
-
-    private Result syncDay(String owner, LocalDate day, ZoneId zone, Set<String> listed) {
-        if (!isCurrent(owner)) return Result.DISABLED;
-        long start = midnight(day, zone);
-        long end = midnight(day.plusDays(1), zone);
-        if (start >= end) return Result.SYNCED;
         try {
-            if (!source.hasUsageAccess()) return Result.PERMISSION_REQUIRED;
-            if (!isCurrent(owner)) return Result.DISABLED;
-            List<UsageHost.Row> rows = source.rows(midnight(day.minusDays(2), zone), start, end, listed);
-            if (!isCurrent(owner)) return Result.DISABLED;
-            if (!source.hasUsageAccess()) return Result.PERMISSION_REQUIRED;
-            if (!isCurrent(owner)) return Result.DISABLED;
-            host.upsertUsageDay(owner, day, rows);
-            return Result.SYNCED;
+            Result blocked = blocked(owner, today, pending);
+            if (blocked != null) return blocked;
+            if (!pending.pruneBefore(oldest)) return Result.RETRY;
+
+            LocalDate uploadStart = laterOf(next, oldest);
+            LocalDate collectStart = laterOf(uploadStart, today.minusDays(EVENT_HISTORY_DAYS));
+            // Collect before attempting any writes, so a failed upload cannot delay capturing newer days.
+            for (LocalDate day = collectStart; day.isBefore(today); day = day.plusDays(1)) {
+                long start = midnight(day, now.getZone());
+                long end = midnight(day.plusDays(1), now.getZone());
+                if (start >= end || pending.rows(day) != null) continue;
+                blocked = blocked(owner, today, pending);
+                if (blocked != null) return blocked;
+                List<UsageHost.Row> rows = source.rows(midnight(day.minusDays(2), now.getZone()), start, end, listed);
+                blocked = blocked(owner, today, pending);
+                if (blocked != null) return blocked;
+                if (!pending.save(day, rows)) return Result.RETRY;
+            }
+            return upload(owner, now, listed, pending, next, uploadStart);
         } catch (SecurityException denied) {
-            return Result.PERMISSION_REQUIRED;
+            return discard(owner, today, pending);
         } catch (IOException failure) {
             return Result.RETRY;
         }
     }
 
-    private boolean isCurrent(String owner) {
-        return owner != null && !owner.isEmpty() && enabled.getAsBoolean()
-            && owner.equals(host.usageOwnerId()) && !Thread.currentThread().isInterrupted();
+    private Result upload(String owner, ZonedDateTime now, Set<String> listed, PendingDays pending,
+            LocalDate next, LocalDate start) throws IOException {
+        LocalDate today = now.toLocalDate();
+        if (!owner.equals(host.usageOwnerId())) return Result.SYNCED;
+        for (LocalDate day = start; day.isBefore(today); day = day.plusDays(1)) {
+            List<UsageHost.Row> rows = pending.rows(day);
+            // Dates missed after Android discarded their events have no totals to upload.
+            if (rows == null && midnight(day, now.getZone()) < midnight(day.plusDays(1), now.getZone())) continue;
+            if (rows != null) {
+                rows = rows.stream()
+                    .filter(row -> row.dimension() == UsageHost.Dimension.CATEGORY || listed.contains(row.key()))
+                    .collect(Collectors.toList());
+            }
+            Result blocked = blocked(owner, today, pending);
+            if (blocked != null) return blocked;
+            if (!owner.equals(host.usageOwnerId())) return Result.SYNCED;
+            if (rows != null) {
+                host.upsertUsageDay(owner, day, rows);
+                blocked = blocked(owner, today, pending);
+                if (blocked != null) return blocked;
+                if (!owner.equals(host.usageOwnerId())) return Result.SYNCED;
+            }
+            if (!pending.acknowledge(next, day)) return Result.RETRY;
+            next = day.plusDays(1);
+        }
+        return Result.SYNCED;
+    }
+
+    private Result blocked(String owner, LocalDate today, PendingDays pending) {
+        if (!isCurrent(owner, pending)) return Result.DISABLED;
+        return source.hasUsageAccess() ? null : discard(owner, today, pending);
+    }
+
+    private Result discard(String owner, LocalDate today, PendingDays pending) {
+        if (!isCurrent(owner, pending)) return Result.DISABLED;
+        return pending.discard(today) ? Result.PERMISSION_REQUIRED : Result.RETRY;
+    }
+
+    private boolean isCurrent(String owner, PendingDays pending) {
+        return owner != null && !Thread.currentThread().isInterrupted()
+            && pending.nextDay() != null && owner.equals(host.usageCollectionOwnerId());
+    }
+
+    private static LocalDate laterOf(LocalDate first, LocalDate second) {
+        return first.isAfter(second) ? first : second;
     }
 
     private static long midnight(LocalDate day, ZoneId zone) {

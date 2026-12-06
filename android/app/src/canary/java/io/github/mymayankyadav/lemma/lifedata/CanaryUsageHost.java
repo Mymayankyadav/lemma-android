@@ -27,6 +27,11 @@ public final class CanaryUsageHost implements UsageHost {
     }
 
     @Override
+    public String usageCollectionOwnerId() {
+        return session.storedOwnerId();
+    }
+
+    @Override
     public void upsertUsageDay(String owner, LocalDate day, List<Row> rows) throws IOException {
         if (day == null || rows == null || rows.size() > MAX_ROWS_PER_DAY) {
             throw new IOException("Invalid screen-time day");
@@ -43,8 +48,12 @@ public final class CanaryUsageHost implements UsageHost {
                     .put("key", row.key())
                     .put("minutes", row.minutes()));
             }
-            session.write(owner, "life_upsert_usage_day",
+            JSONObject receipt = session.write(owner, "life_upsert_usage_day",
                 new JSONObject().put("p_day", day.toString()).put("p_rows", payload));
+            if (!day.toString().equals(receipt.opt("day"))
+                    || !(receipt.opt("row_count") instanceof Number count) || count.doubleValue() != rows.size()) {
+                throw new IOException("Screen-time day was not acknowledged");
+            }
         } catch (JSONException invalid) {
             throw new IOException("Invalid screen-time day", invalid);
         }
