@@ -49,6 +49,7 @@ android {
         canary {
             dimension "distribution"
             applicationIdSuffix ".canary"
+            minSdkVersion 26
             buildConfigField 'String', 'FCM_APPLICATION_ID', '""'
             buildConfigField 'String', 'FCM_API_KEY', '""'
             buildConfigField 'String', 'FCM_PROJECT_ID', '""'
@@ -59,10 +60,12 @@ android {
         // Both distributions need the bridge scripts injected by LemmaNativePlugin.
         canary.assets.srcDir 'src/community/assets'
         test.java.srcDir rootProject.file('../tests/android/java')
+        testCanary.java.srcDir rootProject.file('../tests/android/canary/java')
     }
     buildFeatures {
         buildConfig = true
     }
+    packaging.resources.merges += ['/META-INF/LICENSE.md', '/META-INF/NOTICE.md']
     signingConfigs {
         release {
             if (keystoreFile) {
@@ -167,6 +170,11 @@ androidComponents {
                 def stringValues = new XmlSlurper().parse(strings).string
                 def shortcutIntents = new XmlSlurper().parse(shortcuts)
                     .declareNamespace(android: androidNamespace).shortcut.intent
+                def mainLauncher = activity.'intent-filter'.find { filter ->
+                    filter.action.any { it.'@android:name'.text() == 'android.intent.action.MAIN' } &&
+                        filter.category.any { it.'@android:name'.text() == 'android.intent.category.LAUNCHER' }
+                }
+                assert !mainLauncher.isEmpty()
                 def icon = canary ? '@mipmap/ic_launcher_canary' : '@mipmap/ic_launcher'
                 def allFilters = application.'**'.findAll { it.name() == 'intent-filter' }
                 def callbacks = allFilters.findAll { filter -> filter.data.any { it.'@android:host'.text() == 'auth' } }
@@ -185,14 +193,61 @@ androidComponents {
                 assert application.'@android:icon'.text() == icon
                 assert application.'@android:roundIcon'.text() == (canary ? icon : '@mipmap/ic_launcher_round')
                 assert fileProvider.'@android:authorities'.text() == "${applicationId}.fileprovider"
+                def permissions = manifest.'uses-permission'.collect { it.'@android:name'.text() }.toSet()
+                def phonePermissions = ['android.permission.PACKAGE_USAGE_STATS', 'android.permission.health.READ_STEPS',
+                    'android.permission.health.READ_SLEEP', 'android.permission.health.READ_EXERCISE',
+                    'android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND', 'android.permission.health.READ_HEALTH_DATA_HISTORY']
+                assert phonePermissions.every { permissions.contains(it) == canary }
+                assert manifest.'uses-sdk'.'@android:minSdkVersion'.text() == (canary ? '26' : '24')
+                assert application.'@android:name'.text() == (canary
+                    ? 'io.github.mymayankyadav.lemma.lifedata.CanaryLemmaApplication'
+                    : 'io.github.mymayankyadav.lemma.LemmaApplication')
+                def phoneDataActivity = 'io.github.mymayankyadav.lemma.lifedata.CanaryPhoneDataActivity'
+                def phoneDataEntry = application.activity.find { it.'@android:name'.text() == phoneDataActivity }
+                assert !phoneDataEntry.isEmpty() == canary
+                if (canary) {
+                    assert phoneDataEntry.'@android:exported'.text() == 'true'
+                    assert phoneDataEntry.'@android:icon'.text() == '@drawable/ic_launcher_phone_data'
+                    assert phoneDataEntry.'@android:label'.text() == '@string/phone_data_launcher'
+                    assert phoneDataEntry.'@android:taskAffinity'.text() == "${applicationId}.phone_data"
+                    assert phoneDataEntry.'intent-filter'.size() == 1
+                    def launcher = phoneDataEntry.'intent-filter'[0]
+                    assert launcher.action.collect { it.'@android:name'.text() } == ['android.intent.action.MAIN']
+                    assert launcher.category.collect { it.'@android:name'.text() } == ['android.intent.category.LAUNCHER']
+                    assert launcher.data.isEmpty()
+                    assert (mainLauncher.'@android:priority'.text() ?: '0') == '0'
+                    assert launcher.'@android:priority'.text() == '-1'
+                }
+                def healthPrefix = 'io.github.mymayankyadav.lemma.health.'
+                def nativeSettings = [healthPrefix + 'HealthSettingsActivity',
+                    'io.github.mymayankyadav.lemma.usage.ScreenTimeSettingsActivity',
+                    'io.github.mymayankyadav.lemma.mail.ImscMailActivity']
+                nativeSettings.each { name ->
+                    def entry = application.activity.find { it.'@android:name'.text() == name }
+                    assert !entry.isEmpty() == canary
+                    if (canary) assert entry.'@android:exported'.text() == 'false'
+                }
+                def jobs = [healthPrefix + 'DailyHealthJob', 'io.github.mymayankyadav.lemma.usage.DailyUsageJob',
+                    'io.github.mymayankyadav.lemma.mail.ImscMailJob']
+                jobs.each { name ->
+                    def entry = application.service.find { it.'@android:name'.text() == name }
+                    assert !entry.isEmpty() == canary
+                    if (canary) assert entry.'@android:permission'.text() == 'android.permission.BIND_JOB_SERVICE'
+                }
+                def privacy = application.activity.find { it.'@android:name'.text() == healthPrefix + 'HealthPrivacyActivity' }
+                def usageAlias = application.'activity-alias'.find {
+                    it.'@android:name'.text() == healthPrefix + 'HealthPermissionUsageActivity'
+                }
+                assert !privacy.isEmpty() == canary && !usageAlias.isEmpty() == canary
+                if (canary) {
+                    assert privacy.'intent-filter'.action.'@android:name'.text() == 'androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE'
+                    assert usageAlias.'@android:permission'.text() == 'android.permission.START_VIEW_PERMISSION_USAGE'
+                    assert usageAlias.'@android:targetActivity'.text() == healthPrefix + 'HealthPrivacyActivity'
+                }
                 assert !shortcutIntents.isEmpty()
                 assert shortcutIntents.every { intent ->
                     intent.'@android:targetPackage'.text() == (canary ? '@string/package_name' : applicationId) &&
                         intent.'@android:targetClass'.text() == activity.'@android:name'.text()
-                }
-                assert activity.'intent-filter'.any { filter ->
-                    filter.action.any { it.'@android:name'.text() == 'android.intent.action.MAIN' } &&
-                        filter.category.any { it.'@android:name'.text() == 'android.intent.category.LAUNCHER' }
                 }
                 assert callbacks.size() == 1
                 assert callbacks[0].data.size() == 1
@@ -221,6 +276,9 @@ repositories {
 }
 
 dependencies {
+    canaryImplementation project(':health')
+    canaryImplementation project(':usage')
+    canaryImplementation project(':mail')
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"

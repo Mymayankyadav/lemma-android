@@ -1,4 +1,8 @@
 include ':app'
+include ':health', ':usage', ':mail'
+project(':health').projectDir = new File('../health')
+project(':usage').projectDir = new File('../usage')
+project(':mail').projectDir = new File('../mail')
 include ':capacitor-cordova-android-plugins'
 project(':capacitor-cordova-android-plugins').projectDir = new File('./capacitor-cordova-android-plugins/')
 

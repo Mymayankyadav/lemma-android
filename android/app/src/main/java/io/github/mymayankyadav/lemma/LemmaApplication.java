@@ -8,5 +8,9 @@ public class LemmaApplication extends Application {
     public void onCreate() {
         super.onCreate();
         PushToken.init(this);
+        initializeLifeData();
     }
+
+    /** Canary restores its opted-in jobs whenever Android recreates the application process. */
+    protected void initializeLifeData() {}
 }

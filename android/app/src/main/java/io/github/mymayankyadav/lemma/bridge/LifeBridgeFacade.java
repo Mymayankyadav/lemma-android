@@ -10,8 +10,12 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import io.github.mymayankyadav.lemma.AndroidAppSecurity;
 import io.github.mymayankyadav.lemma.AppSecurityBridge;
 import io.github.mymayankyadav.lemma.WorkspaceBridgeAccess;
+import io.github.mymayankyadav.lemma.lifedata.PhoneDataProvider;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import org.json.JSONObject;
 
 /** Installed Life bridge surface, with native security available when the Life flag is enabled. */
 @CapacitorPlugin(name = "LemmaLife")
@@ -29,6 +33,8 @@ public class LifeBridgeFacade extends Plugin {
             case "setSecureWindow" -> AppSecurityBridge.setSecureWindow(bridge, call);
             case "confirmAppLock" -> AppSecurityBridge.confirmAppLock(bridge, call);
             case "lifeCapabilities" -> resolveCapabilities(bridge, call);
+            case "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
+                    "mailImapStatus", "mailImapConnect" -> resolvePhoneData(bridge, method, call);
             default -> call.resolve(failure("unsupported"));
         }
     }
@@ -38,14 +44,76 @@ public class LifeBridgeFacade extends Plugin {
         Consumer<JSObject> reply = result -> {
             if (completed.compareAndSet(false, true)) call.resolve(result);
         };
-        WorkspaceBridgeAccess.withCurrentSession(bridge, (activity, current) -> {
+        withCurrentSession(bridge, (activity, current) -> {
             if (call.getData() == null || call.getData().length() != 0) {
                 reply.accept(failure("invalid_request"));
                 return;
             }
-            JSObject capabilities = capabilities(AndroidAppSecurity.featureEnabled(activity));
-            reply.accept(!destroyed && current.getAsBoolean() ? capabilities : failure("state_changed"));
+            PhoneDataProvider provider = phoneDataProvider(activity);
+            if (provider != null) {
+                provider.phoneDataCapabilities(activity, current, data -> {
+                    if (destroyed || !current.getAsBoolean()) {
+                        reply.accept(failure("state_changed"));
+                        return;
+                    }
+                    // The web handshake must allow the installed phone-data calls. Native Activity intake
+                    // and app security still each read the shared Life resource independently.
+                    JSObject result = capabilities(true);
+                    JSONObject values = result.optJSONObject("capabilities");
+                    for (String name : new String[] {"health", "usage", "imap"}) {
+                        JSONObject value = data == null ? null : data.optJSONObject(name);
+                        if (value != null) {
+                            try { values.put(name, value); }
+                            catch (org.json.JSONException invalid) { reply.accept(failure("unavailable")); return; }
+                        }
+                    }
+                    reply.accept(result);
+                });
+            } else {
+                reply.accept(!destroyed && current.getAsBoolean()
+                    ? capabilities(lifeEnabled(activity)) : failure("state_changed"));
+            }
         }, reason -> reply.accept(failure(reason)));
+    }
+
+    private void resolvePhoneData(Bridge bridge, String method, PluginCall call) {
+        PhoneDataProvider provider = phoneDataProvider(bridge == null ? null : bridge.getActivity());
+        if (provider == null) {
+            call.resolve(failure("unsupported"));
+            return;
+        }
+        AtomicBoolean completed = new AtomicBoolean();
+        Consumer<JSObject> reply = result -> {
+            if (completed.compareAndSet(false, true)) call.resolve(result);
+        };
+        withCurrentSession(bridge, (activity, current) -> {
+            JSONObject arguments = call.getData();
+            if (arguments == null || ((method.endsWith("Status") || "openUsageAccess".equals(method))
+                    && arguments.length() != 0)) {
+                reply.accept(failure("invalid_request"));
+                return;
+            }
+            provider.phoneDataCall(method, activity, arguments, current, data -> {
+                if (destroyed || !current.getAsBoolean()) reply.accept(failure("state_changed"));
+                else {
+                    try { reply.accept(new JSObject(data.toString())); }
+                    catch (Exception malformed) { reply.accept(failure("unavailable")); }
+                }
+            });
+        }, reason -> reply.accept(failure(reason)));
+    }
+
+    protected void withCurrentSession(Bridge bridge, BiConsumer<Activity, BooleanSupplier> operation,
+            Consumer<String> refuse) {
+        WorkspaceBridgeAccess.withCurrentSession(bridge, operation, refuse);
+    }
+
+    protected boolean lifeEnabled(Activity activity) {
+        return AndroidAppSecurity.featureEnabled(activity);
+    }
+
+    protected PhoneDataProvider phoneDataProvider(Activity activity) {
+        return activity != null && activity.getApplication() instanceof PhoneDataProvider provider ? provider : null;
     }
 
     static JSObject capabilities(boolean enabled) {
