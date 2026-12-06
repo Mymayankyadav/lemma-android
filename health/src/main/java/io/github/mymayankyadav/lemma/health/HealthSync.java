@@ -10,6 +10,7 @@ import java.util.function.BooleanSupplier;
 
 /** Permission and consent checks surround the aggregate read and upload. */
 final class HealthSync {
+    private static final Object SYNC_LOCK = new Object();
     record Access(boolean available, boolean basic, boolean background) {}
     record Totals(Long steps, Duration sleep, Duration exercise) {}
 
@@ -41,6 +42,14 @@ final class HealthSync {
     }
 
     Result sync(String owner, LocalDate day, LocalDate today, ZoneId zone, boolean background) {
+        // The manual activity and daily jobs have different workers. Keep each aggregate read
+        // and acknowledged upsert in order so an older snapshot cannot overwrite a newer one.
+        synchronized (SYNC_LOCK) {
+            return syncCurrent(owner, day, today, zone, background);
+        }
+    }
+
+    private Result syncCurrent(String owner, LocalDate day, LocalDate today, ZoneId zone, boolean background) {
         if (!isCurrent(owner)) return Result.DISABLED;
         if (!day.isBefore(today)) return Result.UNFINISHED_DAY;
         Instant start = day.atStartOfDay(zone).toInstant();

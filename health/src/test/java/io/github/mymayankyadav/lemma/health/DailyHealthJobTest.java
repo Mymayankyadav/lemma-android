@@ -16,6 +16,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
@@ -190,6 +194,88 @@ public final class DailyHealthJobTest {
         assertEquals(HealthSync.Result.SYNCED, manual(day, Clock.fixed(midnight, ZoneOffset.UTC)));
         assertEquals(List.of(day), writes);
         assertTrue(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("dayZone.")));
+    }
+
+    @Test public void anOlderManualSnapshotCannotOverwriteTheLaterBackgroundSnapshot() throws Exception {
+        assertConcurrentSnapshots(true);
+    }
+
+    @Test public void anOlderBackgroundSnapshotCannotOverwriteTheLaterManualSnapshot() throws Exception {
+        assertConcurrentSnapshots(false);
+    }
+
+    private void assertConcurrentSnapshots(boolean olderIsManual) throws Exception {
+        String epoch = enableBackground();
+        String manualEpoch = consent.enabledEpoch();
+        LocalDate day = consent.pendingDay(epoch);
+        Clock now = Clock.fixed(day.plusDays(30).atTime(23, 55).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
+        Map<LocalDate, HealthHost.Day> stored = new ConcurrentHashMap<>();
+        CountDownLatch olderRead = new CountDownLatch(1);
+        CountDownLatch allowOlderUpload = new CountDownLatch(1);
+        CountDownLatch newerFinished = new CountDownLatch(1);
+        HealthHost concurrentHost = new HealthHost() {
+            @Override public String healthOwnerId() { return OWNER; }
+            @Override public void upsertHealthDay(String owner, Day row) {
+                assertEquals(OWNER, owner);
+                stored.put(row.day(), row);
+            }
+        };
+        class SnapshotSource implements HealthSync.Source {
+            private final int minutes;
+            private int checks;
+            SnapshotSource(int minutes) { this.minutes = minutes; }
+            @Override public HealthSync.Access access() throws InterruptedException {
+                if (++checks == 2 && minutes == 420) {
+                    olderRead.countDown();
+                    assertTrue(allowOlderUpload.await(5, TimeUnit.SECONDS));
+                }
+                return new HealthSync.Access(true, true, true);
+            }
+            @Override public HealthSync.Totals aggregate(Instant start, Instant end) {
+                return totals(minutes);
+            }
+        }
+        HealthSync manualSync = new HealthSync(concurrentHost, new SnapshotSource(olderIsManual ? 420 : 510),
+            () -> manualEpoch.equals(consent.enabledEpoch()));
+        HealthSync backgroundSync = new HealthSync(concurrentHost, new SnapshotSource(olderIsManual ? 510 : 420),
+            () -> epoch.equals(consent.backgroundEpoch()));
+        FutureTask<Object> manualAttempt = new FutureTask<>(() ->
+            manualSync.syncManual(OWNER, day, consent, manualEpoch, now));
+        FutureTask<Object> backgroundAttempt = new FutureTask<>(() ->
+            DailyHealthJob.syncPendingDays(OWNER, epoch, consent, backgroundSync, now));
+        FutureTask<Object> older = olderIsManual ? manualAttempt : backgroundAttempt;
+        FutureTask<Object> newer = olderIsManual ? backgroundAttempt : manualAttempt;
+        Thread olderWorker = new Thread(older);
+        Thread newerWorker = new Thread(() -> {
+            try { newer.run(); }
+            finally { newerFinished.countDown(); }
+        });
+        olderWorker.start();
+        try {
+            assertTrue(olderRead.await(5, TimeUnit.SECONDS));
+            newerWorker.start();
+            // Let the competing operation either finish (the old race) or wait for the older
+            // read/write transaction. Only then release the deliberately delayed old snapshot.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (newerFinished.getCount() != 0 && newerWorker.getState() != Thread.State.BLOCKED
+                    && System.nanoTime() < deadline) {
+                newerFinished.await(10, TimeUnit.MILLISECONDS);
+            }
+            assertTrue(newerFinished.getCount() == 0 || newerWorker.getState() == Thread.State.BLOCKED);
+            allowOlderUpload.countDown();
+            older.get(5, TimeUnit.SECONDS);
+            newer.get(5, TimeUnit.SECONDS);
+            assertEquals(HealthSync.Result.SYNCED, manualAttempt.get());
+            assertEquals(Integer.valueOf(510), stored.get(day).sleepMinutes());
+            Clock expired = Clock.offset(now, Duration.ofMinutes(10));
+            assertFalse(consent.acknowledgedDays(epoch, LocalDate.now(expired)).containsKey(day));
+            DailyHealthJob.syncPendingDays(OWNER, epoch, consent, backgroundSync, expired);
+            assertEquals(Integer.valueOf(510), stored.get(day).sleepMinutes());
+        } finally {
+            allowOlderUpload.countDown();
+            olderWorker.join(5000);
+            newerWorker.join(5000);
+        }
     }
 
     @Test public void lateSleepReplacesAMissingValueAfterSameDayProcessRecreation() {
