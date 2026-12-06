@@ -61,4 +61,22 @@ public final class UsageEventWindowTest {
             assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.APP, APP, 0)), captured.rows());
         }
     }
+
+    @Test public void historyFingerprintIgnoresLaterContextButDetectsMissingEarlierEvents() throws Exception {
+        String[] fingerprints = new String[3];
+        for (int variant = 0; variant < fingerprints.length; variant++) {
+            int sample = variant;
+            UsageSync.Capture captured = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+                app -> "maps", END + 3 * MINUTE, (from, until, totals) -> {
+                    if (sample != 2) totals.accept(0, RESUMED, APP, "Main");
+                    totals.accept(5 * MINUTE, PAUSED, APP, "Main");
+                    if (sample == 1) totals.accept(END + MINUTE, STOPPED, APP, "Main");
+                });
+            assertTrue(captured.hasHistory());
+            fingerprints[variant] = captured.historyFingerprint();
+            assertTrue(fingerprints[variant].matches("[0-9a-f]{64}"));
+        }
+        assertEquals(fingerprints[0], fingerprints[1]);
+        assertFalse(fingerprints[0].equals(fingerprints[2]));
+    }
 }

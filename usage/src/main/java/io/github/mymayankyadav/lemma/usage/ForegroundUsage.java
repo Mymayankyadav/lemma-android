@@ -1,5 +1,9 @@
 package io.github.mymayankyadav.lemma.usage;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -41,8 +45,35 @@ final class ForegroundUsage {
         transitions.add(new Transition(time, event, app == null ? null : new Activity(app, activity)));
     }
 
-    boolean hasHistory() {
-        return transitions.stream().anyMatch(transition -> transition.time() < end);
+    String historyFingerprint() {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            boolean present = false;
+            for (Transition transition : transitions) {
+                if (transition.time() >= end) continue;
+                present = true;
+                digest.update(ByteBuffer.allocate(Long.BYTES).putLong(transition.time()).array());
+                digest.update((byte) transition.event().ordinal());
+                Activity activity = transition.activity();
+                hashField(digest, activity == null ? null : activity.app());
+                hashField(digest, activity == null ? null : activity.name());
+            }
+            if (!present) return null;
+            StringBuilder hex = new StringBuilder(64);
+            for (byte value : digest.digest()) {
+                hex.append(Character.forDigit((value >>> 4) & 15, 16));
+                hex.append(Character.forDigit(value & 15, 16));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 unavailable", unavailable);
+        }
+    }
+
+    private static void hashField(MessageDigest digest, String value) {
+        byte[] bytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes == null ? -1 : bytes.length).array());
+        if (bytes != null) digest.update(bytes);
     }
 
     List<UsageHost.Row> finish() {

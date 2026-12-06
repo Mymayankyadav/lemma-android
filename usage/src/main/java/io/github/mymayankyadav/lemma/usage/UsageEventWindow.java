@@ -19,8 +19,10 @@ final class UsageEventWindow {
         long contextEnd = Math.min(now, end + TimeUnit.DAYS.toMillis(1));
         ForegroundUsage totals = new ForegroundUsage(start, end, listed, categoryOf);
         query.read(lookback, contextEnd, totals);
-        boolean hasHistory = totals.hasHistory();
-        return new UsageSync.Capture(totals.finish(), hasHistory);
+        // Only the input before the day's end must remain unchanged. Later events can resolve
+        // a provisional handoff, while expired or uninstalled-package history cannot erase totals.
+        String history = totals.historyFingerprint();
+        return new UsageSync.Capture(totals.finish(), history);
     }
 
     private UsageEventWindow() {}

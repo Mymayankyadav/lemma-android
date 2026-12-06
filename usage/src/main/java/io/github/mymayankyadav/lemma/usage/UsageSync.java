@@ -13,7 +13,9 @@ final class UsageSync {
     private static final int EVENT_HISTORY_DAYS = 3;
     private static final int WRITER_HISTORY_DAYS = 30;
 
-    record Capture(List<UsageHost.Row> rows, boolean hasHistory) {}
+    record Capture(List<UsageHost.Row> rows, String historyFingerprint) {
+        boolean hasHistory() { return historyFingerprint != null; }
+    }
 
     interface Source {
         boolean hasUsageAccess();
@@ -24,10 +26,7 @@ final class UsageSync {
         LocalDate nextDay();
         LocalDate firstDay();
         List<UsageHost.Row> rows(LocalDate day) throws IOException;
-        boolean save(LocalDate day, List<UsageHost.Row> rows, boolean hasHistory);
-        default boolean save(LocalDate day, List<UsageHost.Row> rows) {
-            return save(day, rows, true);
-        }
+        boolean save(LocalDate day, List<UsageHost.Row> rows, String historyFingerprint);
         boolean acknowledge(LocalDate expected, LocalDate day, List<UsageHost.Row> written);
         boolean pruneBefore(LocalDate oldest);
         boolean discard(LocalDate today);
@@ -73,7 +72,7 @@ final class UsageSync {
                     historyUnavailable = true;
                     continue;
                 }
-                if (!pending.save(day, captured.rows(), captured.hasHistory())) return Result.RETRY;
+                if (!pending.save(day, captured.rows(), captured.historyFingerprint())) return Result.RETRY;
             }
             Result uploaded = upload(owner, now, listed, pending, next, uploadStart);
             return uploaded == Result.SYNCED && historyUnavailable ? Result.RETRY : uploaded;

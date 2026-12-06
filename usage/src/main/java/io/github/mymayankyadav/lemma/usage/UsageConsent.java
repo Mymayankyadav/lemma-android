@@ -104,8 +104,10 @@ final class UsageConsent {
     private Set<String> pendingKeys(String epoch) {
         String prefix = "pending." + epoch + ".";
         String acknowledged = "acknowledged." + epoch + ".";
+        String history = "history." + epoch + ".";
         return prefs.getAll().keySet().stream()
-            .filter(key -> key.startsWith(prefix) || key.startsWith(acknowledged)).collect(Collectors.toSet());
+            .filter(key -> key.startsWith(prefix) || key.startsWith(acknowledged) || key.startsWith(history))
+            .collect(Collectors.toSet());
     }
 
     private void removePending(SharedPreferences.Editor edit, String epoch) {
@@ -117,12 +119,14 @@ final class UsageConsent {
         private final Set<String> listed;
         private final String prefix;
         private final String acknowledgedPrefix;
+        private final String historyPrefix;
 
         PendingDays(String epoch, Set<String> listed) {
             this.epoch = epoch;
             this.listed = new HashSet<>(listed);
             this.prefix = "pending." + epoch + ".";
             this.acknowledgedPrefix = "acknowledged." + epoch + ".";
+            this.historyPrefix = "history." + epoch + ".";
         }
 
         @Override public LocalDate firstDay() {
@@ -160,19 +164,26 @@ final class UsageConsent {
             return rows;
         }
 
-        @Override public boolean save(LocalDate day, List<UsageHost.Row> rows, boolean hasHistory) {
+        @Override public boolean save(LocalDate day, List<UsageHost.Row> rows, String historyFingerprint) {
             String encoded = encode(rows);
             synchronized (CONSENT_LOCK) {
                 LocalDate first = firstDay();
                 if (first == null || day.isBefore(first)) return false;
                 // Android can return an empty iterator when its Usage Stats service fails. An
                 // unknown capture must never replace Core data, even after local consent is reset.
-                if (!hasHistory) return true;
+                if (historyFingerprint == null) return true;
+                String pending = prefs.getString(prefix + day, null);
+                String acknowledged = prefs.getString(acknowledgedPrefix + day, null);
+                // Nonempty queries can still be partial after raw-event expiry or uninstallation.
+                // Keep known totals unless their original pre-end input is still present unchanged.
+                // A missing digest on an older saved snapshot is deliberately treated as unknown.
+                if ((pending != null || acknowledged != null)
+                        && !historyFingerprint.equals(prefs.getString(historyPrefix + day, null))) return true;
                 // An existing pending row may have reached Core without an acknowledgement. Retry it
                 // even if a refresh returns to the last acknowledged value; Core's state is uncertain.
-                if (prefs.getString(prefix + day, null) == null
-                        && encoded.equals(prefs.getString(acknowledgedPrefix + day, null))) return true;
-                return prefs.edit().putString(prefix + day, encoded).commit();
+                if (pending == null && encoded.equals(acknowledged)) return true;
+                return prefs.edit().putString(prefix + day, encoded)
+                    .putString(historyPrefix + day, historyFingerprint).commit();
             }
         }
 

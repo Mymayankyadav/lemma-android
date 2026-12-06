@@ -227,7 +227,7 @@ public final class UsageSyncTest {
         collectionOwner = null;
         assertTrue(UsageConsent.setCollectionOwner(preferences, null, DAY.plusDays(1)));
         assertNull(signedIn.rows(DAY));
-        assertFalse(signedIn.save(DAY, saved));
+        assertFalse(signedIn.save(DAY, saved, "fixture-history"));
         assertFalse(signedIn.acknowledge(DAY, DAY, saved));
 
         restart();
@@ -306,14 +306,16 @@ public final class UsageSyncTest {
         LocalDate expired = DAY.minusDays(1);
         enableFrom(expired);
         UsageSync.PendingDays pending = pending();
-        assertTrue(pending.save(expired, List.of()));
-        assertTrue(pending.save(DAY, List.of()));
+        assertTrue(pending.save(expired, List.of(), "fixture-history"));
+        assertTrue(pending.save(DAY, List.of(), "fixture-history"));
         LocalDate today = DAY.plusDays(29);
         ZonedDateTime now = today.atTime(23, 0).atZone(ZONE);
         uploadOwner = null;
 
         assertEquals(SYNCED, sync(now, pending));
         assertNull(pending.rows(expired));
+        assertFalse(persisted.keySet().stream().anyMatch(key -> key.startsWith("history.")
+            && key.endsWith("." + expired)));
         assertEquals(List.of(), pending.rows(DAY));
         assertEquals(expired, pending.nextDay());
 
@@ -406,20 +408,68 @@ public final class UsageSyncTest {
         }
     }
 
+    @Test public void partialEventRefreshPreservesPendingAndAcknowledgedTotals() throws IOException {
+        for (boolean alreadyAcknowledged : List.of(false, true)) {
+            for (boolean packageRemoved : List.of(false, true)) {
+                enableFrom(DAY);
+                consent.setApps(Set.of("example.listed"));
+                uploaded.clear();
+                writes.clear();
+                uploadOwner = alreadyAcknowledged ? OWNER : null;
+                boolean[] partial = {false};
+                UsageSync.Source platform = new UsageSync.Source() {
+                    @Override public boolean hasUsageAccess() { return true; }
+                    @Override public UsageSync.Capture capture(long lookback, long start, long end,
+                            Set<String> listed) throws IOException {
+                        return UsageEventWindow.collect(lookback, start, end, listed, app -> "maps", end + MINUTE,
+                            (from, until, totals) -> {
+                                if (!partial[0]) {
+                                    totals.accept(start - 10 * MINUTE, RESUMED, "example.listed", "Main");
+                                }
+                                // Uninstallation removes the package's events; rolling history can
+                                // instead lose only the earlier resume. Screen events remain in both.
+                                if (!partial[0] || !packageRemoved) {
+                                    totals.accept(start + 42 * MINUTE, STOPPED, "example.listed", "Main");
+                                }
+                                totals.accept(start + 60 * MINUTE, SCREEN_ON, null, null);
+                            });
+                    }
+                };
+                UsageSync sync = new UsageSync(host, platform);
+                ZonedDateTime now = DAY.plusDays(1).atTime(12, 0).atZone(ZONE);
+                assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+                restart();
+                partial[0] = true;
+                uploadOwner = null;
+                assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+                if (!alreadyAcknowledged) assertEquals(42, pending().rows(DAY).get(0).minutes());
+                restart();
+                uploadOwner = OWNER;
+                assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+                assertEquals(List.of(DAY), uploaded);
+                assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 42),
+                    new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 42)), writes.get(0));
+                assertNull(pending().rows(DAY));
+            }
+        }
+    }
+
     @Test public void uncertainCorrectionMustRetryEvenWhenTotalsReturnToTheLastAcknowledgedValue()
             throws IOException {
         enableFrom(DAY);
         assertEquals(SYNCED, run());
         List<UsageHost.Row> original = writes.get(0);
 
-        source.empty = true;
+        consent.setApps(Set.of("example.unused"));
         afterWrite = () -> uploadOwner = null;
         assertEquals(SYNCED, run());
-        assertEquals(List.of(), writes.get(1));
-        assertEquals(List.of(), pending().rows(DAY));
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "audio", 7),
+            new UsageHost.Row(UsageHost.Dimension.CATEGORY, "social", 16),
+            new UsageHost.Row(UsageHost.Dimension.APP, "example.unused", 0)), writes.get(1));
+        assertEquals(writes.get(1), pending().rows(DAY));
 
         restart();
-        source.empty = false;
+        consent.setApps(APPS);
         uploadOwner = OWNER;
         afterWrite = () -> {};
         assertEquals(SYNCED, run());
@@ -467,6 +517,8 @@ public final class UsageSyncTest {
             source.granted = true;
             assertEquals(SYNCED, run());
             assertTrue(persisted.keySet().stream().anyMatch(key -> key.startsWith("acknowledged.")));
+            assertTrue(persisted.entrySet().stream().anyMatch(entry -> entry.getKey().startsWith("history.")
+                && entry.getValue().toString().matches("[0-9a-f]{64}")));
             UsageSync.PendingDays prior = pending();
             List<UsageHost.Row> saved = writes.get(writes.size() - 1);
 
@@ -477,7 +529,8 @@ public final class UsageSyncTest {
                 assertEquals(PERMISSION_REQUIRED, run());
             }
             assertFalse(persisted.keySet().stream().anyMatch(key -> key.startsWith("acknowledged.")));
-            assertFalse(prior.save(DAY, saved));
+            assertFalse(persisted.keySet().stream().anyMatch(key -> key.startsWith("history.")));
+            assertFalse(prior.save(DAY, saved, "fixture-history"));
             assertFalse(prior.acknowledge(DAY.plusDays(1), DAY, saved));
         }
     }
@@ -568,7 +621,7 @@ public final class UsageSyncTest {
             reads++;
             assertTrue("Outside the event history", start >= oldestEventStart);
             if (unavailable) throw new IOException();
-            if (empty) return new UsageSync.Capture(List.of(), true);
+            if (empty) return new UsageSync.Capture(List.of(), "fixture-empty-history");
             this.start = start;
             this.end = end;
             assertTrue(lookback < start - TimeUnit.HOURS.toMillis(24));
@@ -587,7 +640,8 @@ public final class UsageSyncTest {
             totals.accept(end - 7 * MINUTE, RESUMED, "example.player", null);
             totals.accept(end + 9 * MINUTE, PAUSED, "example.player", null);
             afterRead.run();
-            return new UsageSync.Capture(totals.finish(), true);
+            String history = totals.historyFingerprint();
+            return new UsageSync.Capture(totals.finish(), history);
         }
     }
 }
