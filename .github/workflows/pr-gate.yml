@@ -44,7 +44,7 @@ jobs:
             case "$f" in
               .github/workflows/pr-gate.yml|.github/workflows/full-e2e.yml|android/*|capacitor.config.json|package.json|package-lock.json|\
               scripts/android-*.mjs|scripts/brand/android-colors.mjs|scripts/brand/lemma-mark.mjs|scripts/generate-icons.mjs|\
-              scripts/build-community-android.sh|scripts/verify-community-android.mjs) android=true ;;
+              scripts/build-community-android.sh|scripts/verify-community-android.mjs|health/*|usage/*|mail/*) android=true ;;
             esac
           done <<< "$changed"
           echo "android=$android" >>"$GITHUB_OUTPUT"
