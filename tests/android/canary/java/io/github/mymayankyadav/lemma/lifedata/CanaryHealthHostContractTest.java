@@ -19,7 +19,6 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -56,7 +55,7 @@ public final class CanaryHealthHostContractTest {
         assertEquals(KEY, call.key());
         assertEquals(session.get().accessToken, call.token());
         JSONObject parameters = new JSONObject(call.body());
-        assertEquals(Set.of("p_day", "p_steps", "p_sleep_minutes", "p_exercise_minutes"), parameters.keySet());
+        assertEquals(4, parameters.length());
         assertEquals(DAY.toString(), parameters.getString("p_day"));
         assertEquals(8432, parameters.getInt("p_steps"));
         assertSame(JSONObject.NULL, parameters.get("p_sleep_minutes"));
