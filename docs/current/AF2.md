@@ -4,7 +4,7 @@ This PR builds A13 Health Connect, A14 screen time and A12 IMSc mail in that ord
 
 | Member | Verification |
 | --- | --- |
-| [A13](A13.md) | Ten tests cover the AndroidX aggregate fixture, date bounds, optional access, denied permissions, revocation and background consent across accounts. Android lint and AAR build passed. |
+| [A13](A13.md) | Eleven tests cover the AndroidX aggregate fixture, date bounds, optional access, denied permissions, provider failure before suspension, revocation and background consent across accounts. Android lint and AAR build passed. |
 | [A14](A14.md) | Twelve tests cover permission denial, overlapping activities, same-class activity handoffs, skipped dates, a retry across midnight and consent across accounts. Android lint and AAR build passed. |
 | [A12](A12.md) | Seventeen JVM tests cover the local TLS IMAP fixture, read-only PEEK, IMAP-only packaging, encrypted storage, offline cleanup including interrupted writes, login replacement, shared scheduling, queued inbox results and the incremental UID checkpoint. Five I9 checks cover the checkout, the Canary flavor, shared bridge assets and the native and web Life bridge. Android lint and a forced AAR rebuild passed. |
 

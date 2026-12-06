@@ -20,7 +20,6 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import kotlin.ResultKt;
@@ -106,14 +105,14 @@ final class HealthConnectSource implements HealthSync.Source {
 
     @FunctionalInterface
     private interface SuspendCall<T> {
-        Object invoke(Continuation<T> continuation);
+        Object invoke(Continuation<T> continuation) throws Exception;
     }
 
     // The AndroidX API is a Kotlin suspend API. Only the sync worker waits for the result.
     @SuppressWarnings("unchecked")
     private static <T> T await(SuspendCall<T> call) throws IOException, InterruptedException {
         CompletableFuture<T> result = new CompletableFuture<>();
-        Object immediate = call.invoke(new Continuation<T>() {
+        Continuation<T> continuation = new Continuation<>() {
             @Override public CoroutineContext getContext() {
                 return EmptyCoroutineContext.INSTANCE;
             }
@@ -126,16 +125,20 @@ final class HealthConnectSource implements HealthSync.Source {
                     result.completeExceptionally(failure);
                 }
             }
-        });
-        if (immediate != IntrinsicsKt.getCOROUTINE_SUSPENDED()) return (T) immediate;
+        };
         try {
+            Object immediate = call.invoke(continuation);
+            if (immediate != IntrinsicsKt.getCOROUTINE_SUSPENDED()) return (T) immediate;
             return result.get(30, TimeUnit.SECONDS);
         } catch (ExecutionException failure) {
             if (failure.getCause() instanceof SecurityException denied) throw denied;
             if (failure.getCause() instanceof Error error) throw error;
             throw new IOException(failure.getCause());
-        } catch (TimeoutException timeout) {
-            throw new IOException(timeout);
+        } catch (IOException | InterruptedException | RuntimeException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            // A Kotlin suspend call can throw a checked transport failure before it suspends.
+            throw new IOException(failure);
         }
     }
 }
