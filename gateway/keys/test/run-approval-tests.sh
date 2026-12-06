@@ -28,7 +28,7 @@ mapfile -d '' -t main_sources < <(find "$test_root/../src/main/java" -name '*.ja
 
 if [[ $# == 1 ]]; then
     : "${KOTLIN_LIBS:?Set KOTLIN_LIBS to the directory with the pinned Kotlin 2.2.21 compiler and runtime JARs}"
-    b25_head=12d7433792aaadb59d7242cc11f54b2aa3932353
+    b25_head=3d68b73b9cd90069de614da01856b5bb6099fe1a
     stdlib="$KOTLIN_LIBS/kotlin-stdlib-2.2.21.jar"
     mkdir "$work/browser"
     git -C "$1" archive "$b25_head" agent/approval \

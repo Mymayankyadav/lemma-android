@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.gateway.keys
 
 import org.lemma.browser.agent.DriveScheduler
 import org.lemma.browser.agent.ElementRef
+import org.lemma.browser.agent.StepRunner
 import org.lemma.browser.agent.approval.ApprovalAuthority
 import org.lemma.browser.agent.approval.ApprovalDetails
 import org.lemma.browser.agent.approval.ApprovalFrame as BrowserFrame
@@ -136,7 +137,37 @@ fun main(args: Array<String>) {
     check(authority.verifyAndConsume(largeProof, large) { checkNotNull(policy(large)) })
     checkB25Cancellation(current, checkNotNull(policy(current)), clock, syntheticKey.private, syntheticKey.public)
     println("A18/B25 interoperability passed for seven signed vectors, live policy, enrollment revocation, masked changes, " +
-        "nonce replay, large recipient lists and sheet-to-native cancellation")
+        "nonce replay, large recipient lists and sheet-to-native cancellation on startup, Block and the visible-sheet timeout")
+}
+
+private enum class CancellationPath { STARTUP, BLOCK, TIMEOUT }
+
+private class SheetScheduler : DriveScheduler {
+    private data class Deadline(val at: Long, val action: () -> Unit)
+
+    private var elapsed = 0L
+    private var deadline: Deadline? = null
+
+    override fun nowMillis() = elapsed
+
+    override fun after(delayMillis: Long, action: () -> Unit): AutoCloseable {
+        check(deadline == null)
+        val scheduled = Deadline(elapsed + delayMillis, action)
+        deadline = scheduled
+        return AutoCloseable { if (deadline === scheduled) deadline = null }
+    }
+
+    override fun dispatch(action: () -> Unit) = action()
+
+    fun advanceTo(now: Long) {
+        check(now >= elapsed)
+        elapsed = now
+        val scheduled = deadline ?: return
+        if (elapsed >= scheduled.at) {
+            deadline = null
+            scheduled.action()
+        }
+    }
 }
 
 private fun checkB25Cancellation(
@@ -146,13 +177,8 @@ private fun checkB25Cancellation(
     privateKey: PrivateKey,
     publicKey: PublicKey,
 ) {
-    for (retireDuringStartup in listOf(false, true)) {
-        val scheduler = object : DriveScheduler {
-            var elapsed = 0L
-            override fun nowMillis() = elapsed
-            override fun after(delayMillis: Long, action: () -> Unit) = AutoCloseable {}
-            override fun dispatch(action: () -> Unit) = action()
-        }
+    for (path in CancellationPath.entries) {
+        val scheduler = SheetScheduler()
         val queued = ArrayDeque<Runnable>()
         val nativeResults = mutableListOf<ApprovalSigner.Result>()
         var forwarded = 0
@@ -165,7 +191,7 @@ private fun checkB25Cancellation(
                 complete.accept(outcome)
             }
             lateProof = fixtureProof(frame, privateKey)
-            if (retireDuringStartup) prompt.cancel()
+            if (path == CancellationPath.STARTUP) prompt.cancel()
             ApprovalSigner.Cancellation {
                 forwarded++
                 attempt.cancel()
@@ -174,13 +200,31 @@ private fun checkB25Cancellation(
         val authority = ApprovalAuthority(browserSigner(nativeSigner), { publicKey }, clock = clock,
             monotonicMillis = scheduler::nowMillis)
         prompt = checkNotNull(PasskeyPrompt.open(summary, requirement, authority, scheduler))
-        scheduler.elapsed = 400
+        // An attached sheet may have been off-screen longer than its approval timeout before its first draw.
+        val shownAt = StepRunner.APPROVAL_TIMEOUT_MS + 1_000
+        val tapReady = shownAt + StepRunner.APPROVAL_TAP_GUARD_MS
+        val expiresAt = shownAt + StepRunner.APPROVAL_TIMEOUT_MS
+        scheduler.advanceTo(shownAt)
+        check(!prompt.choose(PasskeyChoice.APPROVE))
+        check(prompt.markPresented())
+        scheduler.advanceTo(tapReady - 1)
+        check(!prompt.choose(PasskeyChoice.APPROVE))
+        check(!prompt.markPresented())
+        scheduler.advanceTo(if (path == CancellationPath.TIMEOUT) expiresAt - 1 else tapReady)
         check(prompt.choose(PasskeyChoice.APPROVE))
         attempt.finish(lateProof)
-        if (!retireDuringStartup) check(prompt.choose(PasskeyChoice.BLOCK))
-        prompt.cancel()
+        when (path) {
+            CancellationPath.STARTUP -> check(prompt.result.toCompletableFuture().isDone)
+            CancellationPath.BLOCK -> check(prompt.choose(PasskeyChoice.BLOCK))
+            CancellationPath.TIMEOUT -> {
+                check(!prompt.result.toCompletableFuture().isDone)
+                scheduler.advanceTo(expiresAt)
+                check(prompt.result.toCompletableFuture().isDone)
+            }
+        }
 
         check(prompt.result.toCompletableFuture().join() == PasskeyReply.Blocked)
+        prompt.cancel()
         check(forwarded == 1 && queued.size == 1)
         queued.removeFirst().run()
         check(nativeResults == listOf(ApprovalSigner.Refusal.DECLINED))
