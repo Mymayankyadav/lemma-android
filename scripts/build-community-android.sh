@@ -128,12 +128,18 @@ if [[ $canary == true ]]; then
     echo 'Canary APK signature verification failed' >&2
     exit 1
   fi
-  if grep -qiE '^Signer #[0-9]+ certificate DN: .*CN=Android Debug([,+]|$)' <<< "$verification"; then
+  # apksigner prints each signing certificate as "<signer> certificate DN: …" and "<signer> certificate SHA-256 digest: …".
+  # Build-tools 36 and earlier name the signer "Signer #1"; build-tools 37 names it by scheme ("V3.0 Signer:",
+  # "V2 Signer #2:", "V3.1 Signer …"). Read every signer line in either form: the APK passes only when no signer is a
+  # debug certificate and every certificate digest is the requested key's.
+  if grep -qiE '^.+ certificate DN: .*CN=Android Debug([,+]|$)' <<< "$verification"; then
     echo 'Canary APK was signed with an Android debug certificate' >&2
     exit 1
   fi
-  certificate_digest=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]{64})$/\1/p' <<< "$verification")
-  if [[ ${certificate_digest,,} != "$expected_digest" ]]; then
+  certificate_digest=$(
+    sed -nE 's/^.+ certificate SHA-256 digest: ([[:xdigit:]]{64})$/\1/p' <<< "$verification" | tr '[:upper:]' '[:lower:]' | sort -u
+  )
+  if [[ $certificate_digest != "$expected_digest" ]]; then
     echo 'Canary APK certificate does not match the requested signing key' >&2
     exit 1
   fi
