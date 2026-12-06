@@ -20,9 +20,10 @@ final class UsageSync {
 
     interface PendingDays {
         LocalDate nextDay();
+        LocalDate firstDay();
         List<UsageHost.Row> rows(LocalDate day) throws IOException;
         boolean save(LocalDate day, List<UsageHost.Row> rows);
-        boolean acknowledge(LocalDate expected, LocalDate day);
+        boolean acknowledge(LocalDate expected, LocalDate day, List<UsageHost.Row> written);
         boolean pruneBefore(LocalDate oldest);
         boolean discard(LocalDate today);
     }
@@ -47,13 +48,16 @@ final class UsageSync {
             if (blocked != null) return blocked;
             if (!pending.pruneBefore(oldest)) return Result.RETRY;
 
-            LocalDate uploadStart = laterOf(next, oldest);
+            LocalDate first = pending.firstDay();
+            if (first == null) return Result.DISABLED;
+            LocalDate uploadStart = laterOf(first, oldest);
             LocalDate collectStart = laterOf(uploadStart, today.minusDays(EVENT_HISTORY_DAYS));
             // Collect before attempting any writes, so a failed upload cannot delay capturing newer days.
+            // Recent days remain refreshable: later lifecycle events can resolve a midnight handoff.
             for (LocalDate day = collectStart; day.isBefore(today); day = day.plusDays(1)) {
                 long start = midnight(day, now.getZone());
                 long end = midnight(day.plusDays(1), now.getZone());
-                if (start >= end || pending.rows(day) != null) continue;
+                if (start >= end) continue;
                 blocked = blocked(owner, today, pending);
                 if (blocked != null) return blocked;
                 List<UsageHost.Row> rows = source.rows(midnight(day.minusDays(2), now.getZone()), start, end, listed);
@@ -91,8 +95,8 @@ final class UsageSync {
                 if (blocked != null) return blocked;
                 if (!owner.equals(host.usageOwnerId())) return Result.SYNCED;
             }
-            if (!pending.acknowledge(next, day)) return Result.RETRY;
-            next = day.plusDays(1);
+            if (!pending.acknowledge(next, day, rows)) return Result.RETRY;
+            next = laterOf(next, day.plusDays(1));
         }
         return Result.SYNCED;
     }

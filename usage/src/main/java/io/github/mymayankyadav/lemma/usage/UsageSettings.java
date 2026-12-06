@@ -56,7 +56,7 @@ public final class UsageSettings {
         if (epoch == null) return;
         LocalDate today = LocalDate.now();
         UsageSync.PendingDays pending = consent.pendingDays(epoch, apps());
-        LocalDate day = pending.nextDay();
+        LocalDate day = pending.firstDay();
         if (day == null) return;
         if (!access()) pending.discard(today);
         else if (day.isBefore(today)) DailyUsageJob.scheduleCatchUp(context);

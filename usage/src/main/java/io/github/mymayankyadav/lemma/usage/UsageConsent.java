@@ -50,7 +50,7 @@ final class UsageConsent {
                     oldConsent.removePending(edit, epoch);
                     edit.putString(ENABLED_PREFIX + previous, UUID.randomUUID().toString());
                 }
-                edit.remove("nextDay." + previous);
+                edit.remove("nextDay." + previous).remove("firstDay." + previous);
             }
             if (owner == null) {
                 edit.remove(COLLECTION_OWNER);
@@ -58,7 +58,8 @@ final class UsageConsent {
                 edit.putString(COLLECTION_OWNER, owner);
                 if (prefs.getString(ENABLED_PREFIX + owner, null) != null
                         && prefs.getString("nextDay." + owner, null) == null) {
-                    edit.putString("nextDay." + owner, today.toString());
+                    edit.putString("nextDay." + owner, today.toString())
+                        .putString("firstDay." + owner, today.toString());
                 }
             }
             edit.apply();
@@ -78,8 +79,9 @@ final class UsageConsent {
             if (enabled) {
                 edit.putString(ENABLED_PREFIX + owner, UUID.randomUUID().toString());
                 edit.putString("nextDay." + owner, today.minusDays(1).toString());
+                edit.putString("firstDay." + owner, today.minusDays(1).toString());
             } else {
-                edit.remove(ENABLED_PREFIX + owner).remove("nextDay." + owner);
+                edit.remove(ENABLED_PREFIX + owner).remove("nextDay." + owner).remove("firstDay." + owner);
             }
             edit.apply();
         }
@@ -101,7 +103,9 @@ final class UsageConsent {
 
     private Set<String> pendingKeys(String epoch) {
         String prefix = "pending." + epoch + ".";
-        return prefs.getAll().keySet().stream().filter(key -> key.startsWith(prefix)).collect(Collectors.toSet());
+        String acknowledged = "acknowledged." + epoch + ".";
+        return prefs.getAll().keySet().stream()
+            .filter(key -> key.startsWith(prefix) || key.startsWith(acknowledged)).collect(Collectors.toSet());
     }
 
     private void removePending(SharedPreferences.Editor edit, String epoch) {
@@ -112,11 +116,22 @@ final class UsageConsent {
         private final String epoch;
         private final Set<String> listed;
         private final String prefix;
+        private final String acknowledgedPrefix;
 
         PendingDays(String epoch, Set<String> listed) {
             this.epoch = epoch;
             this.listed = new HashSet<>(listed);
             this.prefix = "pending." + epoch + ".";
+            this.acknowledgedPrefix = "acknowledged." + epoch + ".";
+        }
+
+        @Override public LocalDate firstDay() {
+            synchronized (CONSENT_LOCK) {
+                LocalDate next = nextDay();
+                if (next == null) return null;
+                String first = prefs.getString("firstDay." + owner, null);
+                return first == null ? next : LocalDate.parse(first);
+            }
         }
 
         @Override public LocalDate nextDay() {
@@ -146,27 +161,39 @@ final class UsageConsent {
         }
 
         @Override public boolean save(LocalDate day, List<UsageHost.Row> rows) {
-            String encoded = rows.stream().map(row -> row.dimension().name() + "\t" + row.key() + "\t" + row.minutes())
-                .collect(Collectors.joining("\n"));
+            String encoded = encode(rows);
             synchronized (CONSENT_LOCK) {
-                LocalDate next = nextDay();
-                return next != null && !day.isBefore(next) && prefs.edit().putString(prefix + day, encoded).commit();
+                LocalDate first = firstDay();
+                if (first == null || day.isBefore(first)) return false;
+                // An existing pending row may have reached Core without an acknowledgement. Retry it
+                // even if a refresh returns to the last acknowledged value; Core's state is uncertain.
+                if (prefs.getString(prefix + day, null) == null
+                        && encoded.equals(prefs.getString(acknowledgedPrefix + day, null))) return true;
+                return prefs.edit().putString(prefix + day, encoded).commit();
             }
         }
 
-        @Override public boolean acknowledge(LocalDate expected, LocalDate day) {
+        @Override public boolean acknowledge(LocalDate expected, LocalDate day, List<UsageHost.Row> written) {
             synchronized (CONSENT_LOCK) {
-                if (!expected.equals(nextDay()) || day.isBefore(expected)) return false;
-                return prefs.edit().remove(prefix + day)
-                    .putString("nextDay." + owner, day.plusDays(1).toString()).commit();
+                LocalDate first = firstDay();
+                if (!expected.equals(nextDay()) || first == null || day.isBefore(first)) return false;
+                SharedPreferences.Editor edit = prefs.edit().remove(prefix + day);
+                if (written != null) edit.putString(acknowledgedPrefix + day, encode(written));
+                if (!day.isBefore(expected)) edit.putString("nextDay." + owner, day.plusDays(1).toString());
+                return edit.commit();
             }
+        }
+
+        private String encode(List<UsageHost.Row> rows) {
+            return rows.stream().map(row -> row.dimension().name() + "\t" + row.key() + "\t" + row.minutes())
+                .collect(Collectors.joining("\n"));
         }
 
         @Override public boolean pruneBefore(LocalDate oldest) {
             synchronized (CONSENT_LOCK) {
                 if (nextDay() == null) return false;
                 Set<String> obsolete = pendingKeys(epoch).stream()
-                    .filter(key -> LocalDate.parse(key.substring(prefix.length())).isBefore(oldest))
+                    .filter(key -> LocalDate.parse(key.substring(key.lastIndexOf('.') + 1)).isBefore(oldest))
                     .collect(Collectors.toSet());
                 if (obsolete.isEmpty()) return true;
                 SharedPreferences.Editor edit = prefs.edit();
@@ -184,7 +211,8 @@ final class UsageConsent {
                 SharedPreferences.Editor edit = prefs.edit();
                 keys.forEach(edit::remove);
                 if (next.isBefore(today)) edit.putString("nextDay." + owner, today.toString());
-                return edit.putString(ENABLED_PREFIX + owner, UUID.randomUUID().toString()).commit();
+                return edit.putString("firstDay." + owner, today.toString())
+                    .putString(ENABLED_PREFIX + owner, UUID.randomUUID().toString()).commit();
             }
         }
     }
