@@ -3,11 +3,16 @@ package io.github.mymayankyadav.lemma.health;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.Collections;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 
 final class HealthConsent {
     private static final String BACKGROUND_PREFIX = "background.";
     private static final String ENABLED_EPOCH_PREFIX = "enabledEpoch.";
+    private static final String ACKNOWLEDGED_ZONE_PREFIX = "acknowledgedZone.";
     private static final Object CONSENT_LOCK = new Object();
 
     private final SharedPreferences prefs;
@@ -62,6 +67,7 @@ final class HealthConsent {
                 edit.putString(ENABLED_EPOCH_PREFIX + owner, UUID.randomUUID().toString());
             } else if (!enabled) {
                 edit.remove(ENABLED_EPOCH_PREFIX + owner).remove(BACKGROUND_PREFIX + owner).remove("nextDay." + owner);
+                forgetAcknowledgedDays(edit);
             }
             edit.apply();
         }
@@ -70,6 +76,7 @@ final class HealthConsent {
     void setBackground(boolean enabled) {
         synchronized (CONSENT_LOCK) {
             SharedPreferences.Editor edit = prefs.edit();
+            forgetAcknowledgedDays(edit);
             if (enabled && enabled()) {
                 edit.putString(BACKGROUND_PREFIX + owner, UUID.randomUUID().toString());
                 edit.putString("nextDay." + owner, LocalDate.now().minusDays(1).toString());
@@ -86,9 +93,52 @@ final class HealthConsent {
     }
 
     boolean advance(String epoch, LocalDate day, LocalDate nextDay) {
+        return advance(epoch, day, nextDay, null);
+    }
+
+    boolean advance(String epoch, LocalDate day, LocalDate nextDay, ZoneId acknowledgedZone) {
         synchronized (CONSENT_LOCK) {
             if (!day.equals(pendingDay(epoch))) return false;
-            return prefs.edit().putString("nextDay." + owner, nextDay.toString()).commit();
+            SharedPreferences.Editor edit = prefs.edit().putString("nextDay." + owner, nextDay.toString());
+            if (acknowledgedZone != null) {
+                edit.putString(acknowledgedZonePrefix() + day, acknowledgedZone.getId());
+            }
+            return edit.commit();
+        }
+    }
+
+    /** Only acknowledged dates are revisited, using the same local-day boundaries as their first write. */
+    Map<LocalDate, ZoneId> acknowledgedDays(String epoch, LocalDate utcToday) {
+        synchronized (CONSENT_LOCK) {
+            if (epoch == null || !epoch.equals(backgroundEpoch())) return Map.of();
+            LocalDate firstDay = HealthHost.firstUploadDay(utcToday);
+            String prefix = acknowledgedZonePrefix();
+            Map<LocalDate, ZoneId> days = new TreeMap<>(Collections.reverseOrder());
+            SharedPreferences.Editor expired = prefs.edit();
+            boolean removed = false;
+            for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                if (!entry.getKey().startsWith(prefix)) continue;
+                LocalDate day = LocalDate.parse(entry.getKey().substring(prefix.length()));
+                if (day.isBefore(firstDay)) {
+                    expired.remove(entry.getKey());
+                    removed = true;
+                } else if (!day.isAfter(utcToday)) {
+                    days.put(day, ZoneId.of((String) entry.getValue()));
+                }
+            }
+            if (removed) expired.apply();
+            return Collections.unmodifiableMap(days);
+        }
+    }
+
+    private String acknowledgedZonePrefix() {
+        return ACKNOWLEDGED_ZONE_PREFIX + owner.length() + ":" + owner + ":";
+    }
+
+    private void forgetAcknowledgedDays(SharedPreferences.Editor edit) {
+        String prefix = acknowledgedZonePrefix();
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith(prefix)) edit.remove(key);
         }
     }
 }

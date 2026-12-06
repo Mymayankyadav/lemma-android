@@ -10,6 +10,7 @@ import static org.junit.Assert.assertTrue;
 import android.content.SharedPreferences;
 import java.lang.reflect.Proxy;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
 import org.junit.Test;
@@ -67,6 +68,49 @@ public final class HealthConsentTest {
         consent.setBackground(true);
         assertFalse(consent.advance(epoch, oldest, oldest.plusDays(1)));
         assertNotEquals(oldest, consent.pendingDay(consent.backgroundEpoch()));
+    }
+
+    @Test public void acknowledgedDaysPersistWithTheCursorAndExpireAtTheUtcWriterBoundary() {
+        SharedPreferences preferences = preferences();
+        HealthConsent consent = new HealthConsent(preferences, "owner");
+        consent.setEnabled(true);
+        consent.setBackground(true);
+        String epoch = consent.backgroundEpoch();
+        LocalDate day = consent.pendingDay(epoch);
+        assertTrue(consent.acknowledgedDays(epoch, day).isEmpty());
+        assertFalse(consent.advance("stale", day, day.plusDays(1), ZoneOffset.UTC));
+        assertTrue(consent.advance(epoch, day, day.plusDays(1), ZoneOffset.UTC));
+
+        HealthConsent restored = new HealthConsent(preferences, "owner");
+        assertEquals(day.plusDays(1), restored.pendingDay(epoch));
+        assertEquals(Map.of(day, ZoneOffset.UTC), restored.acknowledgedDays(epoch, day.plusDays(30)));
+        assertTrue(restored.acknowledgedDays(epoch, day.plusDays(31)).isEmpty());
+        assertFalse(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("acknowledgedZone.")));
+    }
+
+    @Test public void resettingEitherConsentClearsOnlyThatOwnersAcknowledgedDays() {
+        SharedPreferences preferences = preferences();
+        HealthConsent first = new HealthConsent(preferences, "owner");
+        HealthConsent second = new HealthConsent(preferences, "owner:child");
+        first.setEnabled(true);
+        second.setEnabled(true);
+        first.setBackground(true);
+        second.setBackground(true);
+        String firstEpoch = first.backgroundEpoch();
+        String secondEpoch = second.backgroundEpoch();
+        LocalDate day = first.pendingDay(firstEpoch);
+        assertTrue(first.advance(firstEpoch, day, day.plusDays(1), ZoneOffset.UTC));
+        assertTrue(second.advance(secondEpoch, day, day.plusDays(1), ZoneOffset.ofHours(1)));
+
+        first.setBackground(false);
+        assertTrue(first.acknowledgedDays(firstEpoch, day.plusDays(1)).isEmpty());
+        assertEquals(Map.of(day, ZoneOffset.ofHours(1)), second.acknowledgedDays(secondEpoch, day.plusDays(1)));
+        first.setBackground(true);
+        assertTrue(first.acknowledgedDays(first.backgroundEpoch(), day.plusDays(1)).isEmpty());
+        assertFalse(first.advance(firstEpoch, day, day.plusDays(1), ZoneOffset.UTC));
+        second.setEnabled(false);
+        assertTrue(second.acknowledgedDays(secondEpoch, day.plusDays(1)).isEmpty());
+        assertFalse(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("acknowledgedZone.")));
     }
 
     static SharedPreferences preferences() {
