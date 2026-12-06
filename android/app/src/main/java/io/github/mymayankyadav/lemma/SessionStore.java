@@ -75,13 +75,12 @@ public final class SessionStore {
     }
 
     public static Session load(Context context) {
-        SharedPreferences prefs = prefs(context);
-        String iv = prefs.getString("iv", null), data = prefs.getString("data", null);
-        if (iv == null || data == null) return null;
+        SealedSession sealed = readSealedSession(prefs(context));
+        if (sealed == null) return null;
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, secret(), new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
-            JSONObject json = new JSONObject(new String(cipher.doFinal(Base64.decode(data, Base64.NO_WRAP)), StandardCharsets.UTF_8));
+            cipher.init(Cipher.DECRYPT_MODE, secret(), new GCMParameterSpec(128, Base64.decode(sealed.iv(), Base64.NO_WRAP)));
+            JSONObject json = new JSONObject(new String(cipher.doFinal(Base64.decode(sealed.data(), Base64.NO_WRAP)), StandardCharsets.UTF_8));
             String owner=json.optString("ownerId","");
             if(owner.isEmpty())try{
                 String payload=json.getString("accessToken").split("\\.")[1];
@@ -91,6 +90,16 @@ public final class SessionStore {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    record SealedSession(String iv, String data) {}
+
+    static SealedSession readSealedSession(SharedPreferences preferences) {
+        // A token refresh applies these two fields together. Read one coherent version so a mixed
+        // GCM pair cannot masquerade as sign-out and purge the phone-data queues.
+        java.util.Map<String, ?> snapshot = preferences.getAll();
+        Object iv = snapshot.get("iv"), data = snapshot.get("data");
+        return iv instanceof String && data instanceof String ? new SealedSession((String) iv, (String) data) : null;
     }
 
     public static void clear(Context context) {

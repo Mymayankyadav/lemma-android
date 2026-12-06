@@ -21,7 +21,7 @@ The queued usage data contains dates and category/selected-app minute totals onl
 
 Open **Canary phone data** from the app drawer to reach Health Connect, Screen time and IMSc mail. The hub and native settings bind themselves to the initiating signed-in owner. Merely opening settings does not opt in. The existing Canary shortcuts and default activity priority are preserved.
 
-`LemmaApplication` initializes the flavor provider after process recreation. `SessionStore` save/refresh/clear events notify the hosts. The shared HTTP client pins Core's HTTPS origin and rechecks the current first-party session before sending and before acknowledging a write. Expired, anonymous, OAuth-client, mismatched-owner and malformed sessions cannot write. The new stored-owner accessor is used only to preserve local screen-time collection after token expiry.
+`LemmaApplication` initializes the flavor provider after process recreation. `SessionStore` save/refresh/clear events notify the hosts. Its encrypted IV and ciphertext are read as one preference snapshot, preventing a same-owner refresh from creating an unauthenticated mixed pair that looks signed out and purges pending phone data. The shared HTTP client pins Core's HTTPS origin and rechecks the current first-party session before sending and before acknowledging a write. Expired, anonymous, OAuth-client, mismatched-owner and malformed sessions cannot write. The new stored-owner accessor is used only to preserve local screen-time collection after token expiry.
 
 `LifeBridgeFacade` dispatches the seven existing Health, Usage and IMSc methods only on Canary, preserving the origin/frame/session guard and refusing stale asynchronous responses. The shared notification-intake flag remains off.
 
@@ -46,6 +46,7 @@ Member notes: [A13](A13.md), [A14](A14.md), [A12](A12.md).
 - The dependency-free Node bridge, I9 and gate suites pass all 98 tests with a writable workspace `TMPDIR`.
 - The native display filter passes 35 standalone Java assertions. All seven checked-in mail methods (five `MailCredentialTest`, two `LifeMailIndexTest`) pass 47 assertions in a standalone runner. The production exporter, message and host compile with JSON-map/JUnit doubles; the IMAP retention constant is read from production source. These checks prove subject-independent export and exercise the moved, corrected truncation fixture; they do not substitute for the real JSON/Angus/local-IMAP Gradle fixture.
 - All 34 checked-in Usage fixture methods pass in a standalone Java runner: 2 consent tests, 25 sync/accounting/retention tests, 4 reducer regressions and 3 event-window tests. It compiles the production Usage host, consent, settings, sync, daily job, reducer and event-window code with Java 17 source/target and minimal Android/JUnit surfaces. Regressions failed before their fixes and pass after them, including restart, late correction, unchanged-row suppression, uncertain writes, missing-history retry after consent reset, retention of known totals and consent cleanup. The full Canary host/session contract tests remain committed for Gradle.
+- Both checked-in `SessionStoreTest` methods pass in a standalone JVM runner with real AES-GCM and preference interleaving. The race regression failed with an authentication-tag mismatch before the fix. A wider production `SessionStore`/`LifeDataSessionClient`/Usage consent and restoration fixture now preserves seven queued days and their cursor during concurrent refresh; the preceding implementation lost all seven. Android surfaces and JSON parsing in that wider local fixture are test doubles.
 - Six production Health-host receipt boundary checks pass with transport and JSON-map test doubles: five invalid/mismatched receipts fail and the exact day succeeds. This is a narrow host check, not the full Android/JSON integration suite.
 - `node mail/check-i9.mjs`, `bash -n scripts/build-community-android.sh` and `git diff --check` pass.
 
@@ -59,7 +60,7 @@ Device tests not runnable here (no KVM). Per the Builder environment exception, 
 
 ## Self-review
 
-Each round uses a fresh subagent who authored none of the code and reviews the whole diff against main under `REVIEW.md`. The builder fixed all three blockers from round 1, both blockers from round 2, both blockers from round 3 and all three blockers from round 4, with regression tests. The round-3 API compatibility concern was independently withdrawn after checking D8's built-in backport. A new fresh reviewer will check the updated complete diff; the final round result will be recorded before Ready.
+Each round uses a fresh subagent who authored none of the code and reviews the whole diff against main under `REVIEW.md`. The builder fixed all three blockers from round 1, both blockers from round 2, both blockers from round 3, all three blockers from round 4 and the session-refresh race from round 5, with regression tests. The round-3 API compatibility concern was independently withdrawn after checking D8's built-in backport. A new fresh reviewer will check the updated complete diff; the final round result will be recorded before Ready.
 
 ## Completion
 
