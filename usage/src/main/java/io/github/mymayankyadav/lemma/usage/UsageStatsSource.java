@@ -33,12 +33,16 @@ final class UsageStatsSource implements UsageSync.Source {
 
     @Override
     public List<UsageHost.Row> rows(long lookback, long start, long end, Set<String> listed) throws IOException {
+        return UsageEventWindow.collect(lookback, start, end, listed, this::categoryOf,
+            System.currentTimeMillis(), this::readEvents);
+    }
+
+    private void readEvents(long lookback, long contextEnd, ForegroundUsage totals) throws IOException {
         UsageStatsManager manager = context.getSystemService(UsageStatsManager.class);
         if (manager == null) throw new IOException("Usage Stats service unavailable");
-        UsageEvents events = manager.queryEvents(lookback, end);
+        UsageEvents events = manager.queryEvents(lookback, contextEnd);
         if (events == null) throw new IOException("Usage events unavailable");
         UsageEvents.Event raw = new UsageEvents.Event();
-        ForegroundUsage totals = new ForegroundUsage(start, end, listed, this::categoryOf);
         while (events.getNextEvent(raw)) {
             if (Thread.currentThread().isInterrupted()) throw new IOException("Usage job stopped");
             switch (raw.getEventType()) {
@@ -61,7 +65,6 @@ final class UsageStatsSource implements UsageSync.Source {
                 default -> { }
             }
         }
-        return totals.finish();
     }
 
     private static void lifecycle(ForegroundUsage totals, UsageEvents.Event raw, ForegroundUsage.Event state) {

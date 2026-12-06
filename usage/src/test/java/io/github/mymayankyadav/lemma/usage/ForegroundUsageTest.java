@@ -45,6 +45,16 @@ public final class ForegroundUsageTest {
         assertMinutes(12);
     }
 
+    @Test public void sameClassHandoffUsesPostMidnightEventsWithoutCountingThem() {
+        totals.accept(0, RESUMED, APP, ACTIVITY);
+        totals.accept(5 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(6 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(7 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(65 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(66 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(59);
+    }
+
     private void assertMinutes(int minutes) {
         assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", minutes),
             new UsageHost.Row(UsageHost.Dimension.APP, APP, minutes)), totals.finish());

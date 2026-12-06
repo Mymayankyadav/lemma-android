@@ -37,7 +37,7 @@ final class ForegroundUsage {
     }
 
     void accept(long time, Event event, String app, String activity) {
-        if (time >= end) return;
+        // Events after the counted day supply lifecycle context; apply() still caps elapsed time.
         transitions.add(new Transition(time, event, app == null ? null : new Activity(app, activity)));
     }
 
@@ -55,7 +55,7 @@ final class ForegroundUsage {
     }
 
     private void apply(Transition transition, int requiredAfterResume) {
-        advance(Math.max(start, transition.time()));
+        advance(Math.min(end, Math.max(start, transition.time())));
         Activity activity = transition.activity();
         switch (transition.event()) {
             case RESUMED -> {

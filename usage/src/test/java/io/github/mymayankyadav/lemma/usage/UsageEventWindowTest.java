@@ -1,0 +1,49 @@
+package io.github.mymayankyadav.lemma.usage;
+
+import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.*;
+import static org.junit.Assert.assertEquals;
+
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import org.junit.Test;
+
+public final class UsageEventWindowTest {
+    private static final long MINUTE = TimeUnit.MINUTES.toMillis(1);
+    private static final String APP = "example.listed";
+    private static final long END = 60 * MINUTE;
+    private record Sample(long time, ForegroundUsage.Event kind, String app) {}
+
+    @Test public void realQueryWindowIncludesAvailablePostMidnightLifecycleContext() throws Exception {
+        List<Sample> samples = List.of(
+            new Sample(0, RESUMED, APP), new Sample(5 * MINUTE, PAUSED, APP),
+            new Sample(6 * MINUTE, RESUMED, APP), new Sample(7 * MINUTE, STOPPED, APP),
+            new Sample(65 * MINUTE, PAUSED, APP), new Sample(66 * MINUTE, STOPPED, APP),
+            new Sample(80 * MINUTE, RESUMED, "example.nextday"),
+            new Sample(90 * MINUTE, STOPPED, "example.nextday"));
+        List<UsageHost.Row> rows = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+            app -> app.equals(APP) ? "maps" : "news", 120 * MINUTE, (from, until, totals) -> {
+                assertEquals(-MINUTE, from);
+                assertEquals(120 * MINUTE, until);
+                for (Sample sample : samples) {
+                    if (sample.time() >= from && sample.time() < until) {
+                        totals.accept(sample.time(), sample.kind(), sample.app(), "SharedActivity");
+                    }
+                }
+            });
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 59),
+            new UsageHost.Row(UsageHost.Dimension.APP, APP, 59)), rows);
+    }
+
+    @Test public void oldDayQueriesUseAtMostOneAdditionalDayOfContext() throws Exception {
+        long day = TimeUnit.DAYS.toMillis(1);
+        List<UsageHost.Row> rows = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+            app -> "maps", END + 3 * day, (from, until, totals) -> {
+                assertEquals(END + day, until);
+                totals.accept(0, RESUMED, APP, "Main");
+                totals.accept(10 * MINUTE, STOPPED, APP, "Main");
+            });
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 10),
+            new UsageHost.Row(UsageHost.Dimension.APP, APP, 10)), rows);
+    }
+}
