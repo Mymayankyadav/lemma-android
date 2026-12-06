@@ -28,10 +28,10 @@ mapfile -d '' -t main_sources < <(find "$test_root/../src/main/java" -name '*.ja
 
 if [[ $# == 1 ]]; then
     : "${KOTLIN_LIBS:?Set KOTLIN_LIBS to the directory with the pinned Kotlin 2.2.21 compiler and runtime JARs}"
-    b25_head=7dff5d6bfe299c32af3ac801a14256b08936d255
+    b25_head=12d7433792aaadb59d7242cc11f54b2aa3932353
     stdlib="$KOTLIN_LIBS/kotlin-stdlib-2.2.21.jar"
     mkdir "$work/browser"
-    git -C "$1" archive "$b25_head" agent/approval/ApprovalFrame.kt agent/approval/ApprovalSummary.kt \
+    git -C "$1" archive "$b25_head" agent/approval \
         agent/DriveStep.kt agent/RequestApprovalLease.kt agent/StepRunner.kt rules/src/main \
         sample/src/test/resources/approval | tar -x -C "$work/browser"
     mapfile -d '' -t browser_sources < <(find "$work/browser" -name '*.kt' -print0 | sort -z)

@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.gateway.keys
 
+import org.lemma.browser.agent.DriveScheduler
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.approval.ApprovalAuthority
 import org.lemma.browser.agent.approval.ApprovalDetails
@@ -9,7 +10,11 @@ import org.lemma.browser.agent.approval.ApprovalSignature
 import org.lemma.browser.agent.approval.ApprovalSigner as BrowserSigner
 import org.lemma.browser.agent.approval.ApprovalSummary
 import org.lemma.browser.agent.approval.P256ApprovalVerifier
+import org.lemma.browser.agent.approval.PasskeyChoice
+import org.lemma.browser.agent.approval.PasskeyPrompt
+import org.lemma.browser.agent.approval.PasskeyReply
 import org.lemma.browser.rules.Origin
+import org.lemma.browser.rules.PasskeyRequirement
 import org.lemma.browser.rules.Preset
 import org.lemma.browser.rules.RuleDefaults
 import org.lemma.browser.rules.RuleEngine
@@ -18,6 +23,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
+import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
@@ -27,7 +33,6 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.util.Base64
 import java.util.HexFormat
-import java.util.concurrent.CompletableFuture
 
 private const val ISSUED_AT = 1_796_490_000_123L
 
@@ -39,6 +44,19 @@ private fun summary(
     "session-1", "step-9", "t1", checkNotNull(Origin.parse(origin)),
     ElementRef("123-456-789:4", "e17"), details, request,
 )
+
+private fun browserSigner(nativeSigner: ApprovalSigner) = BrowserSigner { incoming ->
+    nativeSigner.signAsync(ApprovalFrame.parse(incoming.bytes())) { result ->
+        (result as? ApprovalSigner.Signed)?.let { ApprovalSignature(it.signatureDer()) }
+    }
+}
+
+private fun fixtureProof(frame: ApprovalFrame, key: PrivateKey): ApprovalSigner.Signed {
+    val signer = Signature.getInstance("SHA256withECDSA")
+    signer.initSign(key)
+    signer.update(frame.signingBytes())
+    return ApprovalSigner.Signed("fixture", signer.sign())
+}
 
 fun main(args: Array<String>) {
     val decoder = Base64.getDecoder()
@@ -77,16 +95,10 @@ fun main(args: Array<String>) {
     val pairs = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
     val syntheticKey = pairs.generateKeyPair()
     var enrolled: PublicKey? = syntheticKey.public
-    val signer = BrowserSigner { incoming ->
-        val frame = ApprovalFrame.parse(incoming.bytes())
-        val signature = Signature.getInstance("SHA256withECDSA").run {
-            initSign(syntheticKey.private)
-            update(frame.signingBytes())
-            sign()
-        }
-        val result = ApprovalSigner.Signed("fixture", signature)
-        CompletableFuture.completedFuture(ApprovalSignature(result.signatureDer()))
-    }
+    val signer = browserSigner(ApprovalSigner { frame, complete ->
+        complete.accept(fixtureProof(frame, syntheticKey.private))
+        ApprovalSigner.Cancellation {}
+    })
     val clock = Clock.fixed(Instant.ofEpochMilli(ISSUED_AT), ZoneOffset.UTC)
     val authority = ApprovalAuthority(signer, { enrolled }, clock = clock)
     val defaults = RuleDefaults.bundled()
@@ -122,6 +134,55 @@ fun main(args: Array<String>) {
     val largeProof = authority.requestSignature(large).toCompletableFuture().join()!!
     check(largeProof.frame.bytes().size > 32 * 1024)
     check(authority.verifyAndConsume(largeProof, large) { checkNotNull(policy(large)) })
+    checkB25Cancellation(current, checkNotNull(policy(current)), clock, syntheticKey.private, syntheticKey.public)
     println("A18/B25 interoperability passed for seven signed vectors, live policy, enrollment revocation, masked changes, " +
-        "nonce replay and large recipient lists")
+        "nonce replay, large recipient lists and sheet-to-native cancellation")
+}
+
+private fun checkB25Cancellation(
+    summary: ApprovalSummary,
+    requirement: PasskeyRequirement,
+    clock: Clock,
+    privateKey: PrivateKey,
+    publicKey: PublicKey,
+) {
+    for (retireDuringStartup in listOf(false, true)) {
+        val scheduler = object : DriveScheduler {
+            var elapsed = 0L
+            override fun nowMillis() = elapsed
+            override fun after(delayMillis: Long, action: () -> Unit) = AutoCloseable {}
+            override fun dispatch(action: () -> Unit) = action()
+        }
+        val queued = ArrayDeque<Runnable>()
+        val nativeResults = mutableListOf<ApprovalSigner.Result>()
+        var forwarded = 0
+        lateinit var attempt: ApprovalSigningRequest
+        lateinit var lateProof: ApprovalSigner.Signed
+        lateinit var prompt: PasskeyPrompt
+        val nativeSigner = ApprovalSigner { frame, complete ->
+            attempt = ApprovalSigningRequest(queued::addLast) { outcome ->
+                nativeResults.add(outcome)
+                complete.accept(outcome)
+            }
+            lateProof = fixtureProof(frame, privateKey)
+            if (retireDuringStartup) prompt.cancel()
+            ApprovalSigner.Cancellation {
+                forwarded++
+                attempt.cancel()
+            }
+        }
+        val authority = ApprovalAuthority(browserSigner(nativeSigner), { publicKey }, clock = clock,
+            monotonicMillis = scheduler::nowMillis)
+        prompt = checkNotNull(PasskeyPrompt.open(summary, requirement, authority, scheduler))
+        scheduler.elapsed = 400
+        check(prompt.choose(PasskeyChoice.APPROVE))
+        attempt.finish(lateProof)
+        if (!retireDuringStartup) check(prompt.choose(PasskeyChoice.BLOCK))
+        prompt.cancel()
+
+        check(prompt.result.toCompletableFuture().join() == PasskeyReply.Blocked)
+        check(forwarded == 1 && queued.size == 1)
+        queued.removeFirst().run()
+        check(nativeResults == listOf(ApprovalSigner.Refusal.DECLINED))
+    }
 }
