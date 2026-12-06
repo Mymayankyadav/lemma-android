@@ -1,13 +1,15 @@
 package io.github.mymayankyadav.lemma.mail;
 
-import java.net.URI;
-import java.time.Instant;
+import java.io.IOException;
+import org.json.JSONObject;
 
 /** The installed Android host supplies its current first-party session and IMSc server config. */
 public interface MailHost {
     String mailOwnerId();
     Server imscServer();
-    IndexSession mailIndexSession();
+
+    /** Posts an index command as the current first-party owner and returns Core's receipt. */
+    JSONObject writeMailIndex(String expectedOwner, JSONObject request) throws IOException;
 
     /** A trusted native config provides the server, with mandatory TLS in either mode. */
     record Server(String hostname, int port, boolean startTls) {
@@ -20,13 +22,6 @@ public interface MailHost {
 
         String scope() {
             return hostname + ":" + port + (startTls ? ":starttls" : ":imaps");
-        }
-    }
-
-    /** This session authenticates to Lemma core. */
-    record IndexSession(String ownerId, URI origin, String publishableKey, String accessToken, Instant expiresAt) {
-        @Override public String toString() {
-            return "Mail index session";
         }
     }
 }

@@ -2,9 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application
+        android:name=".lifedata.CanaryLemmaApplication"
         android:icon="@mipmap/ic_launcher_canary"
         android:roundIcon="@mipmap/ic_launcher_canary"
-        tools:replace="android:icon,android:roundIcon">
+        tools:replace="android:name,android:icon,android:roundIcon">
         <activity android:name=".MainActivity" android:exported="true">
             <!-- Leave shared web links and the production OAuth callback to Lemma. -->
             <intent-filter tools:node="remove">

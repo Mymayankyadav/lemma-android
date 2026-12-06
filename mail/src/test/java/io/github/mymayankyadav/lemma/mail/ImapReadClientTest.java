@@ -11,6 +11,8 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -43,10 +45,10 @@ import javax.crypto.SecretKey;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
+import org.json.JSONObject;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
 import org.junit.Test;
@@ -129,16 +131,31 @@ public final class ImapReadClientTest {
             vault.saveAccount(credential);
             String revision = vault.accountRevision();
             MailIndexSync sync = new MailIndexSync(vault, server.client("localhost"));
-            MailIndexSync.Result rejected = sync.run(() -> true, row -> {
-                throw new IOException("Synthetic index failure");
-            }, NOW);
+            List<String> operations = new ArrayList<>();
+            MailHost host = new MailHost() {
+                @Override public String mailOwnerId() { return "fixture-owner"; }
+                @Override public Server imscServer() { return server.endpoint("localhost"); }
+                @Override public JSONObject writeMailIndex(String owner, JSONObject request) {
+                    assertEquals(mailOwnerId(), owner);
+                    String operation = request.getJSONObject("p").getString("operationId");
+                    operations.add(operation);
+                    return new JSONObject().put("operationId", operation)
+                        .put("id", "5c91206e-2dc9-4340-8b2c-50187d640ac4")
+                        .put("status", operations.size() == 1 ? "conflict" : "applied");
+                }
+            };
+            List<Long> uploaded = new ArrayList<>();
+            MailIndexSync.Writer writer = row -> {
+                LifeMailIndex.upsert(host, host.mailOwnerId(), row);
+                uploaded.add(row.pointer().uid());
+            };
+            MailIndexSync.Result rejected = sync.run(() -> true, writer, NOW);
             assertEquals(MailIndexSync.Status.RETRY, rejected.status());
             assertNull(vault.readIndex(revision));
 
-            List<Long> uploaded = new ArrayList<>();
-            MailIndexSync.Writer writer = row -> uploaded.add(row.pointer().uid());
             assertEquals(MailIndexSync.Status.SYNCED, sync.run(() -> true, writer, NOW).status());
             assertEquals(42, vault.readIndex(revision).uid());
+            assertEquals(operations.get(0), operations.get(1));
             MailIndexSync.Result incremental = sync.run(() -> true, writer, NOW);
             assertEquals(MailIndexSync.Status.SYNCED, incremental.status());
             assertEquals(List.of(42L, 44L), uploaded);
@@ -252,6 +269,28 @@ public final class ImapReadClientTest {
         }
     }
 
+    @Test public void startTlsUpgradesBeforeLoginAndStillUsesReadOnlyPeek() throws Exception {
+        try (Fixture server = new Fixture(2, Fixture.TlsMode.STARTTLS, false);
+             MailCredential credential = login()) {
+            ImapReadClient client = server.client("localhost");
+            MailMessage row = client.index(credential, NOW, null).rows().get(0);
+            assertEquals(BODY, client.body(credential, row.pointer()).text().trim());
+            server.done();
+            assertEquals(2, server.commands.stream().filter("STARTTLS"::equals).count());
+            assertEquals(2, server.commands.stream().filter("EXAMINE INBOX"::equals).count());
+            assertTrue(server.commands.stream().anyMatch(line -> line.contains("BODY.PEEK[1]")));
+        }
+    }
+
+    @Test public void missingStartTlsNeverFallsBackToSendingTheLogin() throws Exception {
+        try (Fixture server = new Fixture(1, Fixture.TlsMode.NO_STARTTLS, false);
+             MailCredential credential = login()) {
+            assertThrows(MessagingException.class, () -> server.client("localhost").index(credential, NOW, null));
+            server.done();
+            assertFalse(server.commands.contains("LOGIN"));
+        }
+    }
+
     @Test public void rejectsCredentialTextInAnOtherwiseValidSubject() {
         try (MailCredential credential = login()) {
             assertEquals("(Redacted subject)", credential.filterSubject("An unsafe trial-password subject"));
@@ -272,24 +311,41 @@ public final class ImapReadClientTest {
     private static final class Fixture implements AutoCloseable {
         private static final DateTimeFormatter IMAP_DATE = new DateTimeFormatterBuilder()
             .parseCaseInsensitive().appendPattern("d-MMM-uuuu").toFormatter(Locale.US);
-        private final SSLServerSocket socket;
+        enum TlsMode { IMAPS, STARTTLS, NO_STARTTLS }
+        private final TlsMode mode;
+        private final ServerSocket socket;
         private final ExecutorService worker = Executors.newSingleThreadExecutor();
         private final Future<?> future;
         final List<String> commands = new CopyOnWriteArrayList<>();
 
         Fixture(int connections, boolean rejectsCertificate) throws IOException {
-            this(Collections.nCopies(connections, new Inbox(77, 43, 42, "05-Dec-2026")), rejectsCertificate);
+            this(connections, TlsMode.IMAPS, rejectsCertificate);
+        }
+
+        Fixture(int connections, TlsMode mode, boolean rejectsCertificate) throws IOException {
+            this(Collections.nCopies(connections, new Inbox(77, 43, 42, "05-Dec-2026")), mode, rejectsCertificate);
         }
 
         Fixture(List<Inbox> connections, boolean rejectsCertificate) throws IOException {
-            socket = (SSLServerSocket) tls.getServerSocketFactory().createServerSocket(0, 4,
-                InetAddress.getByName("127.0.0.1"));
+            this(connections, TlsMode.IMAPS, rejectsCertificate);
+        }
+
+        private Fixture(List<Inbox> connections, TlsMode mode, boolean rejectsCertificate) throws IOException {
+            this.mode = mode;
+            InetAddress loopback = InetAddress.getByName("127.0.0.1");
+            socket = mode == TlsMode.IMAPS ? tls.getServerSocketFactory().createServerSocket(0, 4, loopback)
+                : new ServerSocket(0, 4, loopback);
             socket.setSoTimeout(10000);
             future = worker.submit(() -> {
                 for (Inbox inbox : connections) {
-                    try (SSLSocket client = (SSLSocket) socket.accept()) {
+                    try (Socket client = socket.accept()) {
                         client.setSoTimeout(7000);
-                        serve(client, inbox);
+                        if (mode == TlsMode.IMAPS) {
+                            send(client.getOutputStream(), "* OK [CAPABILITY IMAP4rev1 UNSELECT] Loopback IMAP\r\n");
+                            serve(client, inbox);
+                        } else {
+                            startTls(client, inbox);
+                        }
                     } catch (SSLHandshakeException | SocketException refused) {
                         if (!rejectsCertificate) throw refused;
                     }
@@ -299,7 +355,7 @@ public final class ImapReadClientTest {
         }
 
         MailHost.Server endpoint(String host) {
-            return new MailHost.Server(host, socket.getLocalPort(), false);
+            return new MailHost.Server(host, socket.getLocalPort(), mode != TlsMode.IMAPS);
         }
 
         ImapReadClient client(String host) {
@@ -307,11 +363,39 @@ public final class ImapReadClientTest {
             return new ImapReadClient(endpoint(host), trust);
         }
 
-        private void serve(SSLSocket client, Inbox inbox) throws IOException {
+        private void startTls(Socket client, Inbox inbox) throws IOException {
             BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(),
                 StandardCharsets.US_ASCII));
             OutputStream out = client.getOutputStream();
-            send(out, "* OK [CAPABILITY IMAP4rev1 UNSELECT] Loopback IMAP\r\n");
+            if (mode == TlsMode.NO_STARTTLS) {
+                send(out, "* OK [CAPABILITY IMAP4rev1 UNSELECT] Loopback IMAP\r\n");
+                String followup = reader.readLine();
+                if (followup == null) return;
+                int delimiter = followup.indexOf(' ');
+                assertEquals("LOGOUT", followup.substring(delimiter + 1));
+                send(out, "* BYE done\r\n" + followup.substring(0, delimiter) + " OK logout\r\n");
+                return;
+            }
+            send(out, "* OK [CAPABILITY IMAP4rev1 UNSELECT STARTTLS] Loopback IMAP\r\n");
+            String line = reader.readLine();
+            assertNotNull(line);
+            int split = line.indexOf(' ');
+            String tag = line.substring(0, split);
+            assertEquals("STARTTLS", line.substring(split + 1));
+            commands.add("STARTTLS");
+            send(out, tag + " OK start TLS\r\n");
+            try (SSLSocket encrypted = (SSLSocket) tls.getSocketFactory()
+                    .createSocket(client, "localhost", client.getPort(), true)) {
+                encrypted.setUseClientMode(false);
+                encrypted.startHandshake();
+                serve(encrypted, inbox);
+            }
+        }
+
+        private void serve(Socket client, Inbox inbox) throws IOException {
+            BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(),
+                StandardCharsets.US_ASCII));
+            OutputStream out = client.getOutputStream();
             String line;
             while ((line = reader.readLine()) != null) {
                 int split = line.indexOf(' ');

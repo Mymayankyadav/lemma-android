@@ -1,12 +1,8 @@
 package io.github.mymayankyadav.lemma.mail;
 
 import java.io.IOException;
-import java.io.OutputStream;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
 import java.util.UUID;
-import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -29,39 +25,21 @@ final class LifeMailIndex {
             .put("patch", patch));
     }
 
-    static void upsert(MailHost.IndexSession session, String owner, MailMessage item, Instant now)
-        throws IOException, JSONException {
-        if (!usable(session, owner, now)) throw new IOException("A signed-in Lemma session is required");
-        byte[] payload = request(item).toString().getBytes(StandardCharsets.UTF_8);
-        HttpsURLConnection connection = (HttpsURLConnection) session.origin()
-            .resolve("/rest/v1/rpc/life_command").toURL().openConnection();
-        try {
-            connection.setInstanceFollowRedirects(false);
-            connection.setRequestMethod("POST");
-            connection.setRequestProperty("Content-Type", "application/json");
-            connection.setRequestProperty("apikey", session.publishableKey());
-            connection.setRequestProperty("Authorization", "Bearer " + session.accessToken());
-            connection.setConnectTimeout(12000);
-            connection.setReadTimeout(15000);
-            connection.setFixedLengthStreamingMode(payload.length);
-            connection.setDoOutput(true);
-            try (OutputStream output = connection.getOutputStream()) {
-                output.write(payload);
-            }
-            int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) throw new IOException("Mail index write failed");
-        } finally {
-            connection.disconnect();
+    static void upsert(MailHost host, String owner, MailMessage item) throws IOException, JSONException {
+        JSONObject request = request(item);
+        String operation = request.getJSONObject("p").getString("operationId");
+        JSONObject receipt = host.writeMailIndex(owner, request);
+        if (receipt == null || !"applied".equals(receipt.optString("status"))
+            || !operation.equals(receipt.optString("operationId")) || !validId(receipt.optString("id"))) {
+            throw new IOException("Mail index write was not acknowledged");
         }
     }
 
-    private static boolean usable(MailHost.IndexSession session, String owner, Instant now) {
-        if (session == null || !owner.equals(session.ownerId()) || session.expiresAt() == null
-            || !session.expiresAt().isAfter(now.plusSeconds(30))
-            || session.accessToken() == null || session.accessToken().isEmpty()
-            || session.publishableKey() == null || session.publishableKey().isEmpty()) return false;
-        URI origin = session.origin();
-        return origin != null && "https".equals(origin.getScheme()) && origin.getHost() != null
-            && origin.getUserInfo() == null && origin.getQuery() == null && origin.getFragment() == null;
+    private static boolean validId(String id) {
+        try {
+            return UUID.fromString(id).toString().equals(id);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 }

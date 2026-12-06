@@ -33,10 +33,20 @@ public final class ImscMailJob extends JobService {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Map<Integer, Running> running = new HashMap<>();
 
+    /** Restores persisted work when Android starts the process, including while signed out. */
+    public static void restore(Context context) {
+        scheduleCacheExpiry(context);
+        schedulePeriodic(context);
+    }
+
+    /** Status for the active Lemma owner, without reading any saved login fields. */
+    public static boolean isConnected(Context context) {
+        return connected(context) != null;
+    }
+
     /** Refreshes the enabled inbox and checks its cache when the host opens. */
     public static void onAppOpened(Context context) {
-        scheduleCacheExpiry(context);
-        schedule(context, PERIODIC);
+        restore(context);
         schedule(context, ON_OPEN);
     }
 
@@ -49,9 +59,14 @@ public final class ImscMailJob extends JobService {
     }
 
     private static synchronized void schedule(Context context, int id) {
-        if (id == PERIODIC ? connected(context) == null : !Files.isDirectory(cachePath(context))) return;
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (scheduler == null || scheduler.getPendingJob(id) != null) return;
+        Path cache = cachePath(context);
+        try {
+            if (id == PERIODIC ? !MailVault.hasAccounts(cache) : !Files.isDirectory(cache)) return;
+        } catch (IOException unavailable) {
+            return;
+        }
         JobInfo.Builder config = new JobInfo.Builder(id, new ComponentName(context, ImscMailJob.class));
         if (id == ON_OPEN) config.setMinimumLatency(0);
         else config.setPeriodic(PERIOD).setPersisted(true);
@@ -115,8 +130,7 @@ public final class ImscMailJob extends JobService {
             MailIndexSync sync = new MailIndexSync(connection.vault(), new ImapReadClient(connection.server()));
             MailIndexSync.Result result = sync.run(
                 () -> connection.current() && (id == ON_OPEN || wifi()),
-                row -> LifeMailIndex.upsert(connection.host().mailIndexSession(), connection.owner(), row,
-                    Instant.now()), Instant.now());
+                row -> LifeMailIndex.upsert(connection.host(), connection.owner(), row), Instant.now());
             return result.status() == MailIndexSync.Status.RETRY;
         } catch (IOException | GeneralSecurityException unavailable) {
             return false;

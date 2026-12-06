@@ -95,6 +95,9 @@ const aapt = join(sdk, 'build-tools', '36.0.0', 'aapt');
 const badging = run(aapt, 'dump', 'badging', apk);
 const packageName = /^package: name='([^']+)'/m.exec(badging)?.[1];
 assert.equal(packageName, appId, 'APK application ID');
+const permissions = run(aapt, 'dump', 'permissions', apk);
+assert(!permissions.includes('android.permission.PACKAGE_USAGE_STATS'), 'Community must not request Usage Access');
+assert(!permissions.includes('android.permission.health.'), 'Community must not request Health Connect access');
 
 const installation = adb('install', apk);
 assert.match(installation, /(?:^|\n)Success$/u, 'APK installation');

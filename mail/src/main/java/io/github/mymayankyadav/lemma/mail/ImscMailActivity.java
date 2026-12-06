@@ -23,6 +23,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class ImscMailActivity extends Activity {
+    public static final String EXTRA_OWNER = "io.github.mymayankyadav.lemma.mail.OWNER";
+
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private MailHost host;
     private MailHost.Server server;
@@ -50,8 +52,8 @@ public final class ImscMailActivity extends Activity {
         if (getApplication() instanceof MailHost application) {
             host = application;
             server = host.imscServer();
-            owner = state == null ? host.mailOwnerId() : state.getString("owner");
-            if (server != null && owner != null && !owner.isEmpty()) {
+            owner = getIntent().getStringExtra(EXTRA_OWNER);
+            if (server != null && owner != null && owner.equals(host.mailOwnerId())) {
                 vault = new MailVault(getNoBackupFilesDir().toPath().resolve("imsc-mail"), owner, server, AndroidMailKey::get);
                 imap = new ImapReadClient(server);
             }
@@ -81,12 +83,8 @@ public final class ImscMailActivity extends Activity {
                     // A later body read will enforce the encrypted expiry again.
                 }
             });
+            if (state == null && !vault.hasAccount()) askForLogin();
         }
-    }
-
-    @Override protected void onSaveInstanceState(Bundle state) {
-        state.putString("owner", owner);
-        super.onSaveInstanceState(state);
     }
 
     @Override protected void onResume() {
@@ -204,7 +202,7 @@ public final class ImscMailActivity extends Activity {
         start("Reading inbox index…", () -> {
             MailIndexSync task = new MailIndexSync(vault, imap);
             MailIndexSync.Result result = task.run(this::current,
-                message -> LifeMailIndex.upsert(host.mailIndexSession(), owner, message, Instant.now()),
+                message -> LifeMailIndex.upsert(host, owner, message),
                 Instant.now());
             finish("", () -> showForLogin(result.revision(), () -> {
                 clearStaleInbox(result.revision());

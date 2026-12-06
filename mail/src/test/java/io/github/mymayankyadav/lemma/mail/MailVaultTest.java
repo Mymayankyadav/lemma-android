@@ -168,10 +168,12 @@ public final class MailVaultTest {
         MailVault.runWhenNoAccounts(root, cancellations::incrementAndGet);
         assertFalse(second.hasAccount());
         assertTrue(first.hasAccount());
+        assertTrue(MailVault.hasAccounts(root));
         assertEquals(0, cancellations.get());
 
         first.disconnect();
         MailVault.runWhenNoAccounts(root, cancellations::incrementAndGet);
+        assertFalse(MailVault.hasAccounts(root));
         assertEquals(1, cancellations.get());
     }
 

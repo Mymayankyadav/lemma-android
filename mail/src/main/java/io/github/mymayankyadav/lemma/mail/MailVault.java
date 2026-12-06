@@ -61,17 +61,22 @@ final class MailVault {
 
     static void runWhenNoAccounts(Path cache, Runnable action) throws IOException {
         synchronized (STORAGE_LOCK) {
-            if (Files.isDirectory(cache, LinkOption.NOFOLLOW_LINKS)) {
-                try (DirectoryStream<Path> scopes = Files.newDirectoryStream(cache)) {
-                    for (Path scope : scopes) {
-                        if (Files.isDirectory(scope, LinkOption.NOFOLLOW_LINKS)
-                            && Files.isRegularFile(scope.resolve(AUTH), LinkOption.NOFOLLOW_LINKS)) {
-                            return;
-                        }
+            if (!hasAccounts(cache)) action.run();
+        }
+    }
+
+    static boolean hasAccounts(Path cache) throws IOException {
+        synchronized (STORAGE_LOCK) {
+            if (!Files.isDirectory(cache, LinkOption.NOFOLLOW_LINKS)) return false;
+            try (DirectoryStream<Path> scopes = Files.newDirectoryStream(cache)) {
+                for (Path scope : scopes) {
+                    if (Files.isDirectory(scope, LinkOption.NOFOLLOW_LINKS)
+                        && Files.isRegularFile(scope.resolve(AUTH), LinkOption.NOFOLLOW_LINKS)) {
+                        return true;
                     }
                 }
             }
-            action.run();
+            return false;
         }
     }
 
