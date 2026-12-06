@@ -6,6 +6,7 @@ import android.content.Intent;
 import io.github.mymayankyadav.lemma.mail.ImscMailActivity;
 import io.github.mymayankyadav.lemma.mail.ImscMailJob;
 import io.github.mymayankyadav.lemma.mail.MailHost;
+import io.github.mymayankyadav.lemma.mail.MailSession;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -17,6 +18,7 @@ public final class CanaryMailModule {
     }
 
     public static void onSessionChanged(Context context) {
+        MailSession.changed();
         if (ImscMailJob.isConnected(context)) ImscMailJob.onAppOpened(context);
     }
 

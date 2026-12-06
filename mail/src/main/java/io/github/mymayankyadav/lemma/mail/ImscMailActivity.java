@@ -37,7 +37,10 @@ public final class ImscMailActivity extends Activity {
     private Button inbox;
     private Button disconnect;
     private MailIndexSync.Result inboxIndex;
+    private AlertDialog loginDialog;
+    private AlertDialog inboxDialog;
     private AlertDialog preview;
+    private volatile MailSession sessionView;
     private boolean busy;
     private String openedRevision;
     private volatile boolean closed;
@@ -73,8 +76,9 @@ public final class ImscMailActivity extends Activity {
         scroll.addView(content);
         setContentView(scroll);
         if (vault != null) vault.addAccountListener(onAccountChanged);
+        sessionView = MailSession.watch(this::current, this::runOnUiThread, this::sessionEnded);
         refresh();
-        if (vault != null) {
+        if (current()) {
             ImscMailJob.scheduleCacheExpiry(this);
             worker.execute(() -> {
                 try {
@@ -97,7 +101,9 @@ public final class ImscMailActivity extends Activity {
     }
 
     private boolean current() {
-        return !closed && vault != null && owner.equals(host.mailOwnerId()) && server.equals(host.imscServer());
+        MailSession view = sessionView;
+        return !closed && (view == null || view.active()) && vault != null
+            && owner.equals(host.mailOwnerId()) && server.equals(host.imscServer());
     }
 
     private String refresh() {
@@ -128,9 +134,29 @@ public final class ImscMailActivity extends Activity {
     private void clearStaleInbox(String revision) {
         if (inboxIndex == null || inboxIndex.revision().equals(revision)) return;
         inboxIndex = null;
-        if (preview == null) return;
-        preview.dismiss();
+        if (inboxDialog != null) inboxDialog.dismiss();
+        inboxDialog = null;
+        if (preview != null) preview.dismiss();
         preview = null;
+    }
+
+    private void dismissPrivateViews() {
+        inboxIndex = null;
+        if (loginDialog != null) loginDialog.dismiss();
+        loginDialog = null;
+        if (inboxDialog != null) inboxDialog.dismiss();
+        inboxDialog = null;
+        if (preview != null) preview.dismiss();
+        preview = null;
+    }
+
+    private void sessionEnded() {
+        if (closed) return;
+        closed = true;
+        dismissPrivateViews();
+        // Let already queued work close native credential buffers; current() rejects its results.
+        worker.shutdown();
+        finish();
     }
 
     private void askForLogin() {
@@ -147,7 +173,11 @@ public final class ImscMailActivity extends Activity {
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save", null)
             .create();
-        dialog.setOnDismissListener(v -> password.getText().clear());
+        loginDialog = dialog;
+        dialog.setOnDismissListener(v -> {
+            password.getText().clear();
+            if (loginDialog == dialog) loginDialog = null;
+        });
         dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
             if (!current()) {
                 dialog.dismiss();
@@ -220,9 +250,14 @@ public final class ImscMailActivity extends Activity {
         if (!current() || busy || shown == null || shown.recent().isEmpty()) return;
         showForLogin(shown.revision(), () -> {
             String[] subjects = shown.recent().stream().map(MailMessage::subject).toArray(String[]::new);
-            preview = new AlertDialog.Builder(this).setTitle("IMSc inbox")
-                .setItems(subjects, (dialog, index) -> openBody(shown.revision(), shown.recent().get(index)))
-                .show();
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("IMSc inbox")
+                .setItems(subjects, (selected, index) -> openBody(shown.revision(), shown.recent().get(index)))
+                .create();
+            inboxDialog = dialog;
+            dialog.setOnDismissListener(dismissed -> {
+                if (inboxDialog == dialog) inboxDialog = null;
+            });
+            dialog.show();
         });
     }
 
@@ -321,8 +356,9 @@ public final class ImscMailActivity extends Activity {
 
     @Override protected void onDestroy() {
         closed = true;
+        if (sessionView != null) sessionView.close();
         if (vault != null) vault.removeAccountListener(onAccountChanged);
-        clearStaleInbox(null);
+        dismissPrivateViews();
         worker.shutdown();
         super.onDestroy();
     }
