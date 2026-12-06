@@ -20,11 +20,27 @@ public final class MailCredentialTest {
         }
     }
 
+    @Test public void redactsCodeSubjectsRegardlessOfLabelOrValueSyntax() {
+        try (MailCredential credential = new MailCredential("fixture-user", "native-test-secret".toCharArray())) {
+            for (String subject : List.of(
+                    "Auth code: 482913",
+                    "Recovery code: 511482",
+                    "Authorization code: 813362",
+                    "Backup code: 360841",
+                    "Your recovery code is ZDPQWX",
+                    "Your rescue codes: violet maple river",
+                    "Synthetic code review 2026",
+                    "Course code: CS101")) {
+                assertEquals("(Redacted subject)", credential.filterSubject(subject));
+            }
+        }
+    }
+
     @Test public void preservesOrdinaryNonCredentialSubjects() {
         try (MailCredential credential = new MailCredential("fixture-user", "native-test-secret".toCharArray())) {
             assertEquals("Synthetic seminar notice", credential.filterSubject("Synthetic seminar notice"));
-            assertEquals("Your Example code is ready for review in 2026",
-                credential.filterSubject("Your Example code is ready for review in 2026"));
+            assertEquals("Draft seminar programme is ready for review in 2026",
+                credential.filterSubject("Draft seminar programme is ready for review in 2026"));
         }
     }
 }

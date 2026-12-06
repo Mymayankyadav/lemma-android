@@ -132,8 +132,13 @@ public final class ImapReadClientTest {
             new Subject("Your Example code is 792461", "792461"),
             new Subject("Use 123456 to verify your email address", "123456"),
             new Subject("Your Apple Account Code is: 654321", "654321"),
+            new Subject("Auth code: 482913", "482913"),
+            new Subject("Recovery code: 511482", "511482"),
+            new Subject("Authorization code: 813362", "813362"),
+            new Subject("Backup code: 360841", "360841"),
+            new Subject("Your recovery code is ZDPQWX", "ZDPQWX"),
             new Subject("528416", "528416"),
-            new Subject("Your Example code is ready for review in 2026", null));
+            new Subject("Draft seminar programme is ready for review in 2026", null));
         List<Inbox> inboxes = new ArrayList<>();
         for (Subject subject : subjects) {
             int uid = 42 + inboxes.size();

@@ -9,20 +9,16 @@ final class MailCredential implements AutoCloseable {
     private static final Pattern DASH = Pattern.compile("\\p{Pd}");
     private static final Pattern SPACE = Pattern.compile("[\\s\\p{Z}\\p{Cc}]+");
     private static final String NUMERIC_CODE = "(?:\\p{Nd}[ -]*){4,8}";
-    private static final String CODE_VALUE = "(?:" + NUMERIC_CODE
-        + "|(?=[\\p{L}\\p{Nd}]{0,11}\\p{Nd})[\\p{L}\\p{Nd}]{4,12})";
-    private static final String YOUR_CODE = "your (?:[\\p{L}\\p{Nd}.'’&-]+ ){0,4}code";
+    // Codes may be numeric, alphabetic or recovery phrases. Do not guess a secret's grammar or
+    // require a known issuer/label: ambiguous code subjects are intentionally kept off the index.
     private static final Pattern AUTH_SUBJECT = Pattern.compile(
         "\\bo[. _-]*t[. _-]*p(?=\\b|\\p{Nd}|_)"
-        + "|\\b(?:pass[ -]?codes?|passwords?|pin|cvv|[2m]fa|magic[ -]link"
+        + "|\\b(?:codes?|pass[ -]?codes?|passwords?|pin|cvv|[2m]fa|magic[ -]link"
         + "|(?:one[ -]?time|verification|confirmation|authentication|security|access|log[ -]?in|sign[ -]?in"
         + "|two[ -]?factor)[ -]+(?:codes?|numbers?|tokens?|pin)"
         + "|use [\\p{Nd} -]{4,20} to (?:continue|sign[ -]?in|log[ -]?in))\\b"
         + "|\\b(?:verify|authenticate|sign[ -]?(?:in|up)|log[ -]?in"
         + "|confirm (?:your )?(?:email|account|identity|phone))\\b"
-        + "|\\b" + YOUR_CODE + "(?: +is)? *[:=\\-]? *" + CODE_VALUE + "\\b"
-        + "|\\b" + CODE_VALUE + " is " + YOUR_CODE + "\\b"
-        + "|^code *[:=] *" + CODE_VALUE + "\\b"
         + "|ओटीपी|पासवर्ड|सत्यापन कोड|पिन|सीवीवी", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern CODE_ONLY = Pattern.compile(NUMERIC_CODE + "[.!]?");
 
