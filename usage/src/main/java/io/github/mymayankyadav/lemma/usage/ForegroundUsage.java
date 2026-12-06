@@ -91,8 +91,8 @@ final class ForegroundUsage {
         boolean[] validResumes = new boolean[transitions.size()];
         boolean[] closesResume = new boolean[transitions.size()];
         for (int i = 0; i < transitions.size(); i++) {
-            match(transitions.get(i), i, context.requiredLiveAfter()[i], context.resumeBeforePause()[i],
-                validResumes, closesResume);
+            match(transitions.get(i), i, context.requiredLiveAfter()[i], context.requiredResumedAfter()[i],
+                context.resumeBeforePause()[i], validResumes, closesResume);
         }
         retainOpenResumes(validResumes);
         clearLifecycle();
@@ -107,8 +107,8 @@ final class ForegroundUsage {
         return Collections.unmodifiableList(rows);
     }
 
-    private void match(Transition transition, int index, int requiredLiveAfter, boolean resumeBeforePause,
-            boolean[] validResumes, boolean[] closesResume) {
+    private void match(Transition transition, int index, int requiredLiveAfter, int requiredResumedAfter,
+            boolean resumeBeforePause, boolean[] validResumes, boolean[] closesResume) {
         Activity activity = transition.activity();
         switch (transition.event()) {
             case RESUMED -> {
@@ -132,8 +132,10 @@ final class ForegroundUsage {
                 if (activity != null) {
                     // Preserve a paused instance only if the later resume can reuse it. When the
                     // later events require a new instance, this stop belongs to the paused one.
+                    // A resumed sibling required by later pauses must also remain foreground.
                     int live = active.getOrDefault(activity, 0) + pendingPauses.getOrDefault(activity, 0);
-                    if (resumeBeforePause && live > requiredLiveAfter + 1 && active.containsKey(activity)) {
+                    if (resumeBeforePause && live > requiredLiveAfter + 1
+                            && active.getOrDefault(activity, 0) > requiredResumedAfter) {
                         matchClose(activity, index, validResumes, closesResume);
                     } else if (!decrement(pendingPauses, activity)) matchClose(activity, index, validResumes, closesResume);
                 }
@@ -192,6 +194,7 @@ final class ForegroundUsage {
         // Public usage events identify the class. Reuse a paused instance on RESUMED unless later
         // events for that class need an additional instance to account for a pause or stop.
         int[] requiredLiveAfter = new int[transitions.size()];
+        int[] requiredResumedAfter = new int[transitions.size()];
         boolean[] resumeBeforePause = new boolean[transitions.size()];
         Map<Activity, ActivityRequirements> requirements = new HashMap<>();
         Map<Activity, Event> nextStateChange = new HashMap<>();
@@ -205,6 +208,7 @@ final class ForegroundUsage {
             if (activity == null) continue;
             ActivityRequirements after = requirements.getOrDefault(activity, ActivityRequirements.NONE);
             requiredLiveAfter[i] = after.live();
+            requiredResumedAfter[i] = after.resumed();
             resumeBeforePause[i] = nextStateChange.get(activity) == Event.RESUMED;
             ActivityRequirements before = switch (transition.event()) {
                 case RESUMED -> {
@@ -219,14 +223,14 @@ final class ForegroundUsage {
                 nextStateChange.put(activity, transition.event());
             }
         }
-        return new LifecycleContext(requiredLiveAfter, resumeBeforePause);
+        return new LifecycleContext(requiredLiveAfter, requiredResumedAfter, resumeBeforePause);
     }
 
     private record Activity(String app, String name) {}
 
     private record Transition(long time, Event event, Activity activity) {}
 
-    private record LifecycleContext(int[] requiredLiveAfter, boolean[] resumeBeforePause) {}
+    private record LifecycleContext(int[] requiredLiveAfter, int[] requiredResumedAfter, boolean[] resumeBeforePause) {}
 
     private record ActivityRequirements(int resumed, int live) {
         private static final ActivityRequirements NONE = new ActivityRequirements(0, 0);
