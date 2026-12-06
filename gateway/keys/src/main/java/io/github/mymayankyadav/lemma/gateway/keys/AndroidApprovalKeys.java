@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
+import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.KeyStore;
 import java.security.PrivateKey;
@@ -26,6 +27,8 @@ final class AndroidApprovalKeys {
     static final String APPROVAL_ALIAS = "lemma.a18.local.v1.approval";
     static final String GUARD_ALIAS = "lemma.a18.local.v1.enrollment-guard";
     private static final String PROBE_ALIAS = "lemma.a18.local.v1.enrollment-probe";
+    private static final String NO_BIOMETRIC_SIDS =
+        "At least one biometric must be enrolled to create keys requiring user authentication for every use";
     static final int BIOMETRIC = KeyProperties.AUTH_BIOMETRIC_STRONG;
     static final int CREDENTIAL = KeyProperties.AUTH_DEVICE_CREDENTIAL;
     private static final Object KEY_LOCK = new Object();
@@ -159,37 +162,42 @@ final class AndroidApprovalKeys {
         var manager = context.getSystemService(BiometricManager.class);
         if (manager == null) throw new InvalidKeyException("Biometric enrollment state is unavailable");
         return needsGuard(manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG), guarded,
-            Build.VERSION.SDK_INT, () -> probeLegacyEnrollment(store));
+            Build.VERSION.SDK_INT, () -> probeEnrollment(store));
     }
 
-    static boolean needsGuard(int status, boolean guarded, int sdk, EnrollmentProbe legacyProbe)
+    static boolean needsGuard(int status, boolean guarded, int sdk, EnrollmentProbe probe)
             throws GeneralSecurityException {
+        // An unused sensor can report NONE_ENROLLED while another strong sensor is enrolled.
+        // On Android 13+ Keystore checks the current SIDs on the existing guard.
+        if (guarded && sdk >= 33) return true;
         // Lockout and app opt-out still indicate an enrolled strong biometric.
         // Android can route the prompt to the device credential while the guard protects enrollment.
         if (status == BiometricManager.BIOMETRIC_SUCCESS
                 || status == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT
                 || status == BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS) return true;
+        // Legacy guard checks can accept an empty SID list. An unguarded key also needs
+        // this probe to detect a first enrollment on a currently unavailable sensor.
+        if (probe.hasEnrollment()) return true;
         if (status == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
-                || status == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE) return false;
-        if (status == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE && guarded) {
-            // Older Keystore versions can consider a per-use guard usable when the SID set is empty.
-            // Key generation requires a current biometric SID even on those versions.
-            if (sdk < 33) legacyProbe.requireEnrollment();
-            return true;
-        }
+                || status == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE
+                || status == BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED) return false;
         throw new InvalidKeyException("Strong biometric enrollment state is unavailable");
     }
 
     @FunctionalInterface
     interface EnrollmentProbe {
-        void requireEnrollment() throws GeneralSecurityException;
+        boolean hasEnrollment() throws GeneralSecurityException;
     }
 
-    private void probeLegacyEnrollment(KeyStore store) throws GeneralSecurityException {
+    private boolean probeEnrollment(KeyStore store) throws GeneralSecurityException {
         store.deleteEntry(PROBE_ALIAS);
         try {
             AndroidDeviceKeys.generateSigningKey(context, store, PROBE_ALIAS, BIOMETRIC);
-        } catch (IllegalStateException e) {
+            return true;
+        } catch (InvalidAlgorithmParameterException | IllegalStateException e) {
+            // AOSP wraps the no-SID error during key initialization.
+            Throwable cause = e instanceof InvalidAlgorithmParameterException ? e.getCause() : e;
+            if (cause instanceof IllegalStateException && NO_BIOMETRIC_SIDS.equals(cause.getMessage())) return false;
             throw new InvalidKeyException("Could not confirm a current strong biometric enrollment", e);
         } finally {
             store.deleteEntry(PROBE_ALIAS);

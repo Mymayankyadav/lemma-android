@@ -40,30 +40,43 @@ public final class ApprovalTest {
 
     private static void checkBiometricAvailability() throws Exception {
         int unavailable = BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE;
-        var probes = new AtomicInteger();
-        check(AndroidApprovalKeys.needsGuard(unavailable, true, 33, probes::incrementAndGet),
+        int noneEnrolled = BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED;
+        AndroidApprovalKeys.EnrollmentProbe unexpectedProbe = () -> {
+            throw new AssertionError("Enrollment can be checked without a temporary key");
+        };
+        check(AndroidApprovalKeys.needsGuard(noneEnrolled, true, 33, unexpectedProbe),
+            "an unused sensor's prompt status discarded the enrolled sensor's guard");
+        check(AndroidApprovalKeys.needsGuard(unavailable, true, 36, unexpectedProbe),
             "temporary sensor outage bypassed the guard");
-        check(probes.get() == 0, "modern Keystore needs no extra probe");
         for (int sdk : new int[]{30, 31, 32}) {
-            check(AndroidApprovalKeys.needsGuard(unavailable, true, sdk, probes::incrementAndGet),
+            check(AndroidApprovalKeys.needsGuard(noneEnrolled, true, sdk, () -> true),
+                "legacy prompt status discarded the enrolled sensor's guard");
+            check(!AndroidApprovalKeys.needsGuard(noneEnrolled, true, sdk, () -> false),
+                "legacy guard accepted a confirmed empty enrollment");
+            check(AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> true),
                 "legacy sensor outage rejected a measured enrollment");
-            expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> {
-                throw new InvalidKeyException("No biometric SID");
-            }));
+            expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> false));
         }
-        check(probes.get() == 3, "legacy device did not check current enrollment");
-        expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, false, 33, probes::incrementAndGet));
         for (int status : new int[]{BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT,
                 BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS}) {
-            check(AndroidApprovalKeys.needsGuard(status, true, 36, probes::incrementAndGet),
+            check(AndroidApprovalKeys.needsGuard(status, true, 36, unexpectedProbe),
                 "an enrolled but unusable sensor blocked device credential fallback");
-            check(AndroidApprovalKeys.needsGuard(status, false, 36, probes::incrementAndGet),
+            check(AndroidApprovalKeys.needsGuard(status, false, 36, unexpectedProbe),
                 "an enrolled but unusable sensor bypassed the first enrollment guard");
         }
-        check(probes.get() == 3, "an enrolled sensor status needed an extra enrollment probe");
-        check(!AndroidApprovalKeys.needsGuard(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED, true, 36,
-                probes::incrementAndGet),
-            "biometric removal confused with sensor outage");
+        check(AndroidApprovalKeys.needsGuard(noneEnrolled, false, 36, () -> true),
+            "credential-only key missed an unavailable first biometric");
+        check(!AndroidApprovalKeys.needsGuard(noneEnrolled, false, 36, () -> false),
+            "credential-only phone with no enrollment needs no guard");
+        check(!AndroidApprovalKeys.needsGuard(BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE, false, 30, () -> false),
+            "phone without biometric hardware needs no guard");
+        check(!AndroidApprovalKeys.needsGuard(BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED,
+                false, 36, () -> false),
+            "phone with no remaining strong biometric needs no guard after a sensor downgrade");
+        expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, false, 33, () -> false));
+        expectInvalid(() -> AndroidApprovalKeys.needsGuard(noneEnrolled, true, 32, () -> {
+            throw new InvalidKeyException("Biometric enrollment probe failed");
+        }));
     }
 
     private static void checkVector(String[] fields) throws Exception {
