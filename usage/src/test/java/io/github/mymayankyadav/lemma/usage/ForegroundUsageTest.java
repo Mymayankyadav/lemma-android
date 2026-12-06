@@ -74,6 +74,32 @@ public final class ForegroundUsageTest {
         assertMinutes(1);
     }
 
+    @Test public void successivePausedFirstInstancesDoNotLeaveAGhostAfterBothStop() {
+        totals.accept(-MINUTE, STARTUP, null, null);
+        totals.accept(0, PAUSED, APP, ACTIVITY);
+        totals.accept(MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(2 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(4 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(5 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(6 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(3);
+    }
+
+    @Test public void severalLaterPausedFirstInstancesCanSupplyTheRequiredLiveCount() {
+        totals.accept(-MINUTE, STARTUP, null, null);
+        totals.accept(0, PAUSED, APP, ACTIVITY);
+        totals.accept(MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(2 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(4 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(5 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(6 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(7 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(8 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(4);
+    }
+
     @Test public void pausedFirstSiblingKeepsTheResumedInstanceForeground() {
         totals.accept(-MINUTE, RESET, null, null);
         totals.accept(0, RESUMED, APP, ACTIVITY);

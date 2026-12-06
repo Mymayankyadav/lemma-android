@@ -115,7 +115,10 @@ final class ForegroundUsage {
                 if (activity != null) {
                     int resumed = active.getOrDefault(activity, 0);
                     int paused = pendingPauses.getOrDefault(activity, 0);
-                    if (resumed + paused >= requiredLiveAfter) decrement(pendingPauses, activity);
+                    // A later pause deficit forces additional paused-first instances. Those
+                    // supply live instances without retaining a redundant paused sibling now.
+                    int forcedPausedStarts = Math.max(0, requiredResumedAfter - (resumed + 1));
+                    if (resumed + paused + forcedPausedStarts >= requiredLiveAfter) decrement(pendingPauses, activity);
                     active.put(activity, resumed + 1);
                     resumes.computeIfAbsent(activity, ignored -> new ArrayDeque<>()).addLast(index);
                 }
@@ -123,8 +126,12 @@ final class ForegroundUsage {
             case PAUSED -> {
                 if (activity != null) {
                     // Later stops can require a new paused-first instance alongside a resumed one.
-                    int live = active.getOrDefault(activity, 0) + pendingPauses.getOrDefault(activity, 0);
-                    if (live >= requiredLiveAfter) matchClose(activity, index, validResumes, closesResume);
+                    int resumed = active.getOrDefault(activity, 0);
+                    int live = resumed + pendingPauses.getOrDefault(activity, 0);
+                    int forcedPausedStarts = Math.max(0, requiredResumedAfter - Math.max(0, resumed - 1));
+                    if (live + forcedPausedStarts >= requiredLiveAfter) {
+                        matchClose(activity, index, validResumes, closesResume);
+                    }
                     pendingPauses.merge(activity, 1, Integer::sum);
                 }
             }
