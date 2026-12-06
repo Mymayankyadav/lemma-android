@@ -30,13 +30,17 @@ import kotlin.coroutines.intrinsics.IntrinsicsKt;
 
 /** Health Connect deduplicates sources and returns only the three requested aggregate metrics. */
 final class HealthConnectSource implements HealthSync.Source {
+    static final String STEPS = "android.permission.health.READ_STEPS";
+    static final String SLEEP = "android.permission.health.READ_SLEEP";
+    static final String EXERCISE = "android.permission.health.READ_EXERCISE";
     static final Set<String> BASIC = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-        "android.permission.health.READ_STEPS", "android.permission.health.READ_SLEEP",
-        "android.permission.health.READ_EXERCISE")));
+        STEPS, SLEEP, EXERCISE)));
     static final String BACKGROUND = HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND;
     static final String HISTORY = HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY;
     static final int BACKGROUND_FEATURE = HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND;
     static final int HISTORY_FEATURE = HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_HISTORY;
+
+    record Permissions(boolean available, Set<String> granted, boolean background, boolean history) {}
 
     private final BooleanSupplier available;
     private final Supplier<HealthConnectClient> client;
@@ -66,12 +70,19 @@ final class HealthConnectSource implements HealthSync.Source {
 
     @Override
     public HealthSync.Access access() throws IOException, InterruptedException {
-        if (!available()) return new HealthSync.Access(false, false, false);
+        Permissions permissions = permissions();
+        return new HealthSync.Access(permissions.available(), permissions.granted().containsAll(BASIC),
+            permissions.background());
+    }
+
+    Permissions permissions() throws IOException, InterruptedException {
+        if (!available()) return new Permissions(false, Collections.emptySet(), false, false);
         try {
             HealthConnectClient connect = client.get();
             Set<String> granted = await(connect.getPermissionController()::getGrantedPermissions);
-            return new HealthSync.Access(true, granted.containsAll(BASIC),
-                supports(connect, BACKGROUND_FEATURE) && granted.contains(BACKGROUND));
+            return new Permissions(true, granted,
+                granted.contains(BACKGROUND) && supports(connect, BACKGROUND_FEATURE),
+                granted.contains(HISTORY) && supports(connect, HISTORY_FEATURE));
         } catch (IllegalStateException serviceChanged) {
             throw new IOException(serviceChanged);
         }

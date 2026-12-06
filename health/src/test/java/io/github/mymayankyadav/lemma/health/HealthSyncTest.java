@@ -115,6 +115,13 @@ public final class HealthSyncTest {
         assertEquals(List.of(new HealthHost.Day(DAY, 0L, null, null)), rows);
     }
 
+    @Test public void invalidProviderDurationDoesNotCrashOrUpload() {
+        enabled = true;
+        source.totals = new HealthSync.Totals(8432L, Duration.ofMinutes((long) Integer.MAX_VALUE + 1), null);
+        assertEquals(RETRY, run(false));
+        assertTrue(rows.isEmpty());
+    }
+
     private HealthSync.Result run(boolean background) {
         return sync.sync("owner-a", DAY, TODAY, ZONE, background);
     }

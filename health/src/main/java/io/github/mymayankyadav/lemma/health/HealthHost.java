@@ -5,6 +5,11 @@ import java.time.LocalDate;
 
 /** Implemented by the host application so Android can start a job after recreating its process. */
 public interface HealthHost {
+    /** Oldest day accepted by Core, whose date is in UTC. */
+    static LocalDate firstUploadDay(LocalDate utcToday) {
+        return utcToday.minusDays(30);
+    }
+
     /** The current signed-in account, or null when signed out. */
     String healthOwnerId();
 

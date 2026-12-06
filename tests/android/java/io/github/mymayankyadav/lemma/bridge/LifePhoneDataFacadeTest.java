@@ -1,0 +1,120 @@
+package io.github.mymayankyadav.lemma.bridge;
+
+import static org.junit.Assert.*;
+
+import android.app.Activity;
+import com.getcapacitor.Bridge;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PluginCall;
+import io.github.mymayankyadav.lemma.lifedata.PhoneDataProvider;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import org.json.JSONObject;
+import org.junit.Test;
+
+public final class LifePhoneDataFacadeTest {
+    private static final class Backend implements PhoneDataProvider {
+        final List<String> methods = new ArrayList<>();
+        Consumer<JSONObject> pending;
+        @Override public void phoneDataCall(String method, Activity activity, JSONObject arguments,
+                BooleanSupplier current, Consumer<JSONObject> reply) {
+            methods.add(method);
+            pending = reply;
+        }
+        @Override public void phoneDataCapabilities(Activity activity, BooleanSupplier current,
+                Consumer<JSONObject> reply) {
+            reply.accept(new JSObject().put("health", new JSObject().put("available", true).put("permission", "not-asked"))
+                .put("usage", new JSObject().put("available", true).put("permission", "denied"))
+                .put("imap", new JSObject().put("available", true).put("permission", "granted")));
+        }
+        @Override public void phoneDataSessionChanged() {}
+    }
+
+    private static final class Facade extends LifeBridgeFacade {
+        final AtomicBoolean current = new AtomicBoolean(true);
+        PhoneDataProvider backend;
+        boolean enabled = true;
+        @Override protected void withCurrentSession(Bridge bridge, BiConsumer<Activity, BooleanSupplier> action,
+                Consumer<String> refuse) { action.accept(null, current::get); }
+        @Override protected boolean lifeEnabled(Activity activity) { return enabled; }
+        @Override protected PhoneDataProvider phoneDataProvider(Activity activity) { return backend; }
+    }
+
+    private static final class Reply extends PluginCall {
+        JSObject value;
+        int replies;
+        Reply(String method, JSObject args) { super(null, "LemmaLife", "af2", method, args); }
+        @Override public void resolve(JSObject value) { this.value = value; replies++; }
+    }
+
+    @Test public void dispatchesEveryPhoneDataMethodThroughTheInstalledBackend() throws Exception {
+        Facade facade = new Facade();
+        Backend backend = new Backend();
+        facade.backend = backend;
+        for (String method : List.of("healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
+                "mailImapStatus", "mailImapConnect")) {
+            Reply reply = new Reply(method, new JSObject());
+            LifeBridgeFacade.class.getMethod(method, PluginCall.class).invoke(facade, reply);
+            assertEquals(method, backend.methods.get(backend.methods.size() - 1));
+            backend.pending.accept(new JSObject().put("ok", true));
+            backend.pending.accept(new JSObject().put("ok", false));
+            assertEquals(1, reply.replies);
+            assertTrue(reply.value.getBoolean("ok"));
+        }
+    }
+
+    @Test public void communityAndDisabledBackendsRetainUnsupportedResults() throws Exception {
+        Facade facade = new Facade();
+        Reply community = new Reply("healthStatus", new JSObject());
+        facade.healthStatus(community);
+        assertEquals("unsupported", community.value.getString("error"));
+        Backend backend = new Backend();
+        facade.backend = backend;
+        facade.enabled = false;
+        Reply disabled = new Reply("usageStatus", new JSObject());
+        facade.usageStatus(disabled);
+        assertEquals("unsupported", disabled.value.getString("error"));
+        assertTrue(backend.methods.isEmpty());
+    }
+
+    @Test public void statusArgumentsAreRejectedBeforeCallingTheNativeBackend() throws Exception {
+        Facade facade = new Facade();
+        Backend backend = new Backend();
+        facade.backend = backend;
+        for (String method : List.of("healthStatus", "usageStatus", "mailImapStatus", "openUsageAccess")) {
+            Reply reply = new Reply(method, new JSObject().put("unexpected", true));
+            LifeBridgeFacade.class.getMethod(method, PluginCall.class).invoke(facade, reply);
+            assertEquals("invalid_request", reply.value.getString("error"));
+        }
+        assertTrue(backend.methods.isEmpty());
+    }
+
+    @Test public void sessionChangesInvalidateAnAsynchronousNativeReply() throws Exception {
+        Facade facade = new Facade();
+        Backend backend = new Backend();
+        facade.backend = backend;
+        Reply reply = new Reply("healthStatus", new JSObject());
+        facade.healthStatus(reply);
+        facade.current.set(false);
+        backend.pending.accept(new JSObject().put("ok", true));
+        assertEquals("state_changed", reply.value.getString("error"));
+        assertEquals(1, reply.replies);
+    }
+
+    @Test public void capabilitiesAdvertiseOnlyTheInstalledPhoneModules() throws Exception {
+        Facade facade = new Facade();
+        facade.backend = new Backend();
+        Reply reply = new Reply("lifeCapabilities", new JSObject());
+        facade.lifeCapabilities(reply);
+        JSONObject values = reply.value.getJSONObject("capabilities");
+        for (String name : List.of("health", "usage", "imap")) assertTrue(values.getJSONObject(name).getBoolean("available"));
+        assertFalse(values.getJSONObject("browser").getBoolean("available"));
+        assertFalse(values.getJSONObject("rulesSigning").getBoolean("available"));
+        assertEquals(3, reply.value.getInt("bridgeVersion"));
+        assertTrue(reply.value.getBoolean("enabled"));
+    }
+}

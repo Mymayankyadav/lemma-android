@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.health;
 
 import android.app.DatePickerDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.os.Bundle;
 import android.widget.Button;
@@ -12,6 +13,7 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.health.connect.client.PermissionController;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -31,29 +33,33 @@ public final class HealthSettingsActivity extends ComponentActivity {
     private Button sync;
     private Button date;
     private boolean syncing;
+    private String permissionEpoch;
 
     private final ActivityResultLauncher<Set<String>> requestBasic = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract(), granted -> {
-            refresh();
+            if (!completePermissionRequest()) return;
             status.setText(granted.containsAll(HealthConnectSource.BASIC)
                 ? "Health Connect access granted." : "Allow steps, sleep and exercise to sync Health.");
         });
 
     private final ActivityResultLauncher<Set<String>> requestBackground = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract(), granted -> {
-            if (!current() || !consent.enabled()) return;
+            if (!completePermissionRequest()) return;
             boolean allowed = granted.contains(HealthConnectSource.BACKGROUND);
             boolean scheduled = allowed && DailyHealthJob.schedule(this);
             consent.setBackground(scheduled);
+            if (scheduled) DailyHealthJob.onSessionChanged(this);
             refresh();
             status.setText(scheduled ? "Daily Health sync scheduled." : allowed
                 ? "Daily Health sync could not be scheduled." : "Background access was not granted.");
         });
 
     private final ActivityResultLauncher<Set<String>> requestHistory = registerForActivityResult(
-        PermissionController.createRequestPermissionResultContract(), granted -> status.setText(
-            granted.contains(HealthConnectSource.HISTORY) ? "Older Health history is available."
-                : "History access was not granted."));
+        PermissionController.createRequestPermissionResultContract(), granted -> {
+            if (!completePermissionRequest()) return;
+            status.setText(granted.contains(HealthConnectSource.HISTORY) ? "Older Health history is available."
+                : "History access was not granted.");
+        });
 
     @Override
     public void onCreate(Bundle state) {
@@ -61,9 +67,10 @@ public final class HealthSettingsActivity extends ComponentActivity {
         setTitle("Health");
         if (getApplication() instanceof HealthHost application) {
             host = application;
-            owner = state == null ? host.healthOwnerId() : state.getString("owner");
+            owner = state == null ? getIntent().getStringExtra(HealthSettings.EXTRA_OWNER) : state.getString("owner");
             if (owner != null) consent = new HealthConsent(this, owner);
         }
+        if (state != null) permissionEpoch = state.getString("permissionEpoch");
         source = new HealthConnectSource(this);
 
         LinearLayout content = new LinearLayout(this);
@@ -89,6 +96,7 @@ public final class HealthSettingsActivity extends ComponentActivity {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         state.putString("owner", owner);
+        state.putString("permissionEpoch", permissionEpoch);
         super.onSaveInstanceState(state);
     }
 
@@ -107,19 +115,14 @@ public final class HealthSettingsActivity extends ComponentActivity {
         boolean enabled = signedIn && consent.enabled();
         boolean available = signedIn && source.available();
         boolean usable = enabled && available;
-        if (signedIn) {
-            if (consent.hasAnyBackgroundOptIn()) {
-                DailyHealthJob.schedule(this);
-            } else {
-                DailyHealthJob.cancel(this);
-            }
-        }
+        boolean canRequest = usable && permissionEpoch == null;
+        if (signedIn) DailyHealthJob.restore(this);
         toggle.setEnabled(signedIn && (available || enabled));
         toggle.setText(enabled ? "Turn Health off" : "Turn Health on");
-        basic.setEnabled(usable);
-        background.setEnabled(usable && (consent.background() || source.supports(HealthConnectSource.BACKGROUND_FEATURE)));
+        basic.setEnabled(canRequest);
+        background.setEnabled(canRequest && (consent.background() || source.supports(HealthConnectSource.BACKGROUND_FEATURE)));
         background.setText(enabled && consent.background() ? "Turn background sync off" : "Allow daily background sync");
-        history.setEnabled(usable && source.supports(HealthConnectSource.HISTORY_FEATURE));
+        history.setEnabled(canRequest && source.supports(HealthConnectSource.HISTORY_FEATURE));
         sync.setEnabled(usable && !syncing);
         date.setEnabled(usable && !syncing);
         status.setText(!signedIn ? "Sign in to set up Health." : !available ? "Health Connect is unavailable."
@@ -132,7 +135,8 @@ public final class HealthSettingsActivity extends ComponentActivity {
             consent.setEnabled(false);
         } else if (source.available()) {
             consent.setEnabled(true);
-            requestBasic.launch(HealthConnectSource.BASIC);
+            request(0, HealthConnectSource.BASIC, requestBasic);
+            return;
         }
         refresh();
     }
@@ -149,26 +153,51 @@ public final class HealthSettingsActivity extends ComponentActivity {
     }
 
     private void request(int feature, Set<String> permissions, ActivityResultLauncher<Set<String>> launcher) {
-        if (current() && consent.enabled() && source.available() && (feature == 0 || source.supports(feature))) {
+        if (permissionEpoch != null || !current() || !source.available()
+                || (feature != 0 && !source.supports(feature))) return;
+        permissionEpoch = consent.enabledEpoch();
+        if (permissionEpoch == null) return;
+        refresh();
+        try {
             launcher.launch(permissions);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            permissionEpoch = null;
+            refresh();
+            status.setText("Health Connect permissions are unavailable.");
         }
     }
 
+    private boolean completePermissionRequest() {
+        String epoch = permissionEpoch;
+        permissionEpoch = null;
+        refresh();
+        return current() && epoch != null && epoch.equals(consent.enabledEpoch());
+    }
+
     private void pickDate() {
-        LocalDate yesterday = LocalDate.now().minusDays(1);
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate yesterday = LocalDate.now(zone).minusDays(1);
         DatePickerDialog picker = new DatePickerDialog(this, (view, year, month, day) ->
             sync(LocalDate.of(year, month + 1, day)), yesterday.getYear(), yesterday.getMonthValue() - 1,
             yesterday.getDayOfMonth());
-        picker.getDatePicker().setMaxDate(yesterday.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli());
+        LocalDate firstUploadDay = HealthHost.firstUploadDay(LocalDate.now(ZoneOffset.UTC));
+        picker.getDatePicker().setMinDate(firstUploadDay.atStartOfDay(zone).toInstant().toEpochMilli());
+        picker.getDatePicker().setMaxDate(yesterday.atStartOfDay(zone).toInstant().toEpochMilli());
         picker.show();
     }
 
     private void sync(LocalDate day) {
-        if (syncing || !current() || !consent.enabled()) return;
+        if (syncing || !current()) return;
+        String epoch = consent.enabledEpoch();
+        if (epoch == null) return;
+        if (day.isBefore(HealthHost.firstUploadDay(LocalDate.now(ZoneOffset.UTC)))) {
+            status.setText("Choose a date within the last 30 days.");
+            return;
+        }
         syncing = true;
         refresh();
         status.setText("Syncing Health…");
-        HealthSync task = new HealthSync(host, source, consent::enabled);
+        HealthSync task = new HealthSync(host, source, () -> epoch.equals(consent.enabledEpoch()));
         worker.execute(() -> {
             ZoneId zone = ZoneId.systemDefault();
             HealthSync.Result result = task.sync(owner, day, LocalDate.now(zone), zone, false);
@@ -176,7 +205,7 @@ public final class HealthSettingsActivity extends ComponentActivity {
                 if (isDestroyed()) return;
                 syncing = false;
                 refresh();
-                if (!current() || !consent.enabled()) return;
+                if (!current() || !epoch.equals(consent.enabledEpoch())) return;
                 status.setText(switch (result) {
                     case SYNCED -> "Health synced for " + day + ".";
                     case PERMISSION_REQUIRED -> "Review Health Connect permissions to sync this date.";

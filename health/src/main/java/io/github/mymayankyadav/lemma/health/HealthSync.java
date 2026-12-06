@@ -73,7 +73,10 @@ final class HealthSync {
         return null;
     }
 
-    private static Integer minutes(Duration duration) {
-        return duration == null ? null : Math.toIntExact(duration.toMinutes());
+    private static Integer minutes(Duration duration) throws IOException {
+        if (duration == null) return null;
+        long minutes = duration.toMinutes();
+        if (duration.isNegative() || minutes > Integer.MAX_VALUE) throw new IOException("Invalid Health duration");
+        return (int) minutes;
     }
 }

@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import io.github.mymayankyadav.lemma.lifedata.PhoneDataProvider;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import javax.crypto.Cipher;
@@ -67,6 +68,7 @@ public final class SessionStore {
                 .putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
                 .putString("data", Base64.encodeToString(sealed, Base64.NO_WRAP))
                 .apply();
+            notifyPhoneData(context);
         } catch (Exception e) {
             clear(context);
         }
@@ -93,6 +95,18 @@ public final class SessionStore {
 
     public static void clear(Context context) {
         prefs(context).edit().clear().apply();
+        notifyPhoneData(context);
+    }
+
+    private static void notifyPhoneData(Context context) {
+        // A scheduling failure must not clear an otherwise valid encrypted app session.
+        try {
+            if (context.getApplicationContext() instanceof PhoneDataProvider provider) {
+                provider.phoneDataSessionChanged();
+            }
+        } catch (RuntimeException unavailable) {
+            // The periodic jobs remain registered and will re-check the current session later.
+        }
     }
 
     private static SharedPreferences prefs(Context context) {
