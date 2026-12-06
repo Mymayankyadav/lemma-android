@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.software.picture_in_picture" android:required="false" />
+
+    <application>
+        <activity
+            android:name="io.github.mymayankyadav.lemma.browser.BrowserActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
+            android:documentLaunchMode="never"
+            android:enabled="@bool/lemma_browser_enabled"
+            android:exported="true"
+            android:icon="@mipmap/lemma_browser_launcher"
+            android:label="@string/lemma_browser_name"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
+            android:taskAffinity="${applicationId}.browser">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+        </activity>
+
+        <activity-alias
+            android:name="${applicationId}.LemmaBrowserLauncher"
+            android:enabled="@bool/lemma_browser_enabled"
+            android:exported="true"
+            android:icon="@mipmap/lemma_browser_launcher"
+            android:label="@string/lemma_browser_name"
+            android:targetActivity="io.github.mymayankyadav.lemma.browser.BrowserActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+    </application>
+</manifest>

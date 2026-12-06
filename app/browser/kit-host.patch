@@ -1,0 +1,122 @@
+diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
+index 5978c7cd81830861f690804269110ef6f9f98d0a..529be5a30f98d535bcc68c56d9f0a52b336737e2 100644
+--- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
++++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
+@@ -4,6 +4,7 @@ package org.lemma.browser.shell
+ import android.app.Activity
+ import android.content.ActivityNotFoundException
+ import android.content.Intent
++import android.graphics.Rect
+ import android.os.Build
+ import android.text.InputType
+ import android.text.TextUtils
+@@ -52,6 +53,7 @@ class ManualTabView private constructor(
+     private val pages = mutableMapOf<String, Page>()
+     private val popups = mutableListOf<Page>()
+     private val viewport = FrameLayout(activity)
++    private val controls = LinearLayout(activity).apply { orientation = VERTICAL }
+     private val pageTitle = TextView(activity).apply {
+         maxLines = 1
+         ellipsize = TextUtils.TruncateAt.END
+@@ -115,6 +117,32 @@ class ManualTabView private constructor(
+         return SelectedTab(page.tabId ?: return null, page.location ?: return null)
+     }
+
++    /** Load an Android link into the personal shell using the same address policy as the toolbar. */
++    fun openExternalAddress(address: String) {
++        val location = webAddress(address)?.toASCIIString() ?: return
++        if (privateMode || closed) return
++        val selected = tabs.snapshot.selected
++        if (pages[selected]?.canReuseStartPage != true) {
++            if (tabs.snapshot.tabs.size == MAX_TABS) {
++                showNotice(R.string.external_address_capacity)
++                return
++            }
++            update { tabs.open() }
++            if (tabs.snapshot.selected == selected) return
++        }
++        popups.firstOrNull()?.let(::dismissPopup)
++        pages[tabs.snapshot.selected]?.navigateTo(location)
++    }
++
++    fun pageBounds(out: Rect): Boolean = viewport.getGlobalVisibleRect(out)
++
++    fun setChromeVisible(visible: Boolean) {
++        if (!visible) clearAddressFocus()
++        val visibility = if (visible) VISIBLE else GONE
++        pageTitle.visibility = visibility
++        controls.visibility = visibility
++    }
++
+     init {
+         orientation = VERTICAL
+         isSaveFromParentEnabled = false
+@@ -128,11 +156,11 @@ class ManualTabView private constructor(
+         }
+         addView(pageTitle)
+         addView(viewport, LayoutParams(MATCH_PARENT, 0, 1f))
+-        addView(notices)
+-        addView(tray)
+-        extraControls.forEach(::addView)
+-        addView(findSlot)
+-        addView(LinearLayout(activity).apply {
++        controls.addView(notices)
++        controls.addView(tray)
++        extraControls.forEach(controls::addView)
++        controls.addView(findSlot)
++        controls.addView(LinearLayout(activity).apply {
+             gravity = Gravity.CENTER_VERTICAL
+             addView(address, LayoutParams(0, WRAP_CONTENT, 1f))
+             addView(tabsButton)
+@@ -143,6 +171,7 @@ class ManualTabView private constructor(
+                 setOnClickListener { openMenu(this) }
+             })
+         })
++        addView(controls)
+         closePopup.visibility = GONE
+         update { tabs.initialize() }
+         if (restoreFailed) showNotice(R.string.tab_restore_failed)
+@@ -233,7 +262,7 @@ class ManualTabView private constructor(
+         address.error = null
+         hideFind()
+         clearAddressFocus()
+-        attached?.browser?.navigate(location)
++        attached?.navigateTo(location)
+     }
+
+     private fun refreshAddress() {
+@@ -380,6 +409,14 @@ class ManualTabView private constructor(
+         var title: String = resources.getString(R.string.tab_loading)
+         var location: String? = null
+             private set
++        var canReuseStartPage = initialAddress == startPage
++            private set
++
++        fun navigateTo(address: String) {
++            val opened = browser ?: return
++            canReuseStartPage = false
++            opened.navigate(address)
++        }
+
+         fun open(): BrowserPage? = try {
+             val page = if (privateMode) {
+@@ -400,6 +437,7 @@ class ManualTabView private constructor(
+         }
+
+         override fun onLocation(location: String) {
++            if (location != startPage) canReuseStartPage = false
+             val address = webAddress(location)?.toASCIIString()
+             val changed = this.location != address
+             this.location = address
+diff --git a/browser-shell/src/main/res/values/strings.xml b/browser-shell/src/main/res/values/strings.xml
+index 4074f9b9b5a8d8a6173f72bec739ac296c30a288..c924afc8ac62ca786bbb2f14856c98532730de04 100644
+--- a/browser-shell/src/main/res/values/strings.xml
++++ b/browser-shell/src/main/res/values/strings.xml
+@@ -22,6 +22,7 @@
+     <string name="page_menu">Menu</string>
+     <string name="close_popup">Close pop-up</string>
+     <string name="popup_capacity">Close a tab to open this pop-up</string>
++    <string name="external_address_capacity">Close a tab to open this link</string>
+     <string name="reload_page">Reload</string>
+     <string name="desktop_site">Desktop site</string>
+     <string name="share_page">Share</string>
