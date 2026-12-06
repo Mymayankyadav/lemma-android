@@ -36,7 +36,7 @@ public final class CanaryHealthHostContractTest {
 
     private final List<Call> calls = new ArrayList<>();
     private final AtomicReference<SessionStore.Session> session = new AtomicReference<>(session(OWNER));
-    private LifeDataSessionClient.Reply reply = new LifeDataSessionClient.Reply(200, "{\"ok\":true}");
+    private LifeDataSessionClient.Reply reply = receipt(DAY);
     private Runnable afterPost = () -> {};
     private final CanaryHealthHost host = new CanaryHealthHost(new LifeDataSessionClient(session::get, CLOCK::millis,
         (endpoint, key, token, body) -> {
@@ -77,12 +77,22 @@ public final class CanaryHealthHostContractTest {
         HealthHost.Day row = new HealthHost.Day(DAY, null, 411, 36);
         reply = new LifeDataSessionClient.Reply(503, "{}");
         assertThrows(IOException.class, () -> host.upsertHealthDay(OWNER, row));
-        reply = new LifeDataSessionClient.Reply(200, "{\"ok\":true}");
+        reply = receipt(DAY);
         afterPost = () -> session.set(session(OTHER));
         assertThrows(IOException.class, () -> host.upsertHealthDay(OWNER, row));
         assertEquals(2, calls.size());
         assertEquals(calls.get(0).token(), calls.get(1).token());
         assertEquals(calls.get(0).body(), calls.get(1).body());
+    }
+
+    @Test public void successfulResponseMustAcknowledgeTheRequestedHealthDay() {
+        HealthHost.Day row = new HealthHost.Day(DAY, 100L, null, 15);
+        for (String body : List.of("{}", "{\"ok\":true}", "{\"day\":null}", "{\"day\":17}",
+                "{\"day\":\"" + DAY.minusDays(1) + "\"}")) {
+            reply = new LifeDataSessionClient.Reply(200, body);
+            assertThrows(IOException.class, () -> host.upsertHealthDay(OWNER, row));
+        }
+        assertEquals(5, calls.size());
     }
 
     @Test public void rejectsDatesAndMetricsOutsideTheWriterContractBeforeTransport() throws Exception {
@@ -98,10 +108,15 @@ public final class CanaryHealthHostContractTest {
             assertThrows(IOException.class, () -> host.upsertHealthDay(OWNER, row));
         }
         assertTrue(calls.isEmpty());
+        reply = receipt(TODAY.minusDays(30));
         host.upsertHealthDay(OWNER, new HealthHost.Day(TODAY.minusDays(30), 0L, 1500, null));
         JSONObject parameters = new JSONObject(calls.get(0).body());
         assertEquals(0, parameters.getInt("p_steps"));
         assertSame(JSONObject.NULL, parameters.get("p_exercise_minutes"));
+    }
+
+    private static LifeDataSessionClient.Reply receipt(LocalDate day) {
+        return new LifeDataSessionClient.Reply(200, "{\"day\":\"" + day + "\"}");
     }
 
     private static SessionStore.Session session(String owner) {

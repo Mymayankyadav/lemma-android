@@ -44,7 +44,10 @@ public final class CanaryHealthHost implements HealthHost {
         } catch (JSONException malformed) {
             throw new IOException("Invalid Health daily aggregate", malformed);
         }
-        sessions.write(ownerId, "life_upsert_health_day", parameters);
+        JSONObject receipt = sessions.write(ownerId, "life_upsert_health_day", parameters);
+        if (!row.day().toString().equals(receipt.opt("day"))) {
+            throw new IOException("Health day was not acknowledged");
+        }
     }
 
     private static boolean valid(Number value, int max) {
