@@ -13,7 +13,9 @@ final class LifeMailIndex {
         JSONObject patch = new JSONObject()
             .put("message_key", key)
             .put("dedupe_key", key)
-            .put("subject", item.subject())
+            // Arbitrary mail subjects can contain secrets in any language. Keep all subject text
+            // inside this native module; Core receives a fixed label plus message identity/time.
+            .put("subject", "IMSc mail")
             .put("snippet", "")
             .put("received_at", item.receivedAt().toString())
             .put("expires_at", item.receivedAt().plus(ImapReadClient.INDEX_RETENTION).toString());

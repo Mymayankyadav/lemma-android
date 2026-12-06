@@ -61,4 +61,13 @@ public final class MailCredentialTest {
             }
         }
     }
+
+    @Test public void screensTheFullSubjectBeforeTruncatingIt() {
+        try (MailCredential credential = new MailCredential("fixture-user", "native-test-secret".toCharArray())) {
+            String prefix = "Synthetic announcement " + "x".repeat(240);
+            assertEquals("(Redacted subject)", credential.filterSubject(prefix + " is your one\u2011time code"));
+            assertEquals("(Redacted subject)", credential.filterSubject(prefix + " native-test-secret"));
+            assertEquals(prefix.substring(0, 240), credential.filterSubject(prefix));
+        }
+    }
 }
