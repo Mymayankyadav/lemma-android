@@ -194,8 +194,12 @@ public final class ImscMailActivity extends Activity {
             dialog.dismiss();
             save(new MailCredential(user, secret));
         }));
-        dialog.show();
+        showSecure(dialog);
+    }
+
+    private static void showSecure(AlertDialog dialog) {
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
     }
 
     private EditText loginField(String hint, int type) {
@@ -257,7 +261,7 @@ public final class ImscMailActivity extends Activity {
             dialog.setOnDismissListener(dismissed -> {
                 if (inboxDialog == dialog) inboxDialog = null;
             });
-            dialog.show();
+            showSecure(dialog);
         });
     }
 
@@ -293,8 +297,11 @@ public final class ImscMailActivity extends Activity {
 
     private void showBody(String revision, String subject, MailBody body) {
         String text = body.html() ? Html.fromHtml(body.text(), Html.FROM_HTML_MODE_COMPACT).toString() : body.text();
-        showForLogin(revision, () -> preview = new AlertDialog.Builder(this).setTitle(subject).setMessage(text)
-            .setPositiveButton("Close", null).show());
+        showForLogin(revision, () -> {
+            preview = new AlertDialog.Builder(this).setTitle(subject).setMessage(text)
+                .setPositiveButton("Close", null).create();
+            showSecure(preview);
+        });
     }
 
     private void showForLogin(String revision, Runnable display) {

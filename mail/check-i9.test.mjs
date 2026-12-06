@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -87,4 +87,48 @@ test('I9 rejects the Keystore alias in shared Canary bridge assets', t => {
   const invalid = run(mail);
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /IMSc credential storage or retrieval reference outside mail.*lemma-bridge-compatibility\.js/);
+});
+
+test('I2 rejects missing dialog protection even when the activity is secure', t => {
+  const { mail } = fixture(t);
+  const source = join(mail, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImscMailActivity.java');
+  const original = readFileSync(source, 'utf8');
+  assert.match(original, /getWindow\(\)\.addFlags\(WindowManager\.LayoutParams\.FLAG_SECURE\)/);
+  const changed = original.replace('dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);', '');
+  assert.notEqual(changed, original);
+  writeFileSync(source, changed);
+  const invalid = run(mail);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Every native mail dialog must set FLAG_SECURE before display/);
+});
+
+test('I2 rejects securing a dialog only after it has been displayed', t => {
+  const { mail } = fixture(t);
+  const source = join(mail, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImscMailActivity.java');
+  const original = readFileSync(source, 'utf8');
+  const changed = original.replace(
+    /dialog\.getWindow\(\)\.addFlags\(WindowManager\.LayoutParams\.FLAG_SECURE\);\s*dialog\.show\(\);/,
+    'dialog.show();\n        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);');
+  assert.notEqual(changed, original);
+  writeFileSync(source, changed);
+  const invalid = run(mail);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Every native mail dialog must set FLAG_SECURE before display/);
+});
+
+test('I2 rejects bypassing protection for each of the three private dialogs', t => {
+  for (let bypass = 0; bypass < 3; bypass++) {
+    const { mail } = fixture(t);
+    const source = join(mail, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImscMailActivity.java');
+    const original = readFileSync(source, 'utf8');
+    let index = 0;
+    const changed = original.replace(/showSecure\((dialog|preview)\);/g, (match, dialog) =>
+      index++ === bypass ? `${dialog}.show();` : match);
+    assert.equal(index, 3);
+    assert.notEqual(changed, original);
+    writeFileSync(source, changed);
+    const invalid = run(mail);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /Native mail dialog display must use the secure window helper/);
+  }
 });

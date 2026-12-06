@@ -41,6 +41,16 @@ assert(/inbox\.open\(Folder\.READ_ONLY\)/.test(imap) && /message\.setPeek\(true\
 assert(/store\.connect\([^;]*new String\(credential\.password\)\);/.test(imap),
   'Only the IMAP connect call should materialize the credential for the provider');
 
+// Each dialog owns a separate Android window. The activity's capture flag cannot protect it.
+const activity = readFileSync(join(moduleDir, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImscMailActivity.java'), 'utf8');
+const secureShow = /private static void showSecure\(AlertDialog dialog\)\s*\{\s*dialog\.getWindow\(\)\.addFlags\(WindowManager\.LayoutParams\.FLAG_SECURE\);\s*dialog\.show\(\);\s*\}/;
+assert(secureShow.test(activity), 'Every native mail dialog must set FLAG_SECURE before display');
+const dialogPaths = activity.replace(secureShow, '');
+assert(!/\.show\(\)/.test(dialogPaths), 'Native mail dialog display must use the secure window helper');
+assert((dialogPaths.match(/new AlertDialog\.Builder\(/g) || []).length
+    === (dialogPaths.match(/\bshowSecure\(/g) || []).length,
+  'Every native mail dialog must use the secure window helper');
+
 const outsideSourceRoots = ['android/app/src/main', 'beta/host/src/main', 'beta/web', 'health/src/main', 'usage/src/main']
   .map(dir => join(moduleDir, '..', dir));
 // Canary packages its own assets and the shared Community bridge scripts.
