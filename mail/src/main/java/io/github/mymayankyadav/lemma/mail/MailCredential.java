@@ -8,19 +8,18 @@ final class MailCredential implements AutoCloseable {
     private static final Pattern FORMAT_MARKS = Pattern.compile("\\p{Cf}");
     private static final Pattern DASH = Pattern.compile("\\p{Pd}");
     private static final Pattern SPACE = Pattern.compile("[\\s\\p{Z}\\p{Cc}]+");
-    private static final String NUMERIC_CODE = "(?:\\p{Nd}[ -]*){4,8}";
     // Codes may be numeric, alphabetic or recovery phrases. Do not guess a secret's grammar or
     // require a known issuer/label: ambiguous code subjects are intentionally kept off the index.
     private static final Pattern AUTH_SUBJECT = Pattern.compile(
         "\\bo[. _-]*t[. _-]*p(?=\\b|\\p{Nd}|_)"
-        + "|\\b(?:codes?|pass[ -]?codes?|passwords?|pin|cvv|[2m]fa|magic[ -]link"
-        + "|(?:one[ -]?time|verification|confirmation|authentication|security|access|log[ -]?in|sign[ -]?in"
-        + "|two[ -]?factor)[ -]+(?:codes?|numbers?|tokens?|pin)"
-        + "|use [\\p{Nd} -]{4,20} to (?:continue|sign[ -]?in|log[ -]?in))\\b"
-        + "|\\b(?:verify|authenticate|sign[ -]?(?:in|up)|log[ -]?in"
-        + "|confirm (?:your )?(?:email|account|identity|phone))\\b"
+        + "|\\b(?:codes?|c[oó]digos?|pass[ -]?codes?|passwords?|pin|cvv|[2m]fa|magic[ -]link"
+        + "|auth(?:enticate|entication|orization)?|verif(?:y|ication)|validat(?:e|ion)"
+        + "|confirm(?:ation)?|recover(?:y)?|backup|rescue|security|access|tokens?"
+        + "|sign[ -]?(?:in|up)|log[ -]?in|two[ -]?factor)\\b"
         + "|ओटीपी|पासवर्ड|सत्यापन कोड|पिन|सीवीवी", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
-    private static final Pattern CODE_ONLY = Pattern.compile(NUMERIC_CODE + "[.!]?");
+    // Numeric OTPs can arrive with unfamiliar or localized labels. False positives (including
+    // years and order numbers) are preferable to exporting a secret into Core's mail index.
+    private static final Pattern NUMERIC_SECRET = Pattern.compile("(?:\\p{Nd}[ ._-]*){4,}");
 
     final String user;
     final char[] password;
@@ -47,7 +46,7 @@ final class MailCredential implements AutoCloseable {
         String unformatted = FORMAT_MARKS.matcher(normalized).replaceAll("");
         String plainDashes = DASH.matcher(unformatted).replaceAll("-");
         String text = SPACE.matcher(plainDashes).replaceAll(" ").trim();
-        return AUTH_SUBJECT.matcher(text).find() || CODE_ONLY.matcher(text).matches();
+        return AUTH_SUBJECT.matcher(text).find() || NUMERIC_SECRET.matcher(text).find();
     }
 
     private boolean containsPassword(String value) {

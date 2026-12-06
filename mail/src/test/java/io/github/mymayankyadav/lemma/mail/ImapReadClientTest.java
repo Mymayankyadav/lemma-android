@@ -137,8 +137,14 @@ public final class ImapReadClientTest {
             new Subject("Authorization code: 813362", "813362"),
             new Subject("Backup code: 360841", "360841"),
             new Subject("Your recovery code is ZDPQWX", "ZDPQWX"),
+            new Subject("Verification: 418260", "418260"),
+            new Subject("Authentication: 726394", "726394"),
+            new Subject(MimeUtility.encodeText("Código de verificación: 195826", "UTF-8", "B"), "195826"),
+            new Subject(MimeUtility.encodeText("認証: 738462", "UTF-8", "B"), "738462"),
+            new Subject("418260 is needed to continue", "418260"),
+            new Subject("Recovery: ZDPQWX", "ZDPQWX"),
             new Subject("528416", "528416"),
-            new Subject("Draft seminar programme is ready for review in 2026", null));
+            new Subject("Draft seminar programme is ready for review", null));
         List<Inbox> inboxes = new ArrayList<>();
         for (Subject subject : subjects) {
             int uid = 42 + inboxes.size();

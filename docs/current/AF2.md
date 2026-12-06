@@ -45,8 +45,8 @@ Member notes: [A13](A13.md), [A14](A14.md), [A12](A12.md).
 
 - The dependency-free Node bridge, I9 and gate suites pass all 98 tests with a writable workspace `TMPDIR`.
 - The production foreground reducer passes all 16 standalone Java fixture methods (13 inherited accounting/sync fixtures plus the three new regressions). The original reducer reproduces both targeted incorrect totals. The scratch runner supplies only JUnit's annotation/assertion surface; this is a pure-Java check, not the Gradle Android suite.
-- The production mail subject filter passes 35 standalone Java assertions, plus all three checked-in `MailCredentialTest` methods (16 assertions). Each self-review regression failed against its preceding candidate and passes after the fix. Ambiguous code-bearing subjects are intentionally redacted. These checks do not substitute for the local IMAP Gradle fixture.
-- All 31 checked-in Usage fixture methods pass in a standalone Java runner: 2 consent tests, 23 sync/accounting/retention tests, 4 reducer regressions and 2 event-window tests. It compiles the production Usage host, consent, settings, sync, daily job, reducer and event-window code with Java 17 source/target and minimal Android/JUnit surfaces. The provisional-day regression failed before the refresh fix and passes after it, including a restart, correction, unchanged-row suppression, uncertain writes and consent cleanup. The full Canary host/session contract tests remain committed for Gradle.
+- The production mail subject filter passes 35 standalone Java assertions, plus all four checked-in `MailCredentialTest` methods (26 assertions). Each self-review regression failed against its preceding candidate and passes after the fix. Direct authentication labels and label-independent numeric values are screened; ambiguous code-bearing subjects, years and order numbers are intentionally redacted. These checks do not substitute for the local IMAP Gradle fixture.
+- All 33 checked-in Usage fixture methods pass in a standalone Java runner: 2 consent tests, 24 sync/accounting/retention tests, 4 reducer regressions and 3 event-window tests. It compiles the production Usage host, consent, settings, sync, daily job, reducer and event-window code with Java 17 source/target and minimal Android/JUnit surfaces. The provisional-day and empty-refresh regressions failed before their fixes and pass after them, including restart, late correction, unchanged-row suppression, uncertain writes, retention of known totals through empty reads and consent cleanup. The full Canary host/session contract tests remain committed for Gradle.
 - Six production Health-host receipt boundary checks pass with transport and JSON-map test doubles: five invalid/mismatched receipts fail and the exact day succeeds. This is a narrow host check, not the full Android/JSON integration suite.
 - `node mail/check-i9.mjs`, `bash -n scripts/build-community-android.sh` and `git diff --check` pass.
 
@@ -60,7 +60,7 @@ Device tests not runnable here (no KVM). Per the Builder environment exception, 
 
 ## Self-review
 
-Each round uses a fresh subagent who authored none of the code and reviews the whole diff against main under `REVIEW.md`. The builder fixed all three blockers from round 1 and both blockers from round 2, with regression tests. A new fresh reviewer will check the updated complete diff; the final round result will be recorded before Ready.
+Each round uses a fresh subagent who authored none of the code and reviews the whole diff against main under `REVIEW.md`. The builder fixed all three blockers from round 1, both blockers from round 2 and both blockers from round 3, with regression tests. The round-3 API compatibility concern was independently withdrawn after checking D8's built-in backport. A new fresh reviewer will check the updated complete diff; the final round result will be recorded before Ready.
 
 ## Completion
 

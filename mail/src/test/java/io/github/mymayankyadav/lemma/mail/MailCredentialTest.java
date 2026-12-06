@@ -39,8 +39,26 @@ public final class MailCredentialTest {
     @Test public void preservesOrdinaryNonCredentialSubjects() {
         try (MailCredential credential = new MailCredential("fixture-user", "native-test-secret".toCharArray())) {
             assertEquals("Synthetic seminar notice", credential.filterSubject("Synthetic seminar notice"));
-            assertEquals("Draft seminar programme is ready for review in 2026",
-                credential.filterSubject("Draft seminar programme is ready for review in 2026"));
+            assertEquals("Draft seminar programme is ready for review",
+                credential.filterSubject("Draft seminar programme is ready for review"));
+        }
+    }
+
+    @Test public void redactsDirectAuthenticationLabelsAndUnlabelledNumericCodes() {
+        try (MailCredential credential = new MailCredential("fixture-user", "native-test-secret".toCharArray())) {
+            for (String subject : List.of(
+                    "Verification: 418260",
+                    "Authentication: 418260",
+                    "Código de verificación: 418260",
+                    "認証: 418260",
+                    "418260 is needed to continue",
+                    "Use ４１８２６０ now",
+                    "Recovery: ZDPQWX",
+                    "Authorization: ZDPQWX",
+                    "418 260",
+                    "Draft seminar 2026")) {
+                assertEquals("(Redacted subject)", credential.filterSubject(subject));
+            }
         }
     }
 }
