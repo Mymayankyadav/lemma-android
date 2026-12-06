@@ -34,9 +34,10 @@ final class HealthSync {
 
     Result syncManual(String owner, LocalDate day, HealthConsent consent, String epoch, Clock clock) {
         if (!isCurrent(owner)) return Result.DISABLED;
-        ZoneId zone = consent.dayZone(epoch, day, clock);
+        Clock attempt = Clock.fixed(clock.instant(), clock.getZone());
+        ZoneId zone = consent.dayZone(epoch, day, attempt);
         if (zone == null) return isCurrent(owner) ? Result.RETRY : Result.DISABLED;
-        return sync(owner, day, LocalDate.now(clock.withZone(zone)), zone, false);
+        return sync(owner, day, LocalDate.now(attempt.withZone(zone)), zone, false);
     }
 
     Result sync(String owner, LocalDate day, LocalDate today, ZoneId zone, boolean background) {

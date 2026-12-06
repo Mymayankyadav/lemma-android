@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 public final class DailyHealthJobTest {
@@ -165,6 +166,30 @@ public final class DailyHealthJobTest {
         commitAvailable = true;
         assertEquals(HealthSync.Result.SYNCED, manual(day, first.withZone(ZoneOffset.ofHours(1))));
         assertEquals(List.of(day.atStartOfDay(ZoneOffset.UTC).toInstant()), readStarts);
+    }
+
+    @Test public void midnightCannotTurnAnUnreservedManualDateIntoAnUpload() {
+        consent.setEnabled(true);
+        LocalDate day = LocalDate.now().minusDays(1);
+        Instant midnight = day.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+        AtomicInteger samples = new AtomicInteger();
+        Clock crossingMidnight = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) {
+                assertEquals(ZoneOffset.UTC, zone);
+                return this;
+            }
+            @Override public Instant instant() {
+                return samples.getAndIncrement() < 2 ? midnight.minusSeconds(1) : midnight;
+            }
+        };
+        assertEquals(HealthSync.Result.UNFINISHED_DAY, manual(day, crossingMidnight));
+        assertTrue(readStarts.isEmpty());
+        assertTrue(writes.isEmpty());
+        assertFalse(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("dayZone.")));
+        assertEquals(HealthSync.Result.SYNCED, manual(day, Clock.fixed(midnight, ZoneOffset.UTC)));
+        assertEquals(List.of(day), writes);
+        assertTrue(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("dayZone.")));
     }
 
     @Test public void lateSleepReplacesAMissingValueAfterSameDayProcessRecreation() {
