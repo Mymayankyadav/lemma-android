@@ -9,13 +9,18 @@ import java.util.Set;
 import java.util.UUID;
 
 final class UsageConsent {
+    private static final String ENABLED_PREFIX = "enabled.";
     private static final Object CONSENT_LOCK = new Object();
 
     private final SharedPreferences prefs;
     private final String owner;
 
     UsageConsent(Context context, String owner) {
-        prefs = context.getSharedPreferences("lemma.usage.consent", Context.MODE_PRIVATE);
+        this(context.getSharedPreferences("lemma.usage.consent", Context.MODE_PRIVATE), owner);
+    }
+
+    UsageConsent(SharedPreferences prefs, String owner) {
+        this.prefs = prefs;
         this.owner = owner;
     }
 
@@ -23,18 +28,22 @@ final class UsageConsent {
         return epoch() != null;
     }
 
+    boolean hasAnyOptIn() {
+        return prefs.getAll().keySet().stream().anyMatch(key -> key.startsWith(ENABLED_PREFIX));
+    }
+
     String epoch() {
-        return prefs.getString("enabled." + owner, null);
+        return prefs.getString(ENABLED_PREFIX + owner, null);
     }
 
     void setEnabled(boolean enabled, LocalDate today) {
         synchronized (CONSENT_LOCK) {
             SharedPreferences.Editor edit = prefs.edit();
             if (enabled) {
-                edit.putString("enabled." + owner, UUID.randomUUID().toString());
+                edit.putString(ENABLED_PREFIX + owner, UUID.randomUUID().toString());
                 edit.putString("nextDay." + owner, today.minusDays(1).toString());
             } else {
-                edit.remove("enabled." + owner).remove("nextDay." + owner);
+                edit.remove(ENABLED_PREFIX + owner).remove("nextDay." + owner);
             }
             edit.apply();
         }

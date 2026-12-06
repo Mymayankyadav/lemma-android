@@ -76,7 +76,14 @@ public final class ScreenTimeSettingsActivity extends Activity {
         boolean signedIn = current();
         boolean supported = UsageStatsSource.supported();
         boolean enabled = signedIn && supported && consent.enabled();
-        boolean scheduled = enabled && DailyUsageJob.schedule(this);
+        boolean scheduled = false;
+        if (signedIn && supported) {
+            if (consent.hasAnyOptIn()) {
+                scheduled = DailyUsageJob.schedule(this);
+            } else {
+                DailyUsageJob.cancel(this);
+            }
+        }
         boolean access = enabled && source.hasUsageAccess();
         toggle.setEnabled(signedIn && supported);
         toggle.setText(enabled ? "Turn Screen time off" : "Turn Screen time on");
@@ -94,7 +101,6 @@ public final class ScreenTimeSettingsActivity extends Activity {
         if (!current() || !UsageStatsSource.supported()) return;
         boolean enable = !consent.enabled();
         consent.setEnabled(enable, LocalDate.now());
-        if (!enable) DailyUsageJob.cancel(this);
         refresh();
         if (enable && !source.hasUsageAccess()) askForAccess();
     }

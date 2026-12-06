@@ -4,11 +4,13 @@ This PR builds A13 Health Connect, A14 screen time and A12 IMSc mail in that ord
 
 | Member | Verification |
 | --- | --- |
-| [A13](A13.md) | Nine tests cover the AndroidX aggregate fixture, date bounds, optional access, denied permissions and revocation. Android lint and AAR build passed. |
-| [A14](A14.md) | Eleven tests cover usage events, permission denial, concurrent activities including multiple instances of the same class, skipped dates and a retry across midnight. Android lint and AAR build passed. |
+| [A13](A13.md) | Ten tests cover the AndroidX aggregate fixture, date bounds, optional access, denied permissions, revocation and background consent across accounts. Android lint and AAR build passed. |
+| [A14](A14.md) | Twelve tests cover usage events, permission denial, overlapping activities, skipped dates, a retry across midnight and consent across accounts. Android lint and AAR build passed. |
 | [A12](A12.md) | Sixteen JVM tests cover the local TLS IMAP fixture, read-only PEEK, IMAP-only packaging, encrypted storage, offline cleanup including interrupted writes, login replacement, queued inbox results and the incremental UID checkpoint. Five I9 checks cover the checkout, the Canary flavor, shared bridge assets and the native and web Life bridge. Android lint and a forced AAR rebuild passed. |
 
 A temporary APK built with the three libraries, Java 21 and merged dependency notices. Its manifest contains the Health Connect permissions and rationale activity, the Usage Access permission and the periodic IMAP job. The APK's DEX contains the Angus IMAP provider. The community APK check rejects that fixture's `PACKAGE_USAGE_STATS` permission.
+
+A separate fixture confirmed the packaging minimum. Android's manifest merger rejected the AF2 dependencies at API 24 and included all three settings activities at API 26.
 
 The merged A17 `canary` flavor is the signed-in beta target, `io.github.mymayankyadav.lemma.canary`. P4 will publish it. Core merged OS-L27 to select the OAuth callback from the installed app ID. Android still pins `web-2026.12.05`, which uses the production callback. Canary sign-in needs an attested release containing OS-L27 and an updated Android artifact lock. The app currently sets `minSdk` to 24. The three AF2 AARs require 26, so staging them requires `minSdk` 26 or higher for Canary. Screen time checks for API 28 before it offers setup. Community's packaged permission check rejects `PACKAGE_USAGE_STATS`. [A17 merge](https://github.com/Mymayankyadav/lemma-android/pull/16) · [Artifact lock](https://github.com/Mymayankyadav/lemma-android/blob/3987c3ca6f7f98457604e0f3dc0dfc1bd5c92961/android/artifacts.lock) · [P4 release spec](https://github.com/Mymayankyadav/lemma-control/blob/main/specs/P4.md) · [OS-L27 merge](https://github.com/Mymayankyadav/lemma/pull/1998)
 
