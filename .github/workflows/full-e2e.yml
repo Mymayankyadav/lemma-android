@@ -3,6 +3,8 @@ name: full-e2e
 # are in. It builds the community debug APK and runs the emulator smoke that community-android.yml used to run on every
 # push (installed package and WebView origin, unchanged), and posts the commit status `full-e2e` on `sha`; the bot merges
 # only when it is success. One automatic retry after an infrastructure failure (emulator boot timeout), never more.
+# Early check (rules v4.1, Mayank, 6 Dec 2026): a builder's `e2e-check` label dispatches this before review
+# (e2e-check-label.yml); the result on that head counts exactly like the merge bot's run.
 on:
   workflow_dispatch:
     inputs:
@@ -44,6 +46,8 @@ jobs:
     needs: start
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
     outputs:
       infra: ${{ steps.classify.outputs.infra }}
     steps:
