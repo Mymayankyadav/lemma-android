@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.gateway.keys;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.os.Build;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
@@ -163,7 +164,11 @@ final class AndroidApprovalKeys {
 
     static boolean needsGuard(int status, boolean guarded, int sdk, EnrollmentProbe legacyProbe)
             throws GeneralSecurityException {
-        if (status == BiometricManager.BIOMETRIC_SUCCESS) return true;
+        // Lockout and app opt-out still indicate an enrolled strong biometric.
+        // Android can route the prompt to the device credential while the guard protects enrollment.
+        if (status == BiometricManager.BIOMETRIC_SUCCESS
+                || status == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT
+                || status == BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS) return true;
         if (status == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
                 || status == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE) return false;
         if (status == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE && guarded) {

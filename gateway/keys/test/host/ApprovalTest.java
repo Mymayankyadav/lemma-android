@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.gateway.keys;
 
 import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 
 import java.io.IOException;
 import java.net.SocketTimeoutException;
@@ -52,6 +53,14 @@ public final class ApprovalTest {
         }
         check(probes.get() == 3, "legacy device did not check current enrollment");
         expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, false, 33, probes::incrementAndGet));
+        for (int status : new int[]{BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT,
+                BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS}) {
+            check(AndroidApprovalKeys.needsGuard(status, true, 36, probes::incrementAndGet),
+                "an enrolled but unusable sensor blocked device credential fallback");
+            check(AndroidApprovalKeys.needsGuard(status, false, 36, probes::incrementAndGet),
+                "an enrolled but unusable sensor bypassed the first enrollment guard");
+        }
+        check(probes.get() == 3, "an enrolled sensor status needed an extra enrollment probe");
         check(!AndroidApprovalKeys.needsGuard(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED, true, 36,
                 probes::incrementAndGet),
             "biometric removal confused with sensor outage");
