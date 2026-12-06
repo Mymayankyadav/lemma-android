@@ -81,6 +81,25 @@ public final class UsageSyncTest {
         assertTrue(writes.isEmpty());
     }
 
+    @Test public void aCompletedDayWithNoRowsStillReplacesEarlierServerData() {
+        enabled = true;
+        source.empty = true;
+
+        assertEquals(SYNCED, run());
+        assertEquals(List.of(DAY), uploaded);
+        assertEquals(List.of(List.of()), writes);
+    }
+
+    @Test public void aFull25HourDayFitsTheWriterMinuteLimit() {
+        long start = DAY.atStartOfDay(ZONE).toInstant().toEpochMilli();
+        long end = DAY.plusDays(1).atStartOfDay(ZONE).toInstant().toEpochMilli();
+        ForegroundUsage totals = new ForegroundUsage(start, end, Set.of("example.listed"), app -> "maps");
+        totals.accept(start, RESUMED, "example.listed", "Main");
+
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 1500),
+            new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 1500)), totals.finish());
+    }
+
     @Test public void unavailableEventsAndUnacknowledgedWriteCanRetry() {
         enabled = true;
         source.unavailable = true;
@@ -192,6 +211,7 @@ public final class UsageSyncTest {
     private static final class Fixture implements UsageSync.Source {
         boolean granted = true;
         boolean unavailable;
+        boolean empty;
         Runnable afterRead = () -> {};
         int permissionChecks;
         int reads;
@@ -207,6 +227,7 @@ public final class UsageSyncTest {
             throws IOException {
             reads++;
             if (unavailable) throw new IOException();
+            if (empty) return List.of();
             this.start = start;
             this.end = end;
             assertTrue(lookback < start - TimeUnit.HOURS.toMillis(24));

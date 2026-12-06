@@ -62,7 +62,7 @@ final class UsageSync {
             if (!isCurrent(owner)) return Result.DISABLED;
             if (!source.hasUsageAccess()) return Result.PERMISSION_REQUIRED;
             if (!isCurrent(owner)) return Result.DISABLED;
-            if (!rows.isEmpty()) host.upsertUsageDay(owner, day, rows);
+            host.upsertUsageDay(owner, day, rows);
             return Result.SYNCED;
         } catch (SecurityException denied) {
             return Result.PERMISSION_REQUIRED;

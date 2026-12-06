@@ -16,7 +16,7 @@ final class UsageConsent {
     private final String owner;
 
     UsageConsent(Context context, String owner) {
-        this(context.getSharedPreferences("lemma.usage.consent", Context.MODE_PRIVATE), owner);
+        this(preferences(context), owner);
     }
 
     UsageConsent(SharedPreferences prefs, String owner) {
@@ -28,8 +28,12 @@ final class UsageConsent {
         return epoch() != null;
     }
 
-    boolean hasAnyOptIn() {
-        return prefs.getAll().keySet().stream().anyMatch(key -> key.startsWith(ENABLED_PREFIX));
+    static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences("lemma.usage.consent", Context.MODE_PRIVATE);
+    }
+
+    static boolean hasAnyOptIn(SharedPreferences preferences) {
+        return preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith(ENABLED_PREFIX));
     }
 
     String epoch() {

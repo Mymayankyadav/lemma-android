@@ -104,6 +104,6 @@ final class ForegroundUsage {
 
     private static void addRows(List<UsageHost.Row> rows, UsageHost.Dimension dimension, Map<String, Long> totals) {
         totals.forEach((key, millis) -> rows.add(new UsageHost.Row(dimension, key,
-            Math.toIntExact(TimeUnit.MILLISECONDS.toMinutes(millis)))));
+            (int) Math.min(UsageHost.MAX_MINUTES_PER_ROW, TimeUnit.MILLISECONDS.toMinutes(millis)))));
     }
 }

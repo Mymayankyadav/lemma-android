@@ -20,26 +20,29 @@ import java.util.Set;
 import java.util.TreeMap;
 
 public final class ScreenTimeSettingsActivity extends Activity {
+    private static final String OWNER = "owner";
     private record App(String id, String label) {}
 
     private UsageHost host;
-    private UsageConsent consent;
-    private UsageStatsSource source;
+    private UsageSettings settings;
     private String owner;
     private TextView status;
     private Button toggle;
     private Button permission;
     private Button choose;
 
+    public static Intent forOwner(Activity activity, String owner) {
+        return new Intent(activity, ScreenTimeSettingsActivity.class).putExtra(OWNER, owner);
+    }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         setTitle("Screen time");
         if (getApplication() instanceof UsageHost application) {
             host = application;
-            owner = state == null ? host.usageOwnerId() : state.getString("owner");
-            if (owner != null) consent = new UsageConsent(this, owner);
+            owner = state == null ? getIntent().getStringExtra(OWNER) : state.getString(OWNER);
+            if (owner != null && !owner.isEmpty()) settings = new UsageSettings(this, owner);
         }
-        source = new UsageStatsSource(this);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         int padding = (int) (24 * getResources().getDisplayMetrics().density);
@@ -59,7 +62,7 @@ public final class ScreenTimeSettingsActivity extends Activity {
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
-        state.putString("owner", owner);
+        state.putString(OWNER, owner);
         super.onSaveInstanceState(state);
     }
 
@@ -72,19 +75,13 @@ public final class ScreenTimeSettingsActivity extends Activity {
         return owner != null && !owner.isEmpty() && owner.equals(host.usageOwnerId());
     }
 
-    private void refresh() {
-        boolean signedIn = current();
-        boolean supported = UsageStatsSource.supported();
-        boolean enabled = signedIn && supported && consent.enabled();
-        boolean scheduled = false;
-        if (signedIn && supported) {
-            if (consent.hasAnyOptIn()) {
-                scheduled = DailyUsageJob.schedule(this);
-            } else {
-                DailyUsageJob.cancel(this);
-            }
-        }
-        boolean access = enabled && source.hasUsageAccess();
+    private boolean refresh() {
+        boolean signedIn = settings != null && current();
+        boolean supported = UsageSettings.supported();
+        boolean enabled = signedIn && supported && settings.enabled();
+        boolean scheduled = signedIn && supported && UsageSettings.restore(this);
+        boolean access = enabled && settings.access();
+        if (access) settings.schedulePendingSync(this);
         toggle.setEnabled(signedIn && supported);
         toggle.setText(enabled ? "Turn Screen time off" : "Turn Screen time on");
         permission.setEnabled(enabled);
@@ -95,18 +92,19 @@ public final class ScreenTimeSettingsActivity extends Activity {
         else if (!access) status.setText("Allow Usage Access in Android settings.");
         else if (scheduled) status.setText("Daily Screen time sync is scheduled.");
         else status.setText("Daily Screen time sync could not be scheduled.");
+        return access;
     }
 
     private void toggle() {
-        if (!current() || !UsageStatsSource.supported()) return;
-        boolean enable = !consent.enabled();
-        consent.setEnabled(enable, LocalDate.now());
-        refresh();
-        if (enable && !source.hasUsageAccess()) askForAccess();
+        if (settings == null || !current() || !UsageSettings.supported()) return;
+        boolean enable = !settings.enabled();
+        settings.setEnabled(enable, LocalDate.now());
+        boolean access = refresh();
+        if (enable && !access) askForAccess();
     }
 
     private void askForAccess() {
-        if (!current() || !consent.enabled()) return;
+        if (settings == null || !current() || !settings.enabled()) return;
         try {
             startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
         } catch (ActivityNotFoundException unavailable) {
@@ -115,8 +113,8 @@ public final class ScreenTimeSettingsActivity extends Activity {
     }
 
     private void chooseApps() {
-        if (!current() || !consent.enabled()) return;
-        Set<String> selected = consent.apps();
+        if (settings == null || !current() || !settings.enabled()) return;
+        Set<String> selected = settings.apps();
         PackageManager packages = getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         TreeMap<String, String> labels = new TreeMap<>();
@@ -141,7 +139,9 @@ public final class ScreenTimeSettingsActivity extends Activity {
             })
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save", (dialog, which) -> {
-                if (current() && consent.enabled()) consent.setApps(selected);
+                if (current() && settings.enabled() && !settings.setApps(selected)) {
+                    status.setText("Choose up to " + UsageSettings.MAX_APPS + " apps with valid package names.");
+                }
             }).show();
     }
 

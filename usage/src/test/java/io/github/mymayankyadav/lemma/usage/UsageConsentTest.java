@@ -10,6 +10,8 @@ import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
 public final class UsageConsentTest {
@@ -18,7 +20,7 @@ public final class UsageConsentTest {
         UsageConsent first = new UsageConsent(preferences, "first-owner");
         UsageConsent second = new UsageConsent(preferences, "second-owner");
         LocalDate today = LocalDate.of(2026, 12, 6);
-        assertFalse(first.hasAnyOptIn());
+        assertFalse(UsageConsent.hasAnyOptIn(preferences));
         first.setEnabled(true, today);
         second.setEnabled(true, today);
         first.setApps(Set.of("fixture.app"));
@@ -27,12 +29,44 @@ public final class UsageConsentTest {
         second.setEnabled(false, today);
 
         assertFalse(second.enabled());
-        assertTrue(second.hasAnyOptIn());
+        assertTrue(UsageConsent.hasAnyOptIn(preferences));
         assertEquals(firstEpoch, first.epoch());
         assertEquals(today.minusDays(1), first.cursor(firstEpoch).nextDay());
+        assertEquals(Set.of("fixture.app"), first.apps());
+        assertTrue(second.apps().isEmpty());
 
         first.setEnabled(false, today);
-        assertFalse(first.hasAnyOptIn());
+        assertFalse(UsageConsent.hasAnyOptIn(preferences));
+    }
+
+    @Test public void settingsCheckUsageAccessOnlyAfterOptInAndPreserveSelectedApps() {
+        SharedPreferences preferences = preferences();
+        AtomicInteger checks = new AtomicInteger();
+        AtomicBoolean granted = new AtomicBoolean();
+        UsageSettings settings = new UsageSettings(new UsageConsent(preferences, "owner"), () -> {
+            checks.incrementAndGet();
+            return granted.get();
+        });
+        LocalDate today = LocalDate.of(2026, 12, 6);
+
+        assertTrue(settings.setApps(Set.of("fixture.app")));
+        assertFalse(settings.setApps(Set.of("https://example.test")));
+        assertFalse(settings.access());
+        assertFalse(UsageConsent.hasAnyOptIn(preferences));
+        assertEquals(0, checks.get());
+
+        settings.setEnabled(true, today);
+        assertFalse(settings.access());
+        assertEquals(1, checks.get());
+        granted.set(true);
+        assertTrue(settings.access());
+
+        settings.setEnabled(false, today);
+        assertFalse(settings.access());
+        assertEquals(2, checks.get());
+        assertEquals(Set.of("fixture.app"), settings.apps());
+        settings.setEnabled(true, today);
+        assertEquals(Set.of("fixture.app"), settings.apps());
     }
 
     private static SharedPreferences preferences() {
@@ -40,7 +74,7 @@ public final class UsageConsentTest {
         return (SharedPreferences) Proxy.newProxyInstance(SharedPreferences.class.getClassLoader(),
             new Class<?>[]{SharedPreferences.class}, (proxy, method, args) -> switch (method.getName()) {
                 case "getAll" -> new HashMap<>(values);
-                case "getString" -> values.getOrDefault(args[0], args[1]);
+                case "getString", "getStringSet" -> values.getOrDefault(args[0], args[1]);
                 case "edit" -> editor(values);
                 default -> throw new AssertionError(method.getName());
             });

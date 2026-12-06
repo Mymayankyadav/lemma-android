@@ -6,10 +6,14 @@ import java.util.List;
 
 /** Implemented by the host application that owns the signed-in session and upload transport. */
 public interface UsageHost {
+    int MAX_ROWS_PER_DAY = 200;
+    int MAX_MINUTES_PER_ROW = 1500;
+    int MAX_KEY_LENGTH = 200;
+
     String usageOwnerId();
 
     /**
-     * Upsert the day's rows in one write. The server key includes owner, day, dimension and key.
+     * Replace the day's rows in one write. The server key includes owner, day, dimension and key.
      * The host must check the active account and return only after the write is acknowledged.
      */
     void upsertUsageDay(String ownerId, LocalDate day, List<Row> rows) throws IOException;
