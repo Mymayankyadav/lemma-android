@@ -497,6 +497,52 @@ public final class UsageSyncTest {
         }
     }
 
+    @Test public void timeZoneChangesCannotRewritePendingOrAcknowledgedDays() throws IOException {
+        for (boolean alreadyAcknowledged : List.of(false, true)) {
+            enableFrom(DAY);
+            consent.setApps(Set.of("example.listed"));
+            uploaded.clear();
+            writes.clear();
+            uploadOwner = alreadyAcknowledged ? OWNER : null;
+            ZonedDateTime midnight = DAY.plusDays(1).atStartOfDay(ZoneId.of("UTC"));
+            long originalEnd = midnight.toInstant().toEpochMilli();
+            long[] observedAt = {originalEnd + 5 * MINUTE};
+            UsageSync.Source platform = new UsageSync.Source() {
+                @Override public boolean hasUsageAccess() { return true; }
+                @Override public UsageSync.Capture capture(long lookback, long start, long end, Set<String> listed)
+                        throws IOException {
+                    return UsageEventWindow.collect(lookback, start, end, listed, app -> "maps", observedAt[0],
+                        (from, until, totals) -> {
+                            long resumed = originalEnd - 30 * MINUTE;
+                            long stopped = originalEnd + 90 * MINUTE;
+                            if (resumed >= from && resumed < until) {
+                                totals.accept(resumed, RESUMED, "example.listed", "Main");
+                            }
+                            if (stopped >= from && stopped < until) {
+                                totals.accept(stopped, STOPPED, "example.listed", "Main");
+                            }
+                        });
+                }
+            };
+            UsageSync sync = new UsageSync(host, platform);
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, midnight.plusMinutes(5), consent.apps(), pending()));
+            restart();
+            uploadOwner = null;
+            ZonedDateTime refreshed = midnight.plusHours(2).withZoneSameInstant(ZoneId.of("Atlantic/Cape_Verde"));
+            observedAt[0] = refreshed.toInstant().toEpochMilli();
+            // Moving the counted day by an hour leaves the same pre-end events but changes 30 to 90 minutes.
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, refreshed, consent.apps(), pending()));
+            if (!alreadyAcknowledged) assertEquals(30, pending().rows(DAY).get(0).minutes());
+            restart();
+            uploadOwner = OWNER;
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, refreshed, consent.apps(), pending()));
+            assertEquals(List.of(DAY), uploaded);
+            assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 30),
+                new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 30)), writes.get(0));
+            assertEquals(DAY.plusDays(1), pending().nextDay());
+        }
+    }
+
     @Test public void uncertainCorrectionMustRetryEvenWhenTotalsReturnToTheLastAcknowledgedValue()
             throws IOException {
         enableFrom(DAY);

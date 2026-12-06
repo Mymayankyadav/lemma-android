@@ -48,6 +48,8 @@ final class ForegroundUsage {
     String historyFingerprint() {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            // A time-zone change can move the counted interval without crossing any event.
+            digest.update(ByteBuffer.allocate(Long.BYTES * 2).putLong(start).putLong(end).array());
             boolean present = false;
             for (Transition transition : transitions) {
                 if (transition.time() >= end) continue;

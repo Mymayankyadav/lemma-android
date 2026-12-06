@@ -95,4 +95,20 @@ public final class UsageEventWindowTest {
         assertEquals(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "other", 42), changed.rows().get(0));
         assertFalse(first.historyFingerprint().equals(changed.historyFingerprint()));
     }
+
+    @Test public void fingerprintIncludesBothCountedDayBoundaries() throws Exception {
+        long[][] boundaries = {{0, END}, {MINUTE, END}, {0, END + MINUTE}};
+        String[] fingerprints = new String[boundaries.length];
+        for (int i = 0; i < boundaries.length; i++) {
+            UsageSync.Capture captured = UsageEventWindow.collect(-MINUTE, boundaries[i][0], boundaries[i][1],
+                Set.of(APP), app -> "maps", END + 5 * MINUTE, (from, until, totals) -> {
+                    totals.accept(0, RESUMED, APP, "Main");
+                    totals.accept(42 * MINUTE, PAUSED, APP, "Main");
+                });
+            fingerprints[i] = captured.historyFingerprint();
+            assertEquals(i == 1 ? 41 : 42, captured.rows().get(0).minutes());
+        }
+        assertFalse(fingerprints[0].equals(fingerprints[1]));
+        assertFalse(fingerprints[0].equals(fingerprints[2]));
+    }
 }
