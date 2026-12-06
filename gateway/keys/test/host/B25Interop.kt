@@ -10,10 +10,15 @@ import org.lemma.browser.agent.approval.ApprovalSigner as BrowserSigner
 import org.lemma.browser.agent.approval.ApprovalSummary
 import org.lemma.browser.agent.approval.P256ApprovalVerifier
 import org.lemma.browser.rules.Origin
+import org.lemma.browser.rules.Preset
+import org.lemma.browser.rules.RuleDefaults
+import org.lemma.browser.rules.RuleEngine
+import org.lemma.browser.rules.RuleRequest
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
+import java.security.PublicKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
@@ -26,8 +31,12 @@ import java.util.concurrent.CompletableFuture
 
 private const val ISSUED_AT = 1_796_490_000_123L
 
-private fun summary(details: ApprovalDetails, request: ApprovalRequestCommitment? = null) = ApprovalSummary(
-    "session-1", "step-9", "t1", checkNotNull(Origin.parse("https://checkout.fixture.invalid")),
+private fun summary(
+    details: ApprovalDetails,
+    request: ApprovalRequestCommitment? = null,
+    origin: String = "https://checkout.fixture.invalid",
+) = ApprovalSummary(
+    "session-1", "step-9", "t1", checkNotNull(Origin.parse(origin)),
     ElementRef("123-456-789:4", "e17"), details, request,
 )
 
@@ -67,6 +76,7 @@ fun main(args: Array<String>) {
 
     val pairs = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
     val syntheticKey = pairs.generateKeyPair()
+    var enrolled: PublicKey? = syntheticKey.public
     val signer = BrowserSigner { incoming ->
         val frame = ApprovalFrame.parse(incoming.bytes())
         val signature = Signature.getInstance("SHA256withECDSA").run {
@@ -78,21 +88,40 @@ fun main(args: Array<String>) {
         CompletableFuture.completedFuture(ApprovalSignature(result.signatureDer()))
     }
     val clock = Clock.fixed(Instant.ofEpochMilli(ISSUED_AT), ZoneOffset.UTC)
-    val authority = ApprovalAuthority(signer, { syntheticKey.public }, clock = clock)
+    val authority = ApprovalAuthority(signer, { enrolled }, clock = clock)
+    val defaults = RuleDefaults.bundled()
+    val rules = RuleEngine(defaults, clock = clock, passkeyEnabled = true)
+    fun policy(step: ApprovalSummary, preset: Preset = Preset.STANDARD) = rules.evaluateStep(
+        RuleRequest("fixture-owner", "fixture-phone", step.sessionId, defaults.revision, step.origin,
+            step.details.action, preset), step.bytes(),
+    ).passkey
+
+    val liveOrigin = "https://general.fixture.invalid"
     val request = ApprovalRequestCommitment.Binder()
     val masked = ApprovalDetails.AccountChange.masked("Recovery address")
-    val current = summary(masked, request.commit("address=first".encodeToByteArray()))
-    val changed = summary(masked, request.commit("address=second".encodeToByteArray()))
+    val current = summary(masked, request.commit("address=first".encodeToByteArray()), liveOrigin)
+    val changed = summary(masked, request.commit("address=second".encodeToByteArray()), liveOrigin)
     val proof = authority.requestSignature(current).toCompletableFuture().join()!!
-    check(!authority.verifyAndConsume(proof, changed))
+    check(!authority.verifyAndConsume(proof, changed) { checkNotNull(policy(changed)) })
     val accepted = authority.requestSignature(current).toCompletableFuture().join()!!
-    check(authority.verifyAndConsume(accepted, current))
-    check(!authority.verifyAndConsume(accepted, current))
+    check(authority.verifyAndConsume(accepted, current) { checkNotNull(policy(current)) })
+    check(!authority.verifyAndConsume(accepted, current) { checkNotNull(policy(current)) })
+
+    val policyRevoked = authority.requestSignature(current).toCompletableFuture().join()!!
+    check(!authority.verifyAndConsume(policyRevoked, current) { policy(current, Preset.READ_ONLY) })
+    val enrollmentRevoked = authority.requestSignature(current).toCompletableFuture().join()!!
+    check(!authority.verifyAndConsume(enrollmentRevoked, current) {
+        enrolled = null
+        checkNotNull(policy(current))
+    })
+    enrolled = syntheticKey.public
+    check(!authority.verifyAndConsume(enrollmentRevoked, current) { checkNotNull(policy(current)) })
 
     val recipients = List(40) { "क".repeat(512) }
-    val large = summary(ApprovalDetails.Send(recipients, recipients, recipients, "Fixture", "First line"))
+    val large = summary(ApprovalDetails.Send(recipients, recipients, recipients, "Fixture", "First line"), origin = liveOrigin)
     val largeProof = authority.requestSignature(large).toCompletableFuture().join()!!
     check(largeProof.frame.bytes().size > 32 * 1024)
-    check(authority.verifyAndConsume(largeProof, large))
-    println("A18/B25 interoperability passed for seven signed vectors, masked changes, nonce replay and large recipient lists")
+    check(authority.verifyAndConsume(largeProof, large) { checkNotNull(policy(large)) })
+    println("A18/B25 interoperability passed for seven signed vectors, live policy, enrollment revocation, masked changes, " +
+        "nonce replay and large recipient lists")
 }

@@ -28,16 +28,17 @@ mapfile -d '' -t main_sources < <(find "$test_root/../src/main/java" -name '*.ja
 
 if [[ $# == 1 ]]; then
     : "${KOTLIN_LIBS:?Set KOTLIN_LIBS to the directory with the pinned Kotlin 2.2.21 compiler and runtime JARs}"
-    b25_head=4495735b7270c6222825eb02fd998c2b6975866c
+    b25_head=7dff5d6bfe299c32af3ac801a14256b08936d255
     stdlib="$KOTLIN_LIBS/kotlin-stdlib-2.2.21.jar"
     mkdir "$work/browser"
     git -C "$1" archive "$b25_head" agent/approval/ApprovalFrame.kt agent/approval/ApprovalSummary.kt \
-        agent/DriveStep.kt agent/RequestApprovalLease.kt agent/StepRunner.kt rules/src/main/kotlin \
+        agent/DriveStep.kt agent/RequestApprovalLease.kt agent/StepRunner.kt rules/src/main \
         sample/src/test/resources/approval | tar -x -C "$work/browser"
     mapfile -d '' -t browser_sources < <(find "$work/browser" -name '*.kt' -print0 | sort -z)
     "$JAVA_HOME/bin/java" -Djava.io.tmpdir="$work" -cp "$KOTLIN_LIBS/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
         -no-stdlib -no-reflect -jvm-target 17 -cp "$stdlib:$work" -d "$work" \
         "${browser_sources[@]}" "$test_root/host/B25Interop.kt"
-    "$JAVA_HOME/bin/java" -cp "$work:$platform:$stdlib" io.github.mymayankyadav.lemma.gateway.keys.B25InteropKt \
+    "$JAVA_HOME/bin/java" -cp "$work:$platform:$stdlib:$work/browser/rules/src/main/resources" \
+        io.github.mymayankyadav.lemma.gateway.keys.B25InteropKt \
         "$work/approval.tsv" "$work/browser/sample/src/test/resources/approval"
 fi
