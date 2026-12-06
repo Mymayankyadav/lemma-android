@@ -7,6 +7,7 @@ const code = /\.(?:java|kt|js|mjs|ts|tsx|xml)$/;
 const ignored = new Set(['.git', '.gradle', 'build', 'node_modules', 'assets']);
 const secret = /\b(?:MailCredential|password|readAccount|saveAccount)\b/i;
 const exportsOrNetwork = /\b(?:WebView|JavascriptInterface|PluginMethod|JSONObject|JSONArray|HttpURLConnection|URLConnection|Log|Socket|putExtra|setResult|printStackTrace)\b/;
+const consoleOrLogging = /\bSystem\s*\.\s*(?:out|err|console|getLogger)\b|\b(?:PrintStream|PrintWriter|Logger)\b|\b(?:print|println|printf|setDebug|setDebugOut)\s*\(/;
 const mutation = /\b(?:READ_WRITE|Transport|SMTPTransport|setFlag|setFlags|appendMessages|copyMessages|moveMessages|expunge)\b/;
 const outsideCredential = /\b(?:MailCredential|ImapReadClient|MailVault|AndroidMailKey)\b|lemma\.imsc\.mail\.v1/;
 const authorized = new Set(['ImscMailActivity.java', 'MailCredential.java', 'MailVault.java', 'ImapReadClient.java', 'MailIndexSync.java']);
@@ -31,15 +32,20 @@ for (const path of sources(join(moduleDir, 'src/main'))) {
   if (!secret.test(contents)) continue;
   assert(authorized.has(name), `Credential reference outside the native boundary in ${name}`);
   assert(!exportsOrNetwork.test(contents), `Unexpected credential egress surface in ${name}`);
-  assert(!/\bpublic\s+(?:class|record|interface)\s+MailCredential\b/.test(contents),
+  assert(!consoleOrLogging.test(contents), `Unexpected credential logging surface in ${name}`);
+  assert(!/\bpublic\s+(?:(?:final|abstract|static|sealed|non-sealed)\s+)*(?:class|record|interface)\s+MailCredential\b/.test(contents),
     'The IMAP credential type must remain package-private');
 }
 
 const imap = readFileSync(join(moduleDir, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImapReadClient.java'), 'utf8');
 assert(/inbox\.open\(Folder\.READ_ONLY\)/.test(imap) && /message\.setPeek\(true\)/.test(imap),
   'IMAP must open read-only and use PEEK');
-assert(/store\.connect\([^;]*new String\(credential\.password\)\);/.test(imap),
+const authenticatedConnect = /store\.connect\(server\.hostname\(\),\s*server\.port\(\),\s*credential\.user,\s*new String\(credential\.password\)\);/;
+assert(authenticatedConnect.test(imap) && !/\bpassword\b/i.test(imap.replace(authenticatedConnect, '')),
   'Only the IMAP connect call should materialize the credential for the provider');
+const disabledDebug = /settings\.setProperty\("mail\.debug(?:\.auth)?",\s*"false"\);/g;
+assert((imap.match(disabledDebug) || []).length === 2 && !/mail\.debug/.test(imap.replace(disabledDebug, '')),
+  'IMAP protocol and authentication debug must remain disabled');
 
 // Each dialog owns a separate Android window. The activity's capture flag cannot protect it.
 const activity = readFileSync(join(moduleDir, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImscMailActivity.java'), 'utf8');

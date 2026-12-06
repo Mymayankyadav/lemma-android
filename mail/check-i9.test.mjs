@@ -33,6 +33,73 @@ test('I9 mail source boundary passes on the checkout', () => {
   assert.match(result.stdout, /I9 mail source boundary passed/);
 });
 
+test('I9 rejects password access outside the approved IMAP authentication call', t => {
+  for (const extra of [
+    'System.out.println(credential.password);',
+    'System.err.print(credential.password);',
+    'char[] unexpectedCopy = credential.password;',
+  ]) {
+    const { mail } = fixture(t);
+    const source = join(mail, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImapReadClient.java');
+    const original = readFileSync(source, 'utf8');
+    const changed = original.replace('            store.connect(', `            ${extra}\n            store.connect(`);
+    assert.notEqual(changed, original);
+    writeFileSync(source, changed);
+    const invalid = run(mail);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /Unexpected credential logging surface|Only the IMAP connect call should materialize/);
+  }
+});
+
+test('I9 rejects console and logger sinks throughout the native credential boundary', t => {
+  for (const name of ['ImscMailActivity', 'MailCredential', 'MailVault', 'ImapReadClient', 'MailIndexSync']) {
+    for (const logging of [
+      'System . out . println("synthetic marker");',
+      'java.util.logging.Logger.getAnonymousLogger().info("synthetic marker");',
+      'new java.io.PrintWriter(System.err).println("synthetic marker");',
+    ]) {
+      const { mail } = fixture(t);
+      const source = join(mail, `src/main/java/io/github/mymayankyadav/lemma/mail/${name}.java`);
+      const original = readFileSync(source, 'utf8');
+      const close = original.lastIndexOf('}');
+      assert.ok(close > 0);
+      writeFileSync(source, `${original.slice(0, close)}static { ${logging} }\n${original.slice(close)}`);
+      const invalid = run(mail);
+      assert.notEqual(invalid.status, 0);
+      assert.match(invalid.stderr, /Unexpected credential logging surface/);
+    }
+  }
+});
+
+test('I9 rejects enabling protocol or authentication debug output', t => {
+  for (const setting of ['mail.debug', 'mail.debug.auth']) {
+    const { mail } = fixture(t);
+    const source = join(mail, 'src/main/java/io/github/mymayankyadav/lemma/mail/ImapReadClient.java');
+    const original = readFileSync(source, 'utf8');
+    const changed = original.replace(`settings.setProperty("${setting}", "false");`,
+      `settings.setProperty("${setting}", "true");`);
+    assert.notEqual(changed, original);
+    writeFileSync(source, changed);
+    const invalid = run(mail);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /IMAP protocol and authentication debug must remain disabled/);
+  }
+});
+
+test('I9 rejects exporting the credential type with or without a final modifier', t => {
+  for (const declaration of ['public class MailCredential', 'public final class MailCredential']) {
+    const { mail } = fixture(t);
+    const source = join(mail, 'src/main/java/io/github/mymayankyadav/lemma/mail/MailCredential.java');
+    const original = readFileSync(source, 'utf8');
+    const changed = original.replace('final class MailCredential', declaration);
+    assert.notEqual(changed, original);
+    writeFileSync(source, changed);
+    const invalid = run(mail);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /The IMAP credential type must remain package-private/);
+  }
+});
+
 test('I9 rejects credential storage references in the native Life bridge', t => {
   const { mail, root } = fixture(t);
   const source = join(root, 'bridge/native/src/main/java/example/LifeBridgePlugin.java');
