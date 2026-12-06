@@ -18,6 +18,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -37,11 +38,15 @@ public final class CanaryUsageHostTest {
     private LifeDataSessionClient.Reply reply = new LifeDataSessionClient.Reply(200, "{}");
     private final CanaryUsageHost host = new CanaryUsageHost(new LifeDataSessionClient(
         () -> active, () -> NOW, (url, key, token, body) -> {
-            requests.add(new Request(url, key, token, new JSONObject(new String(body, StandardCharsets.UTF_8))));
+            try {
+                requests.add(new Request(url, key, token, new JSONObject(new String(body, StandardCharsets.UTF_8))));
+            } catch (JSONException malformed) {
+                throw new IOException("Invalid JSON in captured request", malformed);
+            }
             return reply;
         }));
 
-    @Test public void serializesBothDimensionsInOneAuthenticatedReplaceRequest() throws IOException {
+    @Test public void serializesBothDimensionsInOneAuthenticatedReplaceRequest() throws IOException, JSONException {
         assertEquals(OWNER, host.usageOwnerId());
 
         host.upsertUsageDay(OWNER, DAY, List.of(CATEGORY, APP));
@@ -59,7 +64,7 @@ public final class CanaryUsageHostTest {
         assertRow(rows.getJSONObject(1), "app", "fixture.app", 0);
     }
 
-    @Test public void emptyRowsAreAnAcknowledgedDayReplacement() throws IOException {
+    @Test public void emptyRowsAreAnAcknowledgedDayReplacement() throws IOException, JSONException {
         host.upsertUsageDay(OWNER, DAY, List.of());
 
         assertEquals(1, requests.size());
@@ -92,7 +97,7 @@ public final class CanaryUsageHostTest {
         assertEquals(1, requests.size());
     }
 
-    private static void assertRow(JSONObject row, String dimension, String key, int minutes) {
+    private static void assertRow(JSONObject row, String dimension, String key, int minutes) throws JSONException {
         assertEquals(3, row.length());
         assertEquals(dimension, row.getString("dimension"));
         assertEquals(key, row.getString("key"));
@@ -101,12 +106,16 @@ public final class CanaryUsageHostTest {
 
     private static SessionStore.Session session(String owner, boolean oauthClient) {
         long expiry = NOW + 3_600_000;
-        JSONObject claims = new JSONObject().put("sub", owner).put("role", "authenticated")
-            .put("aud", "authenticated").put("iss", CORE + "/auth/v1").put("is_anonymous", false)
-            .put("session_id", "fixture-session").put("exp", expiry / 1000);
-        if (oauthClient) claims.put("client_id", "fixture-client");
-        String payload = Base64.getUrlEncoder().withoutPadding()
-            .encodeToString(claims.toString().getBytes(StandardCharsets.UTF_8));
-        return new SessionStore.Session(CORE, KEY, "header." + payload + ".signature", expiry, owner, "");
+        try {
+            JSONObject claims = new JSONObject().put("sub", owner).put("role", "authenticated")
+                .put("aud", "authenticated").put("iss", CORE + "/auth/v1").put("is_anonymous", false)
+                .put("session_id", "fixture-session").put("exp", expiry / 1000);
+            if (oauthClient) claims.put("client_id", "fixture-client");
+            String payload = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(claims.toString().getBytes(StandardCharsets.UTF_8));
+            return new SessionStore.Session(CORE, KEY, "header." + payload + ".signature", expiry, owner, "");
+        } catch (JSONException malformed) {
+            throw new AssertionError("Could not build fixture session", malformed);
+        }
     }
 }
