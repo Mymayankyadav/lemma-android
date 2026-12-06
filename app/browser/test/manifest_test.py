@@ -103,6 +103,8 @@ def check_packaged_browser(apk: Path, expected_enabled=None):
         'resizeableActivity': 'true', 'launchMode': '2', 'documentLaunchMode': '3',
     }.items()):
         raise SystemExit(f'{apk.name} did not package the browser task and picture-in-picture declaration')
+    if activity.attributes.get('persistableMode') != '1':
+        raise SystemExit(f'{apk.name} allows the browser task launch URL to persist')
 
     enabled = []
     for component in (activity, alias):
@@ -165,6 +167,9 @@ class BrowserManifestTest(unittest.TestCase):
             self.assertEqual(value, self.activity.get(ANDROID + attribute))
         feature = self.manifest.find(f'uses-feature[@{ANDROID}name="android.software.picture_in_picture"]')
         self.assertEqual('false', feature.get(ANDROID + 'required'))
+
+    def test_browser_task_does_not_persist_the_launch_url(self):
+        self.assertEqual('persistNever', self.activity.get(ANDROID + 'persistableMode'))
 
     def test_default_browser_handles_both_schemes_for_all_hosts(self):
         self.assertEqual('true', self.activity.get(ANDROID + 'exported'))

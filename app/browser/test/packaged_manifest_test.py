@@ -83,6 +83,11 @@ class PackagedBrowserManifestTest(unittest.TestCase):
                 text.replace(f'android:taskAffinity="{APP_ID}.canary.browser"',
                              f'android:taskAffinity="{APP_ID}.canary"')))
 
+    def test_persisted_browser_launch_intent_is_rejected(self):
+        with self.assertRaisesRegex(SystemExit, 'allows the browser task launch URL to persist'):
+            check_packaged_browser(self.apk(manifest_change=lambda text:
+                text.replace('android:persistableMode="persistNever"', '')))
+
     def test_pre_kit_minimum_sdk_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, 'minimum SDK 26'):
             check_packaged_browser(self.apk(minimum='24'))

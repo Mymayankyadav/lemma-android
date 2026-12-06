@@ -3,6 +3,7 @@
     <uses-feature android:name="android.software.picture_in_picture" android:required="false" />
 
     <application>
+        <!-- Keep the launching URL out of Android's on-disk task record. -->
         <activity
             android:name="io.github.mymayankyadav.lemma.browser.BrowserActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
@@ -12,6 +13,7 @@
             android:icon="@mipmap/lemma_browser_launcher"
             android:label="@string/lemma_browser_name"
             android:launchMode="singleTask"
+            android:persistableMode="persistNever"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
             android:taskAffinity="${applicationId}.browser">
