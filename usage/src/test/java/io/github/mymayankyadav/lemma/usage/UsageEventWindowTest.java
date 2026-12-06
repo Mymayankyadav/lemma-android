@@ -111,4 +111,45 @@ public final class UsageEventWindowTest {
         assertFalse(fingerprints[0].equals(fingerprints[1]));
         assertFalse(fingerprints[0].equals(fingerprints[2]));
     }
+    @Test public void laterStartupInvalidatesTheProvisionalTailWithoutChangingPreEndHistory() throws Exception {
+        long minute = 60_000L;
+        UsageSync.Capture provisional = UsageEventWindow.collect(0, 0, 60 * minute, Set.of("listed"),
+            app -> "maps", 61 * minute, (from, until, totals) -> {
+                totals.accept(10 * minute, ForegroundUsage.Event.RESUMED, "listed", "Main");
+                totals.accept(15 * minute, ForegroundUsage.Event.PAUSED, "listed", "Main");
+                totals.accept(20 * minute, ForegroundUsage.Event.RESUMED, "listed", "Main");
+            });
+        UsageSync.Capture afterStartup = UsageEventWindow.collect(0, 0, 60 * minute, Set.of("listed"),
+            app -> "maps", 66 * minute, (from, until, totals) -> {
+                totals.accept(10 * minute, ForegroundUsage.Event.RESUMED, "listed", "Main");
+                totals.accept(15 * minute, ForegroundUsage.Event.PAUSED, "listed", "Main");
+                totals.accept(20 * minute, ForegroundUsage.Event.RESUMED, "listed", "Main");
+                totals.accept(65 * minute, ForegroundUsage.Event.STARTUP, null, null);
+            });
+        assertEquals(provisional.historyFingerprint(), afterStartup.historyFingerprint());
+        assertTrue(provisional.hasHistory());
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 45),
+            new UsageHost.Row(UsageHost.Dimension.APP, "listed", 45)), provisional.rows());
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 5),
+            new UsageHost.Row(UsageHost.Dimension.APP, "listed", 5)), afterStartup.rows());
+    }
+
+    @Test public void startupUsesTheSavedFingerprintEncodingSoExistingTotalsCanBeCorrected() {
+        ForegroundUsage previous = new ForegroundUsage(0, 180 * 60_000L, Set.of("listed"), app -> "maps");
+        ForegroundUsage corrected = new ForegroundUsage(0, 180 * 60_000L, Set.of("listed"), app -> "maps");
+        for (ForegroundUsage capture : List.of(previous, corrected)) {
+            capture.accept(10 * 60_000L, ForegroundUsage.Event.RESUMED, "listed", "Main");
+            capture.accept(130 * 60_000L, capture == previous ? ForegroundUsage.Event.RESET : ForegroundUsage.Event.STARTUP,
+                null, null);
+            capture.accept(140 * 60_000L, ForegroundUsage.Event.RESUMED, "listed", "Main");
+            capture.accept(145 * 60_000L, ForegroundUsage.Event.PAUSED, "listed", "Main");
+        }
+        assertEquals(previous.historyFingerprint(), corrected.historyFingerprint());
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 125),
+            new UsageHost.Row(UsageHost.Dimension.APP, "listed", 125)), previous.finish());
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 5),
+            new UsageHost.Row(UsageHost.Dimension.APP, "listed", 5)), corrected.finish());
+    }
+
+
 }

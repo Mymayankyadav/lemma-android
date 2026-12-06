@@ -4,6 +4,7 @@ import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.PAUSED;
 import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.RESUMED;
 import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.RESET;
 import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.STOPPED;
+import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.STARTUP;
 import static org.junit.Assert.assertEquals;
 
 import java.util.List;
@@ -133,6 +134,48 @@ public final class ForegroundUsageTest {
         totals.accept(8 * MINUTE, PAUSED, APP, ACTIVITY);
         totals.accept(9 * MINUTE, STOPPED, APP, ACTIVITY);
         assertMinutes(7);
+    }
+
+    @Test public void startupDiscardsAnUnclosedPreBootInterval() {
+        ForegroundUsage reboot = new ForegroundUsage(0, 180 * MINUTE, Set.of(APP), app -> "maps");
+        reboot.accept(10 * MINUTE, RESUMED, APP, ACTIVITY);
+        reboot.accept(130 * MINUTE, STARTUP, null, null);
+        reboot.accept(140 * MINUTE, RESUMED, APP, ACTIVITY);
+        reboot.accept(145 * MINUTE, PAUSED, APP, ACTIVITY);
+        reboot.accept(146 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 5),
+            new UsageHost.Row(UsageHost.Dimension.APP, APP, 5)), reboot.finish());
+    }
+
+    @Test public void shutdownClosesTheKnownIntervalBeforeTheNextStartup() {
+        ForegroundUsage reboot = new ForegroundUsage(0, 180 * MINUTE, Set.of(APP), app -> "maps");
+        reboot.accept(10 * MINUTE, RESUMED, APP, ACTIVITY);
+        reboot.accept(20 * MINUTE, RESET, null, null);
+        reboot.accept(130 * MINUTE, STARTUP, null, null);
+        reboot.accept(140 * MINUTE, RESUMED, APP, ACTIVITY);
+        reboot.accept(145 * MINUTE, PAUSED, APP, ACTIVITY);
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 15),
+            new UsageHost.Row(UsageHost.Dimension.APP, APP, 15)), reboot.finish());
+    }
+
+    @Test public void startupKeepsACompletedSiblingWhileDiscardingTheOverlappingOpenOne() {
+        totals.accept(5 * MINUTE, RESUMED, APP, "ClosedActivity");
+        totals.accept(10 * MINUTE, RESUMED, APP, "UnclosedActivity");
+        totals.accept(15 * MINUTE, PAUSED, APP, "ClosedActivity");
+        totals.accept(30 * MINUTE, STARTUP, null, null);
+        totals.accept(40 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(45 * MINUTE, PAUSED, APP, ACTIVITY);
+        assertMinutes(15);
+    }
+
+    @Test public void ambiguousSameClassClosingBeforeStartupCountsOnlyTheEstablishedOverlap() {
+        totals.accept(10 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(15 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(20 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(30 * MINUTE, STARTUP, null, null);
+        totals.accept(40 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(45 * MINUTE, PAUSED, APP, ACTIVITY);
+        assertMinutes(10);
     }
 
     private void assertMinutes(int minutes) {

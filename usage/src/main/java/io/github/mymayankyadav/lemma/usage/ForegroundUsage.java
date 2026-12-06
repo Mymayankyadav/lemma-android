@@ -4,6 +4,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -17,7 +18,7 @@ import java.util.function.Function;
 
 /** Reduces lifecycle events in timestamp order. Each active app and category count an interval once. */
 final class ForegroundUsage {
-    enum Event { RESUMED, PAUSED, STOPPED, SCREEN_ON, SCREEN_OFF, UNLOCKED, LOCKED, RESET }
+    enum Event { RESUMED, PAUSED, STOPPED, SCREEN_ON, SCREEN_OFF, UNLOCKED, LOCKED, RESET, STARTUP }
 
     private final long start;
     private final long end;
@@ -26,6 +27,7 @@ final class ForegroundUsage {
     private final Map<String, String> categoryCache = new HashMap<>();
     private final Map<Activity, Integer> active = new HashMap<>();
     private final Map<Activity, Integer> pendingPauses = new HashMap<>();
+    private final Map<Activity, ArrayDeque<Integer>> resumes = new HashMap<>();
     private final Map<String, Long> categoryMillis = new TreeMap<>();
     private final Map<String, Long> listedMillis = new TreeMap<>();
     private long cursor;
@@ -55,7 +57,9 @@ final class ForegroundUsage {
                 if (transition.time() >= end) continue;
                 present = true;
                 digest.update(ByteBuffer.allocate(Long.BYTES).putLong(transition.time()).array());
-                digest.update((byte) transition.event().ordinal());
+                // Startup used the RESET representation before its distinct reduction semantics.
+                // Keep that fingerprint encoding so a saved erroneous day can still be corrected.
+                digest.update((byte) (transition.event() == Event.STARTUP ? Event.RESET : transition.event()).ordinal());
                 Activity activity = transition.activity();
                 hashField(digest, activity == null ? null : activity.app());
                 hashField(digest, activity == null ? null : activity.name());
@@ -84,8 +88,16 @@ final class ForegroundUsage {
 
     List<UsageHost.Row> finish() {
         LifecycleContext context = lifecycleContext();
+        boolean[] validResumes = new boolean[transitions.size()];
+        boolean[] closesResume = new boolean[transitions.size()];
         for (int i = 0; i < transitions.size(); i++) {
-            apply(transitions.get(i), context.requiredLiveAfter()[i], context.resumeBeforePause()[i]);
+            match(transitions.get(i), i, context.requiredLiveAfter()[i], context.resumeBeforePause()[i],
+                validResumes, closesResume);
+        }
+        retainOpenResumes(validResumes);
+        clearLifecycle();
+        for (int i = 0; i < transitions.size(); i++) {
+            apply(transitions.get(i), validResumes[i], closesResume[i]);
         }
         transitions.clear();
         advance(end);
@@ -95,8 +107,8 @@ final class ForegroundUsage {
         return Collections.unmodifiableList(rows);
     }
 
-    private void apply(Transition transition, int requiredLiveAfter, boolean resumeBeforePause) {
-        advance(Math.min(end, Math.max(start, transition.time())));
+    private void match(Transition transition, int index, int requiredLiveAfter, boolean resumeBeforePause,
+            boolean[] validResumes, boolean[] closesResume) {
         Activity activity = transition.activity();
         switch (transition.event()) {
             case RESUMED -> {
@@ -105,13 +117,14 @@ final class ForegroundUsage {
                     int paused = pendingPauses.getOrDefault(activity, 0);
                     if (resumed + paused >= requiredLiveAfter) decrement(pendingPauses, activity);
                     active.put(activity, resumed + 1);
+                    resumes.computeIfAbsent(activity, ignored -> new ArrayDeque<>()).addLast(index);
                 }
             }
             case PAUSED -> {
                 if (activity != null) {
                     // Later stops can require a new paused-first instance alongside a resumed one.
                     int live = active.getOrDefault(activity, 0) + pendingPauses.getOrDefault(activity, 0);
-                    if (live >= requiredLiveAfter) decrement(active, activity);
+                    if (live >= requiredLiveAfter) matchClose(activity, index, validResumes, closesResume);
                     pendingPauses.merge(activity, 1, Integer::sum);
                 }
             }
@@ -121,17 +134,56 @@ final class ForegroundUsage {
                     // later events require a new instance, this stop belongs to the paused one.
                     int live = active.getOrDefault(activity, 0) + pendingPauses.getOrDefault(activity, 0);
                     if (resumeBeforePause && live > requiredLiveAfter + 1 && active.containsKey(activity)) {
-                        decrement(active, activity);
-                    } else if (!decrement(pendingPauses, activity)) decrement(active, activity);
+                        matchClose(activity, index, validResumes, closesResume);
+                    } else if (!decrement(pendingPauses, activity)) matchClose(activity, index, validResumes, closesResume);
                 }
             }
+            case RESET -> {
+                retainOpenResumes(validResumes);
+                clearLifecycle();
+            }
+            case STARTUP -> clearLifecycle();
+            default -> { }
+        }
+    }
+
+    private void matchClose(Activity activity, int index, boolean[] validResumes, boolean[] closesResume) {
+        if (!decrement(active, activity)) return;
+        ArrayDeque<Integer> starts = resumes.get(activity);
+        // Public events omit instance IDs. The latest unmatched resume is the conservative match
+        // when an abrupt startup later invalidates another still-open same-class instance.
+        validResumes[starts.removeLast()] = true;
+        closesResume[index] = true;
+        if (starts.isEmpty()) resumes.remove(activity);
+    }
+
+    private void retainOpenResumes(boolean[] validResumes) {
+        for (ArrayDeque<Integer> starts : resumes.values()) {
+            for (int index : starts) validResumes[index] = true;
+        }
+    }
+
+    private void clearLifecycle() {
+        active.clear();
+        pendingPauses.clear();
+        resumes.clear();
+    }
+
+    private void apply(Transition transition, boolean validResume, boolean closesResume) {
+        advance(Math.min(end, Math.max(start, transition.time())));
+        Activity activity = transition.activity();
+        switch (transition.event()) {
+            case RESUMED -> { if (validResume) active.merge(activity, 1, Integer::sum); }
+            case PAUSED, STOPPED -> { if (closesResume) decrement(active, activity); }
             case SCREEN_ON -> interactive = true;
             case SCREEN_OFF -> interactive = false;
             case UNLOCKED -> unlocked = true;
             case LOCKED -> unlocked = false;
-            case RESET -> {
+            case RESET -> active.clear();
+            case STARTUP -> {
                 active.clear();
-                pendingPauses.clear();
+                interactive = true;
+                unlocked = true;
             }
         }
     }
@@ -145,7 +197,7 @@ final class ForegroundUsage {
         Map<Activity, Event> nextStateChange = new HashMap<>();
         for (int i = transitions.size() - 1; i >= 0; i--) {
             Transition transition = transitions.get(i);
-            if (transition.event() == Event.RESET) {
+            if (transition.event() == Event.RESET || transition.event() == Event.STARTUP) {
                 requirements.clear();
                 nextStateChange.clear();
             }
