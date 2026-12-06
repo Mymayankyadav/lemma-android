@@ -79,4 +79,20 @@ public final class UsageEventWindowTest {
         assertEquals(fingerprints[0], fingerprints[1]);
         assertFalse(fingerprints[0].equals(fingerprints[2]));
     }
+
+    @Test public void fingerprintIncludesTheCategoryUsedForTheCountedRows() throws Exception {
+        int[] lookups = {0};
+        UsageEventWindow.Query events = (from, until, totals) -> {
+            totals.accept(0, RESUMED, APP, "Main");
+            totals.accept(42 * MINUTE, PAUSED, APP, "Main");
+        };
+        UsageSync.Capture first = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+            app -> lookups[0]++ == 0 ? "game" : "other", END + MINUTE, events);
+        assertEquals(1, lookups[0]);
+        assertEquals(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "game", 42), first.rows().get(0));
+        UsageSync.Capture changed = UsageEventWindow.collect(-MINUTE, 0, END, Set.of(APP),
+            app -> "other", END + MINUTE, events);
+        assertEquals(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "other", 42), changed.rows().get(0));
+        assertFalse(first.historyFingerprint().equals(changed.historyFingerprint()));
+    }
 }

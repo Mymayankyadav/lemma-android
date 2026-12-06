@@ -177,7 +177,7 @@ final class UsageConsent {
                 String pending = prefs.getString(prefix + day, null);
                 String acknowledged = prefs.getString(acknowledgedPrefix + day, null);
                 // Nonempty queries can still be partial after raw-event expiry or uninstallation.
-                // Keep known totals unless their original pre-end input is still present unchanged.
+                // Keep known totals unless their original pre-end input and category mapping are unchanged.
                 // A missing digest on an older saved snapshot is deliberately treated as unknown.
                 if ((pending != null || acknowledged != null)
                         && !historyFingerprint.equals(prefs.getString(historyPrefix + day, null))) return true;

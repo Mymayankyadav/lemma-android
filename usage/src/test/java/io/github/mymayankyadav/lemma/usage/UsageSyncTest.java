@@ -454,6 +454,49 @@ public final class UsageSyncTest {
         }
     }
 
+    @Test public void categoryMetadataChangesCannotRewriteCompletedDays() throws IOException {
+        for (boolean alreadyAcknowledged : List.of(false, true)) {
+            enableFrom(DAY);
+            consent.setApps(Set.of("example.listed"));
+            uploaded.clear();
+            writes.clear();
+            uploadOwner = alreadyAcknowledged ? OWNER : null;
+            String[] category = {"game"};
+            UsageSync.Source platform = new UsageSync.Source() {
+                @Override public boolean hasUsageAccess() { return true; }
+                @Override public UsageSync.Capture capture(long lookback, long start, long end, Set<String> listed)
+                        throws IOException {
+                    return UsageEventWindow.collect(lookback, start, end, listed, app -> category[0], end + MINUTE,
+                        (from, until, totals) -> {
+                            totals.accept(start, RESUMED, "example.listed", "Main");
+                            totals.accept(start + 42 * MINUTE, PAUSED, "example.listed", "Main");
+                        });
+                }
+            };
+            UsageSync sync = new UsageSync(host, platform);
+            ZonedDateTime now = DAY.plusDays(1).atTime(12, 0).atZone(ZONE);
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+            restart();
+            uploadOwner = null;
+            // Package removal or an updated manifest can change this lookup while the events remain.
+            category[0] = "other";
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+            if (!alreadyAcknowledged) assertEquals("game", pending().rows(DAY).get(0).key());
+            restart();
+            uploadOwner = OWNER;
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+            assertEquals(List.of(DAY), uploaded);
+            assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "game", 42),
+                new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 42)), writes.get(0));
+
+            // A newly completed day can use the new metadata without changing the earlier day.
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, now.plusDays(1), consent.apps(), pending()));
+            assertEquals(List.of(DAY, now.toLocalDate()), uploaded);
+            assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "other", 42),
+                new UsageHost.Row(UsageHost.Dimension.APP, "example.listed", 42)), writes.get(1));
+        }
+    }
+
     @Test public void uncertainCorrectionMustRetryEvenWhenTotalsReturnToTheLastAcknowledgedValue()
             throws IOException {
         enableFrom(DAY);

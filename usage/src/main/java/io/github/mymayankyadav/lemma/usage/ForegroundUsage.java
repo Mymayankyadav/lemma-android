@@ -57,6 +57,10 @@ final class ForegroundUsage {
                 Activity activity = transition.activity();
                 hashField(digest, activity == null ? null : activity.app());
                 hashField(digest, activity == null ? null : activity.name());
+                // Package metadata can change independently of its persisted events. Bind the
+                // refresh to the same category mapping that finish() uses for these aggregates.
+                hashField(digest, activity == null ? null
+                    : categoryCache.computeIfAbsent(activity.app(), categoryOf));
             }
             if (!present) return null;
             StringBuilder hex = new StringBuilder(64);
