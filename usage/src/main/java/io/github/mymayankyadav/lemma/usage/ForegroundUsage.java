@@ -20,7 +20,7 @@ final class ForegroundUsage {
     private final Function<String, String> categoryOf;
     private final Map<String, String> categoryCache = new HashMap<>();
     private final Map<Activity, Integer> active = new HashMap<>();
-    private final Map<Activity, Integer> paused = new HashMap<>();
+    private final Map<Activity, Integer> pendingPauses = new HashMap<>();
     private final Map<String, Long> categoryMillis = new TreeMap<>();
     private final Map<String, Long> listedMillis = new TreeMap<>();
     private long cursor;
@@ -41,23 +41,20 @@ final class ForegroundUsage {
         switch (event) {
             case RESUMED -> {
                 if (app != null) {
-                    Activity key = new Activity(app, activity);
-                    // Pair a resume with an observed pause for the same public activity key.
-                    decrement(paused, key);
-                    active.merge(key, 1, Integer::sum);
+                    active.merge(new Activity(app, activity), 1, Integer::sum);
                 }
             }
             case PAUSED -> {
                 if (app != null) {
                     Activity key = new Activity(app, activity);
-                    if (decrement(active, key)) paused.merge(key, 1, Integer::sum);
+                    if (decrement(active, key)) pendingPauses.merge(key, 1, Integer::sum);
                 }
             }
             case STOPPED -> {
                 if (app != null) {
                     Activity key = new Activity(app, activity);
-                    // Public events omit instance identity. First pair a stop with an observed pause.
-                    if (!decrement(paused, key)) decrement(active, key);
+                    // Another instance of the same class can resume before the paused instance stops.
+                    if (!decrement(pendingPauses, key)) decrement(active, key);
                 }
             }
             case SCREEN_ON -> interactive = true;
@@ -66,7 +63,7 @@ final class ForegroundUsage {
             case LOCKED -> unlocked = false;
             case RESET -> {
                 active.clear();
-                paused.clear();
+                pendingPauses.clear();
             }
         }
     }

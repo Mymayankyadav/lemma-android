@@ -152,16 +152,18 @@ public final class UsageSyncTest {
             new UsageHost.Row(UsageHost.Dimension.APP, app, 12)), totals.finish());
     }
 
-    @Test public void resumingClearsThePriorPauseBeforeAStopWithoutPause() {
+    @Test public void sameClassHandoffKeepsTheResumedInstanceActiveWhenThePreviousOneStops() {
         String app = "example.listed";
         String activity = "SharedActivity";
         ForegroundUsage totals = new ForegroundUsage(0, 60 * MINUTE, Set.of(app), id -> "maps");
         totals.accept(0, RESUMED, app, activity);
         totals.accept(5 * MINUTE, PAUSED, app, activity);
-        totals.accept(10 * MINUTE, RESUMED, app, activity);
-        totals.accept(15 * MINUTE, STOPPED, app, activity);
-        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 10),
-            new UsageHost.Row(UsageHost.Dimension.APP, app, 10)), totals.finish());
+        totals.accept(6 * MINUTE, RESUMED, app, activity);
+        totals.accept(7 * MINUTE, STOPPED, app, activity);
+        totals.accept(20 * MINUTE, PAUSED, app, activity);
+        totals.accept(21 * MINUTE, STOPPED, app, activity);
+        assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", 19),
+            new UsageHost.Row(UsageHost.Dimension.APP, app, 19)), totals.finish());
     }
 
     private UsageSync.Result run() {
