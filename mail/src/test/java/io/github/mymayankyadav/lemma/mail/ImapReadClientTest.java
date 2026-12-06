@@ -130,6 +130,8 @@ public final class ImapReadClientTest {
             new Subject(MimeUtility.encodeText("Verifi\u200Bcation\u00A0code: Z5J8K3", "UTF-8", "B"), "Z5J8K3"),
             new Subject("341827 is your Example code", "341827"),
             new Subject("Your Example code is 792461", "792461"),
+            new Subject("Use 123456 to verify your email address", "123456"),
+            new Subject("Your Apple Account Code is: 654321", "654321"),
             new Subject("528416", "528416"),
             new Subject("Your Example code is ready for review in 2026", null));
         List<Inbox> inboxes = new ArrayList<>();

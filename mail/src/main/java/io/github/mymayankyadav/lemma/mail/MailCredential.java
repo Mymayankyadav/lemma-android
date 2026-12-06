@@ -16,9 +16,11 @@ final class MailCredential implements AutoCloseable {
         "\\bo[. _-]*t[. _-]*p(?=\\b|\\p{Nd}|_)"
         + "|\\b(?:pass[ -]?codes?|passwords?|pin|cvv|[2m]fa|magic[ -]link"
         + "|(?:one[ -]?time|verification|confirmation|authentication|security|access|log[ -]?in|sign[ -]?in"
-        + "|two[ -]?factor)[ -]+codes?"
+        + "|two[ -]?factor)[ -]+(?:codes?|numbers?|tokens?|pin)"
         + "|use [\\p{Nd} -]{4,20} to (?:continue|sign[ -]?in|log[ -]?in))\\b"
-        + "|\\b" + YOUR_CODE + "(?: is | *[:=] *)" + CODE_VALUE + "\\b"
+        + "|\\b(?:verify|authenticate|sign[ -]?(?:in|up)|log[ -]?in"
+        + "|confirm (?:your )?(?:email|account|identity|phone))\\b"
+        + "|\\b" + YOUR_CODE + "(?: +is)? *[:=\\-]? *" + CODE_VALUE + "\\b"
         + "|\\b" + CODE_VALUE + " is " + YOUR_CODE + "\\b"
         + "|^code *[:=] *" + CODE_VALUE + "\\b"
         + "|ओटीपी|पासवर्ड|सत्यापन कोड|पिन|सीवीवी", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
