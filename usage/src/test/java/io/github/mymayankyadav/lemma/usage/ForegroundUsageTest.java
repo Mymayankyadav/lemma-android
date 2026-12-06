@@ -55,6 +55,23 @@ public final class ForegroundUsageTest {
         assertMinutes(59);
     }
 
+    @Test public void pausedFirstInstanceDoesNotLetItsStopEndAResumedSibling() {
+        // Android can start a visible, nonfocused instance paused without a preceding resume.
+        totals.accept(MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(2 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(12 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(13 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(10);
+    }
+
+    @Test public void pausedFirstInstanceCanStillResumeAndStopWithoutASibling() {
+        totals.accept(-MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(2 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(1);
+    }
+
     private void assertMinutes(int minutes) {
         assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", minutes),
             new UsageHost.Row(UsageHost.Dimension.APP, APP, minutes)), totals.finish());

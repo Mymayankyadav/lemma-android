@@ -102,7 +102,10 @@ final class ForegroundUsage {
                 }
             }
             case PAUSED -> {
-                if (activity != null && decrement(active, activity)) {
+                if (activity != null) {
+                    // A visible nonfocused instance may start paused, with no earlier resume.
+                    // Keep it for its later stop so that stop cannot consume a resumed sibling.
+                    decrement(active, activity);
                     pendingPauses.merge(activity, 1, Integer::sum);
                 }
             }
