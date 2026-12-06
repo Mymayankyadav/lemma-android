@@ -10,10 +10,14 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import io.github.mymayankyadav.lemma.AndroidAppSecurity;
 import io.github.mymayankyadav.lemma.AppSecurityBridge;
 import io.github.mymayankyadav.lemma.WorkspaceBridgeAccess;
+import io.github.mymayankyadav.lemma.browser.BrowserEntry;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
-/** Installed Life bridge surface, with native security available when the Life flag is enabled. */
+/** Installed Life bridge surface for the Android workspace. */
 @CapacitorPlugin(name = "LemmaLife")
 public class LifeBridgeFacade extends Plugin {
     public static final int BRIDGE_VERSION = 3;
@@ -29,31 +33,73 @@ public class LifeBridgeFacade extends Plugin {
             case "setSecureWindow" -> AppSecurityBridge.setSecureWindow(bridge, call);
             case "confirmAppLock" -> AppSecurityBridge.confirmAppLock(bridge, call);
             case "lifeCapabilities" -> resolveCapabilities(bridge, call);
+            case "browserOpen" -> resolveBrowserOpen(bridge, call);
             default -> call.resolve(failure("unsupported"));
         }
     }
 
     private void resolveCapabilities(Bridge bridge, PluginCall call) {
-        AtomicBoolean completed = new AtomicBoolean();
-        Consumer<JSObject> reply = result -> {
-            if (completed.compareAndSet(false, true)) call.resolve(result);
-        };
-        WorkspaceBridgeAccess.withCurrentSession(bridge, (activity, current) -> {
+        resolveInWorkspace(bridge, call, (activity, current) -> {
             if (call.getData() == null || call.getData().length() != 0) {
-                reply.accept(failure("invalid_request"));
-                return;
+                return failure("invalid_request");
             }
-            JSObject capabilities = capabilities(AndroidAppSecurity.featureEnabled(activity));
-            reply.accept(!destroyed && current.getAsBoolean() ? capabilities : failure("state_changed"));
-        }, reason -> reply.accept(failure(reason)));
+            JSObject capabilities = capabilities(AndroidAppSecurity.featureEnabled(activity), BrowserEntry.isAvailable(activity));
+            return current.getAsBoolean() ? capabilities : failure("state_changed");
+        });
     }
 
-    static JSObject capabilities(boolean enabled) {
+    private void resolveBrowserOpen(Bridge bridge, PluginCall call) {
+        JSObject request = call.getData();
+        Object url = request == null ? null : request.opt("url");
+        Object site = request == null ? null : request.opt("site");
+        int knownFields = (url == null ? 0 : 1) + (site == null ? 0 : 1);
+        if (request == null || request.length() != knownFields || (url != null && !(url instanceof String))
+                || (site != null && !(site instanceof String))) {
+            call.resolve(failure("invalid_request"));
+            return;
+        }
+        String address = (String) url;
+        resolveInWorkspace(bridge, call, (activity, current) -> {
+            // A7 launches the personal browser. The A9 site selector needs site-profile support.
+            if (site != null || !BrowserEntry.isAvailable(activity)) return failure("unsupported");
+            if (address != null && !BrowserEntry.isWebAddress(address)) return failure("invalid_request");
+            if (!current.getAsBoolean()) return failure("state_changed");
+            return openBrowser(activity, address) ? new JSObject().put("ok", true) : failure("unavailable");
+        });
+    }
+
+    private void resolveInWorkspace(Bridge bridge, PluginCall call,
+            BiFunction<Activity, BooleanSupplier, JSObject> operation) {
+        AtomicBoolean completed = new AtomicBoolean();
+        withWorkspace(bridge, (activity, current) -> {
+            if (!completed.compareAndSet(false, true)) return;
+            JSObject result;
+            try {
+                result = operation.apply(activity, () -> !destroyed && current.getAsBoolean());
+            } catch (RuntimeException unavailable) {
+                result = failure("unavailable");
+            }
+            call.resolve(result);
+        }, error -> {
+            if (completed.compareAndSet(false, true)) call.resolve(failure(error));
+        });
+    }
+
+    void withWorkspace(Bridge bridge, BiConsumer<Activity, BooleanSupplier> operation, Consumer<String> refuse) {
+        WorkspaceBridgeAccess.withCurrentSession(bridge, operation, refuse);
+    }
+
+    boolean openBrowser(Activity activity, String url) {
+        return BrowserEntry.open(activity, url);
+    }
+
+    private static JSObject capabilities(boolean lifeEnabled, boolean browserEnabled) {
         JSObject capabilities = new JSObject();
         for (String name : CAPABILITIES) {
-            capabilities.put(name, new JSObject().put("available", false).put("permission", "not-needed"));
+            capabilities.put(name, new JSObject().put("available", browserEnabled && name.equals("browser"))
+                .put("permission", "not-needed"));
         }
-        return new JSObject().put("ok", true).put("bridgeVersion", BRIDGE_VERSION).put("enabled", enabled)
+        return new JSObject().put("ok", true).put("bridgeVersion", BRIDGE_VERSION).put("enabled", lifeEnabled || browserEnabled)
             .put("capabilities", capabilities);
     }
 

@@ -1,0 +1,124 @@
+diff --git a/browser-core/lookup-profiles.gradle b/browser-core/lookup-profiles.gradle
+index d30cef292283ef064f30ff3d79296d95eeaa679f..3c52f1da108920ef13a4b4a593daa1a58c4baba7 100644
+--- a/browser-core/lookup-profiles.gradle
++++ b/browser-core/lookup-profiles.gradle
+@@ -108,9 +108,10 @@ def lintLookupProfiles = tasks.register('lintLookupProfiles') {
+     group = 'verification'
+     description = 'Enforce the lookup-only browser profile boundary in production sources.'
+     dependsOn testLookupProfileLint
+-    inputs.files(sourceFiles(rootProject.projectDir))
++    def kitRoot = projectDir.parentFile
++    inputs.files(sourceFiles(kitRoot))
+     doLast {
+-        def results = scan(rootProject.projectDir)
++        def results = scan(kitRoot)
+         def missingAdapters = lookupAdapters - results.keySet()
+         if (missingAdapters) {
+             throw new GradleException("Lookup adapters missing from production scan: ${missingAdapters.join(', ')}")
+diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
+index 5978c7cd81830861f690804269110ef6f9f98d0a..cc4cac161a8aa5e859cbbbfe54b14b2c21a760ed 100644
+--- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
++++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
+@@ -4,6 +4,7 @@ package org.lemma.browser.shell
+ import android.app.Activity
+ import android.content.ActivityNotFoundException
+ import android.content.Intent
++import android.graphics.Rect
+ import android.os.Build
+ import android.text.InputType
+ import android.text.TextUtils
+@@ -52,6 +53,7 @@ class ManualTabView private constructor(
+     private val pages = mutableMapOf<String, Page>()
+     private val popups = mutableListOf<Page>()
+     private val viewport = FrameLayout(activity)
++    private val controls = LinearLayout(activity).apply { orientation = VERTICAL }
+     private val pageTitle = TextView(activity).apply {
+         maxLines = 1
+         ellipsize = TextUtils.TruncateAt.END
+@@ -115,6 +117,29 @@ class ManualTabView private constructor(
+         return SelectedTab(page.tabId ?: return null, page.location ?: return null)
+     }
+
++    /** Load an Android link into the personal shell using the same address policy as the toolbar. */
++    fun openExternalAddress(address: String) {
++        val location = webAddress(address)?.toASCIIString() ?: return
++        if (privateMode || closed) return
++        val selected = tabs.snapshot.selected
++        // At capacity, keep the existing sessions and navigate the selected one.
++        if (pages[selected]?.canReuseStartPage != true && tabs.snapshot.tabs.size < MAX_TABS) {
++            update { tabs.open() }
++            if (tabs.snapshot.selected == selected) return
++        }
++        popups.firstOrNull()?.let(::dismissPopup)
++        pages[tabs.snapshot.selected]?.navigateTo(location)
++    }
++
++    fun pageBounds(out: Rect): Boolean = viewport.getGlobalVisibleRect(out)
++
++    fun setChromeVisible(visible: Boolean) {
++        if (!visible) clearAddressFocus()
++        val visibility = if (visible) VISIBLE else GONE
++        pageTitle.visibility = visibility
++        controls.visibility = visibility
++    }
++
+     init {
+         orientation = VERTICAL
+         isSaveFromParentEnabled = false
+@@ -128,11 +153,11 @@ class ManualTabView private constructor(
+         }
+         addView(pageTitle)
+         addView(viewport, LayoutParams(MATCH_PARENT, 0, 1f))
+-        addView(notices)
+-        addView(tray)
+-        extraControls.forEach(::addView)
+-        addView(findSlot)
+-        addView(LinearLayout(activity).apply {
++        controls.addView(notices)
++        controls.addView(tray)
++        extraControls.forEach(controls::addView)
++        controls.addView(findSlot)
++        controls.addView(LinearLayout(activity).apply {
+             gravity = Gravity.CENTER_VERTICAL
+             addView(address, LayoutParams(0, WRAP_CONTENT, 1f))
+             addView(tabsButton)
+@@ -143,6 +168,7 @@ class ManualTabView private constructor(
+                 setOnClickListener { openMenu(this) }
+             })
+         })
++        addView(controls)
+         closePopup.visibility = GONE
+         update { tabs.initialize() }
+         if (restoreFailed) showNotice(R.string.tab_restore_failed)
+@@ -233,7 +259,7 @@ class ManualTabView private constructor(
+         address.error = null
+         hideFind()
+         clearAddressFocus()
+-        attached?.browser?.navigate(location)
++        attached?.navigateTo(location)
+     }
+
+     private fun refreshAddress() {
+@@ -380,6 +406,14 @@ class ManualTabView private constructor(
+         var title: String = resources.getString(R.string.tab_loading)
+         var location: String? = null
+             private set
++        var canReuseStartPage = initialAddress == startPage
++            private set
++
++        fun navigateTo(address: String) {
++            val opened = browser ?: return
++            canReuseStartPage = false
++            opened.navigate(address)
++        }
+
+         fun open(): BrowserPage? = try {
+             val page = if (privateMode) {
+@@ -400,6 +434,7 @@ class ManualTabView private constructor(
+         }
+
+         override fun onLocation(location: String) {
++            if (location != startPage) canReuseStartPage = false
+             val address = webAddress(location)?.toASCIIString()
+             val changed = this.location != address
+             this.location = address

@@ -1,0 +1,5 @@
+gradle.settingsEvaluated { settings ->
+    def browserHost = settings.providers.systemProperty('lemma.browserHost').get()
+    settings.include(':browser-host')
+    settings.project(':browser-host').projectDir = new File(browserHost)
+}

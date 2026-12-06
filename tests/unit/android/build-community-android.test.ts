@@ -59,8 +59,8 @@ case "$3" in
       *) exit 2 ;;
     esac ;;
   archive)
-    [[ " $* " == *' tests '* && " $* " == *' scripts/build-community-android.sh '* ]]
-    tar -cf - -C "$FIXTURE_ARCHIVE" android ;;
+    [[ " $* " == *' app/browser '* && " $* " == *' tests '* && " $* " == *' scripts/build-community-android.sh '* ]]
+    tar -cf - -C "$FIXTURE_ARCHIVE" android app/browser ;;
   cat-file) echo 'applicationId=community-fixture' ;;
   *) exit 2 ;;
 esac`)
@@ -73,6 +73,23 @@ if [[ $1 == ci ]]; then
   cp "$FIXTURE_VITEST" node_modules/.bin/vitest
 fi`)
   command(join(bin, 'vitest'), `${withoutSigning}\necho "vitest $*" >> "$FIXTURE_TRACE"`)
+
+  command(join(archive, 'app', 'browser', 'prepare-kit.sh'), `
+${withoutSigning}
+[[ $# == 2 && $1 == */android/.gradle/browser-kit && $2 == --online ]]
+[[ -f "$(dirname "$0")/kit.sha" && -f "$(dirname "$0")/kit-host.patch" ]]
+echo prepare-browser-kit >> "$FIXTURE_TRACE"`)
+  write(join(archive, 'app', 'browser', 'kit.sha'), 'fixture revision')
+  write(join(archive, 'app', 'browser', 'kit-host.patch'), 'fixture patch')
+  command(join(archive, 'app', 'browser', 'test', 'check.sh'), `
+${withoutSigning}
+[[ $# == 3 && $1 == --apk && -f $2 && ! -e $FIXTURE_OUTPUT ]]
+case "$(cat "$2")" in
+  CanaryRelease) [[ $3 == --expect-enabled ]] ;;
+  CommunityDebug) [[ $3 == --expect-disabled ]] ;;
+  *) exit 2 ;;
+esac
+echo "check-browser-apk $3" >> "$FIXTURE_TRACE"`)
 
   command(join(jdk, 'bin', 'keytool'), `
 echo keytool >> "$FIXTURE_TRACE"
@@ -188,9 +205,11 @@ it.each([['--canary', '--checks'], ['--checks', '--canary']])(
     const result = f.run([f.output, ...flags])
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain(`Signer #1 certificate SHA-256 digest: ${signingDigest}`)
+    expect(f.trace()).toMatch(/prepare-browser-kit\nnpm ci\n/)
     expect(f.trace()).toContain('vitest run tests/unit/android --exclude tests/unit/android/android-shell.test.ts')
     expect(f.trace()).toContain('gradlew 73 --no-daemon :app:testCanaryReleaseUnitTest :app:lintCanaryRelease :app:checkDistributionManifests :app:assembleCanaryRelease')
     expect(f.trace()).toContain('apksigner verify --print-certs')
+    expect(f.trace()).toContain('check-browser-apk --expect-enabled')
     expect(readFileSync(f.output, 'utf8').trim()).toBe('CanaryRelease')
     expect(JSON.parse(readFileSync(`${f.output}.sources.json`, 'utf8')).android).toBe(androidRevision)
     expect(existsSync(`${f.output}.reports/junit/TEST-Fixture.xml`)).toBe(true)
@@ -215,7 +234,7 @@ it('builds canary without checks and keeps the caller run number', () => {
   expect(result.status, result.stderr).toBe(0)
   expect(f.trace()).toContain('gradlew 00073 --no-daemon :app:assembleCanaryRelease\n')
   expect(f.trace()).toContain('apksigner verify --print-certs (35.0.0)')
-  expect(f.trace()).not.toContain('vitest')
+  expect(f.trace()).not.toMatch(/vitest|check-browser-apk/)
   expect(existsSync(f.output)).toBe(true)
   expect(existsSync(`${f.output}.reports`)).toBe(false)
 })
@@ -259,7 +278,9 @@ it('keeps the community debug command, run number and reports without signing', 
   const f = fixture()
   const result = f.run([f.output, '--checks'], {}, {})
   expect(result.status, result.stderr).toBe(0)
+  expect(f.trace()).toMatch(/prepare-browser-kit\n(?:git [^\n]+\n)*npm ci\n/)
   expect(f.trace()).toContain('gradlew 0 --no-daemon :app:testCommunityDebugUnitTest :app:lintCommunityDebug :app:checkDistributionManifests :app:assembleCommunityDebug')
+  expect(f.trace()).toContain('check-browser-apk --expect-disabled')
   expect(f.trace()).not.toMatch(/keytool|apksigner/)
   expect(readFileSync(f.output, 'utf8').trim()).toBe('CommunityDebug')
   expect(existsSync(`${f.output}.reports/lint-results-communityDebug.html`)).toBe(true)
