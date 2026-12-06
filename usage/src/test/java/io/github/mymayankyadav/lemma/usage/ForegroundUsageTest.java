@@ -108,6 +108,33 @@ public final class ForegroundUsageTest {
         assertMinutes(6);
     }
 
+    @Test public void restartingOneInstanceKeepsItsResumedSiblingForeground() {
+        totals.accept(-MINUTE, RESET, null, null);
+        totals.accept(0, RESUMED, APP, ACTIVITY);
+        totals.accept(MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(2 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(30 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(31 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(32 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(33 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(34 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(33);
+    }
+
+    @Test public void stopBeforeANewSiblingResumeKeepsTheExistingForegroundSibling() {
+        totals.accept(0, RESUMED, APP, ACTIVITY);
+        totals.accept(2 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(4 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(5 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(6 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(7 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(8 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(9 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(7);
+    }
+
     private void assertMinutes(int minutes) {
         assertEquals(List.of(new UsageHost.Row(UsageHost.Dimension.CATEGORY, "maps", minutes),
             new UsageHost.Row(UsageHost.Dimension.APP, APP, minutes)), totals.finish());

@@ -117,10 +117,12 @@ final class ForegroundUsage {
             }
             case STOPPED -> {
                 if (activity != null) {
-                    // Preserve a paused instance that will resume before another pause supplies one.
-                    // This also handles consecutive stops of foreground siblings without a pause.
-                    if (resumeBeforePause && active.containsKey(activity)) decrement(active, activity);
-                    else if (!decrement(pendingPauses, activity)) decrement(active, activity);
+                    // Preserve a paused instance only if the later resume can reuse it. When the
+                    // later events require a new instance, this stop belongs to the paused one.
+                    int live = active.getOrDefault(activity, 0) + pendingPauses.getOrDefault(activity, 0);
+                    if (resumeBeforePause && live > requiredLiveAfter + 1 && active.containsKey(activity)) {
+                        decrement(active, activity);
+                    } else if (!decrement(pendingPauses, activity)) decrement(active, activity);
                 }
             }
             case SCREEN_ON -> interactive = true;
