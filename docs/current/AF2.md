@@ -1,5 +1,9 @@
 # AF2 · Phone data: Health Connect, screen time and IMSc mail
 
+## Rework continuation · 6 December 2026
+
+Builder `chat-638291#v4k9` continues PR #14 for order `R-AF2-7394f78-1` on head `7394f7835f04f199100467b6aaae80dd98eac1af`. The rework covers retained owner-bound daily usage totals across token expiry, pause/resume/stop accounting, and credential-bearing IMAP subject redaction. A13, A14 and A12 remain one bundle, with fresh whole-diff self-review and verification required before the next Ready. The evidence below records the previous continuation and will be refreshed as this round completes.
+
 AF2 continues PR #14 on `task/AF2-phone-data`, completing A13, A14 and A12 in that order. The existing libraries are now integrated under Control's 6 December wiring instructions. The builder for this continuation is `chat-328567#wgz3`.
 
 ## Installed behavior
