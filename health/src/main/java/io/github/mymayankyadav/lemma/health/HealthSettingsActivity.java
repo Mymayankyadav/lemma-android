@@ -107,6 +107,13 @@ public final class HealthSettingsActivity extends ComponentActivity {
         boolean enabled = signedIn && consent.enabled();
         boolean available = signedIn && source.available();
         boolean usable = enabled && available;
+        if (signedIn) {
+            if (consent.hasAnyBackgroundOptIn()) {
+                DailyHealthJob.schedule(this);
+            } else {
+                DailyHealthJob.cancel(this);
+            }
+        }
         toggle.setEnabled(signedIn && (available || enabled));
         toggle.setText(enabled ? "Turn Health off" : "Turn Health on");
         basic.setEnabled(usable);
@@ -123,7 +130,6 @@ public final class HealthSettingsActivity extends ComponentActivity {
         if (!current()) return;
         if (consent.enabled()) {
             consent.setEnabled(false);
-            DailyHealthJob.cancel(this);
         } else if (source.available()) {
             consent.setEnabled(true);
             requestBasic.launch(HealthConnectSource.BASIC);
@@ -135,7 +141,6 @@ public final class HealthSettingsActivity extends ComponentActivity {
         if (!current() || !consent.enabled()) return;
         if (consent.background()) {
             consent.setBackground(false);
-            DailyHealthJob.cancel(this);
             refresh();
         } else {
             request(HealthConnectSource.BACKGROUND_FEATURE, Collections.singleton(HealthConnectSource.BACKGROUND),
