@@ -15,7 +15,7 @@ import org.junit.Test;
 public final class CanaryMailHostTest {
     private static final String OWNER = "f74116dd-adb1-44ba-9581-738d54cf0481";
     private static final String OTHER = "8d56d9e7-3ef4-4af7-ac37-a3aee565f2ba";
-    private static final String ORIGIN = "https://core.example.invalid";
+    private static final String ORIGIN = "https://yemqnhnztlbyxmjxidis.supabase.co";
     private static final long NOW = 1_800_000_000_000L;
 
     @Test public void sendsIndexCommandWithTheNativeOwnersSessionAndReturnsTheReceipt() throws Exception {

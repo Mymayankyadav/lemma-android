@@ -25,7 +25,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public final class CanaryHealthHostContractTest {
-    private static final String ORIGIN = "https://core.example.test";
+    private static final String ORIGIN = "https://yemqnhnztlbyxmjxidis.supabase.co";
     private static final String KEY = "test-publishable-key";
     private static final String OWNER = "10000000-0000-4000-a000-000000000001";
     private static final String OTHER = "10000000-0000-4000-a000-000000000002";

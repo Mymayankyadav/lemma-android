@@ -29,9 +29,12 @@ public final class CanaryMailModule {
         if (!(activity.getApplication() instanceof MailHost host)) return failure("unsupported");
         String owner = host.mailOwnerId();
         if (owner == null) return failure("sign_in_required");
-        activity.startActivity(new Intent(activity, ImscMailActivity.class)
-            .putExtra(ImscMailActivity.EXTRA_OWNER, owner));
+        activity.startActivity(settingsIntent(activity, owner));
         return new JSONObject().put("ok", true);
+    }
+
+    static Intent settingsIntent(Activity activity, String owner) {
+        return new Intent(activity, ImscMailActivity.class).putExtra(ImscMailActivity.EXTRA_OWNER, owner);
     }
 
     static boolean matchesEndpoint(JSONObject args) {

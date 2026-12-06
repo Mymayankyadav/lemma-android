@@ -13,12 +13,14 @@ import org.junit.Test;
 
 public final class LifeDataSessionClientTest {
     private static final long NOW = 1_800_000_000_000L;
+    private static final String CORE_HOST = "yemqnhnztlbyxmjxidis.supabase.co";
+    private static final String CORE_ORIGIN = "https://" + CORE_HOST;
     private static final String OWNER = "11111111-1111-4111-8111-111111111111";
     private static final String OTHER = "22222222-2222-4222-8222-222222222222";
 
     private static JSONObject claims(String owner, String session) throws Exception {
         return new JSONObject().put("sub", owner).put("session_id", session).put("role", "authenticated")
-            .put("aud", "authenticated").put("iss", "https://core.example.invalid/auth/v1").put("is_anonymous", false)
+            .put("aud", "authenticated").put("iss", CORE_ORIGIN + "/auth/v1").put("is_anonymous", false)
             .put("exp", NOW / 1000 + 3600);
     }
 
@@ -29,7 +31,7 @@ public final class LifeDataSessionClientTest {
     }
 
     private static SessionStore.Session session(String owner, String authSession) throws Exception {
-        return session(claims(owner, authSession), owner, "https://core.example.invalid", NOW + 3_600_000);
+        return session(claims(owner, authSession), owner, CORE_ORIGIN, NOW + 3_600_000);
     }
 
     @Test public void sendsOnlyTheRpcBodyAndUsesTheNativeSessionForAuthentication() throws Exception {
@@ -37,7 +39,7 @@ public final class LifeDataSessionClientTest {
         AtomicInteger calls = new AtomicInteger();
         LifeDataSessionClient client = new LifeDataSessionClient(() -> session, () -> NOW, (uri, key, token, body) -> {
             calls.incrementAndGet();
-            assertEquals("https://core.example.invalid/rest/v1/rpc/life_upsert_health_day", uri.toString());
+            assertEquals(CORE_ORIGIN + "/rest/v1/rpc/life_upsert_health_day", uri.toString());
             assertEquals(session.key, key);
             assertEquals(session.accessToken, token);
             assertEquals("{\"p_steps\":42}", new String(body, StandardCharsets.UTF_8));
@@ -83,15 +85,34 @@ public final class LifeDataSessionClientTest {
         }
     }
 
-    @Test public void acceptsOnlyAnHttpsOriginWithoutEmbeddedCredentialsOrPaths() throws Exception {
-        for (String url : new String[] {"http://core.example.invalid", "https://name@core.example.invalid",
-                "https://core.example.invalid/path", "https://core.example.invalid?key=x",
-                "https://core.example.invalid#fragment", "https:relative", "not a URL"}) {
+    @Test public void acceptsOnlyTheCoreOriginAndItsRootUrl() throws Exception {
+        for (String url : new String[] {"http://" + CORE_HOST, "https://name@" + CORE_HOST, CORE_ORIGIN + ":8443",
+                CORE_ORIGIN + "/path", CORE_ORIGIN + "?key=x", CORE_ORIGIN + "#fragment",
+                "https:relative", "not a URL"}) {
             SessionStore.Session value = session(claims(OWNER, "s"), OWNER, url, NOW + 3_600_000);
             assertFalse(LifeDataSessionClient.usable(value, NOW));
         }
         assertTrue(LifeDataSessionClient.usable(session(claims(OWNER, "s"), OWNER,
-            "https://core.example.invalid/", NOW + 3_600_000), NOW));
+            CORE_ORIGIN + "/", NOW + 3_600_000), NOW));
+    }
+
+    @Test public void refusesAReplacementSessionWithAMatchingIssuerOnAnotherOrigin() throws Exception {
+        String otherOrigin = "https://other.example.invalid";
+        SessionStore.Session original = session(OWNER, "s");
+        SessionStore.Session replacement = session(claims(OWNER, "s").put("iss", otherOrigin + "/auth/v1"),
+            OWNER, otherOrigin, NOW + 3_600_000);
+        AtomicReference<SessionStore.Session> active = new AtomicReference<>(original);
+        AtomicInteger requests = new AtomicInteger();
+        LifeDataSessionClient client = new LifeDataSessionClient(active::get, () -> NOW, (uri, key, token, body) -> {
+            requests.incrementAndGet();
+            return new LifeDataSessionClient.Reply(200, "{}");
+        });
+
+        assertSame(original, client.currentSession());
+        active.set(replacement);
+        assertThrows(IOException.class, () -> client.write(OWNER, "life_upsert_usage_day", new JSONObject()));
+        assertNull(client.currentSession());
+        assertEquals(0, requests.get());
     }
 
     @Test public void refusesAnOwnerMismatchAndAnUnlistedRpcWithoutSending() throws Exception {
@@ -126,7 +147,7 @@ public final class LifeDataSessionClientTest {
     @Test public void tokenRefreshWithinTheSameOwnerSessionCanAcknowledge() throws Exception {
         AtomicReference<SessionStore.Session> active = new AtomicReference<>(session(OWNER, "first"));
         SessionStore.Session refreshed = session(claims(OWNER, "first").put("exp", NOW / 1000 + 7200),
-            OWNER, "https://core.example.invalid", NOW + 7_200_000);
+            OWNER, CORE_ORIGIN, NOW + 7_200_000);
         LifeDataSessionClient client = new LifeDataSessionClient(active::get, () -> NOW, (uri, key, token, body) -> {
             active.set(refreshed);
             return new LifeDataSessionClient.Reply(200, "{\"written\":true}");

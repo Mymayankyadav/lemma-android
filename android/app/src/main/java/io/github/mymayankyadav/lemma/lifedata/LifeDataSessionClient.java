@@ -20,6 +20,9 @@ import org.json.JSONObject;
 /** First-party, account-bound transport for the Canary phone-data writers. */
 @RequiresApi(26)
 public final class LifeDataSessionClient {
+    private static final URI CORE_ORIGIN = URI.create("https://yemqnhnztlbyxmjxidis.supabase.co");
+    private static final URI CORE_ROOT = CORE_ORIGIN.resolve("/");
+    private static final String CORE_ISSUER = CORE_ORIGIN.resolve("/auth/v1").toString();
     private static final int MAX_RESPONSE = 64 * 1024;
 
     public record Reply(int status, String body) {}
@@ -73,7 +76,7 @@ public final class LifeDataSessionClient {
         if (!sameSession(session, currentSession()) || Thread.currentThread().isInterrupted()) {
             throw new IOException("The Lemma session changed");
         }
-        Reply reply = transport.post(URI.create(session.url).resolve("/rest/v1/rpc/" + rpc),
+        Reply reply = transport.post(CORE_ORIGIN.resolve("/rest/v1/rpc/" + rpc),
             session.key, session.accessToken, body);
         if (!sameSession(session, currentSession()) || Thread.currentThread().isInterrupted()) {
             throw new IOException("The Lemma session changed");
@@ -94,14 +97,12 @@ public final class LifeDataSessionClient {
                 || session.expiresAt <= now + 30_000L) return false;
         try {
             URI origin = URI.create(session.url);
-            if (!"https".equals(origin.getScheme()) || origin.getHost() == null
-                    || origin.getUserInfo() != null || origin.getQuery() != null || origin.getFragment() != null
-                    || !(origin.getPath().isEmpty() || "/".equals(origin.getPath()))) return false;
+            if (!CORE_ORIGIN.equals(origin) && !CORE_ROOT.equals(origin)) return false;
             JSONObject claims = claims(session);
             return session.ownerId.equals(claims.optString("sub"))
                 && "authenticated".equals(claims.optString("role"))
                 && "authenticated".equals(claims.optString("aud"))
-                && origin.resolve("/auth/v1").toString().equals(claims.optString("iss"))
+                && CORE_ISSUER.equals(claims.optString("iss"))
                 && !claims.optString("session_id").trim().isEmpty()
                 && !claims.has("client_id")
                 && Boolean.FALSE.equals(claims.opt("is_anonymous"))

@@ -48,6 +48,7 @@ import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
+import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
@@ -135,13 +136,17 @@ public final class ImapReadClientTest {
             MailHost host = new MailHost() {
                 @Override public String mailOwnerId() { return "fixture-owner"; }
                 @Override public Server imscServer() { return server.endpoint("localhost"); }
-                @Override public JSONObject writeMailIndex(String owner, JSONObject request) {
+                @Override public JSONObject writeMailIndex(String owner, JSONObject request) throws IOException {
                     assertEquals(mailOwnerId(), owner);
-                    String operation = request.getJSONObject("p").getString("operationId");
-                    operations.add(operation);
-                    return new JSONObject().put("operationId", operation)
-                        .put("id", "5c91206e-2dc9-4340-8b2c-50187d640ac4")
-                        .put("status", operations.size() == 1 ? "conflict" : "applied");
+                    try {
+                        String operation = request.getJSONObject("p").getString("operationId");
+                        operations.add(operation);
+                        return new JSONObject().put("operationId", operation)
+                            .put("id", "5c91206e-2dc9-4340-8b2c-50187d640ac4")
+                            .put("status", operations.size() == 1 ? "conflict" : "applied");
+                    } catch (JSONException malformed) {
+                        throw new IOException("Invalid index command fixture", malformed);
+                    }
                 }
             };
             List<Long> uploaded = new ArrayList<>();

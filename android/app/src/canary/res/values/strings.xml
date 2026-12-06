@@ -5,4 +5,11 @@
     <string name="share_label">Add to Lemma Canary</string>
     <string name="package_name" translatable="false">io.github.mymayankyadav.lemma.canary</string>
     <string name="custom_url_scheme" translatable="false">io.github.mymayankyadav.lemma.canary</string>
+    <string name="phone_data_launcher">Canary phone data</string>
+    <string name="phone_data_title">Phone data</string>
+    <string name="phone_data_health">Health Connect</string>
+    <string name="phone_data_usage">Screen time</string>
+    <string name="phone_data_mail">IMSc mail</string>
+    <string name="phone_data_sign_in">Sign in to Lemma to manage phone data.</string>
+    <string name="phone_data_open_lemma">Open Lemma</string>
 </resources>

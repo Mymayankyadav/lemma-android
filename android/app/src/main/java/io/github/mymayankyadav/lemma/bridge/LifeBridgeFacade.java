@@ -49,14 +49,15 @@ public class LifeBridgeFacade extends Plugin {
                 reply.accept(failure("invalid_request"));
                 return;
             }
-            boolean enabled = lifeEnabled(activity);
             PhoneDataProvider provider = phoneDataProvider(activity);
-            if (enabled && provider != null) {
+            if (provider != null) {
                 provider.phoneDataCapabilities(activity, current, data -> {
                     if (destroyed || !current.getAsBoolean()) {
                         reply.accept(failure("state_changed"));
                         return;
                     }
+                    // The web handshake must allow the installed phone-data calls. Native Activity intake
+                    // and app security still each read the shared Life resource independently.
                     JSObject result = capabilities(true);
                     JSONObject values = result.optJSONObject("capabilities");
                     for (String name : new String[] {"health", "usage", "imap"}) {
@@ -69,22 +70,23 @@ public class LifeBridgeFacade extends Plugin {
                     reply.accept(result);
                 });
             } else {
-                reply.accept(!destroyed && current.getAsBoolean() ? capabilities(enabled) : failure("state_changed"));
+                reply.accept(!destroyed && current.getAsBoolean()
+                    ? capabilities(lifeEnabled(activity)) : failure("state_changed"));
             }
         }, reason -> reply.accept(failure(reason)));
     }
 
     private void resolvePhoneData(Bridge bridge, String method, PluginCall call) {
+        PhoneDataProvider provider = phoneDataProvider(bridge == null ? null : bridge.getActivity());
+        if (provider == null) {
+            call.resolve(failure("unsupported"));
+            return;
+        }
         AtomicBoolean completed = new AtomicBoolean();
         Consumer<JSObject> reply = result -> {
             if (completed.compareAndSet(false, true)) call.resolve(result);
         };
         withCurrentSession(bridge, (activity, current) -> {
-            PhoneDataProvider provider = phoneDataProvider(activity);
-            if (!lifeEnabled(activity) || provider == null) {
-                reply.accept(failure("unsupported"));
-                return;
-            }
             JSONObject arguments = call.getData();
             if (arguments == null || ((method.endsWith("Status") || "openUsageAccess".equals(method))
                     && arguments.length() != 0)) {
@@ -111,7 +113,7 @@ public class LifeBridgeFacade extends Plugin {
     }
 
     protected PhoneDataProvider phoneDataProvider(Activity activity) {
-        return activity.getApplication() instanceof PhoneDataProvider provider ? provider : null;
+        return activity != null && activity.getApplication() instanceof PhoneDataProvider provider ? provider : null;
     }
 
     static JSObject capabilities(boolean enabled) {

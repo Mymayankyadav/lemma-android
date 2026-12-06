@@ -22,7 +22,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public final class CanaryUsageHostTest {
-    private static final String CORE = "https://fixture.example";
+    private static final String CORE = "https://yemqnhnztlbyxmjxidis.supabase.co";
     private static final String OWNER = "fixture-owner";
     private static final String KEY = "fixture-publishable-key";
     private static final long NOW = Instant.parse("2026-12-06T12:00:00Z").toEpochMilli();

@@ -17,6 +17,9 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public final class LifePhoneDataFacadeTest {
+    private static final List<String> PHONE_DATA_METHODS = List.of("healthStatus", "healthRequest", "usageStatus",
+        "openUsageAccess", "usageSet", "mailImapStatus", "mailImapConnect");
+
     private static final class Backend implements PhoneDataProvider {
         final List<String> methods = new ArrayList<>();
         Consumer<JSONObject> pending;
@@ -38,8 +41,12 @@ public final class LifePhoneDataFacadeTest {
         final AtomicBoolean current = new AtomicBoolean(true);
         PhoneDataProvider backend;
         boolean enabled = true;
+        boolean guardMustNotRun;
         @Override protected void withCurrentSession(Bridge bridge, BiConsumer<Activity, BooleanSupplier> action,
-                Consumer<String> refuse) { action.accept(null, current::get); }
+                Consumer<String> refuse) {
+            if (guardMustNotRun) fail("Phone data without a provider should bypass the session guard");
+            action.accept(null, current::get);
+        }
         @Override protected boolean lifeEnabled(Activity activity) { return enabled; }
         @Override protected PhoneDataProvider phoneDataProvider(Activity activity) { return backend; }
     }
@@ -51,12 +58,12 @@ public final class LifePhoneDataFacadeTest {
         @Override public void resolve(JSObject value) { this.value = value; replies++; }
     }
 
-    @Test public void dispatchesEveryPhoneDataMethodThroughTheInstalledBackend() throws Exception {
+    @Test public void dispatchesEveryInstalledPhoneDataMethodWithTheSharedLifeFlagOff() throws Exception {
         Facade facade = new Facade();
         Backend backend = new Backend();
         facade.backend = backend;
-        for (String method : List.of("healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
-                "mailImapStatus", "mailImapConnect")) {
+        facade.enabled = false;
+        for (String method : PHONE_DATA_METHODS) {
             Reply reply = new Reply(method, new JSObject());
             LifeBridgeFacade.class.getMethod(method, PluginCall.class).invoke(facade, reply);
             assertEquals(method, backend.methods.get(backend.methods.size() - 1));
@@ -67,18 +74,22 @@ public final class LifePhoneDataFacadeTest {
         }
     }
 
-    @Test public void communityAndDisabledBackendsRetainUnsupportedResults() throws Exception {
+    @Test public void distributionsWithoutAnInstalledPhoneProviderReturnUnsupportedBeforeTheSessionGuard() throws Exception {
         Facade facade = new Facade();
-        Reply community = new Reply("healthStatus", new JSObject());
-        facade.healthStatus(community);
-        assertEquals("unsupported", community.value.getString("error"));
-        Backend backend = new Backend();
-        facade.backend = backend;
         facade.enabled = false;
-        Reply disabled = new Reply("usageStatus", new JSObject());
-        facade.usageStatus(disabled);
-        assertEquals("unsupported", disabled.value.getString("error"));
-        assertTrue(backend.methods.isEmpty());
+        facade.guardMustNotRun = true;
+        for (String method : PHONE_DATA_METHODS) {
+            Reply reply = new Reply(method, new JSObject());
+            LifeBridgeFacade.class.getMethod(method, PluginCall.class).invoke(facade, reply);
+            assertEquals("unsupported", reply.value.getString("error"));
+            assertEquals(1, reply.replies);
+        }
+        facade.guardMustNotRun = false;
+        Reply capabilities = new Reply("lifeCapabilities", new JSObject());
+        facade.lifeCapabilities(capabilities);
+        assertFalse(capabilities.value.getBoolean("enabled"));
+        JSONObject values = capabilities.value.getJSONObject("capabilities");
+        for (String name : List.of("health", "usage", "imap")) assertFalse(values.getJSONObject(name).getBoolean("available"));
     }
 
     @Test public void statusArgumentsAreRejectedBeforeCallingTheNativeBackend() throws Exception {
@@ -105,16 +116,25 @@ public final class LifePhoneDataFacadeTest {
         assertEquals(1, reply.replies);
     }
 
-    @Test public void capabilitiesAdvertiseOnlyTheInstalledPhoneModules() throws Exception {
+    @Test public void advertisesInstalledPhoneModulesAndLeavesIntakeUnavailableWithTheSharedLifeFlagOff() throws Exception {
         Facade facade = new Facade();
-        facade.backend = new Backend();
+        Backend backend = new Backend();
+        facade.backend = backend;
+        facade.enabled = false;
         Reply reply = new Reply("lifeCapabilities", new JSObject());
         facade.lifeCapabilities(reply);
         JSONObject values = reply.value.getJSONObject("capabilities");
         for (String name : List.of("health", "usage", "imap")) assertTrue(values.getJSONObject(name).getBoolean("available"));
         assertFalse(values.getJSONObject("browser").getBoolean("available"));
         assertFalse(values.getJSONObject("rulesSigning").getBoolean("available"));
+        assertFalse(values.getJSONObject("activityIntake").getBoolean("available"));
+        assertFalse(values.getJSONObject("moneyIntake").getBoolean("available"));
         assertEquals(3, reply.value.getInt("bridgeVersion"));
         assertTrue(reply.value.getBoolean("enabled"));
+
+        Reply intake = new Reply("intakeSet", new JSObject().put("activity", true));
+        facade.intakeSet(intake);
+        assertEquals("unsupported", intake.value.getString("error"));
+        assertTrue(backend.methods.isEmpty());
     }
 }
