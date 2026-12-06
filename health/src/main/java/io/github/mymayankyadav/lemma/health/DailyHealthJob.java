@@ -13,7 +13,9 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -102,30 +104,34 @@ public final class DailyHealthJob extends JobService {
     }
 
     static boolean syncPendingDays(String owner, String epoch, HealthConsent consent, HealthSync sync, Clock clock) {
-        ZoneId zone = clock.getZone();
-        LocalDate today = LocalDate.now(clock);
         LocalDate day = consent.pendingDay(epoch);
         LocalDate utcToday = LocalDate.now(clock.withZone(ZoneOffset.UTC));
         LocalDate firstUploadDay = HealthHost.firstUploadDay(utcToday);
         // Snapshot first: a newly acknowledged date does not need a duplicate read in this run.
         Map<LocalDate, ZoneId> acknowledged = consent.acknowledgedDays(epoch, utcToday);
+        Set<LocalDate> processed = new HashSet<>();
         if (day != null && day.isBefore(firstUploadDay)) {
             if (!consent.advance(epoch, day, firstUploadDay)) return epoch.equals(consent.backgroundEpoch());
             day = firstUploadDay;
         }
-        for (int sent = 0; sent < DAYS_PER_RUN && day != null && day.isBefore(today); sent++) {
-            HealthSync.Result result = sync.sync(owner, day, today, zone, true);
+        for (int sent = 0; sent < DAYS_PER_RUN && consent.backgroundDayComplete(epoch, day, clock); sent++) {
+            if (!sync.isCurrent(owner)) return false;
+            ZoneId zone = consent.backgroundDayZone(epoch, day, clock);
+            if (zone == null) return sync.isCurrent(owner);
+            HealthSync.Result result = sync.sync(owner, day, LocalDate.now(clock.withZone(zone)), zone, true);
             if (result != HealthSync.Result.SYNCED && result != HealthSync.Result.SKIPPED_DATE) {
                 return result == HealthSync.Result.RETRY;
             }
             LocalDate nextDay = day.plusDays(1);
             ZoneId acknowledgedZone = result == HealthSync.Result.SYNCED ? zone : null;
             if (!consent.advance(epoch, day, nextDay, acknowledgedZone)) return epoch.equals(consent.backgroundEpoch());
+            processed.add(day);
             day = nextDay;
         }
         // Providers can add sleep and other records after the first aggregate for a completed day.
         // Replacing the same owner/day row also safely retries a write whose receipt was lost.
         for (Map.Entry<LocalDate, ZoneId> entry : acknowledged.entrySet()) {
+            if (processed.contains(entry.getKey())) continue;
             LocalDate savedToday = LocalDate.now(clock.withZone(entry.getValue()));
             if (!entry.getKey().isBefore(savedToday)) continue;
             HealthSync.Result result = sync.sync(owner, entry.getKey(), savedToday, entry.getValue(), true);
@@ -133,13 +139,13 @@ public final class DailyHealthJob extends JobService {
                 return result == HealthSync.Result.RETRY;
             }
         }
-        return day != null && day.isBefore(today) && epoch.equals(consent.backgroundEpoch());
+        return consent.backgroundDayComplete(epoch, day, clock);
     }
 
     static boolean hasWork(HealthConsent consent, String epoch, Clock clock) {
         if (epoch == null) return false;
         LocalDate pendingDay = consent.pendingDay(epoch);
-        if (pendingDay != null && pendingDay.isBefore(LocalDate.now(clock))) return true;
+        if (consent.backgroundDayComplete(epoch, pendingDay, clock)) return true;
         LocalDate utcToday = LocalDate.now(clock.withZone(ZoneOffset.UTC));
         return consent.acknowledgedDays(epoch, utcToday).entrySet().stream().anyMatch(entry ->
             entry.getKey().isBefore(LocalDate.now(clock.withZone(entry.getValue()))));

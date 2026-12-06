@@ -11,6 +11,7 @@ import android.widget.TextView;
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.health.connect.client.PermissionController;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -199,8 +200,7 @@ public final class HealthSettingsActivity extends ComponentActivity {
         status.setText("Syncing Health…");
         HealthSync task = new HealthSync(host, source, () -> epoch.equals(consent.enabledEpoch()));
         worker.execute(() -> {
-            ZoneId zone = ZoneId.systemDefault();
-            HealthSync.Result result = task.sync(owner, day, LocalDate.now(zone), zone, false);
+            HealthSync.Result result = task.syncManual(owner, day, consent, epoch, Clock.systemDefaultZone());
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
                 syncing = false;

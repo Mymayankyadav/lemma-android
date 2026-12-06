@@ -20,7 +20,8 @@ import org.junit.Test;
 
 public final class DailyHealthJobTest {
     private static final String OWNER = "owner";
-    private final SharedPreferences preferences = HealthConsentTest.preferences();
+    private boolean commitAvailable = true;
+    private final SharedPreferences preferences = HealthConsentTest.preferences(() -> commitAvailable);
     private HealthConsent consent = new HealthConsent(preferences, OWNER);
     private final List<LocalDate> writes = new ArrayList<>();
     private final Map<LocalDate, HealthHost.Day> server = new HashMap<>();
@@ -84,6 +85,86 @@ public final class DailyHealthJobTest {
         assertFalse(run(epoch, today));
         assertEquals(List.of(pending), writes);
         assertEquals(today, consent.pendingDay(epoch));
+    }
+
+    @Test public void manualSyncKeepsTheBackgroundDaysZoneIncludingAfterBackgroundIsTurnedOff() {
+        String epoch = enableBackground();
+        LocalDate day = consent.pendingDay(epoch);
+        Instant start = day.atStartOfDay(ZoneOffset.UTC).toInstant();
+        available.put(start, new HealthSync.Totals(1000L, null, null));
+        Clock first = Clock.fixed(day.plusDays(1).atTime(12, 0).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
+        assertFalse(run(epoch, first));
+        Clock moved = first.withZone(ZoneOffset.ofHours(1));
+        consent = new HealthConsent(preferences, OWNER);
+        assertEquals(HealthSync.Result.SYNCED, manual(day, moved));
+        assertEquals(Long.valueOf(1000), server.get(day).steps());
+
+        consent.setBackground(false);
+        assertFalse(run(epoch, moved));
+        assertEquals(HealthSync.Result.SYNCED, manual(day, moved));
+        assertEquals(Long.valueOf(1000), server.get(day).steps());
+        assertEquals(List.of(start, start, start), readStarts);
+    }
+
+    @Test public void manualFirstSyncPinsTheSameDayForManualAndBackgroundRetriesAfterTravel() {
+        consent.setEnabled(true);
+        LocalDate day = LocalDate.now().minusDays(1);
+        Instant start = day.atStartOfDay(ZoneOffset.UTC).toInstant();
+        available.put(start, new HealthSync.Totals(1000L, null, null));
+        Clock first = Clock.fixed(day.plusDays(1).atTime(12, 0).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
+        assertEquals(HealthSync.Result.SYNCED, manual(day, first));
+        consent = new HealthConsent(preferences, OWNER);
+        Clock moved = first.withZone(ZoneOffset.ofHours(1));
+        assertEquals(HealthSync.Result.SYNCED, manual(day, moved));
+        consent.setBackground(true);
+        String epoch = consent.backgroundEpoch();
+        assertEquals(day, consent.pendingDay(epoch));
+        assertFalse(run(epoch, moved));
+        assertEquals(List.of(start, start, start), readStarts);
+        assertEquals(Long.valueOf(1000), server.get(day).steps());
+        assertEquals(day.plusDays(1), consent.pendingDay(epoch));
+    }
+
+    @Test public void firstLostReceiptKeepsTheOriginalZoneForManualAndForwardCursorRetries() {
+        consent.setEnabled(true);
+        LocalDate day = LocalDate.now().minusDays(1);
+        Instant start = day.atStartOfDay(ZoneOffset.UTC).toInstant();
+        available.put(start, new HealthSync.Totals(1000L, null, null));
+        Clock first = Clock.fixed(day.plusDays(1).atTime(0, 15).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
+        receiptAvailable = false;
+        assertEquals(HealthSync.Result.RETRY, manual(day, first));
+        assertEquals(Long.valueOf(1000), server.get(day).steps());
+        consent = new HealthConsent(preferences, OWNER);
+        Clock moved = first.withZone(ZoneOffset.ofHours(-12));
+        assertEquals(day, LocalDate.now(moved));
+        receiptAvailable = true;
+        assertEquals(HealthSync.Result.SYNCED, manual(day, moved));
+        consent.setBackground(true);
+        String epoch = consent.backgroundEpoch();
+        receiptAvailable = false;
+        assertTrue(DailyHealthJob.hasWork(consent, epoch, moved));
+        assertTrue(run(epoch, moved));
+        assertEquals(day, consent.pendingDay(epoch));
+        consent = new HealthConsent(preferences, OWNER);
+        receiptAvailable = true;
+        assertFalse(run(epoch, moved));
+        assertEquals(List.of(start, start, start, start), readStarts);
+        assertEquals(Long.valueOf(1000), server.get(day).steps());
+        assertEquals(day.plusDays(1), consent.pendingDay(epoch));
+    }
+
+    @Test public void failedZoneCommitBlocksUploadEvenWhenPreferencesExposeTheValueInMemory() {
+        consent.setEnabled(true);
+        LocalDate day = LocalDate.now().minusDays(1);
+        Clock first = Clock.fixed(day.plusDays(1).atTime(12, 0).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
+        commitAvailable = false;
+        assertEquals(HealthSync.Result.RETRY, manual(day, first));
+        assertEquals(HealthSync.Result.RETRY, manual(day, first.withZone(ZoneOffset.ofHours(1))));
+        assertTrue(readStarts.isEmpty());
+        assertTrue(writes.isEmpty());
+        commitAvailable = true;
+        assertEquals(HealthSync.Result.SYNCED, manual(day, first.withZone(ZoneOffset.ofHours(1))));
+        assertEquals(List.of(day.atStartOfDay(ZoneOffset.UTC).toInstant()), readStarts);
     }
 
     @Test public void lateSleepReplacesAMissingValueAfterSameDayProcessRecreation() {
@@ -221,5 +302,11 @@ public final class DailyHealthJobTest {
     private boolean run(String epoch, Clock clock) {
         HealthSync sync = new HealthSync(host, source, () -> epoch.equals(consent.backgroundEpoch()));
         return DailyHealthJob.syncPendingDays(OWNER, epoch, consent, sync, clock);
+    }
+
+    private HealthSync.Result manual(LocalDate day, Clock clock) {
+        String epoch = consent.enabledEpoch();
+        HealthSync sync = new HealthSync(host, source, () -> epoch.equals(consent.enabledEpoch()));
+        return sync.syncManual(OWNER, day, consent, epoch, clock);
     }
 }

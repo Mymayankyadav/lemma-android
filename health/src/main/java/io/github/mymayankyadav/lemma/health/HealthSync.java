@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.health;
 
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -29,6 +30,13 @@ final class HealthSync {
         this.host = host;
         this.source = source;
         this.enabled = enabled;
+    }
+
+    Result syncManual(String owner, LocalDate day, HealthConsent consent, String epoch, Clock clock) {
+        if (!isCurrent(owner)) return Result.DISABLED;
+        ZoneId zone = consent.dayZone(epoch, day, clock);
+        if (zone == null) return isCurrent(owner) ? Result.RETRY : Result.DISABLED;
+        return sync(owner, day, LocalDate.now(clock.withZone(zone)), zone, false);
     }
 
     Result sync(String owner, LocalDate day, LocalDate today, ZoneId zone, boolean background) {
@@ -60,7 +68,7 @@ final class HealthSync {
         }
     }
 
-    private boolean isCurrent(String owner) {
+    boolean isCurrent(String owner) {
         return owner != null && !owner.isEmpty() && enabled.getAsBoolean()
             && owner.equals(host.healthOwnerId()) && !Thread.currentThread().isInterrupted();
     }

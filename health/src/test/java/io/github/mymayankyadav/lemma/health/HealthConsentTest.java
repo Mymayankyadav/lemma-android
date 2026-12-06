@@ -10,9 +10,11 @@ import static org.junit.Assert.assertTrue;
 import android.content.SharedPreferences;
 import java.lang.reflect.Proxy;
 import java.time.LocalDate;
+import java.time.Clock;
 import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import org.junit.Test;
 
 public final class HealthConsentTest {
@@ -86,9 +88,10 @@ public final class HealthConsentTest {
         assertEquals(Map.of(day, ZoneOffset.UTC), restored.acknowledgedDays(epoch, day.plusDays(30)));
         assertTrue(restored.acknowledgedDays(epoch, day.plusDays(31)).isEmpty());
         assertFalse(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("acknowledgedZone.")));
+        assertFalse(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("dayZone.")));
     }
 
-    @Test public void resettingEitherConsentClearsOnlyThatOwnersAcknowledgedDays() {
+    @Test public void backgroundResetPreservesDayBoundariesWhileHealthResetClearsOnlyThatOwner() {
         SharedPreferences preferences = preferences();
         HealthConsent first = new HealthConsent(preferences, "owner");
         HealthConsent second = new HealthConsent(preferences, "owner:child");
@@ -101,30 +104,42 @@ public final class HealthConsentTest {
         LocalDate day = first.pendingDay(firstEpoch);
         assertTrue(first.advance(firstEpoch, day, day.plusDays(1), ZoneOffset.UTC));
         assertTrue(second.advance(secondEpoch, day, day.plusDays(1), ZoneOffset.ofHours(1)));
+        // Simulate an older installation whose acknowledged journal predates reservations.
+        preferences.edit().remove("dayZone.5:owner:" + day).apply();
 
         first.setBackground(false);
         assertTrue(first.acknowledgedDays(firstEpoch, day.plusDays(1)).isEmpty());
         assertEquals(Map.of(day, ZoneOffset.ofHours(1)), second.acknowledgedDays(secondEpoch, day.plusDays(1)));
+        Clock moved = Clock.fixed(day.plusDays(1).atTime(12, 0).toInstant(ZoneOffset.UTC), ZoneOffset.ofHours(2));
+        assertNull(first.backgroundDayZone(firstEpoch, day, moved));
+        assertEquals(ZoneOffset.UTC, first.dayZone(first.enabledEpoch(), day, moved));
         first.setBackground(true);
         assertTrue(first.acknowledgedDays(first.backgroundEpoch(), day.plusDays(1)).isEmpty());
+        assertEquals(ZoneOffset.UTC, first.backgroundDayZone(first.backgroundEpoch(), day, moved));
         assertFalse(first.advance(firstEpoch, day, day.plusDays(1), ZoneOffset.UTC));
         second.setEnabled(false);
         assertTrue(second.acknowledgedDays(secondEpoch, day.plusDays(1)).isEmpty());
         assertFalse(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("acknowledgedZone.")));
+        first.setEnabled(false);
+        assertFalse(preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith("dayZone.")));
     }
 
     static SharedPreferences preferences() {
+        return preferences(() -> true);
+    }
+
+    static SharedPreferences preferences(BooleanSupplier commitAvailable) {
         Map<String, Object> values = new HashMap<>();
         return (SharedPreferences) Proxy.newProxyInstance(SharedPreferences.class.getClassLoader(),
             new Class<?>[]{SharedPreferences.class}, (proxy, method, args) -> switch (method.getName()) {
                 case "getAll" -> new HashMap<>(values);
                 case "getBoolean", "getString" -> values.getOrDefault(args[0], args[1]);
-                case "edit" -> editor(values);
+                case "edit" -> editor(values, commitAvailable);
                 default -> throw new AssertionError(method.getName());
             });
     }
 
-    private static SharedPreferences.Editor editor(Map<String, Object> values) {
+    private static SharedPreferences.Editor editor(Map<String, Object> values, BooleanSupplier commitAvailable) {
         Map<String, Object> pending = new HashMap<>(values);
         return (SharedPreferences.Editor) Proxy.newProxyInstance(SharedPreferences.Editor.class.getClassLoader(),
             new Class<?>[]{SharedPreferences.Editor.class}, (proxy, method, args) -> switch (method.getName()) {
@@ -139,7 +154,7 @@ public final class HealthConsentTest {
                 case "apply", "commit" -> {
                     values.clear();
                     values.putAll(pending);
-                    yield "commit".equals(method.getName()) ? Boolean.TRUE : null;
+                    yield "commit".equals(method.getName()) ? commitAvailable.getAsBoolean() : null;
                 }
                 default -> throw new AssertionError(method.getName());
             });
