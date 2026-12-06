@@ -2,9 +2,21 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application
+        android:name=".lifedata.CanaryLemmaApplication"
         android:icon="@mipmap/ic_launcher_canary"
         android:roundIcon="@mipmap/ic_launcher_canary"
-        tools:replace="android:icon,android:roundIcon">
+        tools:replace="android:name,android:icon,android:roundIcon">
+        <activity android:name=".lifedata.CanaryPhoneDataActivity"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_phone_data"
+            android:label="@string/phone_data_launcher"
+            android:taskAffinity="${applicationId}.phone_data">
+            <!-- Keep MainActivity the default launcher activity for dynamic shortcuts. -->
+            <intent-filter android:priority="-1">
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
         <activity android:name=".MainActivity" android:exported="true">
             <!-- Leave shared web links and the production OAuth callback to Lemma. -->
             <intent-filter tools:node="remove">

@@ -89,7 +89,8 @@ git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma
 test "$(git -C "$stage" rev-parse FETCH_HEAD)" = "$upstream"
 git -C "$stage" checkout --detach --quiet "$upstream"
 git -C "$stage" rm -r --quiet android
-git -C "$repo" archive "$android_source" android app/browser capacitor.config.json package.json package-lock.json tests \
+git -C "$repo" archive "$android_source" android app/browser health usage mail bridge beta/host/src/main beta/web \
+  capacitor.config.json package.json package-lock.json tests \
   scripts/android-icons.mjs scripts/android-web.mjs scripts/build-community-android.sh scripts/generate-icons.mjs \
   scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
 bash "$stage/app/browser/prepare-kit.sh" "$stage/android/.gradle/browser-kit" --online > /dev/null
@@ -106,12 +107,19 @@ fi
   npm ci
   if [[ $checks == true ]]; then
     ./node_modules/.bin/vitest run tests/unit/android --exclude tests/unit/android/android-shell.test.ts
+    node mail/check-i9.mjs
   fi
   npm run build:android
   cd android
   tasks=()
   if [[ $checks == true ]]; then
     tasks+=(":app:test${variant}UnitTest" ":app:lint${variant}" :app:checkDistributionManifests)
+    if [[ $canary == false ]]; then
+      # Exercise the installed AF2 hosts without requiring a Canary signing key.
+      tasks+=(:app:testCanaryReleaseUnitTest :app:lintCanaryRelease)
+    fi
+    tasks+=(:health:testDebugUnitTest :health:lintDebug :usage:testDebugUnitTest :usage:lintDebug
+      :mail:testDebugUnitTest :mail:lintDebug)
   fi
   tasks+=(":app:assemble${variant}")
   if [[ $canary == true ]]; then
@@ -171,6 +179,16 @@ if [[ $checks == true ]]; then
   mkdir -p "$output.reports/junit"
   cp "$stage/android/app/build/test-results/test${variant}UnitTest/"TEST-*.xml "$output.reports/junit/"
   cp "$stage/android/app/build/reports/lint-results-${reports_variant}.html" "$output.reports/"
+  for module in health usage mail; do
+    mkdir -p "$output.reports/$module/junit"
+    cp "$stage/$module/build/test-results/testDebugUnitTest/"TEST-*.xml "$output.reports/$module/junit/"
+    cp "$stage/$module/build/reports/lint-results-debug.html" "$output.reports/$module/"
+  done
+  if [[ $canary == false ]]; then
+    mkdir -p "$output.reports/canary/junit"
+    cp "$stage/android/app/build/test-results/testCanaryReleaseUnitTest/"TEST-*.xml "$output.reports/canary/junit/"
+    cp "$stage/android/app/build/reports/lint-results-canaryRelease.html" "$output.reports/canary/"
+  fi
 fi
 cp "$apk" "$output"
 printf '{\n  "android": "%s",\n  "upstreamWeb": "%s"\n}\n' "$android_source" "$web_source" > "$output.sources.json"

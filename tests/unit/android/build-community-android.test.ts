@@ -60,7 +60,8 @@ case "$3" in
     esac ;;
   archive)
     [[ " $* " == *' app/browser '* && " $* " == *' tests '* && " $* " == *' scripts/build-community-android.sh '* ]]
-    tar -cf - -C "$FIXTURE_ARCHIVE" android app/browser ;;
+    [[ " $* " == *' health usage mail bridge '* ]]
+    tar -cf - -C "$FIXTURE_ARCHIVE" android app/browser health usage mail ;;
   cat-file) echo 'applicationId=community-fixture' ;;
   *) exit 2 ;;
 esac`)
@@ -123,7 +124,13 @@ fi
 apk=app/build/outputs/apk/$apk
 mkdir -p "$(dirname "$apk")" "app/build/test-results/test\${variant}UnitTest" app/build/reports
 printf '%s\\n' "$variant" > "$apk"
-touch "app/build/test-results/test\${variant}UnitTest/TEST-Fixture.xml" "app/build/reports/lint-results-$report.html"`)
+touch "app/build/test-results/test\${variant}UnitTest/TEST-Fixture.xml" "app/build/reports/lint-results-$report.html"
+mkdir -p app/build/test-results/testCanaryReleaseUnitTest
+touch app/build/test-results/testCanaryReleaseUnitTest/TEST-Canary.xml app/build/reports/lint-results-canaryRelease.html
+for module in health usage mail; do
+  mkdir -p "../$module/build/test-results/testDebugUnitTest" "../$module/build/reports"
+  touch "../$module/build/test-results/testDebugUnitTest/TEST-Fixture.xml" "../$module/build/reports/lint-results-debug.html"
+done`)
 
   for (const version of buildTools) command(join(sdk, 'build-tools', version, 'apksigner'), `
 echo "apksigner $1 $2 (${version})" >> "$FIXTURE_TRACE"
@@ -137,6 +144,9 @@ if [[ -n \${FIXTURE_SECOND_SIGNER:-} ]]; then printf '%s\\n' "$FIXTURE_SECOND_SI
   write(join(archive, 'android', 'artifacts.lock'), '{"release":null}')
   write(join(archive, 'android', 'buildSrc', 'lemma-artifacts.mjs'), 'export const readLock = JSON.parse\n')
   mkdirSync(join(archive, 'android', 'app'))
+  for (const module of ['health', 'usage', 'mail']) mkdirSync(join(archive, module))
+  write(join(archive, 'mail', 'check-i9.mjs'),
+    `import {appendFileSync} from 'node:fs'; appendFileSync(process.env.FIXTURE_TRACE, 'i9\\n');`)
   write(join(root, keystore), 'fixture file, not an actual keystore')
   write(trace, '')
 
@@ -207,7 +217,9 @@ it.each([['--canary', '--checks'], ['--checks', '--canary']])(
     expect(result.stdout).toContain(`Signer #1 certificate SHA-256 digest: ${signingDigest}`)
     expect(f.trace()).toMatch(/prepare-browser-kit\nnpm ci\n/)
     expect(f.trace()).toContain('vitest run tests/unit/android --exclude tests/unit/android/android-shell.test.ts')
-    expect(f.trace()).toContain('gradlew 73 --no-daemon :app:testCanaryReleaseUnitTest :app:lintCanaryRelease :app:checkDistributionManifests :app:assembleCanaryRelease')
+    expect(f.trace()).toContain('gradlew 73 --no-daemon :app:testCanaryReleaseUnitTest :app:lintCanaryRelease :app:checkDistributionManifests ' +
+      ':health:testDebugUnitTest :health:lintDebug :usage:testDebugUnitTest :usage:lintDebug :mail:testDebugUnitTest :mail:lintDebug :app:assembleCanaryRelease')
+    expect(f.trace()).toContain('i9\n')
     expect(f.trace()).toContain('apksigner verify --print-certs')
     expect(f.trace()).toContain('check-browser-apk --expect-enabled')
     expect(readFileSync(f.output, 'utf8').trim()).toBe('CanaryRelease')
@@ -279,9 +291,16 @@ it('keeps the community debug command, run number and reports without signing', 
   const result = f.run([f.output, '--checks'], {}, {})
   expect(result.status, result.stderr).toBe(0)
   expect(f.trace()).toMatch(/prepare-browser-kit\n(?:git [^\n]+\n)*npm ci\n/)
-  expect(f.trace()).toContain('gradlew 0 --no-daemon :app:testCommunityDebugUnitTest :app:lintCommunityDebug :app:checkDistributionManifests :app:assembleCommunityDebug')
+  expect(f.trace()).toContain('gradlew 0 --no-daemon :app:testCommunityDebugUnitTest :app:lintCommunityDebug :app:checkDistributionManifests ' +
+    ':app:testCanaryReleaseUnitTest :app:lintCanaryRelease :health:testDebugUnitTest :health:lintDebug ' +
+    ':usage:testDebugUnitTest :usage:lintDebug :mail:testDebugUnitTest :mail:lintDebug :app:assembleCommunityDebug')
   expect(f.trace()).toContain('check-browser-apk --expect-disabled')
   expect(f.trace()).not.toMatch(/keytool|apksigner/)
   expect(readFileSync(f.output, 'utf8').trim()).toBe('CommunityDebug')
   expect(existsSync(`${f.output}.reports/lint-results-communityDebug.html`)).toBe(true)
+  expect(existsSync(`${f.output}.reports/canary/junit/TEST-Canary.xml`)).toBe(true)
+  for (const module of ['health', 'usage', 'mail']) {
+    expect(existsSync(`${f.output}.reports/${module}/junit/TEST-Fixture.xml`)).toBe(true)
+    expect(existsSync(`${f.output}.reports/${module}/lint-results-debug.html`)).toBe(true)
+  }
 })
