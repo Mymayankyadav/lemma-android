@@ -11,18 +11,23 @@ fi
 test_root="$(cd "$(dirname "$0")" && pwd)"
 platform="$ANDROID_HOME/platforms/android-36/android.jar"
 sources="$ANDROID_HOME/sources/android-36"
+fixture_sources="$test_root/src/io/github/mymayankyadav/lemma/gateway/keys"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 
 python3 "$test_root/verify-approval-vectors.py" > "$work/approval.tsv"
 mapfile -d '' -t main_sources < <(find "$test_root/../src/main/java" -name '*.java' -print0 | sort -z)
 
-# Compile the SDK's real streaming JSON reader for host-side execution of the production frame parser.
+# Use the real Android JSON classes for host execution of the frame parser and registration transport.
 "$JAVA_HOME/bin/javac" --release 17 -cp "$platform" -d "$work" "${main_sources[@]}" \
     "$sources/android/util/JsonReader.java" "$sources/android/util/JsonScope.java" \
     "$sources/android/util/JsonToken.java" "$sources/android/util/MalformedJsonException.java" \
     "$sources/android/ravenwood/annotation/RavenwoodKeepWholeClass.java" \
-    "$sources/com/android/internal/util/StringPool.java" "$test_root/host/ApprovalTest.java"
+    "$sources/com/android/internal/util/StringPool.java" \
+    "$sources"/org/json/{JSON,JSONArray,JSONException,JSONObject,JSONStringer,JSONTokener}.java \
+    "$sources/android/annotation/SystemApi.java" "$sources/android/compat/annotation/UnsupportedAppUsage.java" \
+    "$sources/libcore/api/IntraCoreApi.java" "$sources"/libcore/util/{NonNull,Nullable}.java \
+    "$fixture_sources/RegistrationInstrumentationChecks.java" "$test_root/host/ApprovalTest.java"
 "$JAVA_HOME/bin/java" -cp "$work:$platform" io.github.mymayankyadav.lemma.gateway.keys.ApprovalTest \
     "$work/approval.tsv"
 

@@ -191,8 +191,12 @@ final class AndroidApprovalKeys {
         }
     }
 
+    Path storageDirectory() {
+        return context.getNoBackupFilesDir().toPath();
+    }
+
     private Path enrollmentMarker() {
-        return context.getNoBackupFilesDir().toPath().resolve("lemma.a18.approval.enrolled");
+        return storageDirectory().resolve("lemma.a18.approval.enrolled");
     }
 
     @FunctionalInterface
@@ -202,7 +206,7 @@ final class AndroidApprovalKeys {
 
     private <T> T locked(LockedOperation<T> operation) throws GeneralSecurityException {
         synchronized (KEY_LOCK) {
-            var path = context.getNoBackupFilesDir().toPath().resolve("lemma.a18.approval.lock");
+            var path = storageDirectory().resolve("lemma.a18.approval.lock");
             try (var channel = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                     var lock = channel.lock()) {
                 return operation.run(AndroidDeviceKeys.openStore());

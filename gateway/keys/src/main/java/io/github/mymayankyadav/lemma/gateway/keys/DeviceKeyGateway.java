@@ -19,8 +19,31 @@ public final class DeviceKeyGateway {
         UUID register(UUID accountId, String accessToken, String deviceKey, String label) throws IOException;
 
         default UUID registerApproval(UUID accountId, String accessToken, UUID deviceId, String deviceKey,
-                String approvalKey) throws IOException {
+                String approvalKey, long revision) throws IOException {
             throw new IOException("Approval key registration is unavailable");
+        }
+
+        default UUID registerApproval(UUID accountId, String accessToken, UUID deviceId, String deviceKey,
+                String approvalKey, long revision, ApprovalKeyCheck current) throws GeneralSecurityException, IOException {
+            current.requireCurrent();
+            return registerApproval(accountId, accessToken, deviceId, deviceKey, approvalKey, revision);
+        }
+
+        default ActiveApproval activeApproval(UUID accountId, String accessToken, UUID deviceId) throws IOException {
+            throw new IOException("Approval key registration is unavailable");
+        }
+    }
+
+    @FunctionalInterface
+    interface ApprovalKeyCheck {
+        void requireCurrent() throws GeneralSecurityException;
+    }
+
+    record ActiveApproval(long revision, String approvalKey) {}
+
+    static final class StaleApprovalEnrollmentException extends IOException {
+        StaleApprovalEnrollmentException() {
+            super("stale approval enrollment");
         }
     }
 
@@ -125,15 +148,25 @@ public final class DeviceKeyGateway {
         }
     }
 
-    UUID registerApprovalKey(Registration device, String accessToken, byte[] approvalSpki)
+    UUID registerApprovalKey(Registration device, String accessToken, byte[] approvalSpki, long revision)
             throws GeneralSecurityException, IOException {
+        return registerApprovalKey(device, accessToken, AppDevicePublicKey.encode(approvalSpki), revision, () -> {});
+    }
+
+    UUID registerApprovalKey(Registration device, String accessToken, String publicKey, long revision,
+            ApprovalKeyCheck current) throws GeneralSecurityException, IOException {
         requireCurrentRegistration(device);
-        String publicKey = AppDevicePublicKey.encode(approvalSpki);
         if (device.deviceKey.equals(publicKey)) throw new InvalidKeyException("The approval key must be separate");
-        UUID id = registrationClient.registerApproval(device.accountId, accessToken, device.deviceId, device.deviceKey,
-            publicKey);
+        if (revision <= 0) throw new IllegalArgumentException("Approval enrollment revision must be positive");
+        UUID id = registrationClient.registerApproval(device.accountId, accessToken, device.deviceId,
+            device.deviceKey, publicKey, revision, current);
         if (id == null || id.equals(device.deviceId)) throw new IOException("Invalid approval registration receipt");
         return id;
+    }
+
+    ActiveApproval activeApproval(Registration device, String accessToken) throws GeneralSecurityException, IOException {
+        requireCurrentRegistration(device);
+        return registrationClient.activeApproval(device.accountId, accessToken, device.deviceId);
     }
 
     private void requireEnabled() {

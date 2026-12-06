@@ -16,10 +16,12 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.SignatureException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -37,7 +39,6 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public final class ApprovalInstrumentation extends Instrumentation {
     private static final UUID ACCOUNT = UUID.fromString("00000000-0000-4000-8000-000000000001");
     private static final UUID DEVICE = UUID.fromString("00000000-0000-4000-8000-000000000002");
-    private static final UUID APPROVAL = UUID.fromString("00000000-0000-4000-8000-000000000003");
     private static final String TOKEN = "fixture-approval-token";
     private String mode;
 
@@ -62,6 +63,8 @@ public final class ApprovalInstrumentation extends Instrumentation {
     private void runChecks() throws Exception {
         var context = getTargetContext();
         check("io.github.mymayankyadav.lemma.a5fixture".equals(context.getPackageName()), "Fixture UID only");
+        var fixtureDirectory = context.getNoBackupFilesDir().toPath();
+        var activeReceipt = fixtureDirectory.resolve("fixture-a18-active-enrollment");
         var a5Keys = new AndroidDeviceKeys(context, true);
         var devices = new DeviceKeyGateway(true, a5Keys, new DeviceKeyGateway.RegistrationClient() {
             @Override public UUID register(UUID account, String token, String publicKey, String label) {
@@ -70,18 +73,31 @@ public final class ApprovalInstrumentation extends Instrumentation {
                 return DEVICE;
             }
 
+            @Override public DeviceKeyGateway.ActiveApproval activeApproval(UUID account, String token, UUID deviceId)
+                    throws IOException {
+                check(ACCOUNT.equals(account) && TOKEN.equals(token) && DEVICE.equals(deviceId), "wrong approval session");
+                return readActiveApproval(activeReceipt);
+            }
+
             @Override public UUID registerApproval(UUID account, String token, UUID deviceId, String deviceKey,
-                    String approvalKey) {
+                    String approvalKey, long revision) throws IOException {
                 check(ACCOUNT.equals(account) && TOKEN.equals(token), "wrong approval session");
                 check(DEVICE.equals(deviceId) && deviceKey.startsWith("p256v1:"), "approval did not bind its device");
                 check(approvalKey.startsWith("p256v1:") && !approvalKey.equals(deviceKey), "wrong approval key");
-                return APPROVAL;
+                var active = readActiveApproval(activeReceipt);
+                long currentRevision = active == null ? 0 : active.revision();
+                if (revision == currentRevision + 1) {
+                    Files.write(activeReceipt, List.of(Long.toString(revision), approvalKey), UTF_8);
+                } else if (active == null || revision != currentRevision || !approvalKey.equals(active.approvalKey())) {
+                    throw new DeviceKeyGateway.StaleApprovalEnrollmentException();
+                }
+                return receiptId(approvalKey, revision);
             }
         });
         var device = devices.register(ACCOUNT, TOKEN, "Fixture phone");
         var gateway = new ApprovalKeyGateway(context, devices, true);
         var store = AndroidDeviceKeys.openStore();
-        var previousKey = context.getNoBackupFilesDir().toPath().resolve("fixture-a18-previous-key");
+        var previousKey = fixtureDirectory.resolve("fixture-a18-previous-key");
         boolean strong = context.getSystemService(BiometricManager.class)
             .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS;
         boolean hasLock = context.getSystemService(KeyguardManager.class).isDeviceSecure();
@@ -98,13 +114,15 @@ public final class ApprovalInstrumentation extends Instrumentation {
                 check(hasLock && !strong, "fixture needs a PIN and no strong biometrics");
                 var registration = gateway.enroll(device, TOKEN);
                 checkKey(store, CREDENTIAL, registration);
-                check(registration.keyId().equals(gateway.enroll(device, TOKEN).keyId()), "retry rotated the key");
+                var retry = gateway.enroll(device, TOKEN);
+                check(registration.revision() == 1 && sameEnrollment(registration, retry), "retry changed the first enrollment");
                 check(!store.containsAlias(GUARD_ALIAS), "credential-only setup created a biometric guard");
                 Files.write(previousKey, registration.publicKeySpki());
             }
             case "first-biometric", "biometric-change", "all-biometrics-removed" -> {
                 check(hasLock && strong == !mode.equals("all-biometrics-removed"), "unexpected fixture enrollment state");
                 byte[] oldKey = Files.readAllBytes(previousKey);
+                long oldRevision = readActiveApproval(activeReceipt).revision();
                 if (mode.equals("biometric-change")) {
                     var guard = AndroidDeviceKeys.loadPrivateKey(store, GUARD_ALIAS);
                     var probe = java.security.Signature.getInstance(LocalKeyRegistration.SIGNATURE);
@@ -115,6 +133,7 @@ public final class ApprovalInstrumentation extends Instrumentation {
                 expect(ApprovalEnrollmentRequiredException.class, () -> gateway.enroll(device, TOKEN));
                 var replacement = gateway.reenroll(device, TOKEN);
                 check(!Arrays.equals(oldKey, replacement.publicKeySpki()), "re-enrollment retained the invalidated key");
+                check(replacement.revision() == oldRevision + 1, "re-enrollment did not advance the revision");
                 var local = new AndroidApprovalKeys(context);
                 expect(ApprovalEnrollmentRequiredException.class,
                     () -> local.requireCurrent(LocalKeyRegistration.decodePublicKey(oldKey)));
@@ -122,6 +141,18 @@ public final class ApprovalInstrumentation extends Instrumentation {
                 if (strong) AndroidDeviceKeys.checkedSigningKey(AndroidDeviceKeys.loadPrivateKey(store, GUARD_ALIAS),
                     GUARD_ALIAS, BIOMETRIC);
                 Files.write(previousKey, replacement.publicKeySpki());
+            }
+            case "partial-biometric-removal" -> {
+                check(hasLock && strong, "keep one enrolled strong biometric and the credential");
+                var active = readActiveApproval(activeReceipt);
+                check(active != null && active.revision() >= 3, "run biometric-change before removing one template");
+                byte[] oldKey = Files.readAllBytes(previousKey);
+                new AndroidApprovalKeys(context).requireCurrent(LocalKeyRegistration.decodePublicKey(oldKey));
+                var unchanged = gateway.enroll(device, TOKEN);
+                check(Arrays.equals(oldKey, unchanged.publicKeySpki()) && unchanged.revision() == active.revision(),
+                    "partial removal changed the approval enrollment");
+                AndroidDeviceKeys.checkedSigningKey(AndroidDeviceKeys.loadPrivateKey(store, GUARD_ALIAS), GUARD_ALIAS, BIOMETRIC);
+                checkKey(store, BIOMETRIC | CREDENTIAL, unchanged);
             }
             case "prompt-cancel", "prompt-sign" -> {
                 check(hasLock, "fixture needs a secure lock");
@@ -212,7 +243,8 @@ public final class ApprovalInstrumentation extends Instrumentation {
 
     private static void checkKey(KeyStore store, int authentication, ApprovalKeyGateway.Registration registration)
             throws Exception {
-        check(registration.approvalRegistrationId().equals(APPROVAL), "wrong approval receipt");
+        check(registration.approvalRegistrationId().equals(
+            receiptId(AppDevicePublicKey.encode(registration.publicKeySpki()), registration.revision())), "wrong approval receipt");
         var key = AndroidDeviceKeys.loadPrivateKey(store, APPROVAL_ALIAS);
         AndroidDeviceKeys.checkedSigningKey(key, APPROVAL_ALIAS, authentication);
         check(key.getEncoded() == null && key.getFormat() == null, "exportable approval private key");
@@ -225,6 +257,21 @@ public final class ApprovalInstrumentation extends Instrumentation {
         } catch (UserNotAuthenticatedException | SignatureException expected) {
             // A new operation cannot use a previous approval's authentication.
         }
+    }
+
+    private static boolean sameEnrollment(ApprovalKeyGateway.Registration first, ApprovalKeyGateway.Registration second) {
+        return first.revision() == second.revision() && first.keyId().equals(second.keyId())
+            && first.approvalRegistrationId().equals(second.approvalRegistrationId());
+    }
+
+    private static DeviceKeyGateway.ActiveApproval readActiveApproval(Path path) throws IOException {
+        if (!Files.exists(path)) return null;
+        var lines = Files.readAllLines(path, UTF_8);
+        return new DeviceKeyGateway.ActiveApproval(Long.parseLong(lines.get(0)), lines.get(1));
+    }
+
+    private static UUID receiptId(String approvalKey, long revision) {
+        return UUID.nameUUIDFromBytes((approvalKey + ":" + revision).getBytes(UTF_8));
     }
 
     @FunctionalInterface private interface Attempt { void run() throws Exception; }

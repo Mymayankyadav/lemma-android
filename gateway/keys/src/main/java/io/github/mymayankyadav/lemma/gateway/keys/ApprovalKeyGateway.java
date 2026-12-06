@@ -18,15 +18,17 @@ public final class ApprovalKeyGateway {
         private final UUID accountId;
         private final UUID deviceId;
         private final UUID approvalRegistrationId;
+        private final long revision;
         private final ECPublicKey publicKey;
         private final String keyId;
 
         private Registration(ApprovalKeyGateway gateway, DeviceKeyGateway.Registration device,
-                UUID approvalRegistrationId, ECPublicKey publicKey) throws GeneralSecurityException {
+                ApprovalEnrollment.Receipt receipt, ECPublicKey publicKey) throws GeneralSecurityException {
             this.gateway = gateway;
             accountId = device.accountId();
             deviceId = device.deviceId();
-            this.approvalRegistrationId = approvalRegistrationId;
+            approvalRegistrationId = receipt.enrollmentId();
+            revision = receipt.revision();
             this.publicKey = publicKey;
             keyId = LocalKeyRegistration.keyId(publicKey.getEncoded());
         }
@@ -34,6 +36,7 @@ public final class ApprovalKeyGateway {
         public UUID accountId() { return accountId; }
         public UUID deviceId() { return deviceId; }
         public UUID approvalRegistrationId() { return approvalRegistrationId; }
+        public long revision() { return revision; }
         public byte[] publicKeySpki() { return publicKey.getEncoded(); }
         public String keyId() { return keyId; }
         ECPublicKey publicKey() { return publicKey; }
@@ -70,9 +73,9 @@ public final class ApprovalKeyGateway {
         requireEnabled();
         devices.requireCurrentRegistration(device);
         ECPublicKey publicKey = keys.enroll(replace);
-        UUID registrationId = devices.registerApprovalKey(device, accessToken, publicKey.getEncoded());
-        keys.requireCurrent(publicKey);
-        return new Registration(this, device, registrationId, publicKey);
+        var receipt = new ApprovalEnrollment(keys.storageDirectory(), devices).register(device, accessToken,
+            publicKey.getEncoded(), () -> keys.requireCurrent(publicKey));
+        return new Registration(this, device, receipt, publicKey);
     }
 
     /** The worker executor performs Keystore operations. Invoke the returned signer from the main thread. */
