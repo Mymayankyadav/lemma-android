@@ -392,7 +392,7 @@ public final class UsageSyncTest {
             restart();
             uploadOwner = null;
             emptyResponse[0] = true;
-            assertEquals(SYNCED, sync.syncPendingDays(OWNER, DAY.plusDays(2).atTime(12, 0).atZone(ZONE),
+            assertEquals(RETRY, sync.syncPendingDays(OWNER, DAY.plusDays(2).atTime(12, 0).atZone(ZONE),
                 consent.apps(), pending()));
             restart();
             // By recovery, the known day has left the raw-event refresh window.
@@ -428,6 +428,37 @@ public final class UsageSyncTest {
         assertNull(pending().rows(DAY));
         assertEquals(SYNCED, run());
         assertEquals(3, writes.size());
+    }
+
+    @Test public void unavailableCaptureCannotEraseCoreDayAfterConsentIsReenabled() throws IOException {
+        enableFrom(DAY);
+        consent.setApps(Set.of("example.listed"));
+        boolean[] unavailable = {false};
+        UsageSync.Source platform = new UsageSync.Source() {
+            @Override public boolean hasUsageAccess() { return true; }
+            @Override public UsageSync.Capture capture(long lookback, long start, long end, Set<String> listed)
+                    throws IOException {
+                return UsageEventWindow.collect(lookback, start, end, listed, app -> "maps", end + MINUTE,
+                    (from, until, totals) -> {
+                        if (!unavailable[0]) {
+                            totals.accept(start, RESUMED, "example.listed", "Main");
+                            totals.accept(start + 42 * MINUTE, STOPPED, "example.listed", "Main");
+                        }
+                    });
+            }
+        };
+        UsageSync sync = new UsageSync(host, platform);
+        ZonedDateTime now = DAY.plusDays(1).atTime(12, 0).atZone(ZONE);
+        assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+        assertEquals(42, writes.get(0).get(0).minutes());
+        consent.setEnabled(false, now.toLocalDate());
+        consent.setEnabled(true, now.toLocalDate());
+        unavailable[0] = true;
+        UsageSync.Result result = sync.syncPendingDays(OWNER, now, consent.apps(), pending());
+        assertEquals(List.of(DAY), uploaded);
+        assertEquals(RETRY, result);
+        assertNull(pending().rows(DAY));
+        assertEquals(DAY, pending().nextDay());
     }
 
     @Test public void acknowledgedSnapshotsArePurgedWithConsentAndAccountChanges() {

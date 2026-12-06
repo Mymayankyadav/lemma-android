@@ -165,10 +165,9 @@ final class UsageConsent {
             synchronized (CONSENT_LOCK) {
                 LocalDate first = firstDay();
                 if (first == null || day.isBefore(first)) return false;
-                // Android can return an empty iterator when its Usage Stats service fails. Lack of
-                // history cannot invalidate a known day, including one already acknowledged by Core.
-                if (!hasHistory && (prefs.getString(prefix + day, null) != null
-                        || prefs.getString(acknowledgedPrefix + day, null) != null)) return true;
+                // Android can return an empty iterator when its Usage Stats service fails. An
+                // unknown capture must never replace Core data, even after local consent is reset.
+                if (!hasHistory) return true;
                 // An existing pending row may have reached Core without an acknowledgement. Retry it
                 // even if a refresh returns to the last acknowledged value; Core's state is uncertain.
                 if (prefs.getString(prefix + day, null) == null

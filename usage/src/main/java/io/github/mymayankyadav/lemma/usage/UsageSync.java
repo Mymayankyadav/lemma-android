@@ -57,6 +57,7 @@ final class UsageSync {
             if (first == null) return Result.DISABLED;
             LocalDate uploadStart = laterOf(first, oldest);
             LocalDate collectStart = laterOf(uploadStart, today.minusDays(EVENT_HISTORY_DAYS));
+            boolean historyUnavailable = false;
             // Collect before attempting any writes, so a failed upload cannot delay capturing newer days.
             // Recent days remain refreshable: later lifecycle events can resolve a midnight handoff.
             for (LocalDate day = collectStart; day.isBefore(today); day = day.plusDays(1)) {
@@ -68,9 +69,14 @@ final class UsageSync {
                 Capture captured = source.capture(midnight(day.minusDays(2), now.getZone()), start, end, listed);
                 blocked = blocked(owner, today, pending);
                 if (blocked != null) return blocked;
+                if (!captured.hasHistory()) {
+                    historyUnavailable = true;
+                    continue;
+                }
                 if (!pending.save(day, captured.rows(), captured.hasHistory())) return Result.RETRY;
             }
-            return upload(owner, now, listed, pending, next, uploadStart);
+            Result uploaded = upload(owner, now, listed, pending, next, uploadStart);
+            return uploaded == Result.SYNCED && historyUnavailable ? Result.RETRY : uploaded;
         } catch (SecurityException denied) {
             return discard(owner, today, pending);
         } catch (IOException failure) {
