@@ -31,7 +31,7 @@ project(':browser-shell').projectDir = new File(browserKit, 'browser-shell')
 gradle.beforeProject { project ->
     project.repositories.exclusiveContent {
         forRepository {
-            maven {
+            project.repositories.maven {
                 url = uri('https://maven.mozilla.org/maven2')
             }
         }
