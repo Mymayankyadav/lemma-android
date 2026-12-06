@@ -48,6 +48,6 @@ AF2_CORE_CHECKOUT=/path/to/core PGLITE_MODULE=/path/to/pglite/dist/index.js node
 
 ## Completion
 
-Nothing left in the AF2 builder scope. A13, A14 and A12 are complete in this one PR. The final commit after the tested source head records these verification results and the native setup instructions only.
+Nothing left in the AF2 builder scope. A13, A14 and A12 are complete in this one PR. Commits after the tested source head update only these verification notes and the native setup instructions.
 
-Local device verification: device tests not runnable here (no KVM). The prescribed `full-e2e` emulator check follows review. Per Control's 6 December 08:35 UTC note, the Owner checks real authenticated uploads and the IMSc mailbox on the POCO after OS-F1 and AF2 merge; the host-contract tests and actual Core SQL fixtures above meet the builder's upload Done.
+Local device verification: device tests not runnable here (no KVM). The prescribed `full-e2e` emulator check follows review. Per Control's 6 December wiring note, the Owner checks real authenticated uploads and the IMSc mailbox on the POCO after OS-F1 and AF2 merge; the host-contract tests and actual Core SQL fixtures above meet the builder's upload Done.
