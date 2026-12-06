@@ -100,7 +100,7 @@ public final class AndroidDeviceKeys {
                 boolean rules = RULES_ALIAS.equals(alias);
                 if (rules) requireSecureLock();
                 var store = openStore();
-                if (!store.containsAlias(alias)) generateWithStrongBoxPreference(store, alias);
+                if (!store.containsAlias(alias)) generateSigningKey(context, store, alias, rules ? KEY_AUTH : 0);
                 var publicKey = describe(store, alias);
                 if (rules) requireSecureLock();
                 return publicKey;
@@ -110,16 +110,17 @@ public final class AndroidDeviceKeys {
         }
     }
 
-    private void generateWithStrongBoxPreference(KeyStore store, String alias) throws GeneralSecurityException {
+    static void generateSigningKey(Context context, KeyStore store, String alias, int authentication)
+            throws GeneralSecurityException {
         if (context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)) {
             try {
-                generate(alias, true);
+                generate(alias, authentication, true);
                 return;
             } catch (StrongBoxUnavailableException e) {
                 if (store.containsAlias(alias)) throw e;
             }
         }
-        generate(alias, false);
+        generate(alias, authentication, false);
     }
 
     byte[] signDeviceResult(byte[] payload) throws GeneralSecurityException {
@@ -236,7 +237,7 @@ public final class AndroidDeviceKeys {
         if (!hasSecureLock()) throw new InvalidKeyException("Rules signing requires a secure device lock");
     }
 
-    private static KeyStore openStore() throws GeneralSecurityException {
+    static KeyStore openStore() throws GeneralSecurityException {
         var store = KeyStore.getInstance(KEYSTORE);
         try {
             store.load(null);
@@ -246,13 +247,16 @@ public final class AndroidDeviceKeys {
         return store;
     }
 
-    private static void generate(String alias, boolean strongBox) throws GeneralSecurityException {
+    private static void generate(String alias, int authentication, boolean strongBox) throws GeneralSecurityException {
         var spec = new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
             .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
             .setDigests(KeyProperties.DIGEST_SHA256);
         if (strongBox) spec.setIsStrongBoxBacked(true);
-        if (RULES_ALIAS.equals(alias)) {
-            spec.setUserAuthenticationRequired(true).setUserAuthenticationParameters(0, KEY_AUTH);
+        if (authentication != 0) {
+            spec.setUserAuthenticationRequired(true).setUserAuthenticationParameters(0, authentication);
+            if (authentication == KeyProperties.AUTH_BIOMETRIC_STRONG) {
+                spec.setInvalidatedByBiometricEnrollment(true);
+            }
         }
         var generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEYSTORE);
         generator.initialize(spec.build());
@@ -267,7 +271,7 @@ public final class AndroidDeviceKeys {
         return signer;
     }
 
-    private static PrivateKey loadPrivateKey(KeyStore store, String alias) throws GeneralSecurityException {
+    static PrivateKey loadPrivateKey(KeyStore store, String alias) throws GeneralSecurityException {
         if (!(store.getKey(alias, null) instanceof PrivateKey key) || key.getEncoded() != null || key.getFormat() != null) {
             throw new InvalidKeyException("Expected a non-exportable Android Keystore key");
         }
@@ -275,21 +279,24 @@ public final class AndroidDeviceKeys {
     }
 
     private static KeyInfo checkedKeyInfo(PrivateKey key, String alias) throws GeneralSecurityException {
+        return checkedSigningKey(key, alias, RULES_ALIAS.equals(alias) ? KEY_AUTH : 0);
+    }
+
+    static KeyInfo checkedSigningKey(PrivateKey key, String alias, int authentication) throws GeneralSecurityException {
         var factory = KeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_EC, KEYSTORE);
         var info = factory.getKeySpec(key, KeyInfo.class);
-        boolean rules = RULES_ALIAS.equals(alias);
         if (!alias.equals(info.getKeystoreAlias()) || info.getOrigin() != KeyProperties.ORIGIN_GENERATED
                 || info.getKeySize() != 256 || info.getPurposes() != KeyProperties.PURPOSE_SIGN
                 || !Arrays.equals(info.getDigests(), new String[]{KeyProperties.DIGEST_SHA256})
-                || info.isUserAuthenticationRequired() != rules) {
+                || info.isUserAuthenticationRequired() != (authentication != 0)) {
             throw new InvalidKeyException("Unexpected Android Keystore key policy");
         }
-        if (rules) {
+        if (authentication != 0) {
             int timeout = info.getUserAuthenticationValidityDurationSeconds();
             // KeyInfo documents -1 for per-use keys. Keystore2 also returns 0 for the absent timeout tag.
-            if ((timeout != -1 && timeout != 0) || info.getUserAuthenticationType() != KEY_AUTH
+            if ((timeout != -1 && timeout != 0) || info.getUserAuthenticationType() != authentication
                     || info.isUserAuthenticationValidWhileOnBody()) {
-                throw new InvalidKeyException("Rules key must require strong biometric or device credential for each use");
+                throw new InvalidKeyException("Unexpected per-use Android Keystore authentication policy");
             }
         }
         return info;
@@ -310,7 +317,7 @@ public final class AndroidDeviceKeys {
         return new PublicKeyInfo(spki, level, info.isUserAuthenticationRequirementEnforcedBySecureHardware());
     }
 
-    private static ECPublicKey loadPublicKey(KeyStore store, String alias) throws GeneralSecurityException {
+    static ECPublicKey loadPublicKey(KeyStore store, String alias) throws GeneralSecurityException {
         var certificate = store.getCertificate(alias);
         if (certificate == null) throw new InvalidKeyException("Missing Android Keystore public certificate");
         return LocalKeyRegistration.decodePublicKey(certificate.getPublicKey().getEncoded());
