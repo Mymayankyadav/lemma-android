@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.usage;
 
 import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.PAUSED;
 import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.RESUMED;
+import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.RESET;
 import static io.github.mymayankyadav.lemma.usage.ForegroundUsage.Event.STOPPED;
 import static org.junit.Assert.assertEquals;
 
@@ -70,6 +71,41 @@ public final class ForegroundUsageTest {
         totals.accept(2 * MINUTE, RESUMED, APP, ACTIVITY);
         totals.accept(3 * MINUTE, STOPPED, APP, ACTIVITY);
         assertMinutes(1);
+    }
+
+    @Test public void pausedFirstSiblingKeepsTheResumedInstanceForeground() {
+        totals.accept(-MINUTE, RESET, null, null);
+        totals.accept(0, RESUMED, APP, ACTIVITY);
+        totals.accept(5 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(6 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(10 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(10);
+    }
+
+    @Test public void stopWithoutPauseKeepsThePausedSiblingForItsNextResume() {
+        totals.accept(-MINUTE, RESET, null, null);
+        totals.accept(0, RESUMED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(5 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(6 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(8 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(10 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(11 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(8);
+    }
+
+    @Test public void consecutiveStopsKeepAPausedInstanceForItsNextResume() {
+        totals.accept(-MINUTE, RESET, null, null);
+        totals.accept(0, RESUMED, APP, ACTIVITY);
+        totals.accept(MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(2 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(3 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(4 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(5 * MINUTE, STOPPED, APP, ACTIVITY);
+        totals.accept(6 * MINUTE, RESUMED, APP, ACTIVITY);
+        totals.accept(7 * MINUTE, PAUSED, APP, ACTIVITY);
+        totals.accept(8 * MINUTE, STOPPED, APP, ACTIVITY);
+        assertMinutes(6);
     }
 
     private void assertMinutes(int minutes) {

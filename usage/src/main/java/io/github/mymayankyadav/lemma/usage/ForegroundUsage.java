@@ -83,9 +83,9 @@ final class ForegroundUsage {
     }
 
     List<UsageHost.Row> finish() {
-        int[] requiredAfterResume = requiredInstancesAfterResumes();
+        LifecycleContext context = lifecycleContext();
         for (int i = 0; i < transitions.size(); i++) {
-            apply(transitions.get(i), requiredAfterResume[i]);
+            apply(transitions.get(i), context.requiredLiveAfter()[i], context.resumeBeforePause()[i]);
         }
         transitions.clear();
         advance(end);
@@ -95,7 +95,7 @@ final class ForegroundUsage {
         return Collections.unmodifiableList(rows);
     }
 
-    private void apply(Transition transition, int requiredAfterResume) {
+    private void apply(Transition transition, int requiredLiveAfter, boolean resumeBeforePause) {
         advance(Math.min(end, Math.max(start, transition.time())));
         Activity activity = transition.activity();
         switch (transition.event()) {
@@ -103,21 +103,24 @@ final class ForegroundUsage {
                 if (activity != null) {
                     int resumed = active.getOrDefault(activity, 0);
                     int paused = pendingPauses.getOrDefault(activity, 0);
-                    if (resumed + paused >= requiredAfterResume) decrement(pendingPauses, activity);
+                    if (resumed + paused >= requiredLiveAfter) decrement(pendingPauses, activity);
                     active.put(activity, resumed + 1);
                 }
             }
             case PAUSED -> {
                 if (activity != null) {
-                    // A visible nonfocused instance may start paused, with no earlier resume.
-                    // Keep it for its later stop so that stop cannot consume a resumed sibling.
-                    decrement(active, activity);
+                    // Later stops can require a new paused-first instance alongside a resumed one.
+                    int live = active.getOrDefault(activity, 0) + pendingPauses.getOrDefault(activity, 0);
+                    if (live >= requiredLiveAfter) decrement(active, activity);
                     pendingPauses.merge(activity, 1, Integer::sum);
                 }
             }
             case STOPPED -> {
-                if (activity != null && !decrement(pendingPauses, activity)) {
-                    decrement(active, activity);
+                if (activity != null) {
+                    // Preserve a paused instance that will resume before another pause supplies one.
+                    // This also handles consecutive stops of foreground siblings without a pause.
+                    if (resumeBeforePause && active.containsKey(activity)) decrement(active, activity);
+                    else if (!decrement(pendingPauses, activity)) decrement(active, activity);
                 }
             }
             case SCREEN_ON -> interactive = true;
@@ -131,20 +134,26 @@ final class ForegroundUsage {
         }
     }
 
-    private int[] requiredInstancesAfterResumes() {
+    private LifecycleContext lifecycleContext() {
         // Public usage events identify the class. Reuse a paused instance on RESUMED unless later
         // events for that class need an additional instance to account for a pause or stop.
-        int[] requiredAfterResume = new int[transitions.size()];
+        int[] requiredLiveAfter = new int[transitions.size()];
+        boolean[] resumeBeforePause = new boolean[transitions.size()];
         Map<Activity, ActivityRequirements> requirements = new HashMap<>();
+        Map<Activity, Event> nextStateChange = new HashMap<>();
         for (int i = transitions.size() - 1; i >= 0; i--) {
             Transition transition = transitions.get(i);
-            if (transition.event() == Event.RESET) requirements.clear();
+            if (transition.event() == Event.RESET) {
+                requirements.clear();
+                nextStateChange.clear();
+            }
             Activity activity = transition.activity();
             if (activity == null) continue;
             ActivityRequirements after = requirements.getOrDefault(activity, ActivityRequirements.NONE);
+            requiredLiveAfter[i] = after.live();
+            resumeBeforePause[i] = nextStateChange.get(activity) == Event.RESUMED;
             ActivityRequirements before = switch (transition.event()) {
                 case RESUMED -> {
-                    requiredAfterResume[i] = after.live();
                     yield new ActivityRequirements(Math.max(0, after.resumed() - 1), Math.max(0, after.live() - 1));
                 }
                 case PAUSED -> new ActivityRequirements(after.resumed() + 1, Math.max(after.live(), after.resumed() + 1));
@@ -152,13 +161,18 @@ final class ForegroundUsage {
                 default -> after;
             };
             requirements.put(activity, before);
+            if (transition.event() == Event.RESUMED || transition.event() == Event.PAUSED) {
+                nextStateChange.put(activity, transition.event());
+            }
         }
-        return requiredAfterResume;
+        return new LifecycleContext(requiredLiveAfter, resumeBeforePause);
     }
 
     private record Activity(String app, String name) {}
 
     private record Transition(long time, Event event, Activity activity) {}
+
+    private record LifecycleContext(int[] requiredLiveAfter, boolean[] resumeBeforePause) {}
 
     private record ActivityRequirements(int resumed, int live) {
         private static final ActivityRequirements NONE = new ActivityRequirements(0, 0);
