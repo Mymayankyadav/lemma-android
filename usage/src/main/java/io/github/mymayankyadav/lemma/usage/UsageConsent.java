@@ -78,8 +78,10 @@ final class UsageConsent {
             if (previous != null) removePending(edit, previous);
             if (enabled) {
                 edit.putString(ENABLED_PREFIX + owner, UUID.randomUUID().toString());
-                edit.putString("nextDay." + owner, today.minusDays(1).toString());
-                edit.putString("firstDay." + owner, today.minusDays(1).toString());
+                // Opt-out clears aggregate history and its fingerprints. A new consent period
+                // must not rewrite older Core dates from incomplete history it can no longer verify.
+                edit.putString("nextDay." + owner, today.toString());
+                edit.putString("firstDay." + owner, today.toString());
             } else {
                 edit.remove(ENABLED_PREFIX + owner).remove("nextDay." + owner).remove("firstDay." + owner);
             }

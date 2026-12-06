@@ -33,7 +33,7 @@ public final class UsageConsentTest {
         assertFalse(second.enabled());
         assertTrue(first.enabled());
         assertEquals(firstEpoch, first.epoch());
-        assertEquals(today.minusDays(1), first.pendingDays(firstEpoch, first.apps()).nextDay());
+        assertEquals(today, first.pendingDays(firstEpoch, first.apps()).nextDay());
         assertEquals(Set.of("fixture.app"), first.apps());
         assertTrue(second.apps().isEmpty());
 

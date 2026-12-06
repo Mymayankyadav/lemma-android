@@ -506,9 +506,60 @@ public final class UsageSyncTest {
         unavailable[0] = true;
         UsageSync.Result result = sync.syncPendingDays(OWNER, now, consent.apps(), pending());
         assertEquals(List.of(DAY), uploaded);
-        assertEquals(RETRY, result);
+        assertEquals(SYNCED, result);
         assertNull(pending().rows(DAY));
-        assertEquals(DAY, pending().nextDay());
+        assertEquals(now.toLocalDate(), pending().nextDay());
+    }
+
+    @Test public void newConsentCannotReplaceEarlierDaysFromPartialHistory() throws IOException {
+        for (boolean localReset : List.of(false, true)) {
+            enableFrom(DAY);
+            consent.setApps(Set.of("example.listed"));
+            uploaded.clear();
+            writes.clear();
+            boolean[] partial = {false};
+            List<LocalDate> captured = new ArrayList<>();
+            UsageSync.Source platform = new UsageSync.Source() {
+                @Override public boolean hasUsageAccess() { return true; }
+                @Override public UsageSync.Capture capture(long lookback, long start, long end, Set<String> listed)
+                        throws IOException {
+                    LocalDate day = java.time.Instant.ofEpochMilli(start).atZone(ZONE).toLocalDate();
+                    captured.add(day);
+                    return UsageEventWindow.collect(lookback, start, end, listed, app -> "maps", end + MINUTE,
+                        (from, until, totals) -> {
+                            if (!partial[0] || !day.equals(DAY)) {
+                                totals.accept(start, RESUMED, "example.listed", "Main");
+                                totals.accept(start + 42 * MINUTE, STOPPED, "example.listed", "Main");
+                            }
+                            totals.accept(start + 60 * MINUTE, SCREEN_OFF, null, null);
+                        });
+                }
+            };
+            UsageSync sync = new UsageSync(host, platform);
+            ZonedDateTime now = DAY.plusDays(1).atTime(12, 0).atZone(ZONE);
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+            if (localReset) persisted.clear();
+            else consent.setEnabled(false, now.toLocalDate());
+            assertFalse(persisted.keySet().stream().anyMatch(key -> key.startsWith("pending.")
+                || key.startsWith("acknowledged.") || key.startsWith("history.")));
+            restart();
+            UsageConsent.setCollectionOwner(preferences, OWNER, now.toLocalDate());
+            consent.setEnabled(true, now.toLocalDate());
+            consent.setApps(Set.of("example.listed"));
+            partial[0] = true;
+            captured.clear();
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, now, consent.apps(), pending()));
+            assertEquals(List.of(DAY), uploaded);
+            assertTrue(captured.isEmpty());
+            assertEquals(now.toLocalDate(), pending().firstDay());
+            assertEquals(42, writes.get(0).get(0).minutes());
+
+            // The new consent period still uploads its first day once that local day is complete.
+            assertEquals(SYNCED, sync.syncPendingDays(OWNER, now.plusDays(1), consent.apps(), pending()));
+            assertEquals(List.of(DAY, now.toLocalDate()), uploaded);
+            assertEquals(List.of(now.toLocalDate()), captured);
+            assertEquals(42, writes.get(1).get(0).minutes());
+        }
     }
 
     @Test public void acknowledgedSnapshotsArePurgedWithConsentAndAccountChanges() {
@@ -574,8 +625,8 @@ public final class UsageSyncTest {
     }
 
     private void enableFrom(LocalDate firstDay) {
-        consent.setEnabled(true, firstDay.plusDays(1));
-        UsageConsent.setCollectionOwner(preferences, OWNER, firstDay.plusDays(1));
+        consent.setEnabled(true, firstDay);
+        UsageConsent.setCollectionOwner(preferences, OWNER, firstDay);
         consent.setApps(APPS);
     }
 
