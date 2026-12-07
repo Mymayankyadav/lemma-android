@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.View
 import android.view.autofill.AutofillManager
+import io.github.mymayankyadav.lemma.browser.session.TrustedBrowserPrompt
 import org.mozilla.geckoview.Autofill
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
@@ -106,9 +107,10 @@ internal class AndroidPasswordFill(
     fun cancel() = activity.runOnUiThread { pending?.let(::retire) }
 
     fun trustedPromptHasFocus(): Boolean {
-        // isVisible is the public task-visibility signal from API 32. Older systems
-        // can fill in-window, but foreign vault windows cannot claim supervised focus.
-        if (Build.VERSION.SDK_INT < 32) return false
+        // API 31's platform dropdown can take window focus without starting an Activity.
+        // Below API 32, only AF1's foreground host and its exact shown picker can own focus.
+        // Foreign vault authentication still requires the public task visibility signal.
+        if (Build.VERSION.SDK_INT < 31) return false
         val request = pending ?: return false
         return runCatching {
             val selected = request.manager.autofillServiceComponentName
@@ -122,11 +124,15 @@ internal class AndroidPasswordFill(
             val current = !activity.isFinishing && !activity.isDestroyed && request.authority.canMaintainPrompt() &&
                 view() === request.view && tab(request.tabId) === request.session &&
                 request.view.session === request.session && request.session.isOpen
+            val hostOnTop = top == activity.componentName
+            val visible = if (Build.VERSION.SDK_INT >= 32) info.isVisible
+                else hostOnTop && TrustedBrowserPrompt.hostForeground(activity)
+            val providerOnTop = Build.VERSION.SDK_INT >= 32 && top != null &&
+                top.packageName == request.service?.packageName
             request.gate.owns(SystemClock.elapsedRealtime(), current,
                 power.isInteractive && !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked,
                 !activity.isInMultiWindowMode && !activity.isInPictureInPictureMode,
-                selected?.flattenToString(), info.taskId, info.isVisible,
-                top == activity.componentName, top != null && top.packageName == request.service?.packageName)
+                selected?.flattenToString(), info.taskId, visible, hostOnTop, providerOnTop)
         }.getOrDefault(false)
     }
 

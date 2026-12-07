@@ -44,6 +44,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private final Activity activity;
     private final BrowserSessionHost host;
     private final BooleanSupplier hasStartPage;
+    private final Runnable unregisterPromptForeground;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final TextView status;
     private final TextView notifications;
@@ -104,6 +105,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         actions.addView(stop);
         addView(actions);
         setState("", true, false, false);
+        unregisterPromptForeground = TrustedBrowserPrompt.registerForeground(activity, this::foregroundForPicker);
         if (Build.VERSION.SDK_INT >= 33) {
             activity.registerReceiver(screen, new IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -211,10 +213,14 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     @Override public boolean visibleAndUnlocked() {
+        return hasWindowFocus() && foregroundForPicker();
+    }
+
+    private boolean foregroundForPicker() {
         var keyguard = activity.getSystemService(KeyguardManager.class);
         var power = activity.getSystemService(PowerManager.class);
         return !closed && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
-                && hasWindowFocus() && isShown() && getWindowVisibility() == View.VISIBLE
+                && isShown() && isAttachedToWindow() && getWindowVisibility() == View.VISIBLE
                 && keyguard != null && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
                 && power != null && power.isInteractive();
     }
@@ -413,6 +419,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     @Override public void close() {
         if (closed) return;
         closed = true;
+        unregisterPromptForeground.run();
         main.removeCallbacks(promptVisibilityCheck);
         dismissSetup();
         host.close();

@@ -24,7 +24,22 @@ public final class TrustedBrowserPromptTest {
             check(!TrustedBrowserPrompt.ownsFocus(first));
         }
         check(!TrustedBrowserPrompt.ownsFocus(first));
-        System.out.println("A19_TRUSTED_PROMPT_PASS 9 checks");
+        var visible = new AtomicBoolean(true);
+        var priorForeground = TrustedBrowserPrompt.registerForeground(first, visible::get);
+        check(TrustedBrowserPrompt.hostForeground(first));
+        check(!TrustedBrowserPrompt.hostForeground(second));
+        check(!TrustedBrowserPrompt.ownsFocus(first));
+        visible.set(false);
+        check(!TrustedBrowserPrompt.hostForeground(first));
+        var replacement = TrustedBrowserPrompt.registerForeground(first, () -> true);
+        priorForeground.run();
+        check(TrustedBrowserPrompt.hostForeground(first));
+        replacement.run();
+        check(!TrustedBrowserPrompt.hostForeground(first));
+        var broken = TrustedBrowserPrompt.registerForeground(first, () -> { throw new IllegalStateException("fixture"); });
+        check(!TrustedBrowserPrompt.hostForeground(first));
+        broken.run();
+        System.out.println("A19_TRUSTED_PROMPT_PASS 16 checks");
     }
     private static void check(boolean value) { if (!value) throw new AssertionError("Incorrect prompt ownership"); }
 }

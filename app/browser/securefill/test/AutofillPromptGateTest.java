@@ -22,7 +22,34 @@ public final class AutofillPromptGateTest {
         gate.inputShown();
         check(!owns(gate, true, "vault/AutofillService", 7, true, false, true), "A delayed callback cannot revive an ended request");
         dispatchedPromptKeepsOnlyItsLiveHostAuthority();
+        olderPlatformPickerRequiresLiveHost();
         System.out.println("A19_AUTOFILL_PROMPT_PASS");
+    }
+
+    private static void olderPlatformPickerRequiresLiveHost() {
+        var gate = new AutofillPromptGate("vault/AutofillService", 7, 2_000);
+        var activity = new Object();
+        var foreground = new AtomicBoolean(true);
+        var unregister = io.github.mymayankyadav.lemma.browser.session.TrustedBrowserPrompt
+                .registerForeground(activity, foreground::get);
+        var visible = (java.util.function.BooleanSupplier) () ->
+                io.github.mymayankyadav.lemma.browser.session.TrustedBrowserPrompt.hostForeground(activity);
+        try {
+            check(!owns(gate, true, "vault/AutofillService", 7, visible.getAsBoolean(), true, false),
+                    "Foreground alone cannot stand in for the platform picker");
+            gate.inputShown();
+            check(owns(gate, true, "vault/AutofillService", 7, visible.getAsBoolean(), true, false),
+                    "A shown in-window picker may maintain the active field on API 31");
+            foreground.set(false);
+            check(!owns(gate, true, "vault/AutofillService", 7, visible.getAsBoolean(), true, false),
+                    "Leaving the foreground cancels the API 31 picker");
+            foreground.set(true);
+            check(!owns(gate, true, "vault/AutofillService", 7, visible.getAsBoolean(), false, false),
+                    "API 31 cannot authorize a foreign activity");
+            gate.inputHidden();
+            check(!owns(gate, true, "vault/AutofillService", 7, visible.getAsBoolean(), true, false),
+                    "A hidden picker no longer owns focus");
+        } finally { unregister.run(); }
     }
 
     private static void dispatchedPromptKeepsOnlyItsLiveHostAuthority() {
