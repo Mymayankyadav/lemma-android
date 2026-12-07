@@ -22,8 +22,8 @@ public final class SmsCodeExtractor {
             + SEPARATOR + "\\z", IGNORE_CASE);
     private static final Pattern OTHER_NUMBER = Pattern.compile("(?<!" + LETTER + ")"
             + "(?:a\\h*/\\h*c|account|acct|amount|awb|balance|booking|card|helpline|invoice|mobile"
-            + "|order|parcel|phone|pin|pnr|ref(?:erence)?|shipment|ticket|tracking|train|transaction|" + CURRENCY
-            + "|खाता|खाते|कार्ड|ट्रेन|टिकट|बुकिंग|ऑर्डर|पार्सल|फोन|मोबाइल|पिन|राशि|संदर्भ|"
+            + "|order|package|parcel|phone|pin|pnr|ref(?:erence)?|shipment|ticket|tracking|train|transaction|" + CURRENCY
+            + "|खाता|खाते|कार्ड|ट्रेन|टिकट|बुकिंग|ऑर्डर|पैकेज|पार्सल|खेप|फोन|मोबाइल|पिन|राशि|संदर्भ|"
             + OTHER_CODE_TYPE + SEPARATOR + "(?:code|कोड))"
             + "(?:\\h+(?:no\\.?|number|id|ending|ends|in|with|is|last|four|4|का|की|के|में|संख्या|नंबर|नम्बर|आईडी|आखिरी|अंतिम|चार|अंक)){0,5}"
             + "[\\h:#=*xX.\\-–•]*\\z", IGNORE_CASE);
@@ -37,6 +37,12 @@ public final class SmsCodeExtractor {
     private static final Pattern SENTENCE_PUNCTUATION = Pattern.compile("(?<=\\p{Nd})\\.(?=\\p{Nd})"
             + "|(?<![\\p{L}\\p{M}\\p{N}_])" + RUPEE_ABBREVIATION + "\\.(?=\\h*\\p{Nd})"
             + "|([.!?;।॥])", IGNORE_CASE);
+    // A bare code on the immediately following line can follow a complete instruction.
+    // Never cross an arbitrary sentence or accept a labelled reference number as that code.
+    private static final Pattern NEXT_CODE_LINE = Pattern.compile("[^\\r\\n.!?;।॥\\p{Nd}]*[.!?।॥]\\h*\\R\\h*");
+    private static final Pattern NEXT_LINE_INSTRUCTION = Pattern.compile("(?<!" + LETTER + ")"
+            + "(?:enter|use|type|below|following|डालें|दर्ज|उपयोग|इस्तेमाल|नीचे)(?!" + LETTER + ")", IGNORE_CASE);
+    private static final Pattern LINE_END = Pattern.compile("\\h*(?:\\R|\\z)");
     private static final String NUMBER_JOINERS = ".,/-‐‑–:٫٬";
     private static final String IDENTIFIER_JOINERS = "-‐‑–/";
 
@@ -81,7 +87,8 @@ public final class SmsCodeExtractor {
                 int gapStart = Math.min(end, cue.end);
                 int gapEnd = Math.max(start, cue.start);
                 // An OTP mention in another sentence is not evidence that these digits are a code.
-                if (crossesSentence(punctuation, gapStart, gapEnd)) continue;
+                if (crossesSentence(punctuation, gapStart, gapEnd)
+                        && !explicitNextLine(message, cue, start, end)) continue;
                 long distance = gapEnd - gapStart;
                 if (distance < bestDistance) {
                     best = new Span(start, end);
@@ -93,6 +100,19 @@ public final class SmsCodeExtractor {
             }
         }
         return best == null || ambiguous ? null : asciiDigits(message, best);
+    }
+
+    private static boolean explicitNextLine(String message, Span cue, int start, int end) {
+        if (cue.end >= start || !NEXT_CODE_LINE.matcher(message).region(cue.end, start).matches()
+                || !LINE_END.matcher(message).region(end, message.length()).lookingAt()) return false;
+        // The directive must be on the label's own line, not in an earlier sentence.
+        int lineStart = Math.max(message.lastIndexOf('\n', cue.start - 1),
+                message.lastIndexOf('\r', cue.start - 1)) + 1;
+        var previous = SENTENCE_PUNCTUATION.matcher(message).useTransparentBounds(true).region(lineStart, cue.start);
+        while (previous.find()) {
+            if (previous.start(1) >= 0) lineStart = previous.end();
+        }
+        return NEXT_LINE_INSTRUCTION.matcher(message).region(lineStart, start).find();
     }
 
     private static boolean crossesSentence(Matcher punctuation, int start, int end) {

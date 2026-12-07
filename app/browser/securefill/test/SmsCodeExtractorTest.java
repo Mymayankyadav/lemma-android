@@ -32,6 +32,19 @@ public final class SmsCodeExtractorTest {
                 "पार्सल नंबर ४८२६०१ OTP: 408290 है। संपर्क मोबाइल 98765-43210।");
         code("Hindi transliteration and mixed digit scripts", "0761",
                 "वन-टाइम ０७६1 है। पार्सल ६५४७२।");
+        code("English complete instruction followed by bare code", "048215",
+                "Use this OTP to sign in.\n048215");
+        code("English code below a complete sentence", "048215",
+                "Your one-time code is below.\n048215");
+        code("Hindi complete instruction followed by bare code", "048215",
+                "साइन इन करने के लिए इस कोड का उपयोग करें।\n०४८२१५");
+        code("English package reference is not the code", "048215",
+                "Package 902847, code is 048215");
+        code("Hindi package reference is not the code", "048215",
+                "पैकेज संख्या ९०२८४७, कोड है ०४८२१५");
+        absent("unrelated next-line number", "The OTP is in your bank app.\n482910");
+        absent("next-line reference after an instruction", "Use this OTP to sign in.\nPackage 902847");
+        absent("next-line non-bare candidate", "Use this OTP to sign in.\n482910 583912");
         code("nearest valid number", "042917",
                 "4918 was your previous attempt. Your code is 042917, then go to the next page 8409.");
         code("nearest number before a label", "468240", "Use 468240 (OTP) to sign in. 910624 is the service ID.");
