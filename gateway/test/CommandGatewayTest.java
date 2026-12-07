@@ -40,6 +40,7 @@ public final class CommandGatewayTest {
         connectionFollowsAWindow();
         idleWindowEndsOnExpiryAndSignOut();
         rejectionsBeforeClaim();
+        watchRejectsWritesBeforeClaim();
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
         lookupSignsThePerCommandSession();
@@ -47,7 +48,11 @@ public final class CommandGatewayTest {
         lostResponseRetriesExactSignedResult();
         unavailableCoreDoesNotRouteWork();
         duplicateNonceWithDifferentId();
+        takeoverReportsOnlyTheAppliedStep();
+        pauseDoesNotReportPageData();
+        stopCancelsPausedActionReceipt();
         stopDrill();
+        stopFencesTheLastAuthorizedEpochAfterPause();
         stopWhileClaimIsInFlight();
         ownerlessStopAfterPolicyReenabled();
         ownerlessStopWhenPolicyIsUnavailable();
@@ -150,6 +155,23 @@ public final class CommandGatewayTest {
             fixture.open();
             fixture.refused(expected);
             fixture.noEffects();
+        }
+    }
+
+    static void watchRejectsWritesBeforeClaim() throws Exception {
+        var permit = new Permit(Mode.WATCH, SESSION, CLIENT, GRANT, 2, GOOD_GRANT.ends());
+        var authority = new Authority(GOOD_POLICY,
+                new Session(SESSION, DEVICE, KEY, CLIENT, Mode.WATCH, 2, "active", GOOD_SESSION.ends()),
+                new Grant(GRANT, CLIENT, Mode.WATCH.scope, 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
+        for (Kind kind : List.of(Kind.ACT, Kind.TAB)) {
+            try (var fixture = new Fixture()) {
+                fixture.core.authority = authority;
+                fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT,
+                        2, 1, kind == Kind.TAB ? 2 : 1, kind, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+                fixture.gateway.open(permit, fixture.recipient);
+                fixture.refused(Refusal.SESSION);
+                fixture.noEffects();
+            }
         }
     }
 
@@ -265,6 +287,100 @@ public final class CommandGatewayTest {
         }
     }
 
+    static void takeoverReportsOnlyTheAppliedStep() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueTwoStepAct(fixture);
+            var effects = new AtomicInteger();
+            var trySecond = new CompletableFuture<Void>();
+            var guardedKit = new Recipient() {
+                @Override public CompletableFuture<Outcome> run(Work work) {
+                    check(work.active().getAsBoolean(), "first step had no Drive permit");
+                    effects.incrementAndGet();
+                    fixture.work.add(work);
+                    return trySecond.thenApply(ignored -> {
+                        if (work.active().getAsBoolean()) effects.incrementAndGet();
+                        return partialAct();
+                    });
+                }
+                @Override public void stopped() {}
+            };
+            var drive = fixture.gateway.open(DRIVE, guardedKit);
+            Work work = fixture.work.poll(2, TimeUnit.SECONDS);
+            check(work != null && effects.get() == 1, "the first step was never applied");
+            drive.pause();
+            check(!work.active().getAsBoolean() && !drive.active() && fixture.core.closed.get() == 1,
+                    "takeover left execution or Realtime enabled");
+            trySecond.complete(null);
+            var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null && effects.get() == 1 && fixture.core.claims.get() == 1 && fixture.signed.get() == 1,
+                    "takeover must report the first result and block the second effect");
+            var result = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
+            var rows = result.getJSONObject("payload").getJSONArray("results");
+            check(receipt.context().equals(new SignedDeviceResult.Context(OWNER, DEVICE, COMMAND, SESSION))
+                    && result.getString("outcome").equals("handed_over") && rows.length() == 1
+                    && rows.getJSONObject(0).getInt("step_index") == 0
+                    && rows.getJSONObject(0).getString("outcome").equals("applied"),
+                    "the signed takeover receipt lost or expanded the confirmed effects");
+        }
+    }
+
+    static void pauseDoesNotReportPageData() throws Exception {
+        for (Kind kind : List.of(Kind.SNAPSHOT, Kind.ACT)) {
+            try (var fixture = new Fixture()) {
+                fixture.result = new CompletableFuture<>();
+                if (kind == Kind.ACT) queueTwoStepAct(fixture);
+                else fixture.core.commands = List.of(GOOD);
+                var drive = fixture.open();
+                check(fixture.work.poll(2, TimeUnit.SECONDS) != null, "test did not reach the kit");
+                drive.pause();
+                var outcome = kind == Kind.ACT ? partialAct() : Outcome.done(put(new JSONObject(), "kind", "snapshot"));
+                put(outcome.payload(), "document", put(new JSONObject(), "summary", "Private page data"));
+                fixture.result.complete(outcome);
+                check(fixture.core.uploads.poll(200, TimeUnit.MILLISECONDS) == null && fixture.signed.get() == 0,
+                        "paused " + kind + " signed or uploaded page data");
+            }
+        }
+    }
+
+    static void stopCancelsPausedActionReceipt() throws Exception {
+        for (boolean ownerless : List.of(false, true)) {
+            try (var fixture = new Fixture()) {
+                queueTwoStepAct(fixture);
+                fixture.result = new CompletableFuture<>();
+                var drive = fixture.open();
+                check(fixture.work.poll(2, TimeUnit.SECONDS) != null, "test did not reach the kit");
+                drive.pause();
+                if (ownerless) {
+                    fixture.core.stopPolicy = () -> null;
+                    fixture.gateway.checkStop();
+                    fixture.result.handle((value, error) -> null).get(2, TimeUnit.SECONDS);
+                    check(fixture.result.isCancelled(), "ownerless Stop did not revoke the detached receipt");
+                } else {
+                    fixture.gateway.stopLocal();
+                }
+                fixture.result.complete(partialAct());
+                check(fixture.core.uploads.poll(200, TimeUnit.MILLISECONDS) == null && fixture.signed.get() == 0,
+                        "Stop left a pending paused receipt authorized");
+            }
+        }
+    }
+
+    private static void queueTwoStepAct(Fixture fixture) {
+        var first = put(put(new JSONObject(), "kind", "click"), "target_ref", "first-target");
+        var second = put(put(new JSONObject(), "kind", "click"), "target_ref", "second-target");
+        var args = put(put(new JSONObject(), "snapshot_ref", "drive-snapshot"), "steps", new JSONArray().put(first).put(second));
+        fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, Kind.ACT,
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+        fixture.core.mutate = claim -> new Claimed(claim.id(), claim.device(), claim.session(), claim.protocol(),
+                claim.kind(), claim.issued(), claim.expires(), claim.nonce(), args);
+    }
+
+    private static Outcome partialAct() {
+        var step = put(put(new JSONObject(), "step_index", 0), "outcome", "applied");
+        var payload = put(put(new JSONObject(), "reason", "owner_required"), "results", new JSONArray().put(step));
+        return new Outcome("handed_over", payload);
+    }
+
     static void stopDrill() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.result = new CompletableFuture<>();
@@ -292,6 +408,26 @@ public final class CommandGatewayTest {
             } catch (IllegalStateException expected) {
                 // Only a later server epoch can re-arm the phone.
             }
+        }
+    }
+
+    static void stopFencesTheLastAuthorizedEpochAfterPause() throws Exception {
+        try (var fixture = new Fixture()) {
+            var drive = fixture.open();
+            drive.pause();
+            check(!fixture.gateway.hasWindows(), "the test must Stop with no registered leases");
+            fixture.core.policy = null;
+            fixture.gateway.stopLocal();
+            try {
+                fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()), fixture.recipient);
+                throw new AssertionError("old lookup authorization reopened after offline Stop");
+            } catch (IllegalStateException expected) {
+                fixture.noEffects();
+            }
+            fixture.core.policy = new Policy(true, 3);
+            var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 3, DRIVE.ends()),
+                    fixture.recipient);
+            check(lookup.active(), "a later authorized epoch could not re-arm the phone");
         }
     }
 
@@ -552,6 +688,7 @@ public final class CommandGatewayTest {
     static final class Fixture implements AutoCloseable {
         final FakeCore core = new FakeCore();
         final AtomicInteger ran = new AtomicInteger();
+        final AtomicInteger signed = new AtomicInteger();
         final LinkedBlockingQueue<Refusal> rejections = new LinkedBlockingQueue<>();
         final LinkedBlockingQueue<Work> work = new LinkedBlockingQueue<>();
         final LinkedBlockingQueue<Boolean> stops = new LinkedBlockingQueue<>();
@@ -570,6 +707,7 @@ public final class CommandGatewayTest {
         Fixture() { this(Clock.fixed(NOW, ZoneOffset.UTC)); }
         Fixture(Clock clock) {
             gateway = new CommandGateway(PHONE, core, (context, bytes) -> {
+                signed.incrementAndGet();
                 if (signingBroken) throw new java.security.SignatureException();
                 // The A5 vector suite verifies the production signing frame and verifier.
                 return changeReceipt.apply(new SignedDeviceResult(context, bytes, new byte[] {1}));

@@ -101,10 +101,18 @@ public final class CommandGateway implements AutoCloseable {
         void stopped();
     }
 
-    public final class Window implements AutoCloseable {
+    public interface Lease extends AutoCloseable {
+        /** Revoke execution and allow only the current Drive ACT to finish reporting step outcomes. */
+        void pause();
+        @Override void close();
+    }
+
+    private enum WindowState { OPEN, PAUSED, CLOSED }
+
+    public final class Window implements Lease {
         private final Permit permit;
         private final Recipient recipient;
-        private final AtomicBoolean open = new AtomicBoolean(true);
+        private volatile WindowState state = WindowState.OPEN;
         private ScheduledFuture<?> expiration;
 
         private Window(Permit permit, Recipient recipient) {
@@ -113,7 +121,16 @@ public final class CommandGateway implements AutoCloseable {
         }
 
         public boolean active() {
-            return open.get() && !closed && permit.epoch() > stoppedThrough && clock.instant().isBefore(permit.ends());
+            return permitCurrent() && state == WindowState.OPEN;
+        }
+
+        private boolean permitCurrent() {
+            return !closed && permit.epoch() > stoppedThrough && clock.instant().isBefore(permit.ends());
+        }
+
+        @Override
+        public void pause() {
+            endWindows(Collections.singletonList(this), true);
         }
 
         @Override
@@ -145,6 +162,8 @@ public final class CommandGateway implements AutoCloseable {
     private final AtomicBoolean checkingStop = new AtomicBoolean();
     private AutoCloseable subscription;
     private ScheduledFuture<?> authCheck;
+    private Window inFlightAct;
+    private long latestAuthorizedEpoch = -1;
     private volatile long stoppedThrough = -1;
     private volatile boolean closed;
 
@@ -180,6 +199,7 @@ public final class CommandGateway implements AutoCloseable {
             if (authCheck == null) {
                 authCheck = timers.scheduleWithFixedDelay(this::verifyWindows, 1, 1, TimeUnit.SECONDS);
             }
+            latestAuthorizedEpoch = Math.max(latestAuthorizedEpoch, permit.epoch());
         }
         wake();
         return window;
@@ -214,8 +234,8 @@ public final class CommandGateway implements AutoCloseable {
     public void stopLocal() {
         List<Window> ending;
         synchronized (lock) {
+            stoppedThrough = Math.max(stoppedThrough, latestAuthorizedEpoch);
             ending = new ArrayList<>(windows);
-            for (Window window : ending) stoppedThrough = Math.max(stoppedThrough, window.permit.epoch());
         }
         endWindows(ending);
     }
@@ -238,7 +258,7 @@ public final class CommandGateway implements AutoCloseable {
                 synchronized (lock) {
                     if (closed) return;
                     // A stalled Core read cannot hold a local window open after a Stop wake.
-                    deadline = timers.schedule(() -> endWindows(windowSnapshot()), 2, TimeUnit.SECONDS);
+                    deadline = timers.schedule(this::closeOnUnverifiedStop, 2, TimeUnit.SECONDS);
                 }
                 Policy policy = null;
                 try {
@@ -249,7 +269,7 @@ public final class CommandGateway implements AutoCloseable {
                     deadline.cancel(false);
                 }
                 if (policy == null) {
-                    endWindows(windowSnapshot());
+                    closeOnUnverifiedStop();
                 } else {
                     stop(policy.enabled() ? policy.epoch() - 1 : policy.epoch());
                 }
@@ -272,13 +292,20 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     private void endWindows(List<Window> ending) {
+        endWindows(ending, false);
+    }
+
+    private void endWindows(List<Window> ending, boolean pause) {
         var ended = new ArrayList<Window>();
         synchronized (lock) {
             for (var window : ending) {
-                if (window.open.getAndSet(false)) {
+                if (window.state == WindowState.OPEN) {
+                    window.state = pause && inFlightAct == window ? WindowState.PAUSED : WindowState.CLOSED;
                     windows.remove(window);
                     window.expiration.cancel(false);
                     ended.add(window);
+                } else if (!pause) {
+                    window.state = WindowState.CLOSED;
                 }
             }
             if (windows.isEmpty()) {
@@ -303,6 +330,16 @@ public final class CommandGateway implements AutoCloseable {
                 // A host callback cannot prevent the other hosts from observing Stop.
             }
         }
+    }
+
+    private void closeOnUnverifiedStop() {
+        List<Window> ending;
+        synchronized (lock) {
+            ending = new ArrayList<>(windows);
+            // A paused window is detached from Realtime and may still owe an ACT receipt.
+            if (inFlightAct != null && !ending.contains(inFlightAct)) ending.add(inFlightAct);
+        }
+        endWindows(ending);
     }
 
     private void verifyWindows() {
@@ -397,15 +434,34 @@ public final class CommandGateway implements AutoCloseable {
         }
         used.put("id/" + command.id(), command.expires());
         used.put("nonce/" + command.nonce(), command.expires());
-        if (!live(window, command)) {
+        boolean act = command.kind() == Kind.ACT;
+        if (!startResult(window, command, act)) {
             rejected.accept(Refusal.STOPPED);
             return;
         }
+        try {
+            finishResult(window, command, claim, act);
+        } finally {
+            if (act) {
+                synchronized (lock) { inFlightAct = null; }
+            }
+        }
+    }
+
+    private boolean startResult(Window window, Queued command, boolean act) {
+        synchronized (lock) {
+            if (!live(window, command)) return false;
+            if (act) inFlightAct = window;
+            return true;
+        }
+    }
+
+    private void finishResult(Window window, Queued command, Claimed claim, boolean act) throws IOException {
         Outcome outcome;
         CompletableFuture<Outcome> result = null;
         try {
-            result = window.recipient.run(new Work(command, claim, permit, () -> live(window, command)));
-            outcome = await(window, command, result);
+            result = window.recipient.run(new Work(command, claim, window.permit, () -> live(window, command)));
+            outcome = await(window, command, result, act);
         } catch (ExecutionException | RuntimeException failed) {
             outcome = Outcome.refused("offline");
         } catch (InterruptedException stopped) {
@@ -414,24 +470,26 @@ public final class CommandGateway implements AutoCloseable {
         } finally {
             if (result != null && !result.isDone()) result.cancel(false);
         }
-        if (outcome == null || !live(window, command)) return;
+        if (outcome == null || !canFinish(window, command, act)) return;
         try {
             SignedDeviceResult.Context context = new SignedDeviceResult.Context(phone.owner(), phone.device(),
                     command.id(), command.session());
             byte[] bytes = ResultWire.encode(command, outcome, clock.instant());
+            boolean steps = act && ResultWire.stepReceipt(claim, bytes);
+            if (!canFinish(window, command, steps)) return;
             SignedDeviceResult signed = signer.sign(context, bytes);
             if (signed == null || !context.equals(signed.context()) || !Arrays.equals(bytes, signed.resultUtf8())) {
                 rejected.accept(Refusal.RESULT);
                 return;
             }
-            upload(window, command, signed);
+            upload(window, command, signed, steps);
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
             rejected.accept(Refusal.RESULT);
         }
     }
 
-    private void upload(Window window, Queued command, SignedDeviceResult receipt) throws IOException {
-        for (int attempt = 0; attempt < 2 && live(window, command); attempt++) {
+    private void upload(Window window, Queued command, SignedDeviceResult receipt, boolean steps) throws IOException {
+        for (int attempt = 0; attempt < 2 && canFinish(window, command, steps); attempt++) {
             try {
                 backend.upload(phone, receipt);
                 return;
@@ -443,9 +501,9 @@ public final class CommandGateway implements AutoCloseable {
         }
     }
 
-    private Outcome await(Window window, Queued command, CompletableFuture<Outcome> result)
+    private Outcome await(Window window, Queued command, CompletableFuture<Outcome> result, boolean act)
             throws InterruptedException, ExecutionException {
-        while (live(window, command)) {
+        while (canFinish(window, command, act)) {
             try {
                 return result.get(100, TimeUnit.MILLISECONDS);
             } catch (TimeoutException waiting) {
@@ -509,7 +567,15 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     private boolean live(Window window, Queued command) {
-        return window.active() && command.expires().isAfter(clock.instant()) && backend.signedIn(phone);
+        return command.expires().isAfter(clock.instant()) && backend.signedIn(phone) && window.active();
+    }
+
+    private boolean canFinish(Window window, Queued command, boolean allowPaused) {
+        if (!command.expires().isAfter(clock.instant()) || !backend.signedIn(phone) || !window.permitCurrent()) {
+            return false;
+        }
+        WindowState state = window.state;
+        return state == WindowState.OPEN || allowPaused && state == WindowState.PAUSED;
     }
 
     private static boolean matching(Queued queued, Claimed claimed) {
