@@ -29,7 +29,7 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
         public Approval {
             recipes = Collections.unmodifiableSet(new HashSet<>(recipes));
             if (permit.mode() != Mode.LOOKUP || !(minutes == 15 || minutes == 30 || minutes == 60)
-                    || recipes.isEmpty() || recipes.stream().anyMatch(id -> !WireValues.opaque(id))) {
+                    || recipes.stream().anyMatch(id -> !WireValues.opaque(id))) {
                 throw new IllegalArgumentException("Invalid lookup approval");
             }
         }
@@ -63,7 +63,8 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
             LongSupplier elapsed, BooleanSupplier displayAvailable, Runnable ended) {
         this.approval = Objects.requireNonNull(approval);
         this.transport = Objects.requireNonNull(transport);
-        this.recipes = Objects.requireNonNull(recipes);
+        if (lookupV2 && approval.recipes().isEmpty()) throw new IllegalArgumentException("Lookup recipe approval is missing");
+        this.recipes = lookupV2 ? Objects.requireNonNull(recipes) : recipes;
         this.lookupV2 = lookupV2;
         this.clock = Objects.requireNonNull(clock);
         this.elapsed = Objects.requireNonNull(elapsed);

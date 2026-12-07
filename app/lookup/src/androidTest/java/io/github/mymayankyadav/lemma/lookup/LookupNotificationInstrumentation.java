@@ -7,6 +7,7 @@ import android.app.ActivityOptions;
 import android.app.AlertDialog;
 import android.app.Instrumentation;
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ComponentName;
@@ -19,7 +20,9 @@ import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.view.View;
 import android.widget.Button;
+import android.widget.TextView;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.UpdateRequired;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
 import java.time.Duration;
@@ -29,6 +32,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -72,6 +76,17 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
                 "An approval for another request started a window");
         runOnMainSync(review::finish);
 
+        var updating = new FakePhone(60, false);
+        updating.needsUpdate = true;
+        Activity updateReview = reviewFromNotification(app, notices, updating);
+        check(withAllow(updateReview, Button::performClick), "The owner confirmation was not submitted");
+        await(() -> showsText(updateReview, "This feature needs a Lemma update."),
+                "The approval route refusal did not report a Lemma update");
+        check(!withAllow(updateReview, button -> true) && updating.opened.get() == 0
+                        && notification(notices, "lemma.lookup.window", null) == null,
+                "The unavailable Core route left an enabled approval or started a window");
+        runOnMainSync(updateReview::finish);
+
         var revokedAtStart = new FakePhone(60, false);
         verifyRejectedStart(app, notices, revokedAtStart, () -> revokedAtStart.current.set(false));
         var expiredAtStart = new FakePhone(1, false);
@@ -82,6 +97,7 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
 
         var stop = new FakePhone(60, true);
         openFromNotification(app, notices, stop);
+        verifyClearRequests(app, notices);
         var active = notification(notices, "lemma.lookup.window", null);
         check(active != null && (active.getNotification().flags & Notification.FLAG_ONGOING_EVENT) != 0,
                 "The service did not post an ongoing notification");
@@ -114,6 +130,26 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         await(() -> signedOut.closed.get() == 1 && notification(notices, "lemma.lookup.window", null) == null,
                 "An idle lookup window survived sign-out");
         check(signedOut.stops.get() == 0, "Sign-out sent a Stop using a stale account");
+    }
+
+    private void verifyClearRequests(Context app, NotificationManager notices) {
+        var request = new FakePhone(60, false).request;
+        String timerChannel = "fixture.timer";
+        runOnMainSync(() -> {
+            LookupService.notifyRequest(app, request);
+            notices.createNotificationChannel(new NotificationChannel(timerChannel, "Fixture timer",
+                    NotificationManager.IMPORTANCE_LOW));
+            notices.notify(40902, new Notification.Builder(app, timerChannel)
+                    .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).setContentTitle("Fixture timer").build());
+        });
+        await(() -> notification(notices, "lemma.lookup.requests", request.id().toString()) != null
+                && notification(notices, timerChannel, null) != null, "The request and timer notices were not posted");
+        runOnMainSync(() -> LookupService.clearRequests(app));
+        await(() -> notification(notices, "lemma.lookup.requests", request.id().toString()) == null,
+                "A6 request cleanup left the pending lookup notice active");
+        check(notification(notices, timerChannel, null) != null && notification(notices, "lemma.lookup.window", null) != null,
+                "Lookup request cleanup removed an unrelated timer or the active lookup Stop control");
+        notices.cancel(40902);
     }
 
     private void verifyRejectedStart(Context app, NotificationManager notices, FakePhone fake, Runnable afterDispatch)
@@ -217,6 +253,16 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         return hasFocus[0];
     }
 
+    private boolean showsText(Activity activity, String expected) {
+        var visible = new AtomicBoolean();
+        runOnMainSync(() -> {
+            var matches = new ArrayList<View>();
+            activity.getWindow().getDecorView().findViewsWithText(matches, expected, View.FIND_VIEWS_WITH_TEXT);
+            visible.set(matches.stream().anyMatch(view -> view instanceof TextView text && expected.contentEquals(text.getText())));
+        });
+        return visible.get();
+    }
+
     private static StatusBarNotification notification(NotificationManager manager, String channel, String tag) {
         for (var active : manager.getActiveNotifications()) {
             if (channel.equals(active.getNotification().getChannelId()) && java.util.Objects.equals(tag, active.getTag())) {
@@ -260,20 +306,27 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         UUID receiptId = request.id();
         Instant grantEnd;
         BooleanSupplier currentSignal = current::get;
+        boolean needsUpdate;
 
         FakePhone(int seconds, boolean deferFirstRequest) {
             this.seconds = seconds;
             this.deferFirstRequest = deferFirstRequest;
         }
 
-        @Override public CompletableFuture<AccessRequest> pending(UUID id) {
+        @Override public CompletableFuture<LookupService.Review> pending(UUID id) {
             check(request.id().equals(id), "Opened the wrong request");
-            return requests.incrementAndGet() == 1 && deferFirstRequest
+            var pending = requests.incrementAndGet() == 1 && deferFirstRequest
                     ? deferred : CompletableFuture.completedFuture(request);
+            return pending.thenApply(selected -> new LookupService.Review(selected, () -> true, () -> approve(selected)));
         }
 
-        @Override public CompletableFuture<LookupService.Authorized> approve(AccessRequest selected) {
+        private CompletableFuture<LookupService.Authorized> approve(AccessRequest selected) {
             check(request.equals(selected), "Confirmed the wrong request");
+            if (needsUpdate) {
+                var result = new CompletableFuture<LookupService.Authorized>();
+                result.completeExceptionally(new CompletionException(new UpdateRequired(null)));
+                return result;
+            }
             grantEnd = Instant.now().plusSeconds(seconds);
             var permit = new Permit(Mode.LOOKUP, null, request.client(), UUID.randomUUID(), 1,
                     grantEnd);

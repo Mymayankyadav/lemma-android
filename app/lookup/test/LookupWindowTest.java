@@ -3,18 +3,25 @@ package io.github.mymayankyadav.lemma.lookup;
 import static io.github.mymayankyadav.lemma.gateway.CommandGateway.*;
 import static io.github.mymayankyadav.lemma.gateway.WireValues.put;
 
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.UpdateRequired;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Authorization;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.AuthorizedPermit;
 import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -37,6 +44,10 @@ public final class LookupWindowTest {
         busyWindowDoesNotStartAnotherRecipe();
         lockDuringRecipeStartupDiscardsTheRead();
         gatewayUsesTheLookupResultContract();
+        phoneRuntimeKeepsTheReviewedOwner();
+        phoneRuntimeCapturesAuthorizationBeforeAsyncApproval();
+        phoneRuntimeReportsUnavailableCore();
+        phoneRuntimeRetainsTheVerifiedGrantUntilStop();
         System.out.println("A11_LOOKUP_PASS");
     }
 
@@ -224,6 +235,122 @@ public final class LookupWindowTest {
                 }
             }
         }
+    }
+
+    private static void phoneRuntimeKeepsTheReviewedOwner() {
+        try (var fixture = new PhoneRuntimeFixture()) {
+            var other = fixture.runtime.pending(UUID.randomUUID()).toCompletableFuture();
+            fixture.io.removeFirst().run();
+            check(other.join() == null, "a notification loaded another pending request");
+            var review = fixture.review();
+            check(review.isCurrent() && review.request().equals(fixture.request) && fixture.approvals == 0,
+                    "notification review changed the request or approved it by itself");
+            fixture.current = false;
+            check(!review.isCurrent() && review.confirm().get().toCompletableFuture().join() == null
+                    && fixture.approvals == 0 && fixture.io.isEmpty(), "a stale owner review sent an approval");
+        }
+    }
+
+    private static void phoneRuntimeCapturesAuthorizationBeforeAsyncApproval() {
+        try (var fixture = new PhoneRuntimeFixture()) {
+            var confirmation = fixture.review().confirm().get().toCompletableFuture();
+            check(!confirmation.isDone() && fixture.approvals == 0, "approval ran I/O on the owner tap");
+            fixture.gateway.stopLocal();
+            fixture.io.removeFirst().run();
+            try {
+                confirmation.join();
+                throw new AssertionError("an approval queued before Stop returned a live receipt");
+            } catch (CompletionException stopped) {
+                check(stopped.getCause() instanceof IllegalStateException && !fixture.gateway.hasWindows(),
+                        "the stale approval changed gateway authority");
+            }
+        }
+    }
+
+    private static void phoneRuntimeReportsUnavailableCore() {
+        try (var fixture = new PhoneRuntimeFixture()) {
+            fixture.approvalFailure = new UpdateRequired(null);
+            try {
+                fixture.approve(fixture.review());
+                throw new AssertionError("an unavailable Core approval became a local receipt");
+            } catch (CompletionException unavailable) {
+                check(unavailable.getCause() == fixture.approvalFailure && fixture.approvals == 1
+                        && !fixture.gateway.hasWindows(), "the runtime masked the Core rollout state or opened a lease");
+            }
+        }
+    }
+
+    private static void phoneRuntimeRetainsTheVerifiedGrantUntilStop() throws Exception {
+        try (var fixture = new PhoneRuntimeFixture()) {
+            var reviewed = fixture.review();
+            var discarded = fixture.approve(reviewed);
+            discarded.discard();
+            check(!discarded.isCurrent() && !fixture.gateway.hasWindows() && fixture.remoteStops == 0,
+                    "an unused lookup receipt retained local authority or stopped the owner");
+
+            var approved = fixture.approve(reviewed);
+            check(approved.isCurrent() && approved.approval().permit().equals(fixture.permit)
+                    && approved.approval().recipes().isEmpty() && approved.recipes() == null && !approved.pinnedLookupV2(),
+                    "the installed lookup runtime changed the verified grant or supplied a renderer");
+            try (var window = new LookupWindow(approved.approval(), approved.transport(), approved.recipes(),
+                    approved.pinnedLookupV2(), fixture.clock, () -> 400L, approved.current(), () -> {})) {
+                window.start();
+                var sent = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+                check(sent != null, "the verified lookup permit did not reach the gateway");
+                var result = new JSONObject(new String(sent.resultUtf8(), StandardCharsets.UTF_8)).getJSONObject("result");
+                check(result.getString("outcome").equals("refused") && result.getString("code").equals("unsupported"),
+                        "the installed v1 pin did not return the signed unsupported result");
+                approved.stopAll().run();
+                check(!approved.isCurrent() && !fixture.gateway.hasWindows() && fixture.remoteStops == 0,
+                        "owner Stop waited on Core to revoke local authority");
+                fixture.io.removeFirst().run();
+                check(fixture.remoteStops == 1, "the owner Stop did not notify Core");
+            }
+        }
+    }
+
+    private static final class PhoneRuntimeFixture implements LookupPhoneRuntime.PhoneConnection, AutoCloseable {
+        final LookupGatewayFixture core = new LookupGatewayFixture();
+        final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        final CommandGateway gateway = new CommandGateway(core.phone, core,
+                (context, json) -> new SignedDeviceResult(context, json, new byte[] {1}), clock, refusal -> {});
+        final AccessRequest request = new AccessRequest(UUID.randomUUID(), CLIENT, "Fixture chat", Mode.LOOKUP,
+                "lookup", null, List.of("fixture-source"), "", 15, NOW.plusSeconds(30));
+        final Permit permit = new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 7, NOW.plusSeconds(900));
+        final ArrayDeque<Runnable> io = new ArrayDeque<>();
+        final LookupPhoneRuntime runtime = new LookupPhoneRuntime(() -> this, io::add, clock);
+        boolean current = true;
+        IOException approvalFailure;
+        int approvals, remoteStops;
+
+        LookupService.Review review() {
+            var pending = runtime.pending(request.id()).toCompletableFuture();
+            io.removeFirst().run();
+            return pending.join();
+        }
+
+        LookupService.Authorized approve(LookupService.Review review) {
+            var receipt = review.confirm().get().toCompletableFuture();
+            io.removeFirst().run();
+            return receipt.join();
+        }
+
+        @Override public CommandGateway commands() { return gateway; }
+        @Override public boolean current() { return current; }
+        @Override public List<AccessRequest> requests() { return List.of(request); }
+        @Override public AuthorizedPermit approve(Authorization authorization, AccessRequest confirmed) throws IOException {
+            check(request.equals(confirmed), "the decision changed what the owner approved");
+            approvals++;
+            if (approvalFailure != null) throw approvalFailure;
+            return authorization.complete(permit);
+        }
+        @Override public boolean stopLocal() {
+            if (!current) return false;
+            gateway.stopLocal();
+            return true;
+        }
+        @Override public void notifyCoreOfStop() { remoteStops++; }
+        @Override public void close() { gateway.close(); }
     }
 
     private static final class LookupGatewayFixture implements Backend {

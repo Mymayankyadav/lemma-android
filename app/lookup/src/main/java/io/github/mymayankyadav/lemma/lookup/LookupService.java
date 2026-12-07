@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
@@ -50,18 +51,14 @@ public final class LookupService extends Service {
             Objects.requireNonNull(requestId);
             Objects.requireNonNull(approval);
             Objects.requireNonNull(transport);
-            Objects.requireNonNull(recipes);
+            if (pinnedLookupV2) Objects.requireNonNull(recipes);
             Objects.requireNonNull(current);
             Objects.requireNonNull(stopAll);
             Objects.requireNonNull(releaseUnused);
         }
 
         boolean isCurrent() {
-            try {
-                return current.getAsBoolean();
-            } catch (RuntimeException unavailable) {
-                return false;
-            }
+            return stillCurrent(current);
         }
 
         void discard() {
@@ -73,16 +70,33 @@ public final class LookupService extends Service {
         }
     }
 
+    public record Review(AccessRequest request, BooleanSupplier current,
+            Supplier<CompletionStage<Authorized>> confirm) {
+        public Review {
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(current);
+            Objects.requireNonNull(confirm);
+        }
+
+        boolean isCurrent() { return stillCurrent(current); }
+    }
+
     /** The signed-in phone host checks all approval receipts and binds them to its Core session. */
     public interface Runtime {
-        CompletionStage<AccessRequest> pending(UUID requestId);
-        /** Stop and unused-grant callbacks must close local access before scheduling any network work. */
-        CompletionStage<Authorized> approve(AccessRequest request);
+        CompletionStage<Review> pending(UUID requestId);
     }
 
     public static void install(Runtime phone) { runtime = phone; }
 
     static Runtime runtime() { return runtime; }
+
+    private static boolean stillCurrent(BooleanSupplier authority) {
+        try {
+            return authority.getAsBoolean();
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
 
     /** Shows no site or client data on the lock screen. The tap opens the owner's confirmation UI. */
     public static void notifyRequest(Context context, AccessRequest request) {
@@ -110,6 +124,17 @@ public final class LookupService extends Service {
             manager.notify(request.id().toString(), REQUEST_NOTIFICATION, note);
         } catch (SecurityException denied) {
             // An unavailable notification cannot grant access.
+        }
+    }
+
+    /** Only the pending lookup notices belong to A6's request cleanup. */
+    public static void clearRequests(Context context) {
+        var manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        for (var notice : manager.getActiveNotifications()) {
+            if (notice.getId() == REQUEST_NOTIFICATION && REQUEST_CHANNEL.equals(notice.getNotification().getChannelId())) {
+                manager.cancel(notice.getTag(), notice.getId());
+            }
         }
     }
 

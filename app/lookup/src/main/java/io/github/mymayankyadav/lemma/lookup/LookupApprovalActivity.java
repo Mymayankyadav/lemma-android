@@ -9,8 +9,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
 
-import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.UpdateRequired;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
 
 /** The notification is a pointer to a pending request. Only an unlocked owner's tap starts the window. */
@@ -84,39 +85,44 @@ public final class LookupApprovalActivity extends Activity {
                 ? null : LookupService.readUuid(data.getLastPathSegment());
         var gateway = LookupService.runtime();
         if (id == null || gateway == null) {
-            unavailable();
+            unavailable(null);
             return;
         }
         requested = true;
         long requestVersion = ++attempt;
         details.setText("Loading request…");
         try {
-            gateway.pending(id).whenComplete((request, error) -> runOnUiThread(() -> {
+            gateway.pending(id).whenComplete((review, error) -> runOnUiThread(() -> {
                 if (!current(gateway, requestVersion)) return;
-                if (error != null || request == null || !id.equals(request.id()) || request.mode() != Mode.LOOKUP
-                        || !Instant.now().isBefore(request.expires())) {
-                    unavailable();
+                if (error != null || review == null || !review.isCurrent()) {
+                    unavailable(error);
+                    return;
+                }
+                var request = review.request();
+                if (!id.equals(request.id()) || request.mode() != Mode.LOOKUP || !Instant.now().isBefore(request.expires())) {
+                    unavailable(null);
                     return;
                 }
                 String label = request.label().replaceAll("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]", " ").trim();
                 if (label.isEmpty()) {
-                    unavailable();
+                    unavailable(null);
                     return;
                 }
                 details.setText(label + "\n\n" + String.join("\n", request.sources()));
                 allow.setText("Allow " + request.minutes() + " min");
                 allow.setEnabled(true);
-                allow.setOnClickListener(ignored -> approve(gateway, request, requestVersion));
+                allow.setOnClickListener(ignored -> approve(gateway, review, requestVersion));
             }));
         } catch (RuntimeException unavailable) {
-            unavailable();
+            unavailable(unavailable);
         }
     }
 
-    private void approve(LookupService.Runtime gateway, AccessRequest request, long requestVersion) {
+    private void approve(LookupService.Runtime gateway, LookupService.Review review, long requestVersion) {
         if (!allow.isEnabled() || !current(gateway, requestVersion)) return;
-        if (!Instant.now().isBefore(request.expires())) {
-            unavailable();
+        var request = review.request();
+        if (!review.isCurrent() || !Instant.now().isBefore(request.expires())) {
+            unavailable(null);
             return;
         }
         allow.setEnabled(false);
@@ -124,8 +130,9 @@ public final class LookupApprovalActivity extends Activity {
             details.setText("Allow Lemma notifications before starting a lookup window.");
             return;
         }
+        details.setText("Approving lookup…");
         try {
-            gateway.approve(request).whenComplete((approved, error) -> runOnUiThread(() -> {
+            review.confirm().get().whenComplete((approved, error) -> runOnUiThread(() -> {
                 if (!current(gateway, requestVersion)) {
                     if (approved != null) approved.discard();
                     return;
@@ -135,13 +142,13 @@ public final class LookupApprovalActivity extends Activity {
                         || !request.client().equals(approved.approval().permit().client())
                         || !LookupService.startFromReview(this, approved)) {
                     if (approved != null) approved.discard();
-                    unavailable();
+                    unavailable(error);
                     return;
                 }
                 finish();
             }));
         } catch (RuntimeException unavailable) {
-            unavailable();
+            unavailable(unavailable);
         }
     }
 
@@ -150,8 +157,10 @@ public final class LookupApprovalActivity extends Activity {
                 && LookupService.unlocked(this);
     }
 
-    private void unavailable() {
+    private void unavailable(Throwable error) {
+        while (error instanceof CompletionException && error.getCause() != null) error = error.getCause();
         allow.setEnabled(false);
-        details.setText("This lookup request is unavailable.");
+        details.setText(error instanceof UpdateRequired ? "This feature needs a Lemma update."
+                : "This lookup request is unavailable.");
     }
 }
