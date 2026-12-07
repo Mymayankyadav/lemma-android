@@ -41,7 +41,7 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
         try {
             activity = (FixtureActivity) startActivitySync(new Intent(getTargetContext(), FixtureActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            verifyPresetSelection(activity);
+            verifyChatStartWaitsForSelectedPage(activity);
             verifyOpenClaudeHandoff(activity);
             result.putString("stream", "A8_BROWSER_PRESET_PASS");
             status = Activity.RESULT_OK;
@@ -53,7 +53,7 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
         }
     }
 
-    private void verifyPresetSelection(FixtureActivity activity) {
+    private void verifyChatStartWaitsForSelectedPage(FixtureActivity activity) {
         var visible = new AtomicBoolean();
         long deadline = SystemClock.uptimeMillis() + 5_000;
         do {
@@ -66,6 +66,8 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
                 "chat_start", null, List.of(), "Compare public catalogue prices", 15, Instant.now().plusSeconds(60));
         String editedTask = "Compare the public fixture catalogue";
         runOnMainSync(() -> {
+            activity.nextStart = new Started(new Permit(Mode.DRIVE, UUID.randomUUID(), request.client(),
+                    UUID.randomUUID(), 7, Instant.now().plusSeconds(850)), null);
             activity.pane.request(request);
             var task = findLabel(activity.pane, request.task());
             check(task instanceof android.widget.EditText, "The setup task field was not shown");
@@ -78,10 +80,28 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
         runOnMainSync(() -> {
             check(activity.pane.visibleAndUnlocked(), "Opening a preset withdrew browser focus");
             click(activity.pane, "Start");
+            click(activity.pane, "Continue setup");
+            check(activity.starts == 0 && findLabel(activity.pane, "Start") == null,
+                    "The blank page started or dismissed the request");
+            activity.pane.setResumed(false);
+            activity.pane.ownerTookOver();
+            activity.selectedPage = true;
+            activity.pane.setResumed(true);
+            click(activity.pane, "Continue setup");
+            check(activity.starts == 0, "Selecting a page started the request without confirmation");
+            click(activity.pane, "Start");
             var selected = activity.submitted;
-            check(selected != null && selected.preset().equals("shopping") && request.id().equals(selected.request())
-                            && selected.task().equals(editedTask) && selected.history(),
-                    "Changing the preset lost the task, history consent or selected preset");
+            check(activity.starts == 1 && selected != null && selected.mode() == request.mode()
+                            && request.id().equals(selected.request()) && request.client().equals(selected.client())
+                            && selected.task().equals(editedTask) && selected.preset().equals("shopping")
+                            && selected.history(),
+                    "Retry lost the original chat request or the owner's setup choices");
+        });
+        waitForIdleSync();
+        runOnMainSync(() -> {
+            check(findLabel(activity.pane, "Claude is driving") != null,
+                    "The original request did not activate after selection");
+            click(activity.pane, "Stop");
         });
     }
 
@@ -138,13 +158,16 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
 
     public static final class FixtureActivity extends Activity implements Gateway {
         private BrowserSessionPane pane;
+        private boolean selectedPage;
+        private int starts;
         private Setup submitted;
         private Started nextStart;
         private Intent launched;
 
         @Override protected void onCreate(Bundle saved) {
             super.onCreate(saved);
-            pane = new BrowserSessionPane(this, this, work -> CompletableFuture.completedFuture(Outcome.refused("denied")));
+            pane = new BrowserSessionPane(this, this,
+                    work -> CompletableFuture.completedFuture(Outcome.refused("denied")), () -> selectedPage);
             setContentView(pane);
         }
 
@@ -168,6 +191,7 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
         @Override public void startActivity(Intent intent) { launched = intent; }
 
         @Override public CompletableFuture<Started> start(Setup selection) {
+            starts++;
             submitted = selection;
             return CompletableFuture.completedFuture(nextStart);
         }

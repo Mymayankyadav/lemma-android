@@ -18,6 +18,8 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -33,6 +35,7 @@ public final class CoreTransportTest {
         httpRefusalsAndReplyBounds();
         productionCommandWireRoundTrip();
         ownerPhoneWritesRequireTheRealCoreContract();
+        samePhoneAttachSurvivesBackgroundPause();
         lookupApprovalBindsTheReturnedGrantAndLocalStop();
         lifePushRegistrationKeepsTheTimerTokenSeparate();
         stopReceiptAllowsTheNewGeneration();
@@ -248,6 +251,162 @@ public final class CoreTransportTest {
         }
     }
 
+    /**
+     * The transport fixture follows Core at 8c44f865c90e0826bc501422f8bcc01ac03e9e27,
+     * supabase/migrations/20261218023601_life_mcp_browser.sql. life_browser_begin checks pause
+     * before attach admission and creates a distinct approval (318–355, 394–405). It queues an
+     * approved attach with a null command session_id (427–449). life_browser_release sets the
+     * chat binding only after the matching verified phone result (516–557).
+     */
+    private static void samePhoneAttachSurvivesBackgroundPause() throws Exception {
+        Fixture core = new Fixture();
+        try (var phone = new CommandGatewayTest.Fixture()) {
+            var connection = new AndroidLifeGateway.Connection(PHONE, phone.gateway, core.core.current(), null, "a".repeat(64));
+            var operations = new CorePhoneOperations(core.core, Clock.fixed(NOW, ZoneOffset.UTC));
+            var permit = new Permit(Mode.DRIVE, SESSION, null, null, 2, NOW.plusSeconds(900));
+            var line = new AndroidLifeGateway.BrowserAttachment("ABC-123", "fixture-attach", NOW.plusSeconds(300));
+            var started = new AndroidLifeGateway.BrowserWindow(phone.gateway.beginAuthorization().complete(permit), line);
+            var session = json("id", SESSION, "user_id", OWNER, "device_id", DEVICE, "device_key_id", KEY,
+                    "generation", 2, "mode", "drive", "client_id", null, "state", "waiting_for_chat",
+                    "expires_at", permit.ends().toString(), "ended_at", null);
+            var request = new AndroidLifeGateway.AccessRequest(OTHER, CLIENT, "Fixture chat", Mode.DRIVE,
+                    "attach", SESSION, List.of(), "Read the sample", 15, NOW.plusSeconds(300));
+
+            // The same-phone Open Claude detaches command authority before notifying Core.
+            var first = phone.gateway.open(started.approval(), phone.recipient);
+            first.pause();
+            check(!first.active() && !phone.gateway.hasWindows(), "Opening Claude kept the AI window active");
+            pauseBrowserRow(core, operations, connection, session, false);
+            check("waiting_for_owner".equals(initialAttachAdmission(session)),
+                    "Core refused the unbound attach before it could ask the owner");
+            check(session.isNull("client_id"), "A proposed attach bound the chat without separate approval");
+
+            // Owner Give back verifies the live waiting row and does not promote it to active in Core.
+            var resumed = resumeWithoutCoreWrite(core, operations, connection, phone.gateway, started, session);
+            check(permit.equals(resumed.approval().permit()) && line.equals(resumed.attachment()),
+                    "Returning to the browser lost the original capability or attach line");
+            check("waiting_for_owner".equals(initialAttachAdmission(session)),
+                    "Give back approved the pending attach or blocked its retry");
+
+            var second = phone.gateway.open(resumed.approval(), phone.recipient);
+            core.body = "true";
+            core.onInput = () -> {
+                var call = core.last();
+                check("/rest/v1/rpc/life_phone_decide_access".equals(call.getURL().getPath()),
+                        "Separate attach approval did not use the owner decision RPC");
+                var decision = requestJson(call);
+                check(OTHER.toString().equals(decision.optString("p_request"))
+                                && SESSION.toString().equals(decision.optString("p_session"))
+                                && decision.optBoolean("p_allow"),
+                        "Attach approval changed its exact request or session");
+                core.body = new JSONArray().put(json("id", GRANT, "user_id", OWNER, "request_id", OTHER,
+                        "client_id", CLIENT, "scope", "life.browser", "generation", 2,
+                        "issued_at", NOW.toString(), "expires_at", permit.ends().toString(),
+                        "revoked_at", null)).toString();
+                core.onInput = () -> {};
+            };
+            var approved = operations.approveAttach(connection, resumed, request);
+            check(GRANT.equals(approved), "Separate attach approval lost the Core grant");
+            check("waiting_for_chat".equals(session.getString("state")) && session.isNull("client_id"),
+                    "Approving the grant bound the chat before the phone received its attach");
+
+            // Core creates the attach command against the exact approved grant while the seat is unbound.
+            var attach = new Queued(COMMAND, OWNER, DEVICE, KEY, null, approved, 2, 1, 1, Kind.ATTACH,
+                    NOW, NOW.plusSeconds(20), "fixture-attach-call");
+            phone.core.authority = new Authority(GOOD_POLICY,
+                    new Session(SESSION, DEVICE, KEY, null, Mode.DRIVE, 2, session.getString("state"), permit.ends()),
+                    new Grant(approved, CLIENT, "life.browser", 2, NOW, permit.ends(), false));
+            phone.core.claim = queued -> new Claimed(queued.id(), DEVICE, null, queued.protocol(), queued.kind(),
+                    queued.issued(), queued.expires(), queued.nonce(), json("attach_ref", line.reference()));
+            phone.result = CompletableFuture.completedFuture(Outcome.done(json("session_id", SESSION)));
+            phone.core.commands = List.of(attach);
+            phone.gateway.wake();
+            var receipt = phone.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null && new SignedDeviceResult.Context(OWNER, DEVICE, COMMAND, null).equals(receipt.context()),
+                    "The gateway did not upload the attach command's signed result");
+            phone.core.commands = List.of();
+            check("waiting_for_chat".equals(session.getString("state")) && session.isNull("client_id"),
+                    "A queued or uploaded attach bound the chat before Core released the result");
+
+            // A signed attach may already have been sent when the phone leaves again.
+            second.pause();
+            pauseBrowserRow(core, operations, connection, session, false);
+            check(!phone.gateway.hasWindows() && "waiting_for_chat".equals(session.getString("state")),
+                    "Leaving during the approved attach incorrectly closed the Core admission route");
+            var result = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
+            check("done".equals(result.getString("outcome"))
+                            && SESSION.toString().equals(result.getJSONObject("payload").getString("session_id")),
+                    "The attach result could not release the requested Core session");
+            session.put("client_id", CLIENT.toString()).put("state", "active");
+            // Core's signed release won that race. Give back must also accept its verified active row.
+            var bound = resumeWithoutCoreWrite(core, operations, connection, phone.gateway, resumed, session);
+            check(bound.approval().permit().equals(permit) && line.equals(bound.attachment()),
+                    "A late, signed Core bind made the original seat impossible to resume");
+
+            var third = phone.gateway.open(bound.approval(), phone.recipient);
+            third.pause();
+            pauseBrowserRow(core, operations, connection, session, false);
+            check("paused".equals(session.getString("state")) && CLIENT.toString().equals(session.getString("client_id")),
+                    "The bound active session was not paused with its exact client");
+            session.put("state", "active");
+            pauseBrowserRow(core, operations, connection, session, true);
+            check("handed_over".equals(session.getString("state")), "A bound owner takeover was not retained");
+        }
+    }
+
+    /** Applies PostgREST's state/client filters to the current Core row before accepting its PATCH. */
+    private static void pauseBrowserRow(Fixture core, CorePhoneOperations operations,
+            AndroidLifeGateway.Connection connection, JSONObject row, boolean handedOver) throws IOException {
+        core.body = "[]";
+        core.onInput = () -> {
+            var write = core.last();
+            check("PATCH".equals(write.getRequestMethod()), "Core pause was not a session PATCH");
+            var query = List.of(write.getURL().getQuery().split("&"));
+            String state = row.optString("state");
+            boolean active = query.contains("state=eq.active");
+            boolean legacy = query.contains("state=in.(active,waiting_for_chat)");
+            check(active || legacy, "Unexpected Core pause state filter");
+            boolean matchesState = "active".equals(state) || legacy && "waiting_for_chat".equals(state);
+            boolean matchesClient = !query.contains("client_id=not.is.null") || !row.isNull("client_id");
+            if (matchesState && matchesClient) {
+                put(row, "state", requestJson(write).optString("state"));
+            }
+        };
+        operations.pauseBrowser(connection, SESSION, handedOver);
+    }
+
+    /** Browser-owning MCP actor with a current general grant, but no trust or exact attach grant yet. */
+    private static String initialAttachAdmission(JSONObject session) {
+        String state = session.optString("state");
+        if ("paused".equals(state) || "handed_over".equals(state)) return state;
+        check("waiting_for_chat".equals(state) && session.isNull("client_id"),
+                "The Core fixture must admit a separately approved attach on an unbound waiting row");
+        return "waiting_for_owner";
+    }
+
+    private static JSONObject requestJson(FakeConnection call) {
+        try {
+            return new JSONObject(call.sent.toString(StandardCharsets.UTF_8));
+        } catch (org.json.JSONException invalid) {
+            throw new AssertionError("The phone sent invalid JSON", invalid);
+        }
+    }
+
+    private static AndroidLifeGateway.BrowserWindow resumeWithoutCoreWrite(Fixture core,
+            CorePhoneOperations operations, AndroidLifeGateway.Connection connection, CommandGateway commands,
+            AndroidLifeGateway.BrowserWindow previous, JSONObject session) throws IOException {
+        core.body = new JSONArray().put(json("enabled", true, "generation", 2)).toString();
+        core.onInput = () -> {
+            var request = core.last();
+            if ("/rest/v1/life_policy".equals(request.getURL().getPath())) {
+                core.body = new JSONArray().put(session).toString();
+            } else {
+                check("GET".equals(request.getRequestMethod()), "Give back wrote to an already eligible Core row");
+            }
+        };
+        return operations.resumeBrowser(connection, commands.beginAuthorization(), previous);
+    }
+
     private static void lookupApprovalBindsTheReturnedGrantAndLocalStop() throws Exception {
         for (boolean stopped : List.of(false, true)) {
             Fixture f = new Fixture();
@@ -367,6 +526,11 @@ public final class CoreTransportTest {
             this.body = body;
             this.status = status;
             this.onInput = onInput;
+        }
+        @Override public void setRequestMethod(String value) throws java.net.ProtocolException {
+            // The JDK base connection rejects PATCH before a simulated Android request can reach Core.
+            if ("PATCH".equals(value)) method = value;
+            else super.setRequestMethod(value);
         }
         @Override public OutputStream getOutputStream() { return sent; }
         @Override public InputStream getInputStream() {

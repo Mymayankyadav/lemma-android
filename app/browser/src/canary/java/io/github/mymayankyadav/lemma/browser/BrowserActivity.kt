@@ -97,7 +97,7 @@ class BrowserActivity : Activity() {
             override fun pause() = pauseGuarded()
 
             override fun end() = cancelGuarded()
-        })
+        }, gateway::hasStartPage)
         accessDelivery = NotificationRequestDelivery(gateway::pendingRequest, { !destroyed && pane.visibleAndUnlocked() },
             { request, failure ->
                 if (request != null && request.current()) pane.request(request.access)
@@ -257,7 +257,7 @@ class BrowserActivity : Activity() {
                 }
                 mounting = reply
                 val stillCurrent = { mounting === reply && guarded === retained && mayMount(current) }
-                val origin = checkNotNull(retained.binding.address?.let { SessionPage.origin(URI(it)) })
+                val origin = checkNotNull(retained.binding.address?.let(SessionPage::origin))
                 retained.retained.resume(stillCurrent, {
                     retained.runtime.resume(networkPolicy(binding.policy, origin), binding.policy.networkAudit, stillCurrent)
                 }, { seat ->
@@ -270,7 +270,7 @@ class BrowserActivity : Activity() {
                 }
                 return@post
             }
-            val address = binding.address?.let { runCatching { URI(it) }.getOrNull() }
+            val address = binding.address
             val origin = address?.let(SessionPage::origin)
             val manual = browser
             if (!mayMount(current) || manual == null || openingGuard || address == null || origin == null) {

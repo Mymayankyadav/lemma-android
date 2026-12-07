@@ -147,3 +147,31 @@ Available checks:
 - **PASS:** `git diff --check`; the continuation changes only the gateway build file and A6/AF1 evidence notes, within scope.
 
 Self-review: one fresh review of this CI repair, zero blocking findings; the three preceding wiring review rounds remain historical. The review independently checked the 28 selected Java sources, exclusion of all six app-bound bridge classes, clean/incremental task filtering and Gradle's empty default sourcepath. The PR body records the pushed head. Nothing remains in the compiler-input edit. Full Android build/unit/lint validation remains for the existing CI gates under `BUILDER.md`'s unavailable-suite rule.
+
+## Control's three remaining B1 repairs (7 December 2026)
+
+Agent: `chat-036534#qo48`. Pulled `task/AF1-gateway-watch-drive-lookup` before editing and built directly on reviewer commit `ce6ee54a78e692b3b0e27f6ee27690ee07d63f2d`. Its terminal-event seat disposal, paused expiry and Open Claude chooser changes remain intact. This continuation addresses the remaining findings from the 15:19 and 15:21 UTC review comments.
+
+| Finding | Repair and regression |
+| --- | --- |
+| Delayed Stop invalidated a current-epoch window | Pending consent is canceled immediately; verified epoch controls bound windows. Failed Stop verification revokes everything. `CommandGatewayTest.stopPushFollowsVerifiedEpochAfterBinding` and `ownerlessStopWhenPolicyIsUnavailable` exercise the shipping dispatch boundary. |
+| Same-phone Open Claude prevented attach approval | Local execution stays paused, while unbound Core `waiting_for_chat` remains eligible for its separate request. Verified owner return resumes the original seat without an unbound state promotion. `CoreTransportTest.samePhoneAttachSurvivesBackgroundPause` follows Core's state and signed-release transitions. |
+| Blank-page Start consumed approval before mount | Shared HTTPS-page validation runs before Core authorization. A compact page-selection state preserves the exact request and setup until a fresh Start. Parser, installed-entry and native setup fixtures cover refusal and retry. |
+
+The exact requested host suites all pass against real Android API 36, JDK 21 (`--release 17`) and the existing JSON dependency:
+
+```sh
+bash gateway/test/run-host-tests.sh
+bash app/browser/session/test/run-host-tests.sh
+bash app/lookup/test/run-host-tests.sh
+```
+
+Results: `A6_GATEWAY_PASS`, `A6_CORE_TRANSPORT_PASS`, `A6_LIFE_ENROLLMENT_PASS`, `A8_SESSION_PASS`, `A8_RULE_STORE_CONCURRENCY_PASS`, and `A11_LOOKUP_PASS`. The B1 attach regression fails with the original phone-operations class and passes with the repair; restoring the early global Stop revoke fails the new Stop assertion. The pinned-Kit staging and installed network checks also pass (10 tests).
+
+The first fresh repair-review round identified one additional pending-consent path: lookup captures the no-argument gateway authorization. The fix gives all gateway authorizations a separate pending generation, canceled before Stop verification, and atomically checks it when binding a receipt. Its regression fails before the fix and checks both sides of current-epoch verification. Bound windows continue to follow the verified epoch. The subsequent fresh review and exact-head build results are recorded in the PR body.
+
+The Kit rule-fence and retained-seat suites pass, as do all 19 gate/merge unit tests. Direct compilation against real Android/Gecko/Room APIs covers the Kit core/shell, Canary browser host, installed gateway and the native fixtures; it is not a packaged build or device run.
+
+Full PR-gate build/lint results and the independent check of this ordered repair are recorded in the PR body on the published head. New A8 instrumentation fixtures must not be confused with the narrower Community full-e2e smoke. The three prior full wiring self-review rounds remain closed; this continuation does not reopen unrelated Harden notes.
+
+Only A6/A8 production and test paths and their allowed evidence notes change. No server code, dependency declaration, verification metadata, protected path or Kit pin changed. Nothing left for the three ordered repairs.
