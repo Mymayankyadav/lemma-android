@@ -16,6 +16,8 @@ import java.util.concurrent.atomic.AtomicReference
 /** Makes the Kit's per-dispatch rule checks observe the gateway's current command lease. */
 internal class CommandRuleFence {
     private val bound = AtomicReference<Work?>()
+    val idle: Boolean get() = bound.get() == null
+    val active: Boolean get() = bound.get()?.let(::current) == true
 
     fun <T> run(work: Work, execute: () -> CompletableFuture<T>): CompletableFuture<T> {
         check(work.active().asBoolean && bound.compareAndSet(null, work)) { "The command cannot be bound to the Kit" }

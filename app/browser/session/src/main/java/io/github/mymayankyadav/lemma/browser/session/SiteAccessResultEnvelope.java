@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.session;
 
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.Level;
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.Refusal;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.SiteEntry;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteGrant;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteGrantStore;
@@ -48,6 +49,12 @@ final class SiteAccessResultEnvelope {
     static byte[] granted(UUID command, Instant completed, UUID request, SignedSiteGrant grant, String approvalKeyId)
             throws JSONException {
         var result = grantDetails(grant, approvalKeyId).put("request_id", request.toString()).put("status", "granted");
+        return utf8(envelope(2, command, completed).put("result", result));
+    }
+
+    static byte[] refused(UUID command, Instant completed, UUID request, Refusal reason) throws JSONException {
+        var result = new JSONObject().put("request_id", request.toString()).put("status", "refused")
+                .put("reason", reason.wireName);
         return utf8(envelope(2, command, completed).put("result", result));
     }
 

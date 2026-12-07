@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.gateway;
 import android.annotation.TargetApi;
 import android.content.Context;
 import android.os.Build;
+import io.github.mymayankyadav.lemma.gateway.keys.ApprovalKeyGateway;
 import io.github.mymayankyadav.lemma.gateway.keys.DeviceKeyGateway;
 import io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollment;
 import java.io.IOException;
@@ -15,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.function.BooleanSupplier;
@@ -29,6 +31,7 @@ import static io.github.mymayankyadav.lemma.gateway.WireValues.*;
 public final class AndroidLifeGateway {
     private static final String ENROLLMENT = "lemma.life.enrollment";
     private static volatile AndroidLifeGateway installed;
+    private static volatile SiteAccessInitializer siteAccessInitializer;
     private final Context app;
     private final CoreAccess core;
     private final CorePhoneOperations phoneOperations;
@@ -39,11 +42,20 @@ public final class AndroidLifeGateway {
     private final boolean notificationsConfigured;
     private final AtomicReference<Connection> active = new AtomicReference<>();
     private final OwnerIntentFence ownerIntents = new OwnerIntentFence();
+    private final AtomicBoolean restoringSiteAccess = new AtomicBoolean();
+    private AutoCloseable siteAccessAttachment;
+    private ApprovalKeyGateway.Registration siteAccessApproval;
 
     public interface NoticeSink {
         void show(AccessRequest request);
         void openLemma();
         void clear();
+    }
+
+    @FunctionalInterface
+    public interface SiteAccessInitializer {
+        AutoCloseable attach(Context app, AndroidLifeGateway gateway, Connection connection)
+                throws IOException, GeneralSecurityException;
     }
 
     public record AccessRequest(UUID id, UUID client, String label, Mode mode, String flow, UUID session,
@@ -84,10 +96,18 @@ public final class AndroidLifeGateway {
             Supplier<String> revision, NoticeSink notices, boolean notificationsConfigured, Runnable onEnrollment) {
         if (Build.VERSION.SDK_INT >= 30) {
             installed = new AndroidLifeGateway(context, sessions, revision, notices, notificationsConfigured, onEnrollment);
+            installed.restoreSiteAccess();
         }
     }
 
     public static AndroidLifeGateway instance() { return installed; }
+
+    /** Installed by the opt-in Canary component before the application starts. */
+    public static void installSiteAccessInitializer(SiteAccessInitializer initializer) {
+        siteAccessInitializer = Objects.requireNonNull(initializer);
+    }
+
+    public boolean siteAccessEnabled() { return siteAccessInitializer != null; }
 
     public boolean notificationsConfigured() { return notificationsConfigured; }
 
@@ -104,12 +124,31 @@ public final class AndroidLifeGateway {
     public synchronized Connection connect() throws IOException, GeneralSecurityException {
         var binding = core.current();
         if (binding == null) throw new IOException("Sign in to Lemma on this phone");
+        return connect(binding);
+    }
+
+    /** Bind the Settings call to its captured first-party account and app session. */
+    @TargetApi(30)
+    public synchronized Connection connectForSiteAccess(UUID owner, UUID authSession) throws IOException, GeneralSecurityException {
+        var binding = core.current(owner, authSession);
+        if (!siteAccessEnabled() || binding == null) throw new IOException("Site access is unavailable");
+        var connection = connect(binding);
+        requireCurrent(connection);
+        if (siteAccessAttachment == null) throw new IOException("Site access is unavailable");
+        return connection;
+    }
+
+    @TargetApi(30)
+    private Connection connect(CoreAccess.Credentials binding) throws IOException, GeneralSecurityException {
         String defaults = revision.get();
         if (defaults == null || !defaults.matches("[a-f0-9]{64}")) throw new IOException("Rule defaults are unavailable");
         var prior = active.get();
         if (prior != null) {
-            if (matches(prior, binding) && prior.defaultsRevision().equals(defaults)) return prior;
-            if (active.compareAndSet(prior, null)) prior.commands().close();
+            if (matches(prior, binding) && prior.defaultsRevision().equals(defaults)) {
+                attachSiteAccess(prior);
+                return prior;
+            }
+            disconnect(prior);
         }
         var device = DeviceKeyGateway.create(app, CoreAccess.ORIGIN, binding.key(), true);
         var keys = LifeDeviceEnrollment.enroll(app, device, binding.owner(), binding.token(), defaults,
@@ -127,8 +166,53 @@ public final class AndroidLifeGateway {
                 .putString("owner", phone.owner().toString()).putString("device", phone.device().toString())
                 .putString("appDeviceKey", keys.appDeviceKey()).apply();
         active.set(connected);
+        attachSiteAccess(connected);
         onEnrollment.run();
         return connected;
+    }
+
+    private void attachSiteAccess(Connection connection) {
+        SiteAccessInitializer initializer = siteAccessInitializer;
+        if (initializer == null || siteAccessAttachment != null) return;
+        try {
+            siteAccessAttachment = initializer.attach(app, this, connection);
+        } catch (IOException | GeneralSecurityException | RuntimeException unavailable) {
+            // Other enrolled Life features can run independently. Settings can retry the attachment.
+        }
+    }
+
+    @TargetApi(30)
+    private void restoreSiteAccess() {
+        if (!siteAccessEnabled() || !restoringSiteAccess.compareAndSet(false, true)) return;
+        Thread worker = new Thread(() -> {
+            try {
+                var binding = core.current();
+                if (binding != null && savedDevice(binding.owner()) != null) {
+                    connectForSiteAccess(binding.owner(), binding.sessionId());
+                }
+            } catch (IOException | GeneralSecurityException | RuntimeException unavailable) {
+                // The next authenticated wake or Settings call can restore the enrolled receiver.
+            } finally {
+                restoringSiteAccess.set(false);
+            }
+        }, "lemma-site-access-restore");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private synchronized boolean disconnect(Connection connection) {
+        if (!active.compareAndSet(connection, null)) return false;
+        var attachment = siteAccessAttachment;
+        siteAccessAttachment = null;
+        siteAccessApproval = null;
+        connection.commands().close();
+        if (attachment != null) {
+            try { attachment.close(); }
+            catch (Exception unavailable) {
+                // The phone binding is already invalidated.
+            }
+        }
+        return true;
     }
 
     /** Route from the existing Firebase messaging service. Returns true for any Life message kind. */
@@ -143,7 +227,7 @@ public final class AndroidLifeGateway {
         var binding = core.current();
         var connection = active.get();
         if (connection != null && !matches(connection, binding)) {
-            if (active.compareAndSet(connection, null)) connection.commands().close();
+            disconnect(connection);
             connection = null;
         }
         if (binding == null) return;
@@ -153,8 +237,11 @@ public final class AndroidLifeGateway {
             receiveStop(push, connection == null ? null : connection.commands(), ownerIntents);
             clearNotices();
         } else if (push.kind() == LifePush.Kind.COMMAND_PENDING) {
-            if (connection != null && connection.commands().hasWindows()) connection.commands().wake();
-            else if (savedDevice(binding.owner()) != null) notices.openLemma();
+            if (connection != null) connection.commands().wake();
+            if (connection == null || !connection.commands().hasWindows()) {
+                if (savedDevice(binding.owner()) != null) notices.openLemma();
+                if (connection == null) restoreSiteAccess();
+            }
         } else {
             UUID device = connection == null ? savedDevice(binding.owner()) : connection.phone().device();
             if (device == null) return;
@@ -194,10 +281,10 @@ public final class AndroidLifeGateway {
     /** Called when the native copy of the first-party session changes. */
     public void sessionChanged() {
         var previous = active.get();
-        if (previous != null && !matches(previous, core.current()) && active.compareAndSet(previous, null)) {
-            previous.commands().close();
+        if (previous != null && !matches(previous, core.current()) && disconnect(previous)) {
             clearNotices();
         }
+        if (active.get() == null) restoreSiteAccess();
     }
 
     private static boolean matches(Connection connection, CoreAccess.Credentials binding) {
@@ -266,6 +353,40 @@ public final class AndroidLifeGateway {
             }
             throw failure;
         }
+    }
+
+    /** A18 registration is performed on the same A5 device and first-party owner session. */
+    @TargetApi(30)
+    public synchronized ApprovalKeyGateway.Registration approvalKeyRegistration(Connection connection)
+            throws IOException, GeneralSecurityException {
+        requireCurrent(connection);
+        if (!siteAccessEnabled()) throw new IOException("Site access is unavailable");
+        if (siteAccessApproval == null) {
+            var binding = core.current(connection.phone().owner(), connection.phone().authSession());
+            if (binding == null) throw new IOException("The app session has changed");
+            var approval = connection.keys().approval().enroll(app, binding.token());
+            requireCurrent(connection);
+            siteAccessApproval = approval;
+        }
+        return siteAccessApproval;
+    }
+
+    public SiteAccessWork claimSiteAccessInventory(Connection connection) throws IOException {
+        requireCurrent(connection);
+        var backend = new CoreCommandBackend(core, connection.binding());
+        return connection.commands().claimSiteAccessInventory(() -> available(() -> backend.queueSiteAccessInventory(connection.phone())));
+    }
+
+    public void wakeSiteAccess(Connection connection) throws IOException {
+        requireCurrent(connection);
+        connection.commands().wakeSiteAccess();
+    }
+
+    /** The Core endpoint verifies the signed context and persists site-access evidence transactionally. */
+    public boolean uploadSiteAccessResult(Connection connection, byte[] exactJson, byte[] signature) throws IOException {
+        requireCurrent(connection);
+        if (!siteAccessEnabled()) throw new IOException("Site access is unavailable");
+        return new CoreCommandBackend(core, connection.binding()).uploadSiteAccess(exactJson, signature);
     }
 
     /** Read the owner-scoped policy and group membership using the installed phone's session. */

@@ -7,6 +7,7 @@ import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.DriveState
 import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.GeckoDriveBrowser
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepTarget
@@ -25,6 +26,7 @@ import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebResponse
 import java.net.URI
+import java.util.concurrent.CompletableFuture
 
 /** Configures the real Kit seat so command authority reaches its rule and input checks. */
 class GeckoKitSeat(
@@ -43,8 +45,11 @@ class GeckoKitSeat(
     onTabSession: (String, GeckoSession) -> Unit,
     onStop: () -> Unit,
     expectedScriptWrite: (StepContext) -> RequestEndpoint? = { null },
+    onOwnerOpen: ((GeckoDriveBrowser.OwnerOpen) -> Unit)? = null,
 ) : AutoCloseable {
     private val fence = CommandRuleFence()
+    internal var ownerOpening = false
+        private set
     private val seat = GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
         fence.policy(engine, inputs, expectedScriptWrite, classifyTarget), guard, audit,
         { uri ->
@@ -56,7 +61,8 @@ class GeckoKitSeat(
                 }
             }
         }, receiveDownload, onTabSession, onStop, null, true,
-        { uri -> SessionPage.origin(uri)?.let { fence.requestSiteAccess(engine, it, inputs) } })
+        { uri -> SessionPage.origin(uri)?.let { fence.requestSiteAccess(engine, it, inputs) } },
+        onOwnerOpen?.let { offer -> { link -> if (fence.active && InstalledRuleEvaluation.siteAccessEnabled(engine)) offer(link) } })
 
     val view get() = seat.view
 
@@ -78,6 +84,18 @@ class GeckoKitSeat(
     internal fun listTabs(work: Work) = fence.run(work) { seat.listTabs() }
 
     internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work) { seat.run(steps) }
+
+    internal fun openOwnerLink(runtime: InstalledDriveRuntime.SeatRuntime, offer: GeckoDriveBrowser.OwnerOpen,
+                               ownerPresent: () -> Boolean): CompletableFuture<Boolean> {
+        if (ownerOpening || !fence.idle || !ownerPresent()) return CompletableFuture.completedFuture(false)
+        ownerOpening = true
+        return try {
+            runtime.openOwnerLink(offer, ownerPresent).whenComplete { _, _ -> ownerOpening = false }
+        } catch (failure: RuntimeException) {
+            ownerOpening = false
+            CompletableFuture<Boolean>().apply { completeExceptionally(failure) }
+        }
+    }
 
     override fun close() = seat.close()
 }

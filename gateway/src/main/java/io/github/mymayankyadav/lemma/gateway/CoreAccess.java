@@ -111,17 +111,23 @@ public final class CoreAccess {
 
     JSONArray writeRows(Credentials binding, String path, String method, JSONObject data) throws IOException {
         try {
-            return new JSONArray(request(binding, path, method, data, true));
+            return new JSONArray(request(binding, path, method, data, true).body());
         } catch (JSONException malformed) {
             throw new IOException("Invalid Core rows", malformed);
         }
     }
 
     String request(Credentials binding, String path, JSONObject data) throws IOException {
-        return request(binding, path, data == null ? "GET" : "POST", data, false);
+        return request(binding, path, data == null ? "GET" : "POST", data, false).body();
     }
 
-    private String request(Credentials binding, String path, String method, JSONObject data, boolean rows)
+    int postStatus(Credentials binding, String path, JSONObject data) throws IOException {
+        return request(binding, path, "POST", data, false).status();
+    }
+
+    private record Response(int status, String body) {}
+
+    private Response request(Credentials binding, String path, String method, JSONObject data, boolean rows)
             throws IOException {
         Credentials credentials = current(binding.owner(), binding.sessionId());
         if (credentials == null || Thread.currentThread().isInterrupted()) {
@@ -163,7 +169,7 @@ public final class CoreAccess {
                 if (current(binding.owner(), binding.sessionId()) == null) {
                     throw new IOException("The app session has changed");
                 }
-                return new String(body.toByteArray(), StandardCharsets.UTF_8);
+                return new Response(status, new String(body.toByteArray(), StandardCharsets.UTF_8));
             }
         } finally {
             connection.disconnect();

@@ -9,7 +9,7 @@ fi
 
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
-os_l38_head=14e0ad7b157fce5e6d51eaa2b1f890bfffaea716
+os_l38_head=a023972fccf5cf1fb855e5a44743138bd4eaed49
 session="$root/app/browser/session/src/main/java/io/github/mymayankyadav/lemma"
 a5_fixture="$root/app/browser/session/src/androidTest/java/io/github/mymayankyadav/lemma/gateway/keys/SiteAccessA5Fixture.java"
 gateway="$root/gateway/src/main/java/io/github/mymayankyadav/lemma/gateway"

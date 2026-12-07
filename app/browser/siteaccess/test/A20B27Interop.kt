@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.siteaccess
 
+import io.github.mymayankyadav.lemma.browser.session.SiteAccessRuleEngine
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Origin
@@ -41,11 +42,16 @@ object A20B27Interop {
     private val engine = RuleEngine(defaults, authority, clock, passkeyEnabled = true)
 
     @JvmStatic fun main(args: Array<String>) {
+        val installed = checkNotNull(SiteAccessRuleEngine.installed)
         val request = request("https://reading.fixture.invalid:8443")
         check(engine.evaluateStep(request, null).blockedReason == UnlistedOriginBlockReason.NOT_LISTED)
+        check(installed.evaluate(engine, request, null, null, null, emptyList(), emptySet()).unlisted)
         val reference = sign(claim("grant-read", request.origin.value, SiteGrant.REFERENCE))
         val supplied = listOf(toEngine(reference))
         check(engine.evaluate(request, grants = supplied) == Decision.SESSION_ONLY)
+        check(installed.evaluate(engine, request, null, null, null, listOf(reference), emptySet()).decision == Decision.SESSION_ONLY)
+        check(installed.evaluate(engine, request, null, null, null, listOf(reference),
+            setOf(reference.statement().grantId())).decision == Decision.BLOCKED)
         check(engine.evaluate(request.copy(action = ActionClass.FIELD_EDIT), grants = supplied) == Decision.BLOCKED)
         check(engine.evaluate(request.copy(sessionId = "another-session"), grants = supplied) == Decision.BLOCKED)
         check(engine.evaluate(request.copy(ownerId = "another-owner"), grants = supplied) == Decision.BLOCKED)
@@ -65,6 +71,7 @@ object A20B27Interop {
         for (name in listOf("never-ask.fixture.invalid", "sub.never-ask.fixture.invalid")) {
             val neverAsk = request("https://$name")
             check(!engine.requestable(neverAsk.origin))
+            check(!installed.requestable(engine, neverAsk.origin))
             val proof = toEngine(sign(claim("grant-denied", neverAsk.origin.value, SiteGrant.REFERENCE)))
             check(engine.evaluateStep(neverAsk, null, grants = listOf(proof)).blockedReason ==
                 UnlistedOriginBlockReason.NEVER_ASK)
@@ -72,9 +79,12 @@ object A20B27Interop {
 
         val everyday = request("https://everyday.fixture.invalid")
         val persistent = claim("grant-everyday", everyday.origin.value, SiteGrant.GENERAL, persistent = true)
-        val persistentProof = toEngine(sign(persistent))
+        val signedPersistent = sign(persistent)
+        val persistentProof = toEngine(signedPersistent)
         check(engine.evaluate(everyday.copy(sessionId = "later-session"), grants = listOf(persistentProof)) ==
             Decision.SESSION_ONLY)
+        check(installed.evaluate(engine, everyday.copy(sessionId = "later-session"), null, null, null,
+            listOf(signedPersistent), emptySet()).decision == Decision.SESSION_ONLY)
         for (action in listOf(ActionClass.ORDER, ActionClass.SEND, ActionClass.DELETE,
                 ActionClass.SECRET_FILL_CODE, ActionClass.SECRET_FILL_PASSWORD)) {
             check(engine.evaluateStep(everyday.copy(action = action), "exact step".toByteArray(),
@@ -84,12 +94,12 @@ object A20B27Interop {
             grants = listOf(persistentProof)).decision == Decision.BLOCKED)
 
         // A grant cannot change an installed site's group, and installed Revoke tightens every step.
-        val installed = request("https://reference.fixture.invalid")
-        val regroup = toEngine(sign(claim("grant-installed", installed.origin.value, SiteGrant.GENERAL)))
-        check(engine.evaluate(installed.copy(action = ActionClass.FIELD_EDIT), grants = listOf(regroup)) ==
+        val installedSite = request("https://reference.fixture.invalid")
+        val regroup = toEngine(sign(claim("grant-installed", installedSite.origin.value, SiteGrant.GENERAL)))
+        check(engine.evaluate(installedSite.copy(action = ActionClass.FIELD_EDIT), grants = listOf(regroup)) ==
             Decision.BLOCKED)
-        val block = ScopedRule(OWNER, installed.origin, ActionClass.READ, RuleScope.SITE, null, Decision.BLOCKED)
-        check(engine.evaluate(installed, siteRule = block, grants = listOf(regroup)) == Decision.BLOCKED)
+        val block = ScopedRule(OWNER, installedSite.origin, ActionClass.READ, RuleScope.SITE, null, Decision.BLOCKED)
+        check(engine.evaluate(installedSite, siteRule = block, grants = listOf(regroup)) == Decision.BLOCKED)
 
         val tampered = supplied.single().copy(statement = supplied.single().statement.copy(group = SiteGroup.GENERAL))
         check(engine.evaluate(request, grants = listOf(tampered)) == Decision.BLOCKED)

@@ -8,6 +8,7 @@ fi
 : "${KOTLIN_LIBS:?Set KOTLIN_LIBS to the existing Kotlin 2.2.21 compiler/runtime jar directory}"
 test_root=$(cd -- "$(dirname -- "$0")" && pwd)
 source_root="$test_root/../../session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess"
+adapter="$test_root/../../session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt"
 kit=$(cd -- "$1" && pwd)
 head=11179d708e21b620f586e0bda40d9a87f9393c0e
 work=$(mktemp -d)
@@ -21,6 +22,6 @@ mapfile -d '' -t sources < <(find "$work/browser/rules/src/main/kotlin" -name '*
 stdlib="$KOTLIN_LIBS/kotlin-stdlib-2.2.21.jar"
 java -Djava.io.tmpdir="$work" -cp "$KOTLIN_LIBS/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
     -no-stdlib -no-reflect -jvm-target 17 -cp "$stdlib:$work/classes" -d "$work/classes" \
-    "${sources[@]}" "$test_root/A20B27Interop.kt"
+    "${sources[@]}" "$adapter" "$test_root/A20B27Interop.kt"
 java -cp "$work/classes:$stdlib:$work/browser/rules/src/main/resources" \
     io.github.mymayankyadav.lemma.browser.siteaccess.A20B27Interop

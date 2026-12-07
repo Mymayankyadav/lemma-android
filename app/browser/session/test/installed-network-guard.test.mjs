@@ -196,12 +196,79 @@ test('installed network guard', async t => {
     await expectDecision(guard, request(destination), false, 'rule-block');
   });
 
-  await t.test('the shipping empty route catalog cannot turn an origin grant into an unclassified GET permission', async () => {
-    const guard = bridge(event => ({ id: event.id, epoch: event.epoch, decision: 'allow' }));
+  await t.test('the installed strict guard releases the exact native owner-open after grant and refuses it after Revoke', async () => {
+    const destination = 'https://approved.fixture.test/catalogue';
+    const redirected = 'https://approved.fixture.test/other';
+    const direct = (requestId, changes = {}) => request(destination, {
+      frameId: 0, requestId, originUrl: undefined, documentUrl: undefined, ...changes,
+    });
+    let granted = false;
+    let ownerApproved = false;
+    let spent = false;
+    const guard = bridge(event => {
+      const allow = granted && ownerApproved && !spent && event.action === 'a20.owner-open' &&
+        event.ownerOpen.tabId === 1 && event.ownerOpen.address === destination;
+      if (allow) spent = true;
+      return { id: event.id, epoch: event.epoch, decision: allow ? 'allow' : 'blocked' };
+    });
     await drive(guard, { siteAccess: true, ownerBootstrap: url(ownerPage) });
-    await expectDecision(guard, request(ownerPage, { originUrl: undefined, documentUrl: undefined }), true, 'owner-bootstrap');
-    await expectDecision(guard, request('https://approved.fixture.test/catalogue'), false, 'unclassified-get');
-    assert.deepEqual(guard.holds, [], 'the missing route authority precedes even an allowed native origin decision');
+    await expectDecision(guard, direct('bootstrap', { url: url(ownerPage) }), true, 'owner-bootstrap');
+    await expectDecision(guard, direct('before-grant'), false, 'rule-block');
+    granted = true;
+    await expectDecision(guard, direct('grant-only'), false, 'rule-block');
+    ownerApproved = true;
+    await expectDecision(guard, request(destination, { frameId: 0 }), false, 'unclassified-get');
+    await expectDecision(guard, direct('different-doc', { documentUrl: url('/different') }), false, 'unclassified-get');
+    await expectDecision(guard, direct('wrong-tab', { tabId: 2 }), false, 'rule-block');
+    await expectDecision(guard, direct('wrong-url', { url: destination + '?changed=1' }), false, 'rule-block');
+    await expectDecision(guard, direct('wrong-fragment', { url: destination + '#changed' }), false, 'unclassified-get');
+    await expectDecision(guard, direct('wrong-frame', { frameId: 1 }), false, 'unclassified-get');
+    await expectDecision(guard, direct('embedded', { type: 'image' }), false, 'unclassified-get');
+    await expectDecision(guard, direct('post', { method: 'POST' }), false, 'unattributed');
+    await expectDecision(guard, direct('payment', { url: 'https://secure.paypal.com/pay' }), false, 'payment-gateway');
+    await expectDecision(guard, direct('owner-navigation'), true, 'owner-open');
+    assert.deepEqual(guard.audits().at(-1).ownerOpen, { address: destination, tabId: 1 });
+    await expectDecision(guard, direct('owner-navigation', { url: redirected }), false, 'owner-open-redirect');
+    await expectDecision(guard, direct('rerequest'), false, 'rule-block');
+    granted = false;
+    spent = false;
+    await expectDecision(guard, direct('after-revoke'), false, 'rule-block');
+    assert.equal(guard.audits().at(-1).ownerOpen, undefined);
+    await drive(guard);
+    await expectDecision(guard, direct('flag-off'), false, 'unclassified-get');
+  });
+
+  await t.test('a guarded order cannot inherit exact owner-open authority', async () => {
+    const destination = 'https://approved.fixture.test/catalogue';
+    const guard = bridge(blockRule);
+    await drive(guard, { siteAccess: true, guarded: [{ method: 'GET', url: destination, action: 'order' }] });
+    await expectDecision(guard, request(destination, {
+      originUrl: undefined, documentUrl: undefined, frameId: 0,
+    }), false, 'unattributed');
+    assert.equal(guard.holds.at(-1).action, 'order');
+    assert.equal(guard.holds.at(-1).ownerOpen, undefined);
+  });
+
+  await t.test('a revoke before owner-open audit acknowledgement cancels release', async () => {
+    const destination = 'https://approved.fixture.test/catalogue';
+    let granted = true;
+    let acknowledge;
+    const guard = bridge(event => ({ id: event.id, epoch: event.epoch, decision: 'allow' }), {
+      audit: event => {
+        if (!event.allow) return receipt(event);
+        assert.equal(event.reason, 'owner-open');
+        assert.equal(event.ownerOpen.address, destination);
+        return new Promise(resolve => { acknowledge = () => resolve({ ...receipt(event), audited: granted }); });
+      },
+    });
+    await drive(guard, { siteAccess: true });
+    const decision = guard.request(request(destination, { frameId: 0, originUrl: undefined, documentUrl: undefined }));
+    while (!acknowledge) await new Promise(resolve => setImmediate(resolve));
+    granted = false;
+    acknowledge();
+    assert.deepEqual(await decision, { cancel: true });
+    assert.equal(guard.audits().at(-1).reason, 'audit-unavailable');
+    assert.equal(guard.audits().at(-1).ownerOpen, undefined);
   });
 
   await t.test('a revoked grant cannot release a previously allowed foreign route after audit', async () => {

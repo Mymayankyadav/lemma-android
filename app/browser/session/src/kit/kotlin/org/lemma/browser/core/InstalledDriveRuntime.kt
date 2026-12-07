@@ -1,10 +1,12 @@
 package org.lemma.browser.core
 
 import android.app.Activity
+import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.Looper
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveState
+import org.lemma.browser.agent.GeckoDriveBrowser
 import org.lemma.browser.agent.GuardLease
 import org.lemma.browser.agent.PageMapper
 import org.lemma.browser.approvals.GeckoDriveSeat
@@ -55,10 +57,30 @@ object InstalledDriveRuntime {
         current: () -> Boolean,
         onGuardFailure: () -> Unit,
         ownerPage: URI,
+    ): CompletableFuture<SeatRuntime> = open(activity, policy, audit, current, onGuardFailure, ownerPage) {
+        BrowserRuntime.engine(activity, BrowserProfile.Personal)
+    }
+
+    /** The device fixture uses a disposable Gecko profile with trust for its loopback HTTPS servers. */
+    fun openForFixture(activity: Activity, runtime: GeckoRuntime, policy: DrivePolicy, audit: NetworkAudit,
+                       current: () -> Boolean, onGuardFailure: () -> Unit, ownerPage: URI): CompletableFuture<SeatRuntime> {
+        mainThread()
+        check(activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 && guard == null)
+        return open(activity, policy, audit, current, onGuardFailure, ownerPage) { runtime }
+    }
+
+    private fun open(
+        activity: Activity,
+        policy: DrivePolicy,
+        audit: NetworkAudit,
+        current: () -> Boolean,
+        onGuardFailure: () -> Unit,
+        ownerPage: URI,
+        engine: () -> GeckoRuntime,
     ): CompletableFuture<SeatRuntime> = transition {
         check(active == null && current())
         val reply = CompletableFuture<SeatRuntime>()
-        val runtime = BrowserRuntime.engine(activity, BrowserProfile.Personal)
+        val runtime = engine()
         val controller = runtime.webExtensionController
         val denied = AtomicLong()
         val revision = AtomicReference<String>()
@@ -71,7 +93,8 @@ object InstalledDriveRuntime {
             .put("siteAccess", policy.siteAccessEnabled())
             .put("ownerBootstrap", ownerPage.toASCIIString())
         val scope = DriveScope(configuration, channel, ownerWatching = policy::ownerWatching,
-            safeRead = policy::allowsSafeRead, allowsRelease = policy::allowsRelease) { from, to, action ->
+            safeRead = policy::allowsSafeRead, allowsRelease = policy::allowsRelease,
+            ownerOpen = policy::allowsOwnerOpen) { from, to, action ->
             GeckoResult.fromValue(policy.evaluate(from, to, action))
         }
 
@@ -150,6 +173,14 @@ object InstalledDriveRuntime {
             }
         }
 
+        fun openOwnerLink(offer: GeckoDriveBrowser.OwnerOpen, ownerPresent: () -> Boolean): CompletableFuture<Boolean> {
+            mainThread()
+            val attempt = generation
+            fun current() = !closed && !paused && generation == attempt && ownerPresent()
+            return if (current()) offer.open(network::authorizeOwnerOpen, ::current)
+                else CompletableFuture.completedFuture(false)
+        }
+
         /** Park authority and network holds while preserving the owner's live Gecko document. */
         fun pause() {
             mainThread()
@@ -174,7 +205,7 @@ object InstalledDriveRuntime {
             val channel = AuditChannel(sink.endpoint(activity))
             val scope = DriveScope(policy.configuration().put("strictGet", true).put("siteAccess", policy.siteAccessEnabled()), channel,
                 ownerWatching = policy::ownerWatching, safeRead = policy::allowsSafeRead,
-                allowsRelease = policy::allowsRelease) { from, to, action ->
+                allowsRelease = policy::allowsRelease, ownerOpen = policy::allowsOwnerOpen) { from, to, action ->
                 GeckoResult.fromValue(policy.evaluate(from, to, action))
             }
             network.drive(scope).accept({

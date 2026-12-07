@@ -54,7 +54,7 @@ internal class InstalledBrowserGateway(
     private val attempt = AtomicLong()
     private val window = AtomicReference<BrowserBinding?>()
     private val running = AtomicReference<BrowserBinding?>()
-    private val siteAccess = AtomicReference<SiteAccessDependencyAdapter.Binding?>()
+    private val siteAccess = AtomicReference<SiteAccessBinding.Binding?>()
     @Volatile private var siteAccessOwner = BooleanSupplier { false }
     @Volatile private var lastConnection: Connection? = null
     @Volatile private var closed = false
@@ -203,15 +203,15 @@ internal class InstalledBrowserGateway(
         window: BrowserWindow,
         setup: Setup,
         address: URI?,
-        priorAccess: SiteAccessDependencyAdapter.Binding? = null,
+        priorAccess: SiteAccessBinding.Binding? = null,
     ): BrowserBinding {
         val permit = window.approval().permit()
         val session = permit.session()
         return try {
             val policy = BrowserSessionPolicy.load(context, gateway, connection, session, setup) { defaults, rules ->
                 priorAccess ?: (context as? Activity)?.let { activity ->
-                    SiteAccessDependencyAdapter.open(activity, gateway, connection, session, permit.ends(), defaults,
-                        object : SiteAccessDependencyAdapter.InstalledRules {
+                    SiteAccessBinding.open(activity, gateway, connection, session, permit.ends(), defaults,
+                        object : SiteAccessBinding.InstalledRules {
                             override fun blockSite(origin: String) = rules.blockSite(origin)
                             override fun siteBlocked(origin: String) = rules.siteBlocked(origin)
                         }, setup.task(), permit.mode() == Mode.DRIVE, {

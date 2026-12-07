@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.session;
 
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.Duration;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.Level;
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.Refusal;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.SiteEntry;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.SiteSource;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.SiteStatus;
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeMap;
@@ -93,18 +95,35 @@ public final class SiteAccessResultContractTest {
         var examples = new JSONObject(Files.readString(fixtures));
         var command = examples.getJSONArray("validCommands").getJSONObject(0);
         var context = context(command);
-        var expected = examples.getJSONArray("validDeviceResults").getJSONObject(0);
-        var result = expected.getJSONObject("result");
-        var fixtureProof = result.getJSONObject("proof");
-        var proof = proof(fixtureProof);
-        result.put("grant_id", proof.statement().grantId());
         var request = UUID.fromString(command.getJSONObject("args").getString("request_id"));
-        var bytes = SiteAccessResultEnvelope.granted(context.commandId(), completed(expected), request, proof,
-                fixtureProof.getString("approval_key_id"));
         var signing = SiteAccessA5Fixture.create(OWNER, context.deviceId());
-        verify(signing, context, expected, bytes);
+        var results = examples.getJSONArray("validDeviceResults");
         var noSession = new SignedDeviceResult.Context(OWNER, context.deviceId(), context.commandId(), null);
-        expectInvalid(() -> signing.signer().sign(noSession, bytes));
+        var refusals = EnumSet.noneOf(Refusal.class);
+        int granted = 0;
+        for (int index = 0; index < results.length(); index++) {
+            var expected = results.getJSONObject(index);
+            var result = expected.getJSONObject("result");
+            byte[] bytes;
+            if ("granted".equals(result.getString("status"))) {
+                var fixtureProof = result.getJSONObject("proof");
+                var proof = proof(fixtureProof);
+                result.put("grant_id", proof.statement().grantId());
+                bytes = SiteAccessResultEnvelope.granted(context.commandId(), completed(expected), request, proof,
+                        fixtureProof.getString("approval_key_id"));
+                granted++;
+            } else {
+                check("refused".equals(result.getString("status")), "Unknown request result");
+                String wire = result.getString("reason");
+                var reason = Arrays.stream(Refusal.values()).filter(value -> value.wireName.equals(wire))
+                        .findFirst().orElseThrow();
+                bytes = SiteAccessResultEnvelope.refused(context.commandId(), completed(expected), request, reason);
+                refusals.add(reason);
+            }
+            verify(signing, context, expected, bytes);
+            expectInvalid(() -> signing.signer().sign(noSession, bytes));
+        }
+        check(granted != 0 && refusals.equals(EnumSet.allOf(Refusal.class)), "Missing OS-L38 request outcomes");
     }
 
     private static SignedSiteGrant proof(JSONObject proof) throws Exception {

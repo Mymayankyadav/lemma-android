@@ -8,13 +8,14 @@ import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalDecisi
 public final class SiteAccessApprovalDecisionTest {
     public static void main(String[] arguments) {
         firstDrawStartsTheGuardAndTimeout();
+        commandDeadlineDoesNotWaitForFirstDraw();
         timeoutDuringSigningCancelsAndRefuses();
         onlyAnOwnerCanStartOrFinishSigning();
         signatureWaitsForTheBrowserFocus();
         declineAndLifecycleCancellationRetireQueuedSignatures();
         cancellationDuringSignerStartupReachesTheSystemRequest();
         cancelledAndUnavailableSignersRefuse();
-        System.out.println("A20 sheet decision tests passed (7)");
+        System.out.println("A20 sheet decision tests passed (8)");
     }
 
     private static void firstDrawStartsTheGuardAndTimeout() {
@@ -55,6 +56,23 @@ public final class SiteAccessApprovalDecisionTest {
         fixture.now += 119_600;
         fixture.deliverCallbacks();
         check(fixture.completion.equals(new Completion(null, Failure.TIMEOUT)), "A delayed signature crossed the deadline");
+    }
+
+    private static void commandDeadlineDoesNotWaitForFirstDraw() {
+        var undrawn = new Fixture(500);
+        check(undrawn.decision.nextUpdateMillis() == 500, "The lease deadline needs a timer before first draw");
+        undrawn.advance(500);
+        check(undrawn.completion.equals(new Completion(null, Failure.TIMEOUT)), "First draw extended the command deadline");
+
+        var signing = new Fixture(1_200);
+        signing.advance(500);
+        signing.present();
+        signing.advance(400);
+        signing.approve();
+        signing.advance(300);
+        signing.deliverCallbacks();
+        check(signing.nativeRequest.isCancelled() && signing.completion.equals(new Completion(null, Failure.TIMEOUT)),
+                "A queued request kept signing beyond its delivery cutoff");
     }
 
     private static void onlyAnOwnerCanStartOrFinishSigning() {
@@ -168,11 +186,17 @@ public final class SiteAccessApprovalDecisionTest {
         private Completion completion;
         private final ArrayDeque<Runnable> callbacks = new ArrayDeque<>();
         private final CompletableFuture<String> nativeRequest = new CompletableFuture<>();
-        private final SiteAccessApprovalDecision<String> decision = new SiteAccessApprovalDecision<>(
-                () -> now, callbacks::add, () -> focused, () -> checkOwner.getAsBoolean(), () -> {}, (signature, refusal) -> {
-                    check(completion == null, "The sheet responded more than once");
-                    completion = new Completion(signature, refusal);
-                });
+        private final SiteAccessApprovalDecision<String> decision;
+
+        Fixture() { this(Long.MAX_VALUE); }
+
+        Fixture(long answerBy) {
+            decision = new SiteAccessApprovalDecision<>(
+                    () -> now, callbacks::add, () -> focused, () -> checkOwner.getAsBoolean(), () -> {}, (signature, refusal) -> {
+                        check(completion == null, "The sheet responded more than once");
+                        completion = new Completion(signature, refusal);
+                    }, answerBy);
+        }
 
         void present() { decision.presented(now); }
 

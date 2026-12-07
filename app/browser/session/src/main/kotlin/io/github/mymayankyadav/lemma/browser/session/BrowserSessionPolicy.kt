@@ -36,7 +36,7 @@ internal class BrowserSessionPolicy private constructor(
     private val preset: Preset,
     private val snapshot: BrowserRuleSnapshot,
     private val journal: BrowserSessionAudit,
-    val siteAccess: SiteAccessDependencyAdapter.Binding?,
+    val siteAccess: SiteAccessBinding.Binding?,
 ) {
     val audit = DriveAudit { journal.record(session, it.kind.name, it.outcome.name) }
     val networkAudit = NetworkAudit { journal.record("guard-" + it.epoch, "network", it.phase.name) }
@@ -70,7 +70,7 @@ internal class BrowserSessionPolicy private constructor(
 
     companion object {
         fun load(context: Context, gateway: AndroidLifeGateway, connection: Connection, session: UUID,
-                 setup: Setup, openSiteAccess: (RuleDefaults, RuleStore) -> SiteAccessDependencyAdapter.Binding?): BrowserSessionPolicy {
+                 setup: Setup, openSiteAccess: (RuleDefaults, RuleStore) -> SiteAccessBinding.Binding?): BrowserSessionPolicy {
             val defaults = RuleDefaults.bundled()
             check(defaults.revision == connection.defaultsRevision())
             val engine = RuleEngine(defaults)

@@ -21,6 +21,7 @@ final class SiteAccessApprovalDecision<T> {
     private final BooleanSupplier ownerPresent;
     private final Runnable update;
     private final BiConsumer<T, Failure> complete;
+    private final long answerBy;
     private long shownAt = -1;
     private boolean authenticating;
     private boolean finished;
@@ -29,12 +30,18 @@ final class SiteAccessApprovalDecision<T> {
 
     SiteAccessApprovalDecision(LongSupplier now, Executor dispatch, BooleanSupplier focused,
             BooleanSupplier ownerPresent, Runnable update, BiConsumer<T, Failure> complete) {
+        this(now, dispatch, focused, ownerPresent, update, complete, Long.MAX_VALUE);
+    }
+
+    SiteAccessApprovalDecision(LongSupplier now, Executor dispatch, BooleanSupplier focused,
+            BooleanSupplier ownerPresent, Runnable update, BiConsumer<T, Failure> complete, long answerBy) {
         this.now = now;
         this.dispatch = dispatch;
         this.focused = focused;
         this.ownerPresent = ownerPresent;
         this.update = update;
         this.complete = complete;
+        this.answerBy = answerBy;
     }
 
     void presented(long firstDraw) {
@@ -44,15 +51,19 @@ final class SiteAccessApprovalDecision<T> {
     }
 
     long remainingMillis() {
-        return shownAt < 0 ? TIMEOUT_MS : Math.max(0, TIMEOUT_MS - (now.getAsLong() - shownAt));
+        long instant = now.getAsLong();
+        long window = shownAt < 0 ? TIMEOUT_MS : TIMEOUT_MS - (instant - shownAt);
+        return Math.max(0, Math.min(window, answerBy - instant));
     }
 
     long nextUpdateMillis() {
-        if (shownAt < 0 || finished) return 0;
-        long elapsed = now.getAsLong() - shownAt;
-        if (elapsed < TAP_GUARD_MS) return TAP_GUARD_MS - elapsed;
+        if (finished || (shownAt < 0 && answerBy == Long.MAX_VALUE)) return 0;
         long remaining = remainingMillis();
-        return remaining == 0 ? 1 : (remaining - 1) % 1_000 + 1;
+        if (remaining == 0) return 1;
+        if (shownAt < 0) return (remaining - 1) % 1_000 + 1;
+        long elapsed = now.getAsLong() - shownAt;
+        if (elapsed < TAP_GUARD_MS) return Math.min(TAP_GUARD_MS - elapsed, remaining);
+        return (remaining - 1) % 1_000 + 1;
     }
 
     boolean canDecline() {

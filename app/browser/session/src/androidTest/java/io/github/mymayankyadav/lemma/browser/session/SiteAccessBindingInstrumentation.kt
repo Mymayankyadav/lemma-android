@@ -8,32 +8,22 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
-import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteGrantStore
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.*
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteGrantStore
 import io.github.mymayankyadav.lemma.browser.siteaccess.SignedSiteGrant
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
+import io.github.mymayankyadav.lemma.gateway.CommandGateway
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.*
 import io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollment
+import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision as StoredDecision
 import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult
 import io.github.mymayankyadav.lemma.gateway.keys.SiteAccessA5Fixture
 import org.json.JSONObject
-import org.lemma.browser.agent.DriveGeckoView
-import org.lemma.browser.agent.GeckoDriveBrowser
 import org.lemma.browser.agent.DriveRuleInputs
-import org.lemma.browser.agent.DriveStep
-import org.lemma.browser.agent.ElementRef
-import org.lemma.browser.agent.PageMapper
-import org.lemma.browser.agent.PageRead
-import org.lemma.browser.agent.PageScope
-import org.mozilla.geckoview.GeckoRuntime
-import org.mozilla.geckoview.GeckoRuntimeSettings
-import org.mozilla.geckoview.WebExtension
-import java.net.URI
-import java.net.ServerSocket
-import java.net.InetAddress
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.*
+import java.io.IOException
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
@@ -41,19 +31,18 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.time.Clock
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.function.BooleanSupplier
-import io.github.mymayankyadav.lemma.browser.session.SiteAccessDependencyAdapter as Adapter
+import java.util.concurrent.atomic.AtomicInteger
 
-/** Exercises the installed receiver, real sheet/store and installed rule hook together.
- * Only the external not-yet-linked B27/OS-L38 ports and physical passkey are test doubles.
- * The separate A20B27Interop fixture verifies these proof inputs against unmodified B27.
- */
+/** Uses the real command lease, native coordinator, sheet, Keystore store and A5 result signer. */
 object SiteAccessBindingInstrumentation {
     @JvmStatic fun run(instrumentation: Instrumentation, activity: Activity) {
         fun <T> ui(action: () -> T): T {
@@ -61,383 +50,311 @@ object SiteAccessBindingInstrumentation {
             instrumentation.runOnMainSync { answer = runCatching(action) }
             return checkNotNull(answer).getOrThrow()
         }
+
         fun await(condition: () -> Boolean) {
-            val until = SystemClock.uptimeMillis() + 5_000
+            val until = SystemClock.uptimeMillis() + 7_000
             while (!ui(condition)) {
-                check(SystemClock.uptimeMillis() < until) { "Installed site-access fixture timed out" }
+                check(SystemClock.uptimeMillis() < until) { "The installed site access operation timed out" }
                 SystemClock.sleep(20)
             }
         }
+
         fun button(label: String): Button? = find(activity.findViewById(android.R.id.content), label) as? Button
+        fun approve() {
+            await { button("Approve with passkey")?.isEnabled == true }
+            ui { button("Approve with passkey")!!.performClick() }
+        }
         ui { activity.setContentView(FrameLayout(activity).apply { addView(TextView(activity).apply { text = "Visible page" }) }) }
         await { activity.hasWindowFocus() }
-        val f = ui { Fixture(activity) }
+        val fixture = ui { Fixture(activity) }
         try {
-            ui { f.binding.attach() }
-            check(f.port.receiver === f.binding) { "Installed transport did not register the production receiver" }
-            ui {
-                val request = f.queued("https://malformed.a20.fixture.invalid")
-                val claim = request.claim.command
-                for (invalid in listOf(claim.copy(protocolVersion = 1), claim.copy(sessionId = null),
-                    claim.copy(deviceId = UUID.randomUUID()), claim.copy(expiresAt = Instant.now().minusSeconds(1)))) {
-                    val malformed = request.copy(claim = request.claim.copy(command = invalid))
-                    check(runCatching { f.binding.siteAccessRequest(malformed) }.isFailure)
-                }
-                check(!f.binding.obscuresPage())
-            }
-            val host = ui { HostFixture(f) }
+            fixture.account.attach()
+            val firstInventory = fixture.backend.initialInventory.get(7, TimeUnit.SECONDS)
+            check(firstInventory.getJSONArray("installed").length() > 0)
+            val queuedInventory = fixture.backend.enqueue(Kind.SITE_ACCESS_LIST, JSONObject()).get(7, TimeUnit.SECONDS)
+            check(queuedInventory.getJSONObject("payload").getJSONArray("installed").length() > 0)
+            check(fixture.account.window.get() == null)
+            val idleTarget = Revocation(null, "https://reference.fixture.invalid")
+            val operation = UUID.randomUUID()
+            val queuedRevoke = fixture.revoke(idleTarget, Source.PHONE, operation)
+            val settingsReceipt = fixture.account.revokeFromSettings(operation, idleTarget)
+            settingsReceipt.get(7, TimeUnit.SECONDS)
+            check(queuedRevoke.get(7, TimeUnit.SECONDS).getString("operation_id") == operation.toString())
+            check(fixture.list().get(7, TimeUnit.SECONDS).none { it.origin() == idleTarget.installedOrigin() })
+
+            ui { fixture.startWindow() }
+            val host = ui { HostFixture(fixture).apply { start() } }
             try {
-                ui { host.start() }
                 val admitted = ui { host.dispatch() }
-                check(!admitted.isDone && checkNotNull(host.routed).active().asBoolean)
                 val origin = "https://first.a20.fixture.invalid"
-                val answer = ui { checkNotNull(f.port.receiver).siteAccessRequest(f.queued(origin)) }
+                val grant = fixture.request(origin)
                 await { button("Approve with passkey")?.isEnabled == true }
                 ui {
-                    check(f.binding.obscuresPage())
-                    check(!checkNotNull(host.routed).active().asBoolean) { "An already-admitted command can act under the sheet" }
-                    check(host.dispatch().join().status() == "refused") { "A second command ran under the sheet" }
-                    check(f.evaluate("https://general.fixture.invalid") == Decision.BLOCKED)
-                    check(!InstalledRuleEvaluation.ownerWatching(f.engine)) { "Network release still sees the covered owner" }
-                    check(f.signatures == 0)
-                    button("Approve with passkey")!!.performClick()
+                    check(fixture.binding.obscuresPage() && !grant.isDone)
+                    check(!checkNotNull(host.routed).active().asBoolean)
+                    check(host.dispatch().join().status() == "refused")
+                    check(fixture.evaluate("https://general.fixture.invalid") == Decision.BLOCKED)
+                    check(!InstalledRuleEvaluation.ownerWatching(fixture.engine))
+                    check(fixture.signatures.get() == 0)
                 }
-                check(answer.get(5, TimeUnit.SECONDS).granted())
+                approve()
+                val payload = grant.get(7, TimeUnit.SECONDS)
+                check(payload.getString("status") == "granted")
                 ui {
-                    check(f.signatures == 1 && f.port.mirrors == 1)
-                    check(f.evaluate(origin) == Decision.SESSION_ONLY) { "The installed step path did not receive the approved grant" }
-                    check(InstalledRuleEvaluation.ownerWatching(f.engine))
+                    check(fixture.signatures.get() == 1 && fixture.evaluate(origin) == Decision.SESSION_ONLY)
+                    check(InstalledRuleEvaluation.ownerWatching(fixture.engine))
                     host.pending.complete(Outcome.done(JSONObject()))
                 }
-                check(admitted.get(5, TimeUnit.SECONDS).status() == "done")
+                check(admitted.get(7, TimeUnit.SECONDS).status() == "done")
+                val granted = Revocation(payload.getString("grant_id"), null)
+                fixture.revoke(granted, Source.WEB).get(7, TimeUnit.SECONDS)
+                ui { check(fixture.evaluate(origin) == Decision.BLOCKED) }
 
-                // Phone Settings keeps Core's operation ID and resolves that operation's verified command.
-                val grant = ui { f.binding.siteAccessList().join().single { it.origin() == origin } }
-                val phone = Adapter.PhoneRevoke(UUID.randomUUID(), Revocation(grant.grantId(), null))
-                ui { f.port.pendingPhoneRevoke = CompletableFuture() }
-                val revoked = ui { f.binding.siteAccessRevoke(phone) }
-                ui {
-                    check(!revoked.isDone)
-                    check(f.evaluate(origin) == Decision.BLOCKED) { "Command resolution delayed the phone's local revoke" }
-                    check(AndroidSiteGrantStore.open(activity, f.pin).snapshot(null, f.defaults.revision,
-                        Instant.now().epochSecond).revokedGrantIds().contains(grant.grantId()))
-                    f.port.pendingPhoneRevoke!!.complete(f.revoke(phone.selector, Source.PHONE, phone.operationId))
-                    f.port.pendingPhoneRevoke = null
-                }
-                check(revoked.get(5, TimeUnit.SECONDS).operationId == phone.operationId)
-                ui {
-                    check(f.port.acknowledged.last().source == Source.PHONE)
-                    check(f.port.acknowledged.last().operationId == phone.operationId)
-                    check(f.evaluate(origin) == Decision.BLOCKED) { "Phone revoke did not block the next installed evaluation" }
-                    check(f.port.phoneMutations == 0) { "A queued phone revoke started a second operation" }
-                }
-
-                val next = "https://second.a20.fixture.invalid"
-                val nextAnswer = ui { checkNotNull(f.port.receiver).siteAccessRequest(f.queued(next)) }
-                await { button("Approve with passkey")?.isEnabled == true }
-                ui { button("Approve with passkey")!!.performClick() }
-                check(nextAnswer.get(5, TimeUnit.SECONDS).granted())
-                ui {
-                    val valid = f.revoke(Revocation(nextAnswer.join().grantId(), null), Source.WEB)
-                    val malformed = valid.copy(command = valid.command.copy(sessionId = f.session))
-                    check(runCatching { f.binding.deviceSiteAccessRevoke(malformed) }.isFailure)
-                    check(f.evaluate(next) == Decision.SESSION_ONLY)
-                }
-                for (source in listOf(Source.WEB, Source.IPAD)) {
-                    val selector = Revocation(nextAnswer.join().grantId(), null)
-                    val command = f.revoke(selector, source)
-                    val reply = ui { checkNotNull(f.port.receiver).deviceSiteAccessRevoke(command) }
-                    check(reply.get(5, TimeUnit.SECONDS).operationId == command.operationId)
-                    ui { check(f.evaluate(next) == Decision.BLOCKED) }
-                }
-                val installed = "https://general.fixture.invalid"
-                val installedCommand = f.revoke(Revocation(null, installed), Source.PHONE)
-                ui { checkNotNull(f.port.receiver).deviceSiteAccessRevoke(installedCommand) }.get(5, TimeUnit.SECONDS)
-                ui {
-                    check(f.evaluate(installed) == Decision.BLOCKED)
-                    check(f.binding.siteAccessList().join().none { it.origin() == installed })
-                }
-
-                // A failed enqueue releases only this attempt; a later notListed step retries normally.
-                val retryOrigin = "https://retry.a20.fixture.invalid"
-                ui {
-                    f.worker.rejectNext = true
-                    check(f.evaluate(retryOrigin, step = true) == Decision.BLOCKED)
-                    check(f.port.stepRequests == 0 && !f.binding.obscuresPage())
-                    check(f.evaluate(retryOrigin, step = true) == Decision.BLOCKED)
-                }
+                val declined = fixture.request("https://declined.a20.fixture.invalid", loseAcknowledgement = true)
                 await { button("Don't")?.isEnabled == true }
+                ui { button("Don't")!!.performClick() }
+                check(declined.get(7, TimeUnit.SECONDS).getString("reason") == "declined")
+                check(fixture.backend.identicalRetries.get() == 1)
+
+                val timeout = fixture.request("https://timeout.a20.fixture.invalid", lifetimeSeconds = 11)
+                await { fixture.binding.obscuresPage() }
+                check(timeout.get(7, TimeUnit.SECONDS).getString("reason") == "timeout")
+                val neverAsk = fixture.request("https://never-ask.fixture.invalid")
+                check(neverAsk.get(7, TimeUnit.SECONDS).getString("reason") == "never-ask")
+                check(!ui { fixture.binding.obscuresPage() })
+                val invalid = fixture.request("https://general.fixture.invalid")
+                check(invalid.get(7, TimeUnit.SECONDS).getString("reason") == "invalid")
+                check(!ui { fixture.binding.obscuresPage() })
+
+                val late = fixture.request("https://late.a20.fixture.invalid")
+                await { button("Don't")?.isEnabled == true }
+                val rejects = fixture.rejectedResults.get()
                 ui {
-                    check(f.port.stepRequests == 1)
-                    f.evaluate(retryOrigin, step = true)
-                    check(f.port.stepRequests == 1) { "A covered pending approval was duplicated" }
+                    fixture.present.set(false)
                     button("Don't")!!.performClick()
                 }
-                await { !f.binding.obscuresPage() }
-                // Owner loss before a queued worker runs must also release the reservation.
-                ui {
-                    f.worker.hold = true
-                    f.evaluate(retryOrigin, step = true)
-                    f.present.set(false)
-                    f.worker.drain()
-                    f.present.set(true)
-                    f.worker.hold = false
-                    f.evaluate(retryOrigin, step = true)
+                await { fixture.rejectedResults.get() > rejects }
+                check(!late.isDone) { "A result left the phone after losing the owner" }
+                ui { fixture.present.set(true) }
+
+                val journal = fixture.account.audit.historyRows(100, 0).map { it.row() }
+                check(journal.any { it.event() == Event.GRANT && it.origin() == origin })
+                check(journal.any { it.event() == Event.REVOCATION && it.origin() == origin && it.level() == Level.READ_ONLY })
+                for (refusal in SiteAccessCoordinator.Refusal.values()) {
+                    check(journal.any { it.event() == Event.REFUSAL && it.refusal() == refusal })
                 }
-                await { button("Don't")?.isEnabled == true }
-                ui { check(f.port.stepRequests == 2); button("Don't")!!.performClick() }
             } finally { ui { host.host.close() } }
-            geckoPreparation(instrumentation, activity, f)
-        } finally { ui { f.binding.close() } }
+            SiteAccessNavigationInstrumentation.run(instrumentation, activity, fixture)
+        } finally { ui { fixture.close() } }
     }
 
-    /** Actual Gecko/PageMapper preparation: no destination DNS or fake renderer is involved. */
-    private fun geckoPreparation(instrumentation: Instrumentation, activity: Activity, f: Fixture) {
-        fun <T> ui(action: () -> T): T {
-            var result: kotlin.Result<T>? = null
-            instrumentation.runOnMainSync { result = runCatching(action) }
-            return checkNotNull(result).getOrThrow()
-        }
-        val destination = URI("https://gecko.a20.fixture.invalid/catalogue")
-        val origin = checkNotNull(SessionPage.origin(destination))
-        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
-            val source = URI("http://127.0.0.1:${server.localPort}/a20")
-            val html = "<html><body><h1>Public catalogue</h1><a href='$destination'>Cross origin book</a></body></html>".toByteArray()
-            Thread({
-                while (!server.isClosed) {
-                    try {
-                        server.accept().use { client ->
-                            client.soTimeout = 2_000
-                            val reader = client.getInputStream().bufferedReader()
-                            while (!reader.readLine().isNullOrEmpty()) { /* consume HTTP headers */ }
-                            client.getOutputStream().apply {
-                                write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
-                                    "Content-Length: ${html.size}\r\nConnection: close\r\n\r\n").toByteArray())
-                                write(html); flush()
-                            }
-                        }
-                    } catch (_: java.io.IOException) { if (server.isClosed) break }
-                }
-            }, "a20-gecko-fixture").apply { isDaemon = true; start() }
-            val runtime = ui { GeckoRuntime.create(activity.applicationContext, GeckoRuntimeSettings.Builder().build()) }
-            val extension = CompletableFuture<WebExtension>()
-            ui { PageMapper.install(runtime).accept({ extension.complete(it) }, { extension.completeExceptionally(it) }) }
-            val mapper = extension.get(15, TimeUnit.SECONDS)
-            val fence = CommandRuleFence()
-            var requests = 0
-            val browser = ui {
-                val view = DriveGeckoView(activity)
-                activity.setContentView(view)
-                GeckoDriveBrowser(view, runtime, mapper, { activity.hasWindowFocus() }, { uri ->
-                    uri == source || SessionPage.origin(uri)?.let {
-                        InstalledRuleEvaluation.evaluateOrigin(f.engine, it, ActionClass.NAVIGATE) in
-                            setOf(Decision.ALLOW, Decision.SESSION_ONLY)
-                    } == true
-                }, { false }).apply {
-                    onBlockedDestination = { uri ->
-                        requests++
-                        SessionPage.origin(uri)?.let { fence.requestSiteAccess(f.engine, it, f::inputs) }
-                    }
-                    openOwnerPage(source)
-                }
-            }
-            fun ref(): ElementRef {
-                val deadline = SystemClock.uptimeMillis() + 15_000
-                while (true) {
-                    val read = ui { browser.read(PageRead(PageScope.PAGE)) }
-                    val page = runCatching { read.get(4, TimeUnit.SECONDS).data }.getOrNull()
-                    if (page != null) {
-                        val elements = page.optJSONArray("elements")
-                        if (elements != null) for (i in 0 until elements.length()) {
-                            val element = elements.getJSONObject(i)
-                            if (element.optString("name") == "Cross origin book")
-                                return ElementRef(page.getString("id"), element.getString("ref"))
-                        }
-                    }
-                    check(SystemClock.uptimeMillis() < deadline) { "Real Gecko did not map the fixture link" }
-                    SystemClock.sleep(30)
-                }
-            }
-            fun prepare() = ref().let { target -> ui { fence.run(f.work()) { browser.prepare(DriveStep.Click(target)) } }
-                .get(5, TimeUnit.SECONDS)
-            fun approve() {
-                val deadline = SystemClock.uptimeMillis() + 5_000
-                while (!ui {
-                        val button = find(activity.findViewById(android.R.id.content), "Approve with passkey") as? Button
-                        if (button?.isEnabled == true) { button.performClick(); true } else false
-                    }) {
-                    check(SystemClock.uptimeMillis() < deadline) { "Real navigation did not open the site-access sheet" }
-                    SystemClock.sleep(20)
-                }
-                val delivered = ui { f.binding.siteAccessList() }.get(5, TimeUnit.SECONDS)
-                check(delivered.any { it.origin() == origin.value })
-            }
-            try {
-                check(prepare() == null && requests == 1) { "Gecko bypassed the screened notListed discovery" }
-                approve()
-                check(prepare()?.context?.destination == destination) { "Gecko still rejects the approved origin" }
-                check(ui { InstalledRuleEvaluation.allowsSetupRead(f.engine, origin,
-                    f.inputs(origin, ActionClass.NAVIGATE).request) }) { "The installed guard cannot evaluate the granted origin" }
-                val grant = ui { f.binding.siteAccessList() }.get(5, TimeUnit.SECONDS).single { it.origin() == origin.value }
-                ui { f.binding.deviceSiteAccessRevoke(f.revoke(Revocation(grant.grantId(), null), Source.WEB)) }.get(5, TimeUnit.SECONDS)
-                check(!ui { InstalledRuleEvaluation.allowsSetupRead(f.engine, origin,
-                    f.inputs(origin, ActionClass.NAVIGATE).request) }) { "The guard retained revoked access" }
-                check(prepare() == null) { "Gecko admitted the revoked destination" }
-                ui { f.binding.cancelPending() }
-            } finally { ui { browser.close(); runtime.shutdown() } }
-        }
-    }
-
-    private class Fixture(activity: Activity) {
+    internal class Fixture(private val activity: Activity) : AutoCloseable {
         val owner = UUID.randomUUID()
         val phone = UUID.randomUUID()
         val session = UUID.randomUUID()
         val defaults = RuleDefaults.bundled()
-        val rulesKey = key()
-        val approvalKey = key()
-        val approvalId = keyId(approvalKey)
+        private val rulesKey = key()
+        private val approvalKey = key()
+        private val approvalId = keyId(approvalKey)
         val pin = SiteGrantStore.Enrollment(owner.toString(), phone.toString(), keyId(rulesKey),
             rulesKey.public.encoded, approvalId, approvalKey.public.encoded)
-        val resultSigning = SiteAccessA5Fixture.create(owner, phone)
-        val connection = Connection(Phone(owner, phone, UUID.randomUUID(), UUID.randomUUID()), null, null,
-            LifeDeviceEnrollment.Enrolled(phone, UUID.randomUUID(), resultSigning.deviceKey(), pin.rulesKeyId(), pin.rulesSpki(),
-                resultSigning.signer()),
-            defaults.revision)
         val present = AtomicBoolean(true)
-        val engine = RuleEngine(defaults, checkNotNull(PhoneAuthority.fromPinnedKey(owner.toString(), phone.toString(),
-            pin.rulesKeyId(), pin.rulesSpki())?.withPinnedPasskey(approvalId, pin.approvalSpki())))
-        val worker = Worker()
-        val blocked = mutableSetOf<String>()
-        val port = Port(this)
-        var signatures = 0
-        private val contract = object : Adapter.B27 {
-            override fun requestable(engine: RuleEngine, origin: Origin) = !origin.value.contains("never-ask")
-            override fun evaluateStep(engine: RuleEngine, request: RuleRequest, canonicalStepSummary: ByteArray?,
-                site: ScopedRule?, session: ScopedRule?, relaxation: SignedRelaxation?, grants: List<SignedSiteGrant>,
-                revokedGrantIds: Set<String>): Adapter.Evaluation {
-                val baseline = engine.evaluate(request, site, session, relaxation)
-                if (baseline != Decision.BLOCKED) return Adapter.Evaluation(baseline, null)
-                val proof = grants.singleOrNull { it.statement().origin() == request.origin.value
-                    && it.statement().grantId() !in revokedGrantIds }
-                return if (proof != null && request.action in setOf(ActionClass.READ, ActionClass.NAVIGATE)) Adapter.Evaluation(Decision.SESSION_ONLY, null)
-                    else Adapter.Evaluation(Decision.BLOCKED, Adapter.UnlistedOriginBlockReason.NOT_LISTED)
-            }
-        }
-        private val ports = Adapter.Dependencies(contract, { error("The fixture injects its enrolled keys at the signer boundary") }, port)
-        val binding = Adapter.Binding(ports, connection, session, Instant.now().plusSeconds(600), defaults, engine,
-            object : Adapter.InstalledRules {
-                override fun blockSite(origin: String) { blocked.add(origin) }
-                override fun siteBlocked(origin: String) = origin in blocked
-            }, "Read the synthetic fixture", true, { present.get() && activity.hasWindowFocus() }, { present.get() },
-            Signer { statement ->
-                signatures++
+        private val connected = AtomicBoolean(true)
+        private val resultSigning = SiteAccessA5Fixture.create(owner, phone)
+        private val clock = Clock.systemUTC()
+        private val client = UUID.randomUUID()
+        private val ends = clock.instant().plusSeconds(600)
+        private val permit = Permit(Mode.DRIVE, session, client, UUID.randomUUID(), 1, ends)
+        private val enrollmentId = UUID.randomUUID()
+        private val auth = Phone(owner, phone, enrollmentId, UUID.randomUUID())
+        val backend = Backend(this)
+        val rejectedResults = AtomicInteger()
+        private val commands = CommandGateway(auth, backend, resultSigning.signer()::sign, clock, {
+            if (it == CommandGateway.Refusal.RESULT) rejectedResults.incrementAndGet()
+        })
+        private val connection = Connection(auth, commands, null,
+            LifeDeviceEnrollment.Enrolled(phone, enrollmentId, resultSigning.deviceKey(), pin.rulesKeyId(), pin.rulesSpki(),
+                resultSigning.signer()), defaults.revision)
+        private val worker = Executors.newSingleThreadExecutor()
+        val signatures = AtomicInteger()
+        private val transport = SiteAccessTransport(connection, connected::get, backend::claimInventory,
+            backend::upload, commands::wake, clock)
+        val account = SiteAccessBinding.AccountAccess(activity, transport, pin, defaults, clock.instant().truncatedTo(ChronoUnit.SECONDS),
+            worker, SiteAccessRuleEngine.installed ?: fixtureRules)
+        private val local = RuleStore(RuleStore.Enrollment(owner.toString(), phone.toString(), pin.rulesKeyId(), defaults.revision,
+            pin.rulesSpki()), AndroidRuleStore(activity), clock, { StoredDecision.ALLOW }, {})
+        val binding = SiteAccessBinding.Binding(account, session, ends, object : SiteAccessBinding.InstalledRules {
+            override fun blockSite(origin: String) = local.blockSite(origin)
+            override fun siteBlocked(origin: String) = local.siteBlocked(origin)
+        }, "Read the synthetic fixture", true, { present.get() && activity.hasWindowFocus() },
+            SiteAccessCoordinator.Signer { statement ->
+                signatures.incrementAndGet()
                 CompletableFuture.completedFuture(SignedSiteGrant(statement, sign(rulesKey, statement.signingBytes()),
                     sign(approvalKey, statement.approvalSigningBytes(approvalId))))
-            }, { false }, approvalId, Adapter.NativeApproval(activity), AndroidSiteGrantStore.open(activity, pin),
-            Adapter.Journal(activity, ports, connection, { present.get() }, worker), worker)
+            }, { false }, SiteAccessBinding.NativeApproval(activity, clock))
+        val engine get() = binding.engine
+        private var lease: Lease? = null
 
         init { InstalledRuleEvaluation.bindOriginInputs(engine, ::inputs) }
+
+        fun startWindow() {
+            val approved = commands.beginAuthorization { present.get() }.complete(permit)
+            lease = commands.open(approved, object : Recipient {
+                override fun run(work: Work) = error("The fixture only queues site access commands here")
+                override fun stopped() = Unit
+            })
+            binding.attach()
+        }
+
+        fun list() = account.list()
+
+        fun request(origin: String, lifetimeSeconds: Long = 100, loseAcknowledgement: Boolean = false): CompletableFuture<JSONObject> {
+            val request = UUID.randomUUID().toString()
+            val args = JSONObject().put("request_id", request).put("origin", origin)
+                .put("level", "read-only").put("reason", "Read the synthetic fixture")
+            return backend.enqueue(Kind.SITE_ACCESS_REQUEST, args, lifetimeSeconds, loseAcknowledgement).thenApply { it.getJSONObject("result") }
+        }
+
+        fun revoke(selector: Revocation, source: Source, operation: UUID = UUID.randomUUID()): CompletableFuture<JSONObject> {
+            val target = if (selector.grantId() != null) {
+                JSONObject().put("kind", "grant").put("grant_id", selector.grantId())
+            } else JSONObject().put("kind", "installed").put("origin", selector.installedOrigin())
+            val args = JSONObject().put("operation_id", operation.toString()).put("target", target).put("revoked_from", source.wireName)
+            return backend.enqueue(Kind.SITE_ACCESS_REVOKE, args).thenApply { it.getJSONObject("payload") }
+        }
+
         fun inputs(origin: Origin, action: ActionClass) = DriveRuleInputs(
             RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision, origin, action, Preset.STANDARD),
             approvedInSetup = action == ActionClass.READ)
+
         fun work(): Work {
-            val id = UUID.randomUUID()
-            val now = Instant.now()
-            val permit = Permit(Mode.DRIVE, session, UUID.randomUUID(), UUID.randomUUID(), 1, now.plusSeconds(120))
-            return Work(Queued(id, owner, phone, UUID.randomUUID(), session, permit.grant(), 1, 1, 1,
-                Kind.ACT, now, now.plusSeconds(30), "gecko-fixture"),
-                Claimed(id, phone, session, 1, Kind.ACT, now, now.plusSeconds(30), "gecko-fixture", JSONObject()), permit) { present.get() }
+            val command = queued(Kind.ACT)
+            return Work(command, claimed(command, JSONObject()), permit) { present.get() }
         }
 
-        fun queued(origin: String): Adapter.QueuedRequest {
-            val id = UUID.randomUUID()
-            val claim = command(protocol = 2, sessionId = session).also { port.requestClaims[id] = it }
-            return Adapter.QueuedRequest(Adapter.RequestClaim(claim, id, session), origin, Level.READ_ONLY, "Read the synthetic fixture")
-        }
-        fun command(protocol: Int = 1, sessionId: UUID? = null) =
-            Adapter.QueuedCommand(UUID.randomUUID(), phone, Instant.now().minusSeconds(1),
-                Instant.now().plusSeconds(120), protocol, sessionId, BooleanSupplier { present.get() })
-        fun revoke(selector: Revocation, source: Source, operation: UUID = UUID.randomUUID()) =
-            Adapter.QueuedRevoke(command(), operation, selector, source)
         fun evaluate(origin: String, step: Boolean = false) = InstalledRuleEvaluation.evaluate(engine,
-            RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision,
-                checkNotNull(Origin.parse(origin)), ActionClass.READ, Preset.STANDARD), null, null, null, step)
-    }
+            inputs(checkNotNull(Origin.parse(origin)), ActionClass.READ).request, null, null, null, step)
 
-    private class Port(private val f: Fixture) : Adapter.OsL38 {
-        var receiver: Adapter.Receiver? = null
-        var mirrors = 0
-        var phoneMutations = 0
-        var stepRequests = 0
-        var pendingPhoneRevoke: CompletableFuture<Adapter.QueuedRevoke>? = null
-        val acknowledged = mutableListOf<Adapter.QueuedRevoke>()
-        val requestClaims = mutableMapOf<UUID, Adapter.QueuedCommand>()
-        override fun enabled(connection: Connection) = true
-        override fun attach(connection: Connection, session: UUID, receiver: Adapter.Receiver): AutoCloseable {
-            this.receiver = receiver
-            return AutoCloseable { this.receiver = null }
-        }
-        override fun attachSettings(connection: Connection, receiver: Adapter.Settings) = AutoCloseable {}
-        override fun mirrorGrant(connection: Connection, delivery: SiteGrantStore.Delivery, current: BooleanSupplier): Boolean {
-            check(current.asBoolean && f.evaluate(delivery.proof().statement().origin()) == Decision.SESSION_ONLY)
-            val claim = requestClaims.getValue(UUID.fromString(delivery.requestId()))
-            val persisted = checkNotNull(delivery.result())
-            val signed = SignedDeviceResult(context(claim), persisted.resultUtf8(), persisted.signatureDer())
-            val payload = verify(claim, signed).getJSONObject("result")
-            check(payload.getString("request_id") == delivery.requestId() && payload.getString("status") == "granted")
-            mirrors++
-            return true
-        }
-        override fun synchronizeSiteAccess(connection: Connection, current: BooleanSupplier,
-            signResult: (Adapter.QueuedCommand) -> SignedDeviceResult) {
-            check(current.asBoolean)
-            val claim = f.command()
-            check(runCatching { signResult(claim.copy(protocolVersion = 2, sessionId = f.session)) }.isFailure)
-            val wire = verify(claim, signResult(claim))
-            val payload = wire.getJSONObject("payload")
-            check(wire.getString("outcome") == "done" && payload.getString("defaults_revision") == f.defaults.revision)
-            check(payload.getJSONArray("installed").length() > 0)
-            payload.getJSONArray("grants")
-        }
-        override fun mirrorPhoneRevocation(connection: Connection, selector: Revocation) { phoneMutations++ }
-        override fun resolvePhoneRevocation(connection: Connection, request: Adapter.PhoneRevoke) =
-            pendingPhoneRevoke ?: CompletableFuture.completedFuture(f.revoke(request.selector, Source.PHONE, request.operationId))
-        override fun acknowledgeRevocation(connection: Connection, command: Adapter.QueuedRevoke, result: SignedDeviceResult,
-            current: BooleanSupplier): CompletableFuture<Unit> {
-            check(current.asBoolean)
-            val wire = verify(command.command, result)
-            val payload = wire.getJSONObject("payload")
-            check(wire.getString("outcome") == "done" && payload.getString("operation_id") == command.operationId.toString()
-                && payload.getString("status") == "revoked")
-            acknowledged.add(command)
-            return CompletableFuture.completedFuture(Unit)
+        private fun queued(kind: Kind, lifetimeSeconds: Long = 100): Queued {
+            val sessionful = kind == Kind.SITE_ACCESS_REQUEST || kind == Kind.ACT
+            val now = clock.instant().truncatedTo(ChronoUnit.SECONDS)
+            return Queued(UUID.randomUUID(), owner, phone, enrollmentId, session.takeIf { sessionful },
+                permit.grant().takeIf { sessionful }, 1, 1, if (kind == Kind.SITE_ACCESS_REQUEST) 2 else 1,
+                kind, now, now.plusSeconds(lifetimeSeconds), UUID.randomUUID().toString())
         }
 
-        private fun context(claim: Adapter.QueuedCommand) =
-            SignedDeviceResult.Context(f.owner, f.phone, claim.commandId, claim.sessionId)
+        private fun claimed(command: Queued, args: JSONObject) = Claimed(command.id(), phone, command.session(),
+            command.protocol(), command.kind(), command.issued(), command.expires(), command.nonce(), args)
 
-        private fun verify(claim: Adapter.QueuedCommand, signed: SignedDeviceResult): JSONObject {
-            check(signed.verify(context(claim), f.resultSigning.deviceKey()))
-            return JSONObject(String(signed.resultUtf8(), Charsets.UTF_8)).also {
-                check(it.getInt("protocol_version") == claim.protocolVersion)
+        override fun close() {
+            binding.close()
+            lease?.close()
+            connected.set(false)
+            commands.close()
+            account.close()
+            worker.shutdownNow()
+        }
+
+        class Backend(private val f: Fixture) : CommandGateway.Backend {
+            private class Delivery(val command: Queued, val args: JSONObject, val loseAcknowledgement: Boolean) {
+                val response = CompletableFuture<JSONObject>()
+                @Volatile var firstBytes: ByteArray? = null
+                @Volatile var firstSignature: ByteArray? = null
+            }
+
+            private val queued = ConcurrentHashMap<UUID, Delivery>()
+            private val claimed = ConcurrentHashMap<UUID, Delivery>()
+            val initialInventory = CompletableFuture<JSONObject>()
+            val identicalRetries = AtomicInteger()
+
+            fun enqueue(kind: Kind, args: JSONObject, lifetimeSeconds: Long = 100,
+                        loseAcknowledgement: Boolean = false): CompletableFuture<JSONObject> {
+                val command = f.queued(kind, lifetimeSeconds)
+                val delivery = Delivery(command, args, loseAcknowledgement)
+                queued[command.id()] = delivery
+                f.commands.wake()
+                return delivery.response
+            }
+
+            fun claimInventory(): SiteAccessWork {
+                val command = f.queued(Kind.SITE_ACCESS_LIST)
+                claimed[command.id()] = Delivery(command, JSONObject(), false)
+                return SiteAccessWork(command, f.claimed(command, JSONObject())) { f.connected.get() }
+            }
+
+            override fun signedIn(phone: Phone) = f.connected.get() && phone == f.auth
+            override fun policy(phone: Phone) = CommandGateway.Policy(true, 1)
+            override fun pending(phone: Phone): List<Queued> = queued.values.map { it.command }
+            override fun authority(phone: Phone, command: Queued, local: Permit): Authority = Authority(policy(phone),
+                CommandGateway.Session(f.session, f.phone, f.enrollmentId, f.client, Mode.DRIVE, 1, "active", f.ends),
+                Grant(f.permit.grant(), f.client, Mode.DRIVE.scope, 1, f.clock.instant().minusSeconds(60), f.ends, false))
+            override fun claim(phone: Phone, command: Queued): Claimed? {
+                val entry = queued.remove(command.id()) ?: return null
+                check(entry.command == command)
+                claimed[command.id()] = entry
+                return f.claimed(command, entry.args)
+            }
+            override fun upload(phone: Phone, result: SignedDeviceResult) = error("Expected the exact site access transport")
+            override fun subscribe(phone: Phone, wake: Runnable) = AutoCloseable {}
+
+            fun upload(bytes: ByteArray, signature: ByteArray): Boolean {
+                val envelope = JSONObject(bytes.toString(Charsets.UTF_8))
+                val id = UUID.fromString(envelope.getString("command_id"))
+                val delivery = checkNotNull(claimed[id])
+                val claim = delivery.command
+                val context = SignedDeviceResult.Context(f.owner, f.phone, id, claim.session())
+                check(SignedDeviceResult(context, bytes, signature).verify(context, f.resultSigning.deviceKey()))
+                check(envelope.getInt("protocol_version") == claim.protocol())
+                when (claim.kind()) {
+                    Kind.SITE_ACCESS_REQUEST -> {
+                        val answer = envelope.getJSONObject("result")
+                        check(answer.getString("request_id") == delivery.args.getString("request_id"))
+                        if (answer.getString("status") == "granted") {
+                            val persisted = f.account.store.pendingDeliveries().single { it.requestId() == answer.getString("request_id") }
+                            check(persisted.result().resultUtf8().contentEquals(bytes))
+                            check(persisted.result().signatureDer().contentEquals(signature))
+                        }
+                    }
+                    Kind.SITE_ACCESS_LIST -> {
+                        val payload = envelope.getJSONObject("payload")
+                        check(envelope.getString("outcome") == "done" && payload.getString("defaults_revision") == f.defaults.revision)
+                        initialInventory.complete(payload)
+                    }
+                    Kind.SITE_ACCESS_REVOKE -> {
+                        val payload = envelope.getJSONObject("payload")
+                        check(envelope.getString("outcome") == "done" && payload.getString("status") == "revoked")
+                        check(payload.getString("operation_id") == delivery.args.getString("operation_id"))
+                    }
+                    else -> error("Unexpected site access result")
+                }
+                if (delivery.loseAcknowledgement) {
+                    if (delivery.firstBytes == null) {
+                        delivery.firstBytes = bytes.clone()
+                        delivery.firstSignature = signature.clone()
+                        throw IOException("The first HTTP acknowledgement was lost")
+                    }
+                    check(delivery.firstBytes!!.contentEquals(bytes) && delivery.firstSignature!!.contentEquals(signature))
+                    identicalRetries.incrementAndGet()
+                }
+                check(delivery.response.complete(envelope)) { "A delivered request produced a duplicate result" }
+                return true
             }
         }
-        override fun installedSiteSince(connection: Connection, defaultsRevision: String) =
-            listOf("reference", "general", "transaction").associate { "https://$it.fixture.invalid" to Instant.parse("2026-12-07T00:00:00Z") }
-        override fun publishWhatItSaw(connection: Connection, rowId: Long, row: AuditRow) {
-            if (row.event() == Event.REQUEST && row.source() == Source.STEP) stepRequests++
-        }
     }
 
-    private class Worker : Executor {
-        var hold = false
-        var rejectNext = false
-        private val queued = java.util.ArrayDeque<Runnable>()
-        override fun execute(action: Runnable) {
-            if (rejectNext) { rejectNext = false; throw java.util.concurrent.RejectedExecutionException("fixture busy") }
-            if (hold) queued.addLast(action) else action.run()
+    private val fixtureRules = object : SiteAccessRuleEngine {
+        override fun requestable(engine: RuleEngine, origin: Origin) = origin.value != "https://never-ask.fixture.invalid"
+
+        override fun evaluate(engine: RuleEngine, request: RuleRequest, site: ScopedRule?, session: ScopedRule?,
+                              relaxation: SignedRelaxation?, grants: List<SignedSiteGrant>, revoked: Set<String>): SiteAccessRuleEngine.Evaluation {
+            val baseline = engine.evaluate(request, site, session, relaxation)
+            if (baseline != Decision.BLOCKED) return SiteAccessRuleEngine.Evaluation(baseline)
+            val grant = grants.singleOrNull { it.statement().origin() == request.origin.value && it.statement().grantId() !in revoked }
+            if (grant != null && request.action in setOf(ActionClass.READ, ActionClass.NAVIGATE)) {
+                return SiteAccessRuleEngine.Evaluation(Decision.SESSION_ONLY)
+            }
+            return SiteAccessRuleEngine.Evaluation(Decision.BLOCKED, unlisted = grant == null && requestable(engine, request.origin))
         }
-        fun drain() { while (!queued.isEmpty()) queued.removeFirst().run() }
     }
 
     private class HostFixture(private val f: Fixture) : BrowserSessionHost.Gateway, BrowserSessionHost.Surface {
@@ -449,19 +366,17 @@ object SiteAccessBindingInstrumentation {
         val host = BrowserSessionHost(this, this, BrowserSessionHost.Kit { work -> routed = work; pending },
             ApprovalStore(Clock.systemUTC()), Clock.systemUTC(), Executor { it.run() }, { _, _ -> AutoCloseable {} })
         fun start() = host.start(BrowserSessionHost.Setup(Mode.DRIVE, UUID.randomUUID(), client, "Fixture task", "research", false))
-        fun dispatch(): CompletableFuture<Outcome> {
-            val id = UUID.randomUUID()
-            val now = Instant.now()
-            val queued = Queued(id, f.owner, f.phone, UUID.randomUUID(), f.session, permit.grant(), 1, 1, 1,
-                Kind.ACT, now, now.plusSeconds(30), "fixture-nonce")
-            val claim = Claimed(id, f.phone, f.session, 1, Kind.ACT, now, now.plusSeconds(30), "fixture-nonce", JSONObject())
-            return recipient.run(Work(queued, claim, permit) { true })
-        }
+        fun dispatch(): CompletableFuture<Outcome> = recipient.run(f.work().let {
+            Work(it.command(), it.claim(), permit, it.active())
+        })
         override fun siteAccessObscuresPage() = f.binding.obscuresPage()
         override fun start(setup: BrowserSessionHost.Setup) = CompletableFuture.completedFuture(BrowserSessionHost.Started(permit, null))
         override fun resume(paused: BrowserSessionHost.Started) = CompletableFuture.completedFuture(paused)
         override fun approveAttach(session: UUID, reference: String, request: UUID, client: UUID): CompletableFuture<UUID> = error("unused")
-        override fun connect(permit: Permit, kit: Recipient): Lease { recipient = kit; return object : Lease { override fun pause() {} ; override fun close() {} } }
+        override fun connect(permit: Permit, kit: Recipient): Lease {
+            recipient = kit
+            return object : Lease { override fun pause() {} ; override fun close() {} }
+        }
         override fun pause(session: UUID, reason: BrowserSessionHost.Pause) = Unit
         override fun stop() = Unit
         override fun visibleAndUnlocked() = true
@@ -479,7 +394,9 @@ object SiteAccessBindingInstrumentation {
     private fun keyId(key: KeyPair) = MessageDigest.getInstance("SHA-256").digest(key.public.encoded)
         .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
     private fun sign(key: KeyPair, bytes: ByteArray) = Base64.getEncoder().encodeToString(Signature.getInstance("SHA256withECDSA").run {
-        initSign(key.private); update(bytes); sign()
+        initSign(key.private)
+        update(bytes)
+        sign()
     })
     private fun find(view: View, text: String): View? {
         if (view is TextView && view.text.toString() == text) return view

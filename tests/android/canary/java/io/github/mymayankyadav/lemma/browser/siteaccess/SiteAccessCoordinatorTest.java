@@ -564,9 +564,27 @@ public final class SiteAccessCoordinatorTest {
         return reply;
     }
 
+    /** Reuses the real encrypted store and its two-key approval in the authenticated gateway suite. */
+    public static IdleRevocationPhone idleRevocationPhone(Path path, String owner, String phone, String revision,
+            String origin, boolean installed, Clock clock) throws GeneralSecurityException {
+        var defaults = installed ? List.of(new InstalledSite(origin, Level.TRANSACTION)) : List.<InstalledSite>of();
+        var fixture = new Fixture(path, phone, revision, defaults, owner, clock);
+        String grantId = null;
+        if (!installed) {
+            var admitted = grant(fixture, "earlier-approval", origin, EVERYDAY_PERMANENT);
+            check(admitted.granted(), "the other phone has an approved permanent grant");
+            grantId = admitted.grantId();
+        }
+        var coordinator = SiteAccessCoordinator.forSettings(owner, phone, fixture.policy, fixture.openStore(),
+                fixture.gateway, fixture.journal, clock, Runnable::run);
+        return new IdleRevocationPhone(coordinator, grantId, fixture.audit);
+    }
+
+    public record IdleRevocationPhone(SiteAccessCoordinator coordinator, String grantId, List<AuditRow> audit) {}
+
     private static final class Fixture {
         final AtomicBoolean present = new AtomicBoolean(true);
-        final Session session = new Session(SESSION, NOW.plusSeconds(900), present::get);
+        final Session session;
         final Sheet ui = new Sheet();
         final Worker worker = new Worker();
         final Relay gateway = new Relay();
@@ -575,6 +593,7 @@ public final class SiteAccessCoordinatorTest {
         final Policy policy;
         final SiteAccessCoordinator coordinator;
         final Path directory;
+        final Clock clock;
         final KeyRing ring = new KeyRing();
         int signatures;
         SiteGrant lastSigned;
@@ -611,12 +630,19 @@ public final class SiteAccessCoordinatorTest {
         }
 
         Fixture(Path directory, String phone, String revision, List<InstalledSite> installed) throws GeneralSecurityException {
+            this(directory, phone, revision, installed, OWNER, Clock.fixed(NOW, ZoneOffset.UTC));
+        }
+
+        Fixture(Path directory, String phone, String revision, List<InstalledSite> installed, String owner, Clock clock)
+                throws GeneralSecurityException {
             this.directory = directory;
+            this.clock = clock;
+            session = new Session(SESSION, clock.instant().plusSeconds(900), present::get);
             var generator = KeyPairGenerator.getInstance("EC");
             generator.initialize(new ECGenParameterSpec("secp256r1"));
             KeyPair rules = generator.generateKeyPair();
             KeyPair approval = generator.generateKeyPair();
-            enrollment = new SiteGrantStore.Enrollment(OWNER, phone, "a20-rules", rules.getPublic().getEncoded(),
+            enrollment = new SiteGrantStore.Enrollment(owner, phone, "a20-rules", rules.getPublic().getEncoded(),
                     APPROVAL, approval.getPublic().getEncoded());
             policy = new Policy() {
                 public String defaultsRevision() { return revision; }
@@ -624,21 +650,21 @@ public final class SiteAccessCoordinatorTest {
                 public boolean requestable(String origin) { return !NEVER.equals(origin); }
             };
             gateway.onPrepare = () -> { if (failActivation) ring.failNextCommit = true; };
-            coordinator = new SiteAccessCoordinator(OWNER, phone, policy, openStore(), statement -> {
+            coordinator = new SiteAccessCoordinator(owner, phone, policy, openStore(), statement -> {
                 signatures++;
                 lastSigned = statement;
                 if (invalidProof) return CompletableFuture.completedFuture(new SignedSiteGrant(statement, "AAAAAAAAAAAA", "AAAAAAAAAAAA"));
                 return CompletableFuture.completedFuture(new SignedSiteGrant(statement,
                         signature(rules.getPrivate(), statement.signingBytes()),
                         signature(approval.getPrivate(), statement.approvalSigningBytes(APPROVAL))));
-            }, ui, gateway, journal, Clock.fixed(NOW, ZoneOffset.UTC), Runnable::run, worker);
+            }, ui, gateway, journal, clock, Runnable::run, worker);
         }
 
-        SiteAccessCoordinator settings() { return SiteAccessCoordinator.forSettings(OWNER, enrollment.phoneId(), policy, openStore(),
-                gateway, journal, Clock.fixed(NOW, ZoneOffset.UTC), worker); }
+        SiteAccessCoordinator settings() { return SiteAccessCoordinator.forSettings(enrollment.ownerId(), enrollment.phoneId(), policy, openStore(),
+                gateway, journal, clock, worker); }
 
         SiteGrantStore openStore() {
-            return new SiteGrantStore(enrollment, new SealedSiteGrantFile(directory, OWNER, enrollment.phoneId(), () -> ring));
+            return new SiteGrantStore(enrollment, new SealedSiteGrantFile(directory, enrollment.ownerId(), enrollment.phoneId(), () -> ring));
         }
     }
 

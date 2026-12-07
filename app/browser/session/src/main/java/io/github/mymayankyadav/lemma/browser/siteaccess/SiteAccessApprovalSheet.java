@@ -87,13 +87,22 @@ public final class SiteAccessApprovalSheet {
     /** Shows one pending request. Exact origin and request validity are established by the caller. */
     public <T> CompletableFuture<Outcome<T>> show(String exactOrigin, String reason, BooleanSupplier ownerPresent,
             Passkey<T> passkey) {
+        return show(exactOrigin, reason, ownerPresent, passkey, Long.MAX_VALUE);
+    }
+
+    /** answerBy is an optional earlier cutoff on the same monotonic clock as the tap guard. */
+    public <T> CompletableFuture<Outcome<T>> show(String exactOrigin, String reason, BooleanSupplier ownerPresent,
+            Passkey<T> passkey, long answerBy) {
         requireMainThread();
         if (active != null || !host.isAttachedToWindow() || !host.hasWindowFocus() || !host.isShown()
                 || exactOrigin == null || exactOrigin.isEmpty() || reason == null || passkey == null
                 || !isPresent(ownerPresent)) {
             return CompletableFuture.completedFuture(new Outcome<>(DEFAULT, null, Refusal.INVALID));
         }
-        var prompt = new Prompt<>(exactOrigin, reason, ownerPresent, passkey);
+        if (SystemClock.elapsedRealtime() >= answerBy) {
+            return CompletableFuture.completedFuture(new Outcome<>(DEFAULT, null, Refusal.TIMEOUT));
+        }
+        var prompt = new Prompt<>(exactOrigin, reason, ownerPresent, passkey, answerBy);
         visibility.accept(true);
         active = prompt;
         try { prompt.attach(); }
@@ -136,7 +145,7 @@ public final class SiteAccessApprovalSheet {
         private Selection signedSelection;
         private boolean drawn;
 
-        Prompt(String origin, String reason, BooleanSupplier ownerPresent, Passkey<T> passkey) {
+        Prompt(String origin, String reason, BooleanSupplier ownerPresent, Passkey<T> passkey, long answerBy) {
             overlay = new FrameLayout(context) {
                 @Override protected void dispatchDraw(Canvas canvas) {
                     super.dispatchDraw(canvas);
@@ -227,7 +236,7 @@ public final class SiteAccessApprovalSheet {
             decision = new SiteAccessApprovalDecision<>(SystemClock::elapsedRealtime, main::post, overlay::hasWindowFocus,
                     () -> !result.isDone() && overlay.isAttachedToWindow() && overlay.isShown()
                             && overlay.getWindowVisibility() == View.VISIBLE && isPresent(ownerPresent),
-                    this::render, this::finish);
+                    this::render, this::finish, answerBy);
             tick = decision::refresh;
             approve.setOnClickListener(ignored -> decision.approve(() -> {
                 signedSelection = selection();

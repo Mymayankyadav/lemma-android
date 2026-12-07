@@ -54,6 +54,7 @@ object CommandRuleFenceTest {
         val claim = Claimed(id, phone, session, 1, Kind.ACT, now, expires, "nonce", JSONObject())
         val work = Work(command, claim, Permit(Mode.DRIVE, session, client, grant, 7, expires)) { live.get() }
         val fence = CommandRuleFence()
+        check(fence.idle)
         val defaults = RuleDefaults.bundled()
         val engine = RuleEngine(defaults)
         val policy = fence.policy(engine, { origin, action ->
@@ -75,6 +76,7 @@ object CommandRuleFenceTest {
         check(engine.evaluate(read(selectedOrigin)) == Decision.BLOCKED)
         check(engine.evaluate(read(fixtureOrigin)) == Decision.SESSION_ONLY)
         fence.run(work) {
+            check(fence.active && !fence.idle)
             check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1", selectedPage)) == StepPermission.Block)
             check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1",
                 URI("https://general.fixture.invalid/"))) == StepPermission.Allow)
@@ -92,6 +94,7 @@ object CommandRuleFenceTest {
                     is StepPermission.YourTurn) { "A sensitive editor lost its owner handover" }
             CompletableFuture.completedFuture(Unit)
         }.join()
+        check(fence.idle && !fence.active)
 
         val first = DriveStep.Scroll(ScrollDirection.DOWN)
         val second = DriveStep.Scroll(ScrollDirection.UP)

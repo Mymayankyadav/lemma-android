@@ -28,6 +28,11 @@ public final class LifeBridgePlugin extends LifeBridgeFacade {
 
     @Override
     protected void invoke(String wireName, PluginCall call) {
+        if (isSiteAccessMethod(wireName)) {
+            // Settings shares the workspace gate and private Canary provider with the installed façade.
+            super.invoke(wireName, call);
+            return;
+        }
         LifeBridge.Method method = LifeBridge.Method.fromWireName(wireName);
         if (method == null) {
             super.invoke(wireName, call);

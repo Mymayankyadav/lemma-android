@@ -53,7 +53,7 @@ public record SiteGrant(String grantId, String ownerId, String phoneId, String o
         return issuedAtEpochSecond <= epochSecond && epochSecond < expiresAtEpochSecond;
     }
 
-    static boolean validId(String value) {
+    public static boolean validId(String value) {
         return value != null && ID.matcher(value).matches();
     }
 
