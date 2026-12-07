@@ -157,7 +157,7 @@ index a2199bb..7c5c5f9 100644
          power.isInteractive && !keyguard.isKeyguardLocked &&
          !activity.isFinishing && !activity.isDestroyed && !activity.isInPictureInPictureMode && view.isShown
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index ed5edc5..847f1f2 100644
+index ed5edc5..e93e4fe 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -74,7 +74,7 @@ class GeckoDriveSeat(
@@ -207,7 +207,7 @@ index ed5edc5..847f1f2 100644
          onTabSession(id, session)
          payment?.bind(session)
      }
-@@ -144,25 +159,35 @@ class GeckoDriveSeat(
+@@ -144,25 +159,25 @@ class GeckoDriveSeat(
 
      private var reading: Read? = null
      private var closed = false
@@ -228,23 +228,16 @@ index ed5edc5..847f1f2 100644
 -            updatePaymentWindow()
 -            renderState(runner.state)
 -        }
-+        if (hostPaused && hostResumeRequest != null) hostResumeRequest?.invoke()
-+        else resumeToDrive()
-     }, {
+-    }, {
 -        try {
 -            payment?.resolve(PaymentStatus.CANCELLED)
 -        } finally {
 -            runner.stop()
-+        val stop = hostStopRequest
-+        if (stop != null) stop()
-+        else {
-+            try {
-+                cancelPaymentFromOwner()
-+            } finally {
-+                runner.stop()
-+            }
-         }
-     }, { id, choice -> runner.decide(id, choice) }, browser::crop, browser::locate, { runner.pause(it) },
+-        }
+-    }, { id, choice -> runner.decide(id, choice) }, browser::crop, browser::locate, { runner.pause(it) },
++        if (hostPaused && hostResumeRequest != null) hostResumeRequest?.invoke()
++        else resumeToDrive()
++    }, ::stopFromOwner, { id, choice -> runner.decide(id, choice) }, browser::crop, browser::locate, { runner.pause(it) },
          browser::locateForDisplay, { browser.refreshApproval(runner, it) })
 
      init {
@@ -252,7 +245,7 @@ index ed5edc5..847f1f2 100644
          val checked = if (paymentHandover == null) browser else paymentBrowser(browser) { payment }
          val stepPolicy = if (paymentHandover == null) policy else DrivePolicy { context ->
              val decision = policy.evaluate(context)
-@@ -181,18 +206,18 @@ class GeckoDriveSeat(
+@@ -181,18 +196,18 @@ class GeckoDriveSeat(
              approvalAuthority = approvalAuthority)
          if (paymentHandover == null) {
              view.setBrowserView(gecko)
@@ -274,7 +267,7 @@ index ed5edc5..847f1f2 100644
          fun driving() = runner.state.mode in setOf(DriveMode.DRIVING, DriveMode.WAITING_FOR_YOU)
          try {
              val boundary = DrivePaymentBoundary(activity, gecko, scheduler, network, ::driving, {
-@@ -200,11 +225,11 @@ class GeckoDriveSeat(
+@@ -200,11 +215,11 @@ class GeckoDriveSeat(
                  if (driving()) runner.pause(PauseReason.TAKE_OVER) else renderState(runner.state)
              }, runner::stop, paymentAudit, PaymentHandover { status ->
                  try {
@@ -288,7 +281,7 @@ index ed5edc5..847f1f2 100644
              val watch = network.observePayments(boundary::gatewayRequest, boundary::ownerGateway, runner::stop)
              if (closed || runner.state.mode == DriveMode.STOPPED) {
                  watch.close()
-@@ -216,17 +241,44 @@ class GeckoDriveSeat(
+@@ -216,17 +231,53 @@ class GeckoDriveSeat(
              view.setBrowserView(boundary.touchSurface().apply {
                  addView(gecko, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
              })
@@ -317,6 +310,15 @@ index ed5edc5..847f1f2 100644
 +        if (hasOwnerPayment) payment?.resolve(PaymentStatus.CANCELLED)
 +    }
 +
++    private fun stopFromOwner() {
++        val stop = hostStopRequest ?: runner::stop
++        try {
++            cancelPaymentFromOwner()
++        } finally {
++            stop()
++        }
++    }
++
 +    private fun resumeToDrive(): Boolean {
 +        if (payment?.prompt != null && (!hostPaymentCurrent() || payment?.publishedStatus == null)) return false
 +        if (!runner.giveBack()) return false
@@ -334,7 +336,7 @@ index ed5edc5..847f1f2 100644
              client = request.client
              task = selection.task
              val duration = selection.minutes * 60_000L
-@@ -373,10 +425,17 @@ class GeckoDriveSeat(
+@@ -373,10 +424,17 @@ class GeckoDriveSeat(
              updatePaymentWindow()
          } else payment?.updateMode()
          if (state.mode != DriveMode.DRIVING) reading?.let { completeRead(it, null) }

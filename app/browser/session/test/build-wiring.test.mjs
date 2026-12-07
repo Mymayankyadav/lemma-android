@@ -80,6 +80,10 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         }
         const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
         assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
+        const chrome = readFileSync(join(checkout, 'approvals-ui/DriveChrome.kt'), 'utf8');
+        assert.match(chrome, /button\("Stop", "Cancel payment handover and stop Drive", danger = true, press = stop\)/);
+        assert.match(seat, /else resumeToDrive\(\)\s*\}, ::stopFromOwner, \{ id, choice -> runner\.decide/);
+        assert.match(seat, /network\.observePayments\(boundary::gatewayRequest, boundary::ownerGateway, runner::stop\)/);
         const coreBuild = readFileSync(join(checkout, 'browser-core/build.gradle'), 'utf8');
         assert.match(coreBuild, /apply from: new File\(projectDir\.parentFile, 'secure-fill\/build.gradle'\)/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');

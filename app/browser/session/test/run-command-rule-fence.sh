@@ -9,18 +9,30 @@ root=$(git -C "$here" rev-parse --show-toplevel)
 classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
 mkdir "$classes/java" "$classes/kotlin"
+kit=$(LEMMA_BROWSER_KIT_REPOSITORY="$kit" bash "$here/../prepare-kit.sh" "$classes/kit" --offline)
 android="$ANDROID_HOME/platforms/android-36/android.jar"
 session_sources="$here/../src/main/kotlin/io/github/mymayankyadav/lemma/browser/session"
 secure_fill_sources="$session_sources/../securefill"
 mapfile -d '' -t java_sources < <(find "$root/gateway/keys/src/main/java" "$root/gateway/src/main/java" -name '*.java' -print0 | sort -z)
 mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
+# Compile the owner's actual seat callback independently of the Android UI around it.
+{
+    printf 'package io.github.mymayankyadav.lemma.browser.session\n\n'
+    sed -n '/^    private fun stopFromOwner() {$/,/^    }$/ {
+        s/^    private fun stopFromOwner()/internal fun PaymentBandStopFixture.stopFromOwner()/
+        p
+    }' "$kit/approvals-ui/GeckoDriveSeat.kt"
+} > "$classes/PaymentBandStop.kt"
 "$JAVA_HOME/bin/javac" --release 17 -cp "$android:$LEMMA_JSON_JAR" -d "$classes/java" "${java_sources[@]}"
 kotlinc -jvm-target 17 -cp "$classes/java:$LEMMA_JSON_JAR" -d "$classes/kotlin" "${rule_sources[@]}" \
     "$kit/agent/DriveStep.kt" "$kit/agent/DriveRulePolicy.kt" "$kit/agent/StepRunner.kt" "$kit/agent/RequestApprovalLease.kt" \
     "$kit/agent/approval/"*.kt "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \
+    "$kit/agent/payment/PaymentHandover.kt" "$classes/PaymentBandStop.kt" \
     "$session_sources/CommandRuleFence.kt" "$session_sources/SessionPage.kt" \
     "$session_sources/BrowserSessionTarget.kt" "$session_sources/RetainedSessionSeat.kt" \
     "$secure_fill_sources/"{SecureFillFrame,ApprovalAuditProof}.kt \
-    "$here/"{CommandRuleFenceTest,RetainedSessionSeatTest,SecureFillCommandTest}.kt
+    "$here/"{CommandRuleFenceTest,RetainedSessionSeatTest,SecureFillCommandTest,PaymentBandStopTest}.kt
 kotlin -cp "$classes/java:$classes/kotlin:$LEMMA_JSON_JAR:$kit/rules/src/main/resources" \
     io.github.mymayankyadav.lemma.browser.session.CommandRuleFenceTest
+kotlin -cp "$classes/java:$classes/kotlin:$LEMMA_JSON_JAR:$kit/rules/src/main/resources" \
+    io.github.mymayankyadav.lemma.browser.session.PaymentBandStopTest
