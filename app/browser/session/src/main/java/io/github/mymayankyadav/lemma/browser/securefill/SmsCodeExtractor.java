@@ -11,6 +11,9 @@ public final class SmsCodeExtractor {
     private static final String SEPARATOR = "[\\h\\-‐‑–]+";
     private static final String RUPEE_ABBREVIATION = "(?:rs|रु|रू)";
     private static final String CURRENCY = "(?:₹|inr|usd|" + RUPEE_ABBREVIATION + "\\.?)";
+    private static final String REFERENCE_LABEL = "(?:awb|booking|invoice|order|package|parcel|pnr|ref(?:erence)?"
+            + "|shipment|ticket|tracking|train|transaction|ट्रेन|टिकट|बुकिंग|ऑर्डर|पैकेज|पार्सल|खेप|संदर्भ)";
+    private static final String NUMBER_ABBREVIATION = "(?:no|नं)";
     private static final String OTHER_CODE_TYPE = "(?:area|country|coupon|discount|error|hsn|ifsc|postal(?:\\h+pin)?"
             + "|product|promo|referral|upi\\h+pin|zip|कूपन|छूट|डाक(?:\\h+पिन)?|यूपीआई\\h+पिन|उत्पाद)";
     private static final int IGNORE_CASE = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
@@ -21,11 +24,11 @@ public final class SmsCodeExtractor {
     private static final Pattern OTHER_CODE = Pattern.compile("(?<!" + LETTER + ")" + OTHER_CODE_TYPE
             + SEPARATOR + "\\z", IGNORE_CASE);
     private static final Pattern OTHER_NUMBER = Pattern.compile("(?<!" + LETTER + ")"
-            + "(?:a\\h*/\\h*c|account|acct|amount|awb|balance|booking|card|helpline|invoice|mobile"
-            + "|order|package|parcel|phone|pin|pnr|ref(?:erence)?|shipment|ticket|tracking|train|transaction|" + CURRENCY
-            + "|खाता|खाते|कार्ड|ट्रेन|टिकट|बुकिंग|ऑर्डर|पैकेज|पार्सल|खेप|फोन|मोबाइल|पिन|राशि|संदर्भ|"
+            + "(?:a\\h*/\\h*c|account|acct|amount|balance|card|helpline|mobile|phone|pin|" + CURRENCY
+            + "|खाता|खाते|कार्ड|फोन|मोबाइल|पिन|राशि|" + REFERENCE_LABEL + "|"
             + OTHER_CODE_TYPE + SEPARATOR + "(?:code|कोड))"
-            + "(?:\\h+(?:no\\.?|number|id|ending|ends|in|with|is|last|four|4|का|की|के|में|संख्या|नंबर|नम्बर|आईडी|आखिरी|अंतिम|चार|अंक)){0,5}"
+            + "(?:\\h+(?:" + NUMBER_ABBREVIATION + "\\.?|number|id|ending|ends|in|with|is|last|four|4"
+            + "|का|की|के|में|संख्या|नंबर|नम्बर|आईडी|आखिरी|अंतिम|चार|अंक)){0,5}"
             + "[\\h:#=*xX.\\-–•]*\\z", IGNORE_CASE);
     private static final Pattern PAYMENT_ON_CARD = Pattern.compile("\\h+for\\h+(?:(?:an?|the|your|this)\\h+)?"
             + "(?:payment|purchase|transaction)\\h+(?:of\\h+)?" + CURRENCY + "\\h*\\p{Nd}+(?:,\\p{Nd}+)*(?:\\.\\p{Nd}+)?"
@@ -33,16 +36,17 @@ public final class SmsCodeExtractor {
     private static final Pattern OTHER_UNIT = Pattern.compile("\\h*(?:₹|(?:inr|rs|rupees?|usd|mins?|minutes?|"
             + "hours?|रुपये|रुपए|मिनट|घंटे)(?!" + LETTER + "))", IGNORE_CASE);
     private static final Pattern DIGITS = Pattern.compile("\\p{Nd}+");
-    // Only the last alternative captures a break. The first two match periods inside an amount.
+    // Periods inside amounts or immediately before a labeled reference are not sentence breaks.
     private static final Pattern SENTENCE_PUNCTUATION = Pattern.compile("(?<=\\p{Nd})\\.(?=\\p{Nd})"
-            + "|(?<![\\p{L}\\p{M}\\p{N}_])" + RUPEE_ABBREVIATION + "\\.(?=\\h*\\p{Nd})"
+            + "|(?<![\\p{L}\\p{M}\\p{N}_])(?:" + RUPEE_ABBREVIATION + "|" + REFERENCE_LABEL
+            + "\\h+" + NUMBER_ABBREVIATION + ")\\.(?=\\h*\\p{Nd})"
             + "|([.!?;।॥])", IGNORE_CASE);
     // A code on the immediately following line can follow a complete instruction.
     // Never cross an arbitrary sentence or accept a labelled reference number as that code.
     private static final Pattern NEXT_CODE_LINE = Pattern.compile("[^\\r\\n.!?;।॥\\p{Nd}]*[.!?।॥]\\h*\\R\\h*");
     private static final Pattern NEXT_LINE_INSTRUCTION = Pattern.compile("(?<!" + LETTER + ")"
             + "(?:enter|use|type|below|following|डालें|दर्ज|उपयोग|इस्तेमाल|नीचे)(?!" + LETTER + ")", IGNORE_CASE);
-    private static final Pattern CODE_LINE_END = Pattern.compile("(?:\\h+(?:(?:is\\h+)?valid\\h+for\\h+"
+    private static final Pattern CODE_LINE_END = Pattern.compile("(?:[.।॥]?\\h+(?:(?:is\\h+)?valid\\h+for\\h+"
             + "\\p{Nd}{1,3}\\h+(?:seconds?|minutes?|hours?)"
             + "|(?:अगले\\h+)?\\p{Nd}{1,3}\\h+(?:सेकंड|मिनट|घंटे)\\h+(?:तक|के\\h+लिए)"
             + "\\h+(?:वैध|मान्य)(?:\\h+है)?))?[.!।॥]?\\h*(?:\\R|\\z)", IGNORE_CASE);

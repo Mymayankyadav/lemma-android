@@ -16,12 +16,18 @@ public final class SmsCodeExtractorTest {
                 "आपका ओटीपी रु. १९९९.०० के भुगतान के लिए ४९३०१७ है।");
         code("English railway train, PNR and booking reference", "704561",
                 "Train 12875 OTP for railway login: 704561. PNR 4617290055, booking ref 58095.");
+        code("English railway train number abbreviation before the code", "036589",
+                "Your booking code for train no. 12951 is 036589.");
         code("Hindi railway with code before label", "90571628",
                 "ट्रेन नंबर १२९५१। ९०५७१६२८ आपका एक बार इस्तेमाल होने वाला कोड है। PNR २३६१५९७४०२।");
         code("English shopping coupon and order", "001928",
                 "Coupon code 4387 OTP is 001928. Order #2740912. Login requested.");
         code("English shopping alphanumeric order ID", "017286",
                 "Order ID AB-45681 OTP is 017286.");
+        code("English order number abbreviation before the OTP", "048215",
+                "Your OTP for order no. 902847 is 048215.");
+        code("Hindi order number abbreviation before the OTP", "048215",
+                "आपका ओटीपी ऑर्डर नं. ९०२८४७ के लिए ०४८२१५ है।");
         code("Hindi shopping coupon and order", "940286",
                 "कूपन कोड ६१८२, आपका खरीदारी सत्यापन कोड ९४०२८६ है। ऑर्डर आईडी ४२८५१५।");
         code("English delivery tracking and contact", "0794",
@@ -42,6 +48,10 @@ public final class SmsCodeExtractorTest {
                 "Bank login: OTP is below.\n048215 is valid for 5 minutes.\nOrder 902847.");
         code("Hindi next-line code with its validity statement", "048215",
                 "बैंक लॉगिन: ओटीपी नीचे है।\n०४८२१५ अगले ५ मिनट तक वैध है।");
+        code("English next-line code followed by a separate validity sentence", "048215",
+                "The OTP is below.\n048215. Valid for 5 minutes.");
+        code("Hindi next-line code followed by a separate validity sentence", "048215",
+                "ओटीपी नीचे है।\n०४८२१५। अगले ५ मिनट तक वैध है।");
         code("English package reference is not the code", "048215",
                 "Package 902847, code is 048215");
         code("Hindi package reference is not the code", "048215",
@@ -51,6 +61,8 @@ public final class SmsCodeExtractorTest {
         absent("next-line non-bare candidate", "Use this OTP to sign in.\n482910 583912");
         absent("next-line number described as a reference", "The OTP is below.\n482910 is your order number.");
         absent("validity phrase cannot hide a second candidate", "The OTP is below.\n482910 is valid for 5 minutes 583912.");
+        absent("punctuated validity phrase cannot hide a second candidate",
+                "The OTP is below.\n482910. Valid for 5 minutes 583912.");
         code("nearest valid number", "042917",
                 "4918 was your previous attempt. Your code is 042917, then go to the next page 8409.");
         code("nearest number before a label", "468240", "Use 468240 (OTP) to sign in. 910624 is the service ID.");
@@ -69,7 +81,10 @@ public final class SmsCodeExtractorTest {
         absent("Hindi PIN after an unrelated code sentence", "अपने बैंक ऐप में कोड देखें। आपका पिन ४५६७ है।");
         absent("standalone PIN in the OTP sentence", "OTP requested; your PIN is 4826");
         absent("standalone Hindi PIN in a code sentence", "कोड के लिए आपका पिन ४५६७ है");
+        absent("abbreviated Hindi order number is still a decoy", "ओटीपी के लिए ऑर्डर नं. ९०२८४७ चाहिए।");
         absent("unlabelled number after an OTP sentence", "The OTP is in the app. Contact us on 482910.");
+        absent("order number abbreviation does not connect separate sentences",
+                "The OTP is in the app. Order no. 902847: call 482910.");
         absent("unlabelled number after a real sentence break following a decimal amount",
                 "The OTP is in your bank app for Rs. 1,999.00. Contact us on 482910.");
         absent("PIN in the same sentence as an amount and an OTP mention",
