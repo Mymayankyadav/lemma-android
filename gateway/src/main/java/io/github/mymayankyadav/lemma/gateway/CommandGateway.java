@@ -63,18 +63,21 @@ public final class CommandGateway implements AutoCloseable {
     public final class Authorization {
         private final Object generation;
 
-        private Authorization(Object generation) {
+        private final BooleanSupplier ownerIntent;
+
+        private Authorization(Object generation, BooleanSupplier ownerIntent) {
             this.generation = generation;
+            this.ownerIntent = ownerIntent;
         }
 
         boolean currentFor(CommandGateway gateway) {
             return gateway == CommandGateway.this && backend.signedIn(phone) && !closed
-                    && generation == authorizationGeneration;
+                    && generation == authorizationGeneration && ownerIntent.getAsBoolean();
         }
 
         /** Called with the verified Core receipt for that same request. */
         public AuthorizedPermit complete(Permit permit) {
-            var approved = new AuthorizedPermit(generation, Objects.requireNonNull(permit));
+            var approved = new AuthorizedPermit(generation, Objects.requireNonNull(permit), ownerIntent);
             if (!approved.current()) throw new IllegalStateException("Phone access is unavailable");
             return approved;
         }
@@ -84,15 +87,18 @@ public final class CommandGateway implements AutoCloseable {
         private final Object generation;
         private final Permit permit;
 
-        private AuthorizedPermit(Object generation, Permit permit) {
+        private final BooleanSupplier ownerIntent;
+
+        private AuthorizedPermit(Object generation, Permit permit, BooleanSupplier ownerIntent) {
             this.generation = generation;
             this.permit = permit;
+            this.ownerIntent = ownerIntent;
         }
 
         public Permit permit() { return permit; }
 
         public boolean current() {
-            return backend.signedIn(phone) && permitCurrent(generation, permit);
+            return ownerIntent.getAsBoolean() && backend.signedIn(phone) && permitCurrent(generation, permit);
         }
 
         boolean currentFor(CommandGateway gateway) {
@@ -154,6 +160,7 @@ public final class CommandGateway implements AutoCloseable {
         private final Permit permit;
         private final Object generation;
         private final Recipient recipient;
+        private final BooleanSupplier ownerIntent;
         private volatile WindowState state = WindowState.OPEN;
         private ScheduledFuture<?> expiration;
 
@@ -161,6 +168,7 @@ public final class CommandGateway implements AutoCloseable {
             this.permit = approved.permit;
             this.generation = approved.generation;
             this.recipient = recipient;
+            this.ownerIntent = approved.ownerIntent;
         }
 
         public boolean active() {
@@ -168,7 +176,7 @@ public final class CommandGateway implements AutoCloseable {
         }
 
         private boolean permitCurrent() {
-            return CommandGateway.this.permitCurrent(generation, permit);
+            return ownerIntent.getAsBoolean() && CommandGateway.this.permitCurrent(generation, permit);
         }
 
         @Override
@@ -219,10 +227,14 @@ public final class CommandGateway implements AutoCloseable {
         timers.setRemoveOnCancelPolicy(true);
     }
 
-    public Authorization beginAuthorization() {
+    public Authorization beginAuthorization() { return beginAuthorization(() -> true); }
+
+    /** Carries an owner tap captured before enrollment or a queued worker can begin. */
+    public Authorization beginAuthorization(BooleanSupplier ownerIntent) {
+        Objects.requireNonNull(ownerIntent);
         synchronized (lock) {
-            if (closed) throw new IllegalStateException("Phone access is unavailable");
-            return new Authorization(authorizationGeneration);
+            if (closed || !ownerIntent.getAsBoolean()) throw new IllegalStateException("Phone access is unavailable");
+            return new Authorization(authorizationGeneration, ownerIntent);
         }
     }
 

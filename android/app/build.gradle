@@ -64,10 +64,14 @@ android {
             dimension "distribution"
             applicationIdSuffix ".canary"
             minSdkVersion 26
-            buildConfigField 'String', 'FCM_APPLICATION_ID', "\"${canaryFirebaseValue('applicationId', 'CANARY_FCM_APPLICATION_ID')}\""
-            buildConfigField 'String', 'FCM_API_KEY', "\"${canaryFirebaseValue('apiKey', 'CANARY_FCM_API_KEY')}\""
-            buildConfigField 'String', 'FCM_PROJECT_ID', "\"${canaryFirebaseValue('projectId', 'CANARY_FCM_PROJECT_ID')}\""
-            buildConfigField 'String', 'FCM_SENDER_ID', "\"${canaryFirebaseValue('senderId', 'CANARY_FCM_SENDER_ID')}\""
+            buildConfigField 'String', 'FCM_APPLICATION_ID', '""'
+            buildConfigField 'String', 'LIFE_FCM_APPLICATION_ID', "\"${canaryFirebaseValue('applicationId', 'CANARY_FCM_APPLICATION_ID')}\""
+            buildConfigField 'String', 'FCM_API_KEY', '""'
+            buildConfigField 'String', 'LIFE_FCM_API_KEY', "\"${canaryFirebaseValue('apiKey', 'CANARY_FCM_API_KEY')}\""
+            buildConfigField 'String', 'FCM_PROJECT_ID', '""'
+            buildConfigField 'String', 'LIFE_FCM_PROJECT_ID', "\"${canaryFirebaseValue('projectId', 'CANARY_FCM_PROJECT_ID')}\""
+            buildConfigField 'String', 'FCM_SENDER_ID', '""'
+            buildConfigField 'String', 'LIFE_FCM_SENDER_ID', "\"${canaryFirebaseValue('senderId', 'CANARY_FCM_SENDER_ID')}\""
             buildConfigField 'String', 'LIFE_DEFAULTS_REVISION', "\"${lifeDefaultsRevision}\""
         }
     }
@@ -76,6 +80,7 @@ android {
         canary.assets.srcDir 'src/community/assets'
         test.java.srcDir rootProject.file('../tests/android/java')
         testCanary.java.srcDir rootProject.file('../tests/android/canary/java')
+        testCanary.java.srcDir 'src/canary/test/java'
     }
     buildFeatures {
         buildConfig = true

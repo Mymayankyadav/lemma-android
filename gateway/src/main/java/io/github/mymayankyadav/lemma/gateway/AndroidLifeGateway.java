@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.function.BooleanSupplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -37,6 +38,7 @@ public final class AndroidLifeGateway {
     private final Runnable onEnrollment;
     private final boolean notificationsConfigured;
     private final AtomicReference<Connection> active = new AtomicReference<>();
+    private final OwnerIntentFence ownerIntents = new OwnerIntentFence();
 
     public interface NoticeSink {
         void show(AccessRequest request);
@@ -89,6 +91,14 @@ public final class AndroidLifeGateway {
 
     public boolean notificationsConfigured() { return notificationsConfigured; }
 
+    /** Capture synchronously at the owner tap, before queueing or first-use enrollment. */
+    public BooleanSupplier beginOwnerIntent() throws IOException {
+        var generation = ownerIntents.capture();
+        var binding = core.current();
+        if (binding == null) throw new IOException("Sign in to Lemma on this phone");
+        return () -> generation.getAsBoolean() && core.current(binding.owner(), binding.sessionId()) != null;
+    }
+
     /** Enrolls on the caller's I/O thread after the owner opens a Life feature. */
     @TargetApi(30)
     public synchronized Connection connect() throws IOException, GeneralSecurityException {
@@ -139,6 +149,7 @@ public final class AndroidLifeGateway {
         var push = LifePush.parse(data, binding.owner());
         if (push == null) return;
         if (push.kind() == LifePush.Kind.STOP) {
+            ownerIntents.revoke();
             if (connection != null) {
                 if (push.canStopLocally()) {
                     connection.commands().stopBefore(push.epoch());
@@ -322,6 +333,7 @@ public final class AndroidLifeGateway {
 
     /** The owner can always stop local work, including if Core is unreachable. Run the RPC off-main. */
     public void stopLocal() {
+        ownerIntents.revoke();
         var connection = active.get();
         if (connection != null) connection.commands().stopLocal();
         clearNotices();
@@ -329,6 +341,7 @@ public final class AndroidLifeGateway {
 
     public boolean stopLocal(Connection expected) {
         if (!current(expected)) return false;
+        ownerIntents.revoke();
         expected.commands().stopLocal();
         clearNotices();
         return true;
@@ -356,7 +369,7 @@ public final class AndroidLifeGateway {
 
     static boolean registerNotificationToken(CoreAccess core, CoreAccess.Credentials binding, String deviceKey,
             String lifeToken, String timerToken, String appVersion) throws IOException {
-        if (timerToken == null || lifeToken == null || lifeToken.equals(timerToken)
+        if (lifeToken == null || lifeToken.equals(timerToken)
                 || lifeToken.length() < 20 || lifeToken.length() > 4096) return false;
         var body = put(put(put(new JSONObject(), "p_key", deviceKey), "p_token", lifeToken), "p_app_version", appVersion);
         var receipt = core.object(binding, "/rest/v1/rpc/register_push_token", body);

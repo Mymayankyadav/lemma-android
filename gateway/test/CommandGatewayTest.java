@@ -38,6 +38,7 @@ public final class CommandGatewayTest {
             NOW.minusSeconds(1), NOW.plusSeconds(20), "test-nonce");
 
     public static void main(String[] args) throws Exception {
+        queuedOwnerIntentCannotCrossSiblingStop();
         connectionFollowsAWindow();
         idleWindowEndsOnExpiryAndSignOut();
         rejectionsBeforeClaim();
@@ -65,6 +66,32 @@ public final class CommandGatewayTest {
         wrongAndStalePushes();
         ruleReadRejectsMembershipFromAnotherRevision();
         System.out.println("A6_GATEWAY_PASS");
+    }
+
+    static void queuedOwnerIntentCannotCrossSiblingStop() throws Exception {
+        for (String operation : List.of("start-before-first-enrollment", "give-back")) {
+            var owner = new OwnerIntentFence();
+            var tap = owner.capture();
+            var queued = new java.util.ArrayList<Runnable>();
+            var writes = new AtomicInteger();
+            var future = OwnerIntentFence.submit(tap, queued::add, () -> writes.incrementAndGet());
+            owner.revoke(); // Lookup Stop or a fallback Stop push, while browser work is held.
+            queued.remove(0).run();
+            check(future.isCompletedExceptionally() && writes.get() == 0,
+                    operation + " performed Core I/O after another window stopped its owner tap");
+            try (var fake = new Fixture()) {
+                try {
+                    fake.gateway.beginAuthorization(tap);
+                    throw new AssertionError("a stopped pre-enrollment tap obtained a fresh authorization");
+                } catch (IllegalStateException expected) {}
+                var freshTap = owner.capture();
+                var approved = fake.gateway.beginAuthorization(freshTap).complete(DRIVE);
+                var window = fake.gateway.open(approved, fake.recipient);
+                owner.revoke(); // Also invalidate an already-minted permit before local teardown runs.
+                check(!approved.current() && !window.active(), "the native intent was dropped after Core approval");
+                window.close();
+            }
+        }
     }
 
     static void connectionFollowsAWindow() throws Exception {

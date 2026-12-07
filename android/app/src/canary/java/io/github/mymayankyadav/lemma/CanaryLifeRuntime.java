@@ -7,8 +7,8 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
-import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.FirebaseApp;
+import com.google.firebase.FirebaseOptions;
 import com.google.firebase.messaging.FirebaseMessaging;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
@@ -47,7 +47,7 @@ public final class CanaryLifeRuntime {
             return;
         }
         AndroidLifeGateway.install(app, this::session, () -> BuildConfig.LIFE_DEFAULTS_REVISION,
-                new Notices(), PushToken.configured(), this::refreshNotificationToken);
+                new Notices(), lifeConfigured(), this::refreshNotificationToken);
         gateway = AndroidLifeGateway.instance();
         LemmaMessagingService.installLifeReceiver(AndroidLifeGateway::onMessage, this::refreshNotificationToken);
         LookupPhoneRuntime.install(gateway, io);
@@ -78,12 +78,11 @@ public final class CanaryLifeRuntime {
         refreshRequested.set(false);
         try {
             if (gateway.hasNotificationEnrollment()) {
-                var timer = FirebaseMessaging.getInstance().getToken();
                 var life = lifeMessaging().getToken();
-                Tasks.whenAllComplete(timer, life).addOnCompleteListener(io, ignored -> {
+                life.addOnCompleteListener(io, ignored -> {
                     try {
-                        if (timer.isSuccessful() && life.isSuccessful()) {
-                            gateway.registerNotificationToken(life.getResult(), timer.getResult(), BuildConfig.VERSION_NAME);
+                        if (life.isSuccessful()) {
+                            gateway.registerNotificationToken(life.getResult(), PushToken.saved(app), BuildConfig.VERSION_NAME);
                         }
                     } catch (IOException | RuntimeException unavailable) {
                         // A later session update or Firebase token change can retry the first-party registration.
@@ -104,9 +103,16 @@ public final class CanaryLifeRuntime {
         if (refreshRequested.get()) refreshNotificationToken();
     }
 
+    static boolean lifeConfigured() {
+        return PushToken.configured(BuildConfig.LIFE_FCM_APPLICATION_ID, BuildConfig.LIFE_FCM_API_KEY,
+                BuildConfig.LIFE_FCM_PROJECT_ID, BuildConfig.LIFE_FCM_SENDER_ID);
+    }
+
     private FirebaseMessaging lifeMessaging() {
         FirebaseApp life = FirebaseApp.getApps(app).stream().filter(candidate -> LIFE_FIREBASE.equals(candidate.getName()))
-                .findFirst().orElseGet(() -> FirebaseApp.initializeApp(app, FirebaseApp.getInstance().getOptions(), LIFE_FIREBASE));
+                .findFirst().orElseGet(() -> FirebaseApp.initializeApp(app, new FirebaseOptions.Builder()
+                        .setApplicationId(BuildConfig.LIFE_FCM_APPLICATION_ID).setApiKey(BuildConfig.LIFE_FCM_API_KEY)
+                        .setProjectId(BuildConfig.LIFE_FCM_PROJECT_ID).setGcmSenderId(BuildConfig.LIFE_FCM_SENDER_ID).build(), LIFE_FIREBASE));
         // The SDK stores the named application's FCM token in its own installation slot.
         return life.get(FirebaseMessaging.class);
     }

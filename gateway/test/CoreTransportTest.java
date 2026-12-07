@@ -293,6 +293,8 @@ public final class CoreTransportTest {
                 && f.opened.isEmpty(), "A duplicate Firebase token could displace timer registration");
         check(AndroidLifeGateway.registerNotificationToken(f.core, binding, key, life, timer, "2.0.0"),
                 "The dedicated Life token did not register");
+        check(AndroidLifeGateway.registerNotificationToken(f.core, binding, key, life, null, "2.0.0"),
+                "Life-only Canary incorrectly required a default timer Firebase installation");
         var request = new JSONObject(f.last().sent.toString(StandardCharsets.UTF_8));
         check(f.last().getURL().getPath().equals("/rest/v1/rpc/register_push_token") && request.length() == 3
                 && key.equals(request.getString("p_key")) && life.equals(request.getString("p_token"))
