@@ -9,14 +9,18 @@ android {
     sourceSets {
         main.java {
             srcDirs 'src/main/java', 'keys/src/main/java', '../bridge/native/src/main/java'
-            // A9's published verifier is shared with A8; the WebView plugin stays in its host.
-            include 'io/github/mymayankyadav/lemma/gateway/**'
-            include 'io/github/mymayankyadav/lemma/bridge/PolicyEditStatement.java'
-            exclude '**/AndroidPolicyEditKeys.java'
         }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
+
+// Filter the compiler inputs: AGP does not preserve the Android source-set patterns here.
+// Share A9's plain-Java verifier and statement; the Capacitor plugin and signing UI stay in :app.
+tasks.withType(JavaCompile).configureEach {
+    include '**/io/github/mymayankyadav/lemma/gateway/**'
+    include '**/io/github/mymayankyadav/lemma/bridge/PolicyEditStatement.java'
+    exclude '**/AndroidPolicyEditKeys.java'
 }

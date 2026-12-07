@@ -108,3 +108,42 @@ The command was attempted and failed at the Gradle 8.14.3 wrapper download with 
 It failed at the same bootstrap step. No successful local Gradle generation, full release assembly, or assurance that every release classpath has passed is claimed. The workspace also ran out of disk during scratch evidence preparation; deleting our downloaded compiler ZIP cache freed space without deleting checkouts or unpushed work. The full SDK/build tools and KVM remain unavailable. Verification and signing gates are unchanged; no release key was used.
 
 Available verification: `AF1_PROCESSOR_VERIFICATION_PASS` confirms exactly the 54 CI tuples and single hashes from the immutable Kit pin, primary-byte matches, 32 additive coordinates, preserved previous components/configuration and an otherwise identical XML file. The 27 gate/merge/artifact tests and `git diff --check` pass. This scoped checksum repair follows the already completed three wiring self-review rounds; no fourth full review was run. The PR body records the new head and its one `e2e-check` request. Under Builder’s unavailable-suite instruction, Ready lists both blocked Gradle commands and leaves the whole strict build to CI.
+
+## Gateway compiler-input CI repair
+
+The [community-android failure on `12d742e0`](https://github.com/Mymayankyadav/lemma-android/actions/runs/47820532648/job/146633645562) reached `:gateway:compileReleaseJavaWithJavac`. Its compiler inputs included `LifeBridgePlugin` and app-bound adapters from `bridge/native`, although `gateway/build.gradle` already declared an Android source-set allowlist. Those source-set patterns did not constrain the actual compilation.
+
+This continuation chooses **option (a)**. The same allowlist now applies directly to `JavaCompile` tasks: gateway packages plus `PolicyEditStatement`, excluding `AndroidPolicyEditKeys`. That preserves gateway production sources and A5 keys, and shares only the plain-Java `PolicyEditStatement` and `PolicyEditVerifier` from `bridge/native`. The package patterns also cover the existing gateway test namespace. `LifeBridgePlugin` and its Capacitor/app-security adapters no longer enter gateway compilation. The existing `:app` bridge fixture and app-local `LifeBridgeFacade` remain their host; gateway never calls the plugin, so no interface is needed. Option (b) would require a circular dependency because `AndroidAppSecurity` lives in `:app` and Canary already depends on `:gateway`.
+
+The only build edit is in `gateway/build.gradle`. There are no new project or external dependencies, verification-metadata changes, runtime-source changes or Kit pin changes.
+
+### Validation in this continuation
+
+From `android/`, the requested build and gateway/app unit tasks were attempted together:
+
+```sh
+./gradlew --no-daemon :gateway:compileReleaseJavaWithJavac :app:assembleCanaryRelease \
+  :gateway:testReleaseUnitTest :app:testCommunityDebugUnitTest :app:testCanaryReleaseUnitTest
+```
+
+The exact Gradle tasks used by `scripts/build-community-android.sh ... --checks` were also attempted, with the gateway compile/unit tasks appended:
+
+```sh
+./gradlew --no-daemon \
+  :app:testCommunityDebugUnitTest :app:lintCommunityDebug :app:checkDistributionManifests \
+  :app:testCanaryReleaseUnitTest :app:lintCanaryRelease \
+  :health:testDebugUnitTest :health:lintDebug :usage:testDebugUnitTest :usage:lintDebug \
+  :mail:testDebugUnitTest :mail:lintDebug :app:assembleCommunityDebug \
+  :gateway:compileReleaseJavaWithJavac :gateway:testReleaseUnitTest
+```
+
+Both attempts stopped at the Gradle 8.14.3 distribution download with `java.net.SocketException: Network is unreachable`, before project configuration or compilation. `bash gateway/test/run-host-tests.sh` stopped at its explicit `ANDROID_HOME` prerequisite: this workspace has no Android SDK. The available Java runtime includes the compiler module, but not a complete JDK installation/Java 17 release metadata; disk space was about 154 MB. No installation retries or signing/verification bypass were attempted. The community CI command tests/lints Canary release and assembles Community debug without private Canary signing. No local Gradle build, APK assembly or gateway/app Gradle unit pass is claimed. Device tests are not runnable here (no KVM).
+
+Available checks:
+
+- **PASS:** `TMPDIR=<writable-temp> node --test scripts/ci/test/gate-rules.mjs scripts/ci/test/merge-rules.mjs android/buildSrc/lemma-artifacts.test.mjs app/browser/session/test/build-wiring.test.mjs` — 28 passed, 0 failed; the pinned-Kit cache/tamper fixture was skipped because its local repository is absent.
+- **PASS:** `bridge/web/port.test.mjs` — 74 tests in the combined bridge run. `android/app/src/test/js/bridge-compatibility.test.mjs` could not load because `jsdom` is not installed; its startup error is an unavailable suite, not a passing test.
+- **PASS:** compile the actual `PolicyEditStatement`, `PolicyEditVerifier`, `RulesRelaxationStatement` and `LocalKeyRegistration` plus the existing `RulesSignatureTest` using `java -m jdk.compiler/com.sun.tools.javac.Main -source 17 -target 17 -sourcepath ''`, with no Android, Capacitor or app-security classpath. Running `RulesSignatureTest gateway/keys/test/vectors/rules-v1.properties` reports `A5_RULES_HOST_PASS` for golden bytes, purpose separation, field mutations, DER, SPKI, key pinning and lifetime. This checks the shared Java boundary; it is not an Android Gradle build.
+- **PASS:** `git diff --check`; the continuation changes only the gateway build file and A6/AF1 evidence notes, within scope.
+
+Self-review: one fresh review of this CI repair, zero blocking findings; the three preceding wiring review rounds remain historical. The review independently checked the 28 selected Java sources, exclusion of all six app-bound bridge classes, clean/incremental task filtering and Gradle's empty default sourcepath. The PR body records the pushed head. Nothing remains in the compiler-input edit. Full Android build/unit/lint validation remains for the existing CI gates under `BUILDER.md`'s unavailable-suite rule.
