@@ -55,8 +55,8 @@ internal class InstalledBrowserGateway(
 
     override fun start(setup: Setup): CompletableFuture<Started> {
         val address = selectedAddress()
-        val gateway = try { runtime() } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
-        val intent = try { gateway.beginOwnerIntent() } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
+        val gateway = try { runtime() } catch (failure: Exception) { return failed(failure) }
+        val intent = try { gateway.beginOwnerIntent() } catch (failure: Exception) { return failed(failure) }
         val request = attempt.incrementAndGet()
         return prepare(request, intent) {
             check(intent.asBoolean)
@@ -72,8 +72,8 @@ internal class InstalledBrowserGateway(
     }
 
     override fun resume(paused: Started): CompletableFuture<Started> {
-        val previous = try { binding(paused.permit()) } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
-        val intent = try { previous.gateway.beginOwnerIntent() } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
+        val previous = try { binding(paused.permit()) } catch (failure: Exception) { return failed(failure) }
+        val intent = try { previous.gateway.beginOwnerIntent() } catch (failure: Exception) { return failed(failure) }
         val request = attempt.incrementAndGet()
         return prepare(request, intent) {
             check(intent.asBoolean)
@@ -183,6 +183,9 @@ internal class InstalledBrowserGateway(
     private fun current(request: Long) = !closed && attempt.get() == request
 
     private fun runtime() = AndroidLifeGateway.instance() ?: throw UpdateRequired(null)
+
+    // CompletableFuture.failedFuture is API 31; this path also runs on supported API 26–30 devices.
+    private fun <T> failed(failure: Throwable) = CompletableFuture<T>().apply { completeExceptionally(failure) }
 
     private fun <T> access(call: () -> T): T = try {
         call()

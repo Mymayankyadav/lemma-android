@@ -19,13 +19,13 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
-import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPolicy
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitCommands
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitHistory
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway.BrowserBinding
 import io.github.mymayankyadav.lemma.browser.session.SessionPage
+import io.github.mymayankyadav.lemma.browser.session.NotificationRequestDelivery
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
@@ -45,7 +45,6 @@ import org.lemma.browser.shell.history.HistoryStore
 import java.net.URI
 import java.time.Duration
 import java.time.Instant
-import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
 /** Owns the Kit's personal browser and the phone's supervised session surface. */
@@ -69,8 +68,7 @@ class BrowserActivity : Activity() {
     private var restoringManual = false
     private var destroyed = false
     private var incomingAddress: String? = null
-    private var incomingAccess: UUID? = null
-    private var readingAccess = false
+    private lateinit var accessDelivery: NotificationRequestDelivery<InstalledBrowserGateway.PendingRequest?>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,6 +87,11 @@ class BrowserActivity : Activity() {
 
             override fun pause() = cancelGuarded()
         })
+        accessDelivery = NotificationRequestDelivery(gateway::pendingRequest, { !destroyed && pane.visibleAndUnlocked() },
+            { request, failure ->
+                if (request != null && request.current()) pane.request(request.access)
+                else pane.requestUnavailable(failure)
+            }, main::post)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(page, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -98,7 +101,7 @@ class BrowserActivity : Activity() {
         setContentView(root)
         if (savedInstanceState == null) {
             incomingAddress = launch.address()
-            incomingAccess = BrowserEntry.accessRequest(intent)
+            accessDelivery.request(BrowserEntry.accessRequest(intent))
         }
         restoreBrowser()
     }
@@ -113,7 +116,7 @@ class BrowserActivity : Activity() {
             incomingAddress = launch.address()
             openIncomingAddress()
         }
-        incomingAccess = BrowserEntry.accessRequest(intent)
+        accessDelivery.request(BrowserEntry.accessRequest(intent))
         deliverAccessRequest()
     }
 
@@ -163,6 +166,7 @@ class BrowserActivity : Activity() {
     override fun onDestroy() {
         destroyed = true
         try {
+            if (::accessDelivery.isInitialized) accessDelivery.close()
             if (::pane.isInitialized) pane.close()
             cancelGuarded()
             browser?.close()
@@ -174,22 +178,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun deliverAccessRequest() {
-        val id = incomingAccess ?: return
-        if (destroyed || readingAccess || !pane.visibleAndUnlocked()) return
-        readingAccess = true
-        gateway.pendingRequest(id).whenComplete { request, failure ->
-            main.post {
-                readingAccess = false
-                if (incomingAccess == id) {
-                    incomingAccess = null
-                    if (!destroyed && pane.visibleAndUnlocked()) {
-                        if (request != null && request.current()) pane.request(request.access)
-                        else pane.requestUnavailable(failure)
-                    }
-                }
-                deliverAccessRequest()
-            }
-        }
+        if (::accessDelivery.isInitialized) accessDelivery.visibilityChanged()
     }
 
     private fun restoreBrowser() {

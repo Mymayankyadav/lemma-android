@@ -38,6 +38,7 @@ public final class BrowserSessionHostTest {
     static final Setup SELECTION = new Setup(Mode.DRIVE, null, null, "Find a public document", "research", false);
 
     public static void main(String[] args) throws Exception {
+        delayedNotificationReadWaitsForTheVisibleOwner();
         attachNoticeSurvivesFocusLossAndExplicitResume();
         backgroundPausesAndRequiresOwnerResume();
         repeatedResumeDoesNotDuplicateTheRequest();
@@ -320,6 +321,50 @@ public final class BrowserSessionHostTest {
             fake.host.approveAttach(fake.reviewedAttach);
             check(fake.attachApprovalSucceeded, "the original notification could not complete after explicit resume");
         }
+    }
+
+    private static void delayedNotificationReadWaitsForTheVisibleOwner() {
+        var visible = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Notified chat", Mode.DRIVE,
+                "attach", SID, List.of(), "", 15, NOW.plusSeconds(120));
+        var reply = new CompletableFuture<AccessRequest>();
+        var delivered = new ArrayList<AccessRequest>();
+        try (var delivery = new NotificationRequestDelivery<AccessRequest>(id -> {
+            check(id.equals(request.id()), "notification read changed the request identity");
+            reads.incrementAndGet();
+            return reply;
+        }, visible::get, (value, failure) -> {
+            check(failure == null, "unexpected request read failure");
+            delivered.add(value);
+        }, Runnable::run)) {
+            delivery.request(request.id());
+            check(reads.get() == 1, "visible notification did not read its request");
+            visible.set(false);
+            reply.complete(request);
+            delivery.visibilityChanged();
+            check(delivered.isEmpty() && reads.get() == 1,
+                    "a hidden callback delivered or re-fetched the notification");
+            visible.set(true);
+            delivery.visibilityChanged();
+            delivery.visibilityChanged();
+            check(delivered.equals(List.of(request)) && reads.get() == 1,
+                    "the authenticated notification reply was lost or delivered more than once");
+        }
+
+        visible.set(false);
+        var abandoned = new CompletableFuture<AccessRequest>();
+        var delivery = new NotificationRequestDelivery<AccessRequest>(id -> {
+            reads.incrementAndGet();
+            return abandoned;
+        }, visible::get, (value, failure) -> delivered.add(value), Runnable::run);
+        delivery.request(request.id());
+        check(reads.get() == 1, "hidden notification initiated a network read");
+        visible.set(true);
+        delivery.visibilityChanged();
+        delivery.close();
+        abandoned.complete(request);
+        check(delivered.size() == 1, "destroyed activity received a delayed notification");
     }
 
     private static void attachRequiringCoreUpdateRefusesPendingCommand() throws Exception {

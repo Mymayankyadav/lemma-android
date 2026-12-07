@@ -14,6 +14,10 @@ import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.TextView;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost;
+import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -27,6 +31,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import org.lemma.browser.shell.ManualTabView;
 
@@ -49,6 +57,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             filtersResolveToTheBrowser();
             internationalLinksPreserveTheirOrigin();
             linksPreservePersonalTabs();
+            unavailableNativeGatewayCompletesWithoutMounting();
             missingLifeContractKeepsTheMountedBrowserManual();
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
                     + "A8_INSTALLED_PASS session setup and closed Core update state");
@@ -56,6 +65,35 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         } catch (Exception | AssertionError failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    /** Run this fixture on API 26/30 as well as current Android: failedFuture is only API 31+. */
+    private void unavailableNativeGatewayCompletesWithoutMounting() throws Exception {
+        require(AndroidLifeGateway.instance() == null, "The dedicated browser fixture unexpectedly installed Life");
+        var mounts = new AtomicInteger();
+        try (var nativeGateway = new InstalledBrowserGateway(getTargetContext(), () -> "https://example.com/",
+                (binding, current) -> {
+                    mounts.incrementAndGet();
+                    return CompletableFuture.completedFuture(kotlin.Unit.INSTANCE);
+                }, () -> kotlin.Unit.INSTANCE)) {
+            for (var mode : new CommandGateway.Mode[] {CommandGateway.Mode.WATCH, CommandGateway.Mode.DRIVE}) {
+                var setup = new BrowserSessionHost.Setup(mode, null, null, "Read the selected page", "research", false);
+                requireFailure(nativeGateway.start(setup), BrowserSessionHost.UpdateRequired.class);
+            }
+            var permit = new CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null,
+                    1, java.time.Instant.now().plusSeconds(900));
+            requireFailure(nativeGateway.resume(new BrowserSessionHost.Started(permit, null)), IllegalStateException.class);
+            require(mounts.get() == 0, "Unavailable native requests mounted an authorized seat");
+        }
+    }
+
+    private static void requireFailure(CompletableFuture<?> request, Class<? extends Throwable> expected) throws Exception {
+        try {
+            request.get(2, TimeUnit.SECONDS);
+            throw new AssertionError("Unavailable native request succeeded");
+        } catch (ExecutionException failure) {
+            require(expected.isInstance(failure.getCause()), "Wrong unavailable native request failure");
         }
     }
 
