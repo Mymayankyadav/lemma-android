@@ -54,12 +54,14 @@ public final class SiteAccessCoordinatorTest {
             rejectsInvalidReasons(new Fixture(temp.resolve("reason")));
             rejectsInstalledOnlySelections(new Fixture(temp.resolve("selection")));
             observesPhoneAndDeviceInstalledRevokes(new Fixture(temp.resolve("installed")));
+            queuedPhoneRevokeDoesNotCreateAnotherOperation(new Fixture(temp.resolve("phone-command")));
             revokesFromIdleSettings(new Fixture(temp.resolve("idle")));
             expiresSessionGrants(new Fixture(temp.resolve("end")));
-            activatesOnlyAfterMirror(new Fixture(temp.resolve("pending")));
+            activatesBeforePublishingFinalResult(new Fixture(temp.resolve("pending")));
             doesNotGrantAfterMirrorFailure(new Fixture(temp.resolve("mirror")));
             doesNotMirrorAfterStorageFailure(new Fixture(temp.resolve("stage-failed")));
             doesNotGrantAfterActivationFailure(new Fixture(temp.resolve("activate-failed")));
+            finalReceiptNeedsNoFurtherStorageWrite(new Fixture(temp.resolve("acknowledged")));
             doesNotSendAnInvalidProof(new Fixture(temp.resolve("invalid-proof")));
             doesNotGrantAfterAuditFailure(new Fixture(temp.resolve("audit")));
             doesNotGrantAfterRevokeDuringMirror(new Fixture(temp.resolve("race")));
@@ -180,6 +182,8 @@ public final class SiteAccessCoordinatorTest {
             check(f.coordinator.list(null).get(0).status() == SiteStatus.REVOKING, "pending installed revoke is listed");
             f.worker.drain();
             check(reply.join().revoked() && f.gateway.blocked.contains(INSTALLED), "persist installed site block");
+            check(f.coordinator.list(null).stream().noneMatch(entry -> entry.origin().equals(INSTALLED)),
+                    "a confirmed installed revoke must not reappear as active in phone Settings");
         }
         check(f.audit.size() == 2 && f.audit.get(0).source() == Source.WEB && f.audit.get(1).source() == Source.PHONE
                         && f.audit.stream().allMatch(row -> row.level() == Level.TRANSACTION
@@ -200,6 +204,15 @@ public final class SiteAccessCoordinatorTest {
                 "the session grant ends while the permanent proof survives");
         var restarted = f.openStore().snapshot(SESSION, REVISION, NOW.getEpochSecond());
         check(restarted.grants().equals(after.grants()), "reopening the store cannot revive session access");
+    }
+
+    private static void queuedPhoneRevokeDoesNotCreateAnotherOperation(Fixture f) {
+        var reply = f.coordinator.revokeFromCommand(new Revocation(null, INSTALLED), Source.PHONE, null);
+        check(f.coordinator.installedSiteBlocked(INSTALLED), "a verified phone command fences the next step at receipt");
+        f.worker.drain();
+        check(reply.join().revoked() && f.gateway.revokes.isEmpty()
+                        && f.audit.get(0).source() == Source.PHONE && f.coordinator.list(null).isEmpty(),
+                "the same phone operation tightens locally and retains provenance without another remote mutation");
     }
 
     private static void revokesFromIdleSettings(Fixture f) {
@@ -223,22 +236,23 @@ public final class SiteAccessCoordinatorTest {
         var saved = f.coordinator.snapshot(f.session);
         check(result.refusal() == Refusal.INVALID && saved.grants().isEmpty()
                 && saved.revokedGrantIds().contains(f.lastSigned.grantId())
-                && f.gateway.revokes.size() == 1, "a failed mirror can never activate the grant");
+                && f.gateway.revokes.size() == 1, "a failed mirror removes the unreported local grant");
     }
 
-    private static void activatesOnlyAfterMirror(Fixture f) {
+    private static void activatesBeforePublishingFinalResult(Fixture f) {
         f.gateway.onMirror = proof -> {
             check(f.audit.stream().anyMatch(row -> row.event() == Event.GRANT), "audit is saved before the result leaves");
-            check(f.coordinator.snapshot(f.session).grants().isEmpty(), "pending grant cannot authorize during mirror");
-            check(f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).grants().isEmpty(),
-                    "reopening during mirror cannot activate an until-revoked grant");
+            check(f.coordinator.snapshot(f.session).grants().equals(List.of(proof)),
+                    "the phone can honor the exact grant before Core stores its immutable granted result");
+            check(f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).grants().equals(List.of(proof)),
+                    "process death after Core acceptance cannot lose permanent access");
         };
         var result = grant(f, "pending-permanent", ORIGIN, EVERYDAY_PERMANENT);
         check(result.granted() && f.gateway.mirrors == 1
                         && f.coordinator.snapshot(f.session).grants().equals(List.of(f.gateway.lastMirror))
                         && f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).grants()
                                 .equals(List.of(f.gateway.lastMirror)),
-                "an acknowledged mirror activates exactly one durable grant");
+                "an acknowledged mirror reports exactly the already committed grant");
     }
 
     private static void doesNotMirrorAfterStorageFailure(Fixture f) {
@@ -251,13 +265,24 @@ public final class SiteAccessCoordinatorTest {
     }
 
     private static void doesNotGrantAfterActivationFailure(Fixture f) {
-        f.gateway.onMirror = proof -> f.ring.failNextCommit = true;
+        f.failActivation = true;
         var result = grant(f, "activation-failed", ORIGIN, EVERYDAY_PERMANENT);
         var reopened = f.openStore().snapshot(null, REVISION, NOW.getEpochSecond());
-        check(result.refusal() == Refusal.INVALID && f.gateway.mirrors == 1
+        check(result.refusal() == Refusal.INVALID && f.gateway.mirrors == 0
                         && reopened.grants().isEmpty() && reopened.revokedGrantIds().contains(f.lastSigned.grantId())
-                        && f.gateway.revokes.equals(List.of(new Revocation(f.lastSigned.grantId(), null))),
-                "a failed activation revokes the local proof and compensates for the accepted mirror");
+                        && f.gateway.revokes.isEmpty(),
+                "a failed activation never publishes granted to Core");
+    }
+
+    private static void finalReceiptNeedsNoFurtherStorageWrite(Fixture f) {
+        f.gateway.onMirror = proof -> {
+            f.ring.failNextCommit = true;
+            f.present.set(false); // The transport retires its claim after accepting the final result.
+        };
+        var result = grant(f, "final-receipt", ORIGIN, EVERYDAY_PERMANENT);
+        check(result.granted() && f.ring.failNextCommit
+                        && f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).grants().equals(List.of(f.gateway.lastMirror)),
+                "an accepted final result needs no later storage write or still-pending command claim");
     }
 
     private static void doesNotGrantAfterAuditFailure(Fixture f) {
@@ -283,9 +308,9 @@ public final class SiteAccessCoordinatorTest {
             check(revoke.join().revoked(), "the revoke commits before the pending grant's mirror returns");
         };
         var result = grant(f, "in-flight", ORIGIN, READ_FOR_SESSION);
-        check(result.refusal() == Refusal.INVALID && f.coordinator.snapshot(f.session).grants().isEmpty()
+        check(result.granted() && f.coordinator.snapshot(f.session).grants().isEmpty()
                 && f.coordinator.snapshot(f.session).revokedGrantIds().contains(f.gateway.lastMirror.statement().grantId()),
-                "a revoke received while a signed grant is in flight wins the race");
+                "a concurrent revoke blocks the next step even when the historical grant result was accepted");
     }
 
     private static void doesNotGrantAfterOwnerLeaves(Fixture f) {
@@ -322,6 +347,7 @@ public final class SiteAccessCoordinatorTest {
         int signatures;
         SiteGrant lastSigned;
         boolean failGrantAudit;
+        boolean failActivation;
         boolean invalidProof;
 
         Fixture(Path directory) throws GeneralSecurityException {
@@ -346,6 +372,7 @@ public final class SiteAccessCoordinatorTest {
                         signature(approval.getPrivate(), statement.approvalSigningBytes(APPROVAL))));
             }, ui, gateway, row -> {
                 if (failGrantAudit && row.event() == Event.GRANT) throw new IllegalStateException("audit write failed");
+                if (failActivation && row.event() == Event.GRANT) ring.failNextCommit = true;
                 audit.add(row);
             }, Clock.fixed(NOW, ZoneOffset.UTC), Runnable::run, worker);
         }

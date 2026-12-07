@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.browser.session
 import android.app.Activity
 import android.content.Context
 import android.os.Handler
+import android.os.Build
 import android.os.Looper
 import android.widget.FrameLayout
 import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteAccessAudit
@@ -64,6 +65,8 @@ internal object SiteAccessDependencyAdapter {
     data class QueuedRequest(val claim: RequestClaim, val origin: String, val level: Level, val reason: String)
 
     data class QueuedRevoke(val command: QueuedCommand, val operationId: UUID, val selector: Revocation, val source: Source)
+    data class PhoneRevoke(val operationId: UUID, val selector: Revocation)
+    data class RevokeReceipt(val operationId: UUID, val status: String = "revoked")
 
     interface OsL38 {
         fun enabled(connection: Connection): Boolean
@@ -73,19 +76,22 @@ internal object SiteAccessDependencyAdapter {
         fun mirrorGrant(connection: Connection, claim: RequestClaim, approvalKeyId: String, proof: SignedSiteGrant,
                         current: BooleanSupplier)
         fun mirrorPhoneRevocation(connection: Connection, selector: Revocation)
+        /** Resolve the already-created owner operation to its authenticated queued device command. */
+        fun resolvePhoneRevocation(connection: Connection, request: PhoneRevoke): CompletableFuture<QueuedRevoke>
+        /** Upload the signed final result for this same operation; receiver futures do not upload it again. */
+        fun acknowledgeRevocation(connection: Connection, command: QueuedRevoke): CompletableFuture<Unit>
         fun installedSiteSince(connection: Connection, defaultsRevision: String): Map<String, Instant>
         fun publishWhatItSaw(connection: Connection, rowId: Long, row: AuditRow)
 
         /** The published MCP path queues requests for Claude. A local step also needs a verified queued command. */
-        fun resolveStepRequest(connection: Connection, session: UUID, origin: String, reason: String,
-                               receiver: (QueuedRequest) -> CompletableFuture<Result>)
+        fun resolveStepRequest(connection: Connection, session: UUID, origin: String, reason: String): CompletableFuture<QueuedRequest>
     }
 
     /** OS-L38 binds these to authenticated device commands and the same-account native settings bridge. */
     interface Settings {
         fun siteAccessList(): List<SiteEntry>
-        fun siteAccessRevoke(selector: Revocation): CompletableFuture<RevokeResult>
-        fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeResult>
+        fun siteAccessRevoke(request: PhoneRevoke): CompletableFuture<RevokeReceipt>
+        fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeReceipt>
     }
 
     interface Receiver : Settings {
@@ -111,7 +117,7 @@ internal object SiteAccessDependencyAdapter {
              ends: Instant, defaults: RuleDefaults, localRules: InstalledRules, task: String, canRequest: Boolean, current: () -> Boolean,
              worker: Executor): Binding? {
         val ports = installed ?: return null
-        if (!ports.gateway.enabled(connection) || !gateway.current(connection)) return null
+        if (Build.VERSION.SDK_INT < 30 || !ports.gateway.enabled(connection) || !gateway.current(connection)) return null
         val approvalKey = ports.approvals.approvalRegistration(connection)
         val pin = enrollment(connection, approvalKey)
         val engine = engine(defaults, pin)
@@ -159,15 +165,16 @@ internal object SiteAccessDependencyAdapter {
                 return windows[connection]?.siteAccessList() ?: withInstalledSince(ports, connection, coordinator.list(null))
             }
 
-            override fun siteAccessRevoke(selector: Revocation): CompletableFuture<RevokeResult> {
+            override fun siteAccessRevoke(request: PhoneRevoke): CompletableFuture<RevokeReceipt> {
                 check(connected())
-                return windows[connection]?.siteAccessRevoke(selector) ?: coordinator.revoke(selector, Source.PHONE, null)
+                return windows[connection]?.siteAccessRevoke(request)
+                    ?: phoneRevoke(ports, connection, coordinator, request, null, connected)
             }
 
-            override fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeResult> {
+            override fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeReceipt> {
                 check(connected())
                 return windows[connection]?.deviceSiteAccessRevoke(command)
-                    ?: revokeCommand(connection, coordinator, command, null)
+                    ?: revokeCommand(ports, connection, coordinator, command, null, connected)
             }
         }
         return try {
@@ -224,12 +231,21 @@ internal object SiteAccessDependencyAdapter {
         return deviceId == connection.phone().device() && !now.isBefore(issuedAt) && now.isBefore(expiresAt) && current.asBoolean
     }
 
-    private fun revokeCommand(connection: Connection, coordinator: SiteAccessCoordinator, command: QueuedRevoke,
-                              session: Session?): CompletableFuture<RevokeResult> {
-        check(command.command.isCurrentFor(connection) && (command.source == Source.WEB || command.source == Source.IPAD))
-        return coordinator.revoke(command.selector, command.source, session).thenApply { result ->
-            check(result.revoked() && command.command.isCurrentFor(connection))
-            result
+    private fun phoneRevoke(ports: Dependencies, connection: Connection, coordinator: SiteAccessCoordinator,
+                            request: PhoneRevoke, session: Session?, connected: () -> Boolean): CompletableFuture<RevokeReceipt> =
+        ports.gateway.resolvePhoneRevocation(connection, request).thenCompose { command ->
+            check(connected() && command.operationId == request.operationId && command.selector == request.selector
+                && command.source == Source.PHONE)
+            revokeCommand(ports, connection, coordinator, command, session, connected)
+        }
+
+    private fun revokeCommand(ports: Dependencies, connection: Connection, coordinator: SiteAccessCoordinator, command: QueuedRevoke,
+                              session: Session?, connected: () -> Boolean): CompletableFuture<RevokeReceipt> {
+        check(connected() && command.command.isCurrentFor(connection)
+            && command.source in setOf(Source.PHONE, Source.WEB, Source.IPAD))
+        return coordinator.revokeFromCommand(command.selector, command.source, session).thenCompose { result ->
+            check(result.revoked() && connected() && command.command.isCurrentFor(connection))
+            ports.gateway.acknowledgeRevocation(connection, command).thenApply { RevokeReceipt(command.operationId) }
         }
     }
 
@@ -260,7 +276,7 @@ internal object SiteAccessDependencyAdapter {
         signer: Signer,
         private val ownsPromptFocus: () -> Boolean,
         approvalKeyId: String,
-        approval: NativeApproval,
+        private val approval: NativeApproval,
         store: SiteGrantStore,
         private val audit: Journal,
         private val worker: Executor,
@@ -279,7 +295,7 @@ internal object SiteAccessDependencyAdapter {
             mutations(ports, connection, localRules, connected, ::grantClaim, approvalKeyId),
             audit, Clock.systemUTC(), Executor { main.post(it) }, worker)
 
-        init { InstalledRuleEvaluation.bind(engine, ::evaluate, ::authenticating) }
+        init { InstalledRuleEvaluation.bind(engine, ::evaluate, ::authenticating, ::effectsAvailable) }
 
         fun attach() {
             if (transport == null && !ended.get() && connected()) {
@@ -292,6 +308,8 @@ internal object SiteAccessDependencyAdapter {
         fun cancelPending() = coordinator.cancelPending()
 
         fun authenticating() = ownsPromptFocus()
+        fun obscuresPage() = approval.obscuresPage()
+        private fun effectsAvailable() = !obscuresPage() && runCatching { session.current().asBoolean }.getOrDefault(false)
 
         fun installedSiteBlocked(origin: String) = coordinator.installedSiteBlocked(origin)
 
@@ -328,19 +346,19 @@ internal object SiteAccessDependencyAdapter {
             return withInstalledSince(ports, connection, coordinator.list(session.takeUnless { ended.get() }))
         }
 
-        override fun siteAccessRevoke(selector: Revocation): CompletableFuture<RevokeResult> {
+        override fun siteAccessRevoke(request: PhoneRevoke): CompletableFuture<RevokeReceipt> {
             check(connected())
-            return coordinator.revoke(selector, Source.PHONE, session.takeUnless { ended.get() })
+            return phoneRevoke(ports, connection, coordinator, request, session.takeUnless { ended.get() }, connected)
         }
 
-        override fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeResult> {
+        override fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeReceipt> {
             check(connected())
-            return revokeCommand(connection, coordinator, command, session.takeUnless { ended.get() })
+            return revokeCommand(ports, connection, coordinator, command, session.takeUnless { ended.get() }, connected)
         }
 
         private fun evaluate(engine: RuleEngine, request: RuleRequest, site: ScopedRule?, sessionRule: ScopedRule?,
                              relaxation: SignedRelaxation?, forStep: Boolean): Decision {
-            if (!runCatching { session.current().asBoolean }.getOrDefault(false)) return Decision.BLOCKED
+            if (!effectsAvailable() || coordinator.installedSiteBlocked(request.origin.value)) return Decision.BLOCKED
             val snapshot = try { coordinator.snapshot(session) } catch (_: IllegalStateException) { return Decision.BLOCKED }
             val evaluation = ports.rules.evaluateStep(engine, request, null, site, sessionRule, relaxation,
                 snapshot.grants(), snapshot.revokedGrantIds())
@@ -348,14 +366,19 @@ internal object SiteAccessDependencyAdapter {
                 && session.current().asBoolean) {
                 val origin = request.origin.value
                 if (synchronized(requested) { requested.add(origin) }) {
-                    worker.execute {
-                        if (session.current().asBoolean) runCatching {
-                            ports.gateway.resolveStepRequest(connection, sessionId, origin, task) { queued ->
-                                check(queued.origin == origin)
-                                receive(queued, Source.STEP)
-                            }
+                    fun release() { synchronized(requested) { requested.remove(origin) } }
+                    try {
+                        worker.execute {
+                            try {
+                                if (!session.current().asBoolean) { release(); return@execute }
+                                ports.gateway.resolveStepRequest(connection, sessionId, origin, task)
+                                    .thenCompose { queued ->
+                                        check(queued.origin == origin)
+                                        receive(queued, Source.STEP)
+                                    }.whenComplete { _, _ -> release() }
+                            } catch (_: Exception) { release() }
                         }
-                    }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) { release() }
                 }
             }
             return evaluation.decision
@@ -430,11 +453,14 @@ internal object SiteAccessDependencyAdapter {
 
     internal class NativeApproval(private val activity: Activity) : Approval {
         private var sheet: SiteAccessApprovalSheet? = null
+        private val covered = AtomicBoolean(false)
+
+        fun obscuresPage() = covered.get()
 
         override fun show(origin: String, reason: String, current: BooleanSupplier,
                           sign: Function<Selection, CompletableFuture<SignedSiteGrant>>): CompletableFuture<ApprovalResult> {
             val content = checkNotNull(activity.findViewById<FrameLayout>(android.R.id.content))
-            val ui = sheet ?: SiteAccessApprovalSheet(content).also { sheet = it }
+            val ui = sheet ?: SiteAccessApprovalSheet(content, covered::set).also { sheet = it }
             return ui.show(origin, reason, current) { sign.apply(it.selection()) }.thenApply { result ->
                 ApprovalResult(result.selection()?.selection(), result.approval(), result.refusal()?.let { Refusal.valueOf(it.name) })
             }

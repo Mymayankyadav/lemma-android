@@ -172,6 +172,8 @@ internal class InstalledBrowserGateway(
 
     override fun siteAccessAuthenticating() = siteAccess.get()?.authenticating() == true
 
+    override fun siteAccessObscuresPage() = siteAccess.get()?.obscuresPage() == true
+
     private fun prepare(request: Long, intent: BooleanSupplier, load: () -> BrowserBinding): CompletableFuture<Started> =
         OwnerIntentFence.submit(intent, worker) { access(load) }.thenCompose { prepared ->
             val isCurrent = { current(request) && prepared.window.approval().current() }

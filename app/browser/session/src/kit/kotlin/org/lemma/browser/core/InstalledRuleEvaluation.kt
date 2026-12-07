@@ -14,11 +14,13 @@ object InstalledRuleEvaluation {
                      relaxation: SignedRelaxation?, forStep: Boolean): Decision
     }
 
-    private data class Host(val evaluation: Evaluation, val siteAccessAuthenticating: () -> Boolean)
+    private data class Host(val evaluation: Evaluation, val siteAccessAuthenticating: () -> Boolean,
+                            val ownerWatching: () -> Boolean)
     private val hosts = WeakHashMap<RuleEngine, Host>()
 
-    fun bind(engine: RuleEngine, evaluation: Evaluation, siteAccessAuthenticating: () -> Boolean) {
-        synchronized(hosts) { hosts[engine] = Host(evaluation, siteAccessAuthenticating) }
+    fun bind(engine: RuleEngine, evaluation: Evaluation, siteAccessAuthenticating: () -> Boolean,
+             ownerWatching: () -> Boolean) {
+        synchronized(hosts) { hosts[engine] = Host(evaluation, siteAccessAuthenticating, ownerWatching) }
     }
 
     fun unbind(engine: RuleEngine) {
@@ -26,6 +28,10 @@ object InstalledRuleEvaluation {
     }
 
     fun siteAccessAuthenticating(engine: RuleEngine): Boolean = host(engine)?.siteAccessAuthenticating?.invoke() == true
+
+    fun ownerWatching(engine: RuleEngine): Boolean = host(engine)?.let {
+        runCatching { it.ownerWatching() }.getOrDefault(false)
+    } ?: true
 
     fun evaluate(engine: RuleEngine, request: RuleRequest, site: ScopedRule?, session: ScopedRule?,
                  relaxation: SignedRelaxation?, forStep: Boolean = false): Decision {

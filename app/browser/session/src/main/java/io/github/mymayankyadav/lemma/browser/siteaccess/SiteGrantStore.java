@@ -102,7 +102,7 @@ public final class SiteGrantStore {
         return persist(proof, sessionId, defaultsRevision, nowEpochSeconds, false, beforeCommit);
     }
 
-    /** Retains the signed proof on disk while the authenticated gateway acknowledges it. */
+    /** Retains an inactive signed proof while local approval and durable audit are completed. */
     synchronized boolean putPending(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
         return persist(proof, sessionId, defaultsRevision, nowEpochSeconds, true, () -> {});
     }

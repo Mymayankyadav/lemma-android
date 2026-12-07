@@ -23,6 +23,7 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/kit-guard.patch',
         'app/browser/session/kit-pages.patch',
         'app/browser/session/kit-site-access.patch',
+        'app/browser/session/kit-site-access-visibility.patch',
         'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
         'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess/SiteAccessCoordinator.java',

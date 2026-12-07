@@ -28,6 +28,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import org.lemma.browser.approvals.LemmaColors;
 import org.lemma.browser.approvals.LemmaTokens;
 
@@ -72,10 +73,16 @@ public final class SiteAccessApprovalSheet {
     }
 
     private final FrameLayout host;
+    private final Consumer<Boolean> visibility;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Prompt<?> active;
 
-    public SiteAccessApprovalSheet(FrameLayout host) { this.host = Objects.requireNonNull(host); }
+    public SiteAccessApprovalSheet(FrameLayout host) { this(host, ignored -> {}); }
+
+    public SiteAccessApprovalSheet(FrameLayout host, Consumer<Boolean> visibility) {
+        this.host = Objects.requireNonNull(host);
+        this.visibility = Objects.requireNonNull(visibility);
+    }
 
     /** Shows one pending request. Exact origin and request validity are established by the caller. */
     public <T> CompletableFuture<Outcome<T>> show(String exactOrigin, String reason, BooleanSupplier ownerPresent,
@@ -87,8 +94,13 @@ public final class SiteAccessApprovalSheet {
             return CompletableFuture.completedFuture(new Outcome<>(DEFAULT, null, Refusal.INVALID));
         }
         var prompt = new Prompt<>(exactOrigin, reason, ownerPresent, passkey);
+        visibility.accept(true);
         active = prompt;
-        prompt.attach();
+        try { prompt.attach(); }
+        catch (RuntimeException failure) {
+            prompt.decision.dismiss();
+            throw failure;
+        }
         return prompt.result;
     }
 
@@ -254,6 +266,7 @@ public final class SiteAccessApprovalSheet {
             for (var hidden : background) {
                 hidden.view().setImportantForAccessibility(hidden.importance());
             }
+            visibility.accept(false);
             Refusal refusal = failure == null ? null : switch (failure) {
                 case DECLINED -> Refusal.DECLINED;
                 case TIMEOUT -> Refusal.TIMEOUT;

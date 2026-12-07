@@ -73,6 +73,7 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
             verifyTheme(activity, true);
             passkeyWindowFocusKeepsTheKitSession(activity);
             panePausesWhenPromptOwnershipEnds(activity);
+            io.github.mymayankyadav.lemma.browser.session.SiteAccessBindingInstrumentation.run(this, activity);
             detachingCancelsSigning(activity);
             SiteAccessAuditInstrumentationChecks.run(getTargetContext());
             SiteAccessStoreInstrumentationChecks.run(getTargetContext());

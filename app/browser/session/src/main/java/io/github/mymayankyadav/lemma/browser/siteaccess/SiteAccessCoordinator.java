@@ -312,18 +312,24 @@ public final class SiteAccessCoordinator {
                 }
                 record(Event.GRANT, pending.session.id, pending.origin, selected.level, selected.duration,
                         pending.source, null);
+                // Core stores the final DeviceResult, so the phone must already be able to honor it.
+                if (!validApproval(pending, selected, statement)
+                        || !store.activate(proof, pending.session.id, policy.defaultsRevision(), clock.instant().getEpochSecond())) {
+                    throw new IllegalStateException("Cannot activate the approved site grant");
+                }
             }
             mirrorAttempted = true;
             gateway.mirrorGrant(pending.key.id, pending.session.id, proof, () -> {
-                synchronized (this) { return validApproval(pending, selected, statement); }
+                synchronized (this) {
+                    var saved = snapshot(pending.session);
+                    return live(pending) && !saved.revokedGrantIds().contains(statement.grantId())
+                            && saved.grants().contains(proof);
+                }
             });
             synchronized (this) {
-                if (validApproval(pending, selected, statement)
-                        && store.activate(proof, pending.session.id, policy.defaultsRevision(), clock.instant().getEpochSecond())
-                        && !revokingIds.contains(statement.grantId()) && live(pending)) {
-                    finish(pending, new Result(selected, statement.grantId(), null));
-                    return;
-                }
+                // No fallible activation write may follow Core's immutable final answer.
+                finish(pending, new Result(selected, statement.grantId(), null));
+                return;
             }
         } catch (Exception unavailable) {
             // Continue through the common rollback before reporting the refusal.
@@ -413,6 +419,7 @@ public final class SiteAccessCoordinator {
         var sites = new HashMap<String, SiteEntry>();
         for (var site : installed.values()) {
             SiteStatus status = revokingOrigins.contains(site.origin) ? SiteStatus.REVOKING : SiteStatus.ACTIVE;
+            if (status == SiteStatus.ACTIVE && gateway.installedSiteBlocked(site.origin)) continue;
             sites.put(site.origin, new SiteEntry(site.origin, SiteSource.INSTALLED, site.level, Duration.INSTALLED,
                     null, null, status));
         }
@@ -444,6 +451,15 @@ public final class SiteAccessCoordinator {
 
     /** Establish the local fence at receipt, before handing off the durable write or gateway work. */
     public synchronized CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session) {
+        return revoke(selector, source, session, false);
+    }
+
+    /** Core already tightened this authenticated operation; the command receiver sends its signed acknowledgment. */
+    public synchronized CompletableFuture<RevokeResult> revokeFromCommand(Revocation selector, Source source, Session session) {
+        return revoke(selector, source, session, true);
+    }
+
+    private CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session, boolean fromCommand) {
         Objects.requireNonNull(selector);
         if ((source != Source.PHONE && source != Source.WEB && source != Source.IPAD)
                 || (selector.grantId == null) == (selector.installedOrigin == null)
@@ -455,14 +471,15 @@ public final class SiteAccessCoordinator {
         else revokingOrigins.add(selector.installedOrigin);
         var result = new CompletableFuture<RevokeResult>();
         try {
-            worker.execute(() -> applyRevoke(selector, source, session, result));
+            worker.execute(() -> applyRevoke(selector, source, session, fromCommand, result));
         } catch (RuntimeException unavailable) {
             result.completeExceptionally(unavailable);
         }
         return result;
     }
 
-    private void applyRevoke(Revocation selector, Source source, Session session, CompletableFuture<RevokeResult> result) {
+    private void applyRevoke(Revocation selector, Source source, Session session, boolean fromCommand,
+            CompletableFuture<RevokeResult> result) {
         try {
             synchronized (this) {
                 String origin = selector.installedOrigin;
@@ -486,7 +503,7 @@ public final class SiteAccessCoordinator {
                 }
                 record(Event.REVOCATION, session == null ? null : session.id, origin, level, duration, source, null);
             }
-            gateway.mirrorRevocation(selector, source);
+            if (!fromCommand) gateway.mirrorRevocation(selector, source);
             synchronized (this) {
                 if (selector.grantId != null) {
                     revokingIds.remove(selector.grantId);
