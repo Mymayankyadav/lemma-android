@@ -12,13 +12,12 @@ import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.ScrollDirection
 import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.agent.StepResult
-import org.lemma.browser.approvals.GeckoDriveSeat
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
 /** Adapts the fixed Core command vocabulary to the Kit's guarded seat. */
 class GeckoKitCommands(
-    private val guardedSeat: () -> GeckoDriveSeat?,
+    private val guardedSeat: () -> GeckoKitSeat?,
     private val pauseSeat: () -> Unit,
     private val history: GeckoKitHistory?,
     private val allowHistory: () -> Boolean,
@@ -36,14 +35,17 @@ class GeckoKitCommands(
                 Kind.SNAPSHOT, Kind.NEXT -> {
                     require(args.length() == 0)
                     snapshot = null
-                    seat.read().thenApply { page ->
+                    seat.read(work).thenApply { page ->
                         if (!work.active().asBoolean) Outcome.refused("owner_required")
                         else project(work, page.data)
                     }
                 }
                 Kind.TABS -> {
                     require(args.length() == 0)
-                    seat.listTabs().thenApply { tabs -> list("tabs", "tabs", tabs.map { it.id to it.title }) }
+                    seat.listTabs(work).thenApply { tabs ->
+                        if (!work.active().asBoolean) Outcome.refused("owner_required")
+                        else list("tabs", "tabs", tabs.map { it.id to it.title })
+                    }
                 }
                 Kind.HISTORY -> {
                     require(args.length() == 1)
@@ -126,7 +128,7 @@ class GeckoKitCommands(
         return Outcome.done(JSONObject().put("kind", "snapshot").put("document", document))
     }
 
-    private fun run(work: Work, seat: GeckoDriveSeat, args: JSONObject): CompletableFuture<Outcome> {
+    private fun run(work: Work, seat: GeckoKitSeat, args: JSONObject): CompletableFuture<Outcome> {
         if (work.permit().mode() != Mode.DRIVE) return completed(Outcome.refused("denied"))
         val ref = WireValues.text(args, "snapshot_ref")
         require(WireValues.opaque(ref) && args.length() == 2)
@@ -179,7 +181,7 @@ class GeckoKitCommands(
             }
         }
         snapshot = null
-        return if (work.active().asBoolean) seat.run(typed).thenApply { results -> stepResult(results, typed.size) }
+        return if (work.active().asBoolean) seat.run(work, typed).thenApply { results -> stepResult(results, typed.size) }
             else completed(Outcome.refused("owner_required"))
     }
 

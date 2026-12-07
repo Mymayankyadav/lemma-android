@@ -1,0 +1,145 @@
+package io.github.mymayankyadav.lemma.browser.session.fixture;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Gateway;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Pause;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Started;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Lease;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Recipient;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Runs in a disposable, unlocked Android fixture app. */
+public final class BrowserSessionPresetInstrumentation extends Instrumentation {
+    @Override public void onCreate(Bundle options) {
+        super.onCreate(options);
+        start();
+    }
+
+    @Override public void onStart() {
+        var result = new Bundle();
+        int status = Activity.RESULT_CANCELED;
+        FixtureActivity activity = null;
+        try {
+            activity = (FixtureActivity) startActivitySync(new Intent(getTargetContext(), FixtureActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            verifyPresetSelection(activity);
+            result.putString("stream", "A8_BROWSER_PRESET_PASS");
+            status = Activity.RESULT_OK;
+        } catch (RuntimeException | AssertionError failed) {
+            result.putString("stream", failed.toString());
+        } finally {
+            if (activity != null) runOnMainSync(activity::finish);
+            finish(status, result);
+        }
+    }
+
+    private void verifyPresetSelection(FixtureActivity activity) {
+        var visible = new AtomicBoolean();
+        long deadline = SystemClock.uptimeMillis() + 5_000;
+        do {
+            runOnMainSync(() -> visible.set(activity.pane.visibleAndUnlocked()));
+            if (!visible.get()) SystemClock.sleep(25);
+        } while (!visible.get() && SystemClock.uptimeMillis() < deadline);
+        check(visible.get(), "The fixture browser did not become focused and unlocked");
+
+        var request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.DRIVE,
+                "chat_start", null, List.of(), "Compare public catalogue prices", 15, Instant.now().plusSeconds(60));
+        String editedTask = "Compare the public fixture catalogue";
+        runOnMainSync(() -> {
+            activity.pane.request(request);
+            var task = findLabel(activity.pane, request.task());
+            check(task instanceof android.widget.EditText, "The setup task field was not shown");
+            ((android.widget.EditText) task).setText(editedTask);
+            click(activity.pane, "Allow history search");
+        });
+        waitForIdleSync();
+        runOnMainSync(() -> click(activity.pane, "Shopping"));
+        waitForIdleSync();
+        runOnMainSync(() -> {
+            check(activity.pane.visibleAndUnlocked(), "Opening a preset withdrew browser focus");
+            click(activity.pane, "Start");
+            var selected = activity.submitted;
+            check(selected != null && selected.preset().equals("shopping") && request.id().equals(selected.request())
+                            && selected.task().equals(editedTask) && selected.history(),
+                    "Changing the preset lost the task, history consent or selected preset");
+        });
+    }
+
+    private static void click(View root, String label) {
+        View target = findLabel(root, label);
+        check(target != null, "Could not find " + label + " in the focused browser");
+        target.performClick();
+    }
+
+    private static View findLabel(View view, String label) {
+        if (view.isShown() && view instanceof TextView text && label.contentEquals(text.getText())) return view;
+        if (view instanceof ViewGroup parent) {
+            for (int index = 0; index < parent.getChildCount(); index++) {
+                var match = findLabel(parent.getChildAt(index), label);
+                if (match != null) return match;
+            }
+        }
+        return null;
+    }
+
+    private static void check(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+
+    public static final class FixtureActivity extends Activity implements Gateway {
+        private BrowserSessionPane pane;
+        private Setup submitted;
+
+        @Override protected void onCreate(Bundle saved) {
+            super.onCreate(saved);
+            pane = new BrowserSessionPane(this, this, work -> CompletableFuture.completedFuture(Outcome.refused("denied")));
+            setContentView(pane);
+        }
+
+        @Override protected void onResume() {
+            super.onResume();
+            pane.setResumed(true);
+        }
+
+        @Override protected void onPause() {
+            pane.setResumed(false);
+            super.onPause();
+        }
+
+        @Override protected void onDestroy() {
+            pane.close();
+            super.onDestroy();
+        }
+
+        @Override public void onTopResumedActivityChanged(boolean top) { pane.setTopResumed(top); }
+
+        @Override public CompletableFuture<Started> start(Setup selection) {
+            submitted = selection;
+            return CompletableFuture.completedFuture(null);
+        }
+        @Override public CompletableFuture<Started> resume(Started paused) { throw new AssertionError("Unexpected resume"); }
+        @Override public CompletableFuture<UUID> approveAttach(UUID session, String reference, UUID request, UUID client) {
+            throw new AssertionError("Unexpected attach");
+        }
+        @Override public Lease connect(Permit permit, Recipient kit) { throw new AssertionError("Unexpected connection"); }
+        @Override public void pause(UUID session, Pause reason) {}
+        @Override public void stop() {}
+    }
+}

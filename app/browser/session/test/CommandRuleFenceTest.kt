@@ -1,0 +1,116 @@
+package io.github.mymayankyadav.lemma.browser.session
+
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Claimed
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Queued
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
+import org.json.JSONObject
+import org.lemma.browser.agent.DriveAudit
+import org.lemma.browser.agent.DriveBrowser
+import org.lemma.browser.agent.DriveGuard
+import org.lemma.browser.agent.DriveRuleInputs
+import org.lemma.browser.agent.DriveScheduler
+import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.DriveTab
+import org.lemma.browser.agent.GuardLease
+import org.lemma.browser.agent.PauseReason
+import org.lemma.browser.agent.PreparedBrowserStep
+import org.lemma.browser.agent.ScrollDirection
+import org.lemma.browser.agent.StepContext
+import org.lemma.browser.agent.StepOutcome
+import org.lemma.browser.agent.StepRunner
+import org.lemma.browser.rules.Preset
+import org.lemma.browser.rules.RuleDefaults
+import org.lemma.browser.rules.RuleEngine
+import org.lemma.browser.rules.RuleRequest
+import java.net.URI
+import java.time.Instant
+import java.util.ArrayDeque
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Runs the Kit's real StepRunner and DriveRulePolicy against a controlled browser and UI queue. */
+object CommandRuleFenceTest {
+    @JvmStatic fun main(args: Array<String>) {
+        val live = AtomicBoolean(true)
+        val now = Instant.parse("2026-01-01T00:00:00Z")
+        val id = UUID.randomUUID()
+        val owner = UUID.randomUUID()
+        val phone = UUID.randomUUID()
+        val session = UUID.randomUUID()
+        val client = UUID.randomUUID()
+        val grant = UUID.randomUUID()
+        val expires = now.plusSeconds(20)
+        val command = Queued(id, owner, phone, UUID.randomUUID(), session, grant, 7, 1, 1, Kind.ACT, now, expires, "nonce")
+        val claim = Claimed(id, phone, session, 1, Kind.ACT, now, expires, "nonce", JSONObject())
+        val work = Work(command, claim, Permit(Mode.DRIVE, session, client, grant, 7, expires)) { live.get() }
+        val fence = CommandRuleFence()
+        val defaults = RuleDefaults.bundled()
+        val policy = fence.policy(RuleEngine(defaults), { origin, action ->
+            DriveRuleInputs(RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision,
+                origin, action, Preset.STANDARD), approvedInSetup = true)
+        }) { null }
+
+        val first = DriveStep.Scroll(ScrollDirection.DOWN)
+        val second = DriveStep.Scroll(ScrollDirection.UP)
+        val effects = mutableListOf<DriveStep>()
+        val audited = mutableListOf<StepOutcome>()
+        val browser = object : DriveBrowser {
+            override fun isAvailable() = true
+            override fun tabs(): List<DriveTab> = emptyList()
+            override fun prepare(step: DriveStep) = CompletableFuture.completedFuture<PreparedBrowserStep?>(
+                object : PreparedBrowserStep {
+                    override val context = StepContext(step, "t1", URI("https://general.fixture.invalid/"))
+                },
+            )
+            override fun perform(step: PreparedBrowserStep, stillAuthorized: () -> Boolean): CompletableFuture<Boolean> {
+                check(stillAuthorized())
+                effects.add(step.context.step)
+                return CompletableFuture.completedFuture(true)
+            }
+            override fun cancelInput() = Unit
+        }
+        val secondGuard = CompletableFuture<GuardLease?>()
+        var armed = 0
+        var canceled = 0
+        val lease = object : GuardLease {
+            override fun finish() = CompletableFuture.completedFuture(true)
+            override fun cancel() { canceled++ }
+        }
+        val guard = DriveGuard {
+            armed++
+            if (it.step === second) secondGuard else CompletableFuture.completedFuture(lease)
+        }
+        val ui = ArrayDeque<() -> Unit>()
+        val scheduler = object : DriveScheduler {
+            override fun nowMillis() = 0L
+            override fun after(delayMillis: Long, action: () -> Unit): AutoCloseable {
+                if (delayMillis == 0L) dispatch(action)
+                return AutoCloseable {}
+            }
+            override fun dispatch(action: () -> Unit) { ui.addLast(action) }
+        }
+        fun drainUi() {
+            while (ui.isNotEmpty()) ui.removeFirst().invoke()
+        }
+
+        val runner = StepRunner(browser, policy, guard, DriveAudit { audited.add(it.outcome) }, scheduler)
+        check(runner.giveBack())
+        val result = fence.run(work) { runner.run(listOf(first, second)) }
+        drainUi()
+        check(armed == 2 && effects == listOf(first) && !result.isDone)
+
+        secondGuard.complete(lease)
+        Thread { live.set(false) }.apply { start(); join() }
+        scheduler.dispatch { runner.pause(PauseReason.LEFT) }
+        drainUi()
+
+        check(effects == listOf(first) && canceled == 1) { "An armed step executed after its gateway lease was revoked" }
+        check(audited == listOf(StepOutcome.APPLIED, StepOutcome.PAUSED))
+        check(result.join().map { it.outcome } == audited) { "Revocation lost the applied first step's receipt" }
+        println("A8_COMMAND_RULE_FENCE_PASS")
+    }
+}

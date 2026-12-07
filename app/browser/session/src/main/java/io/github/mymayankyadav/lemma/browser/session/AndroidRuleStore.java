@@ -16,14 +16,23 @@ import org.json.JSONObject;
 
 /** App-private storage for accepted permanent rules and their replay boundary. */
 public final class AndroidRuleStore implements RuleStore.PermanentRules {
+    private static final Object TRANSACTIONS = new Object();
     private final SharedPreferences prefs;
 
     public AndroidRuleStore(Context context) {
-        prefs = context.getApplicationContext().getSharedPreferences("lemma.browser.rules", Context.MODE_PRIVATE);
+        this(context.getApplicationContext().getSharedPreferences("lemma.browser.rules", Context.MODE_PRIVATE));
     }
 
+    AndroidRuleStore(SharedPreferences prefs) {
+        this.prefs = java.util.Objects.requireNonNull(prefs);
+    }
+
+    @Override public Object transactionLock() { return TRANSACTIONS; }
+
     @Override public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment enrollment) {
-        return decode(enrollment, prefs.getString(name(enrollment), "{}"));
+        synchronized (TRANSACTIONS) {
+            return decode(enrollment, prefs.getString(name(enrollment), "{}"));
+        }
     }
 
     static Map<RuleStore.Key, RuleStore.Row> decode(RuleStore.Enrollment enrollment, String contents) {
@@ -60,8 +69,10 @@ public final class AndroidRuleStore implements RuleStore.PermanentRules {
 
     @Override @SuppressLint("ApplySharedPref")
     public void replace(RuleStore.Enrollment enrollment, Map<RuleStore.Key, RuleStore.Row> current) {
-        if (!prefs.edit().putString(name(enrollment), encode(enrollment, current)).commit()) {
-            throw new IllegalStateException("Cannot commit browser rules");
+        synchronized (TRANSACTIONS) {
+            if (!prefs.edit().putString(name(enrollment), encode(enrollment, current)).commit()) {
+                throw new IllegalStateException("Cannot commit browser rules");
+            }
         }
     }
 

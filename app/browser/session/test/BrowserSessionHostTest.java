@@ -483,10 +483,7 @@ public final class BrowserSessionHostTest {
     private static void ruleSnapshotKeepsItsExactChoicesAndMembership() throws Exception {
         var defaults = "a".repeat(64);
         var store = new RuleStore(new RuleStore.Enrollment("owner", "phone", "b".repeat(64), defaults, new byte[0]),
-                new RuleStore.PermanentRules() {
-                    public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment pin) { return Map.of(); }
-                    public void replace(RuleStore.Enrollment pin, Map<RuleStore.Key, RuleStore.Row> rows) {}
-                }, Clock.fixed(NOW, ZoneOffset.UTC), ignored -> Decision.ALLOW, ignored -> {});
+                new MemoryRules(Map.of()), Clock.fixed(NOW, ZoneOffset.UTC), ignored -> Decision.ALLOW, ignored -> {});
         String origin = "https://member.fixture.invalid";
         var group = UUID.randomUUID();
         var blocked = new JSONObject().put("action", "read").put("decision", "blocked").put("scopedDecision", "blocked");
@@ -525,10 +522,8 @@ public final class BrowserSessionHostTest {
         var enrollment = new RuleStore.Enrollment("owner", "phone", keyId, "a".repeat(64), spki);
         var later = Clock.fixed(NOW.plusSeconds(300), ZoneOffset.UTC);
         var rejected = new ArrayList<RuleStore.Rejected>();
-        var store = new RuleStore(enrollment, new RuleStore.PermanentRules() {
-            public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment current) { return Map.of(); }
-            public void replace(RuleStore.Enrollment current, Map<RuleStore.Key, RuleStore.Row> output) {}
-        }, later, key -> Decision.BLOCKED, rejected::add);
+        var store = new RuleStore(enrollment, new MemoryRules(Map.of()), later,
+                key -> Decision.BLOCKED, rejected::add);
         var group = UUID.randomUUID();
         String member = "https://member.fixture.invalid";
         String unrelated = "https://unrelated.fixture.invalid";
@@ -571,12 +566,9 @@ public final class BrowserSessionHostTest {
         var groupKey = new RuleStore.Key(TargetKind.GROUP, "_" + group, Action.READ, null);
         var signer = Signature.getInstance("SHA256withECDSA");
         var rejected = new ArrayList<RuleStore.Rejected>();
-        var store = new RuleStore(pin, new RuleStore.PermanentRules() {
-            public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment current) {
-                return Map.of(siteKey, new RuleStore.Row(Decision.BLOCKED, java.util.Set.of()));
-            }
-            public void replace(RuleStore.Enrollment current, Map<RuleStore.Key, RuleStore.Row> rows) {}
-        }, Clock.fixed(NOW.plusSeconds(10), ZoneOffset.UTC), ignored -> Decision.BLOCKED, rejected::add);
+        var store = new RuleStore(pin,
+                new MemoryRules(Map.of(siteKey, new RuleStore.Row(Decision.BLOCKED, java.util.Set.of()))),
+                Clock.fixed(NOW.plusSeconds(10), ZoneOffset.UTC), ignored -> Decision.BLOCKED, rejected::add);
 
         var groupEdit = new PolicyEditStatement(keyId, pin.ownerId(), pin.phoneId(), "b".repeat(64),
                 pin.defaultsRevision(), groupKey.kind(), groupKey.target(), Action.READ, Scope.PERMANENT,
@@ -623,6 +615,15 @@ public final class BrowserSessionHostTest {
                 .put("signatureBase64", Base64.getEncoder().encodeToString(signer.sign()));
         return new JSONObject().put("action", "read").put("decision", decision).put("scopedDecision", decision)
                 .put("unsigned", false).put("policyEdit", proof).put("acceptedAt", NOW.plusSeconds(5).toString());
+    }
+
+    private static final class MemoryRules implements RuleStore.PermanentRules {
+        private Map<RuleStore.Key, RuleStore.Row> rows;
+        MemoryRules(Map<RuleStore.Key, RuleStore.Row> initial) { rows = Map.copyOf(initial); }
+        public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment enrollment) { return rows; }
+        public void replace(RuleStore.Enrollment enrollment, Map<RuleStore.Key, RuleStore.Row> updated) {
+            rows = Map.copyOf(updated);
+        }
     }
 
     private static final class Fixture implements Gateway, Surface, AutoCloseable {

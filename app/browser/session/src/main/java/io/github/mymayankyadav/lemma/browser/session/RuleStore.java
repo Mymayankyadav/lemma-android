@@ -58,12 +58,15 @@ public final class RuleStore {
     }
 
     public interface PermanentRules {
+        /** All instances for one backing store must return the same monitor. */
+        default Object transactionLock() { return this; }
         Map<Key, Row> load(Enrollment enrollment);
         void replace(Enrollment enrollment, Map<Key, Row> current);
     }
 
     private final Enrollment enrollment;
     private final PermanentRules persistence;
+    private final Object storageLock;
     private final Clock clock;
     private final Function<Key, Decision> baseline;
     private final Consumer<Rejected> audit;
@@ -77,27 +80,40 @@ public final class RuleStore {
         this.clock = Objects.requireNonNull(clock);
         this.baseline = Objects.requireNonNull(baseline);
         this.audit = Objects.requireNonNull(audit);
-        rows = new HashMap<>(persistence.load(enrollment));
-        rows.keySet().removeIf(key -> key.session() != null);
+        storageLock = Objects.requireNonNull(persistence.transactionLock());
+        synchronized (storageLock) {
+            rows = loadPermanent();
+        }
     }
 
-    public synchronized Decision decision(Key key) {
-        Row row = rows.get(key);
-        return row == null ? base(key) : row.decision();
+    public Decision decision(Key key) {
+        synchronized (storageLock) {
+            Row row = key.session() == null ? loadPermanent().get(key) : rows.get(key);
+            return row == null ? base(key) : row.decision();
+        }
     }
 
-    public synchronized void importEdits(List<Edit> edits) {
-        importEdits(session, edits);
+    public void importEdits(List<Edit> edits) {
+        synchronized (storageLock) {
+            importEdits(session, edits);
+        }
     }
 
-    synchronized Map<Key, Row> importSnapshot(UUID session, List<Edit> edits) {
-        importEdits(session, edits);
-        return Collections.unmodifiableMap(rows);
+    Map<Key, Row> importSnapshot(UUID session, List<Edit> edits) {
+        synchronized (storageLock) {
+            importEdits(session, edits);
+            return Collections.unmodifiableMap(rows);
+        }
     }
 
     private void importEdits(UUID session, List<Edit> edits) {
-        Map<Key, Row> updated = new HashMap<>(rows);
-        if (!Objects.equals(this.session, session)) updated.keySet().removeIf(key -> key.session() != null);
+        // Re-read and verify against durable state under the same lock as the replacement.
+        Map<Key, Row> updated = loadPermanent();
+        if (Objects.equals(this.session, session)) {
+            rows.forEach((key, row) -> {
+                if (key.session() != null) updated.put(key, row);
+            });
+        }
         boolean permanentChanged = false;
         for (Edit edit : edits) {
             Key key = edit.key();
@@ -128,6 +144,12 @@ public final class RuleStore {
         }
         rows = updated;
         this.session = session;
+    }
+
+    private Map<Key, Row> loadPermanent() {
+        Map<Key, Row> permanent = new HashMap<>(persistence.load(enrollment));
+        permanent.keySet().removeIf(key -> key.session() != null);
+        return permanent;
     }
 
     private Decision base(Key key) {

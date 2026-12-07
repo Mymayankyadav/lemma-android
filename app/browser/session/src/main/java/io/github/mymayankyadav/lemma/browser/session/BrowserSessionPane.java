@@ -18,12 +18,12 @@ import android.os.PowerManager;
 import android.text.InputFilter;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.Spinner;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.time.Clock;
@@ -176,12 +176,20 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         task.setFilters(new InputFilter[] { new InputFilter.LengthFilter(200) });
         if (request != null) task.setText(request.task());
         form.addView(task);
-        var preset = new Spinner(activity);
-        preset.setContentDescription("Rules preset");
-        var presets = new ArrayAdapter<>(activity, android.R.layout.simple_spinner_item, PRESET_LABELS);
-        presets.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        preset.setAdapter(presets);
-        form.addView(preset);
+        var presetLabel = new TextView(activity);
+        presetLabel.setText("Rules preset");
+        form.addView(presetLabel);
+        var presets = new RadioGroup(activity);
+        presets.setOrientation(VERTICAL);
+        for (int index = 0; index < PRESETS.length; index++) {
+            var option = new RadioButton(activity);
+            option.setId(View.generateViewId());
+            option.setText(PRESET_LABELS[index]);
+            option.setTag(PRESETS[index]);
+            presets.addView(option);
+            if (index == 0) presets.check(option.getId());
+        }
+        form.addView(presets);
         var duration = new TextView(activity);
         duration.setText("15 minutes");
         form.addView(duration);
@@ -195,8 +203,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             }
             UUID requestId = request == null ? null : request.id();
             UUID clientId = request == null ? null : request.client();
+            View preset = presets.findViewById(presets.getCheckedRadioButtonId());
             var selection = new Setup(mode, requestId, clientId, task.getText().toString(),
-                    PRESETS[preset.getSelectedItemPosition()], history.isChecked());
+                    (String) preset.getTag(), history.isChecked());
             dismissSetup();
             host.start(selection);
         });
