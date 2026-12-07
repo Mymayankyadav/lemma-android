@@ -13,6 +13,7 @@ sources="$here/../../session/src/main/java/io/github/mymayankyadav/lemma/browser
 "${compiler[@]}" -source 17 -target 17 -cp "$LEMMA_JSON_JAR" -d "$classes" \
     "$sources/BrowserSafetyPolicy.java" "$sources/TrustedBrowserPrompt.java" \
     "$sources/../securefill/MaskedFillTarget.java" "$here/MaskedFillTargetTest.java" \
+    "$sources/../securefill/AutofillRequestAuthority.java" \
     "$sources/../securefill/AutofillPromptGate.java" "$here/AutofillPromptGateTest.java" \
     "$here/BrowserSafetyPolicyTest.java" "$here/TrustedBrowserPromptTest.java"
 "$java" -cp "$classes:$LEMMA_JSON_JAR" io.github.mymayankyadav.lemma.browser.session.BrowserSafetyPolicyTest

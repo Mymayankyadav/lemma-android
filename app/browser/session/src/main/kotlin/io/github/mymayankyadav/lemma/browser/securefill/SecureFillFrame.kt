@@ -10,6 +10,7 @@ internal class SecureFillFrame private constructor(
     val bytes: ByteArray,
     val origin: Origin,
     val code: Boolean,
+    val issuedAtMillis: Long,
     val expiresAtMillis: Long,
 ) {
     val site: String = checkNotNull(URI(origin.value).rawAuthority)
@@ -60,7 +61,7 @@ internal class SecureFillFrame private constructor(
                     "\"$key\":" + if (value is String) quote(value) else value.toString()
                 }
                 require(copy.contentEquals(canonical.toByteArray(Charsets.UTF_8)))
-                SecureFillFrame(copy, origin, code, deadline)
+                SecureFillFrame(copy, origin, code, expiration - APPROVAL_LIFETIME, deadline)
             }.getOrNull()
         }
 

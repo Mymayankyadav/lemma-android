@@ -3,13 +3,18 @@ package io.github.mymayankyadav.lemma.browser.securefill
 import android.app.Activity
 import io.github.mymayankyadav.lemma.browser.session.BrowserSafetySettings
 import io.github.mymayankyadav.lemma.browser.session.BrowserSecureFillBinding
+import io.github.mymayankyadav.lemma.browser.session.CommandRuleFence
+import io.github.mymayankyadav.lemma.browser.session.SessionPage
 import io.github.mymayankyadav.lemma.browser.session.TrustedBrowserPrompt
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveAudit
+import org.lemma.browser.agent.DriveAuditEvent
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRulePolicy
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
+import org.lemma.browser.agent.RequestField
+import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepResult
 import org.lemma.browser.agent.payment.PaymentHandover
 import org.lemma.browser.approvals.GeckoDriveSeat
@@ -55,21 +60,37 @@ internal object SecureFillKitAdapter {
     }
     internal interface ApprovalFrame { fun bytes(): ByteArray }
     internal class ApprovalSignature(der: ByteArray) {
+        init { require(der.size in 8..72) }
         private val der = der.copyOf()
         fun bytes(): ByteArray = der.copyOf()
     }
     internal fun interface ApprovalSigner {
         fun sign(frame: ApprovalFrame): CompletionStage<ApprovalSignature?>
     }
+    internal interface ApprovalDetails { val action: ActionClass }
+    internal class ApprovalRequest(val method: String, val destination: URI, body: List<RequestField> = emptyList()) {
+        private val fields = body.toList()
+    }
+    internal class DriveApprovalMetadata(val details: ApprovalDetails, val request: ApprovalRequest)
+    internal fun interface ApprovalMetadataProvider {
+        fun metadata(context: StepContext): DriveApprovalMetadata?
+    }
+    internal interface SecureFillEvidence {
+        val stepSummaryDigest: String
+        val signature: String
+    }
+    internal interface VerifiedApprovalProof {
+        val frameSha256: String
+        val signature: ApprovalSignature
+    }
 
-    @Suppress("UNUSED_PARAMETER")
     fun createSeat(
         activity: Activity,
         runtime: GeckoRuntime,
         extension: WebExtension,
         initialPage: URI,
         theme: LemmaColors,
-        policy: DriveRulePolicy,
+        policy: CommandRuleFence.PolicyInputs,
         guard: DriveGuard,
         audit: DriveAudit,
         allowsUri: (URI) -> Boolean,
@@ -79,11 +100,31 @@ internal object SecureFillKitAdapter {
         paymentHandover: PaymentHandover?,
         browserPorts: () -> BrowserPorts?,
     ): GeckoDriveSeat {
-        // The current Kit has the owner payment boundary. It cannot dispatch B23/B25 yet.
-        // At the pin update, install these ports with withSecureFill and ApprovalAuthority here.
-        return GeckoDriveSeat(activity, runtime, extension, initialPage, theme, policy, guard, audit, allowsUri,
-            receiveDownload, onTabSession, onStop, paymentHandover, true)
+        val passkeyEnabled = BrowserSafetySettings.featureEnabled(activity)
+        val metadata = ApprovalMetadataProvider { context ->
+            policy.approvalFrom(context) { target -> browserPorts()?.approvalMetadata(target) }
+        }
+        val kitPolicy = createPolicy(policy, metadata, passkeyEnabled)
+        // The pin update attaches B23 SecureFill and B25 ApprovalAuthority at this constructor.
+        return GeckoDriveSeat(activity, runtime, extension, initialPage, theme, kitPolicy, guard, audit, allowsUri,
+            receiveDownload, onTabSession, onStop, paymentHandover, true, passkeyEnabled)
     }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun createPolicy(inputs: CommandRuleFence.PolicyInputs, metadata: ApprovalMetadataProvider,
+        passkeyEnabled: Boolean): DriveRulePolicy =
+        DriveRulePolicy(inputs.engine, inputs.rules, inputs.expectedScriptWrite, inputs.classifyTarget)
+        // B25's constructor additionally takes metadata::metadata and the same passkeyEnabled flag.
+
+    @Suppress("UNUSED_PARAMETER")
+    fun auditProof(event: DriveAuditEvent): ApprovalAuditProof? = null
+        // The pinned event has no proof. Use event.secureFillEvidence and event.approval at the pin update.
+
+    fun auditProof(evidence: SecureFillEvidence): ApprovalAuditProof =
+        ApprovalAuditProof.fromBase64(evidence.stepSummaryDigest, evidence.signature)
+
+    fun auditProof(evidence: VerifiedApprovalProof): ApprovalAuditProof =
+        ApprovalAuditProof(evidence.frameSha256, evidence.signature.bytes())
 
     @Suppress("UNUSED_PARAMETER")
     fun parseSecureFill(target: ElementRef, kind: String): DriveStep? = null
@@ -106,6 +147,7 @@ internal class BrowserPorts private constructor(
     private val passwords: AndroidPasswordFill,
     private val commandActive: () -> Boolean,
     private val settings: BrowserSafetySettings,
+    private val trustedApprovalPlan: (CommandRuleFence.ApprovalTarget) -> SecureFillKitAdapter.DriveApprovalMetadata?,
 ) : AutoCloseable {
     private val sms = lazy(LazyThreadSafetyMode.NONE) { SmsCodeSource(activity) }
     private val sheet = SecureFillSheet(activity)
@@ -171,6 +213,17 @@ internal class BrowserPorts private constructor(
 
     fun enrolledPublicKey(): PublicKey? = approval.enrolledPublicKey()
 
+    fun approvalMetadata(target: CommandRuleFence.ApprovalTarget): SecureFillKitAdapter.DriveApprovalMetadata? {
+        val rule = target.rule
+        val action = rule.action.wireName
+        if (!current() || rule.sessionId != binding.permit.session().toString() ||
+            !settings.allowsPasskey(rule.origin.value, action)) return null
+        val plan = trustedApprovalPlan(target) ?: return null
+        val destination = SessionPage.origin(plan.request.destination) ?: return null
+        return plan.takeIf { it.details.action == rule.action && current() &&
+            settings.allowsPasskey(rule.origin.value, action) && settings.allowsPasskey(destination.value, action) }
+    }
+
     fun allows(origin: Origin, action: ActionClass): Boolean = when (action) {
         ActionClass.SECRET_FILL_CODE -> allowsCode(origin)
         ActionClass.SECRET_FILL_PASSWORD -> allowsPassword(origin)
@@ -209,7 +262,10 @@ internal class BrowserPorts private constructor(
 
     companion object {
         fun create(activity: Activity, binding: BrowserSecureFillBinding, passwordFill: AndroidPasswordFill,
-            commandActive: () -> Boolean, settings: BrowserSafetySettings): BrowserPorts =
-            BrowserPorts(activity, binding, passwordFill, commandActive, settings)
+            commandActive: () -> Boolean, settings: BrowserSafetySettings,
+            trustedApprovalPlan: (CommandRuleFence.ApprovalTarget) -> SecureFillKitAdapter.DriveApprovalMetadata? = { null }): BrowserPorts =
+            BrowserPorts(activity, binding, passwordFill, commandActive, settings, trustedApprovalPlan).also {
+                it.approval.prepareEnrollment()
+            }
     }
 }

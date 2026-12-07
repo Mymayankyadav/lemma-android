@@ -8,6 +8,12 @@ public final class SmsCodeExtractorTest {
                 "A/c ending 5029 OTP is 062491 for signing in. Balance INR 28500.00.");
         code("Hindi bank account and amount", "081642",
                 "खाते के अंतिम अंक २२८१। बैंक सत्यापन के लिए आपका ओ.टी.पी. ०८१६४२ है। राशि ₹२५०० है।");
+        code("English bank rupee abbreviation and decimal amount", "493017",
+                "Your OTP for Rs. 1,999.00 is 493017. Do not share.");
+        code("English bank purchase described before the OTP", "493017",
+                "OTP for a purchase of INR 1,999.00 on your card is 493017.");
+        code("Hindi bank rupee abbreviation and decimal amount", "493017",
+                "आपका ओटीपी रु. १९९९.०० के भुगतान के लिए ४९३०१७ है।");
         code("English railway train, PNR and booking reference", "704561",
                 "Train 12875 OTP for railway login: 704561. PNR 4617290055, booking ref 58095.");
         code("Hindi railway with code before label", "90571628",
@@ -45,6 +51,15 @@ public final class SmsCodeExtractorTest {
         absent("standalone PIN in the OTP sentence", "OTP requested; your PIN is 4826");
         absent("standalone Hindi PIN in a code sentence", "कोड के लिए आपका पिन ४५६७ है");
         absent("unlabelled number after an OTP sentence", "The OTP is in the app. Contact us on 482910.");
+        absent("unlabelled number after a real sentence break following a decimal amount",
+                "The OTP is in your bank app for Rs. 1,999.00. Contact us on 482910.");
+        absent("PIN in the same sentence as an amount and an OTP mention",
+                "For OTP requests about Rs. 1,999.00 your PIN is 4826");
+        absent("card number after a payment qualifier",
+                "OTP for a purchase of INR 1,999.00 on your card number is 4826.");
+        absent("card PIN after an OTP mention",
+                "Someone requested an OTP and the PIN for a purchase of INR 1,999.00 on your card is 4826.");
+        absent("Hindi amount with no code", "ओटीपी के बिना राशि रु. ४९३०१७ है।");
         absent("missing message", null);
         System.out.println("A19_SMS_EXTRACTION_PASS");
     }

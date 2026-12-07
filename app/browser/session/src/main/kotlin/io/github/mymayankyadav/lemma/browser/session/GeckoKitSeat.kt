@@ -117,7 +117,7 @@ class GeckoKitSeat(
 
     internal fun listTabs(work: Work) = fence.run(work) { seat.listTabs() }
 
-    internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work) { seat.run(steps) }
+    internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work, steps) { seat.run(steps) }
 
     override fun close() {
         if (closed) return

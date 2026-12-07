@@ -23,13 +23,16 @@ import static io.github.mymayankyadav.lemma.gateway.WireValues.*;
 /** Binds the Kit's scoped rules to the owner-authenticated Core policy snapshot. */
 public final class BrowserRuleSnapshot {
     private final Map<RuleStore.Key, RuleStore.Row> rules;
+    private final Map<RuleStore.Key, Decision> effective;
     private final UUID session;
     private final String revision;
     private final Map<String, List<String>> groups;
 
-    private BrowserRuleSnapshot(Map<RuleStore.Key, RuleStore.Row> rules, UUID session, String revision,
+    private BrowserRuleSnapshot(Map<RuleStore.Key, RuleStore.Row> rules, Map<RuleStore.Key, Decision> effective,
+            UUID session, String revision,
             Map<String, List<String>> groups) {
         this.rules = rules;
+        this.effective = effective;
         this.session = session;
         this.revision = revision;
         this.groups = groups;
@@ -70,6 +73,7 @@ public final class BrowserRuleSnapshot {
             }
             var groups = groups(response.groups());
             var edits = new ArrayList<RuleStore.Edit>();
+            var effective = new HashMap<RuleStore.Key, Decision>();
             var targets = policy.getJSONArray("targets");
             for (int i = 0; i < targets.length(); i++) {
                 var row = targets.getJSONObject(i);
@@ -81,10 +85,11 @@ public final class BrowserRuleSnapshot {
                 };
                 if (kind == TargetKind.SITE) checkOrigin(target);
                 else if (!target.matches("_[0-9a-f-]{36}")) throw new IllegalArgumentException("Invalid group id");
-                readEdits(edits, row.getJSONArray("permanent"), kind, target, null);
-                if (session != null) readEdits(edits, row.getJSONArray("session"), kind, target, session);
+                readEdits(edits, effective, row.getJSONArray("permanent"), kind, target, null);
+                if (session != null) readEdits(edits, effective, row.getJSONArray("session"), kind, target, session);
             }
-            return new BrowserRuleSnapshot(store.importSnapshot(beforeFetch, session, edits), session, revision, groups);
+            return new BrowserRuleSnapshot(store.importSnapshot(beforeFetch, session, edits), effective,
+                    session, revision, groups);
         } catch (JSONException | RuntimeException malformed) {
             throw new IOException("Invalid browser rule snapshot", malformed);
         }
@@ -106,7 +111,9 @@ public final class BrowserRuleSnapshot {
 
     private Decision decision(RuleStore.Key key) {
         var row = rules.get(key);
-        return row == null ? null : row.decision();
+        var restriction = effective.get(key);
+        if (row == null) return restriction;
+        return restriction == null || row.decision().ordinal() < restriction.ordinal() ? row.decision() : restriction;
     }
 
     private static Map<String, List<String>> groups(JSONArray rows) throws JSONException {
@@ -124,27 +131,30 @@ public final class BrowserRuleSnapshot {
         return indexed;
     }
 
-    private static void readEdits(List<RuleStore.Edit> edits, JSONArray choices, TargetKind kind, String target,
+    private static void readEdits(List<RuleStore.Edit> edits, Map<RuleStore.Key, Decision> effective,
+            JSONArray choices, TargetKind kind, String target,
             UUID session) throws JSONException {
         for (int i = 0; i < choices.length(); i++) {
             var row = choices.getJSONObject(i);
             String wireAction = text(row, "action");
             if (BrowserSafetyPolicy.isPasskeyAction(wireAction)) continue;
             final Action action = action(wireAction);
-            if (!row.has("scopedDecision")) {
-                // OS-L28 publishes effective legacy decisions. Keep every tightening,
-                // but an inherited/effective proof cannot authorize a scoped relaxation.
-                var effective = decision(text(row, "decision"));
-                edits.add(new RuleStore.Edit(new RuleStore.Key(kind, target, action, session),
-                        effective, null, null, null));
-                continue;
+            var key = new RuleStore.Key(kind, target, action, session);
+            final Decision choice;
+            final boolean scoped = row.has("scopedDecision");
+            if (!scoped) {
+                // OS-L28 includes null defaults and inherited choices. They constrain this
+                // authenticated snapshot, but are not durable edits to an exact site/group.
+                if (row.isNull("decision")) continue;
+                choice = decision(text(row, "decision"));
+                effective.merge(key, choice, (first, second) ->
+                        first.ordinal() < second.ordinal() ? first : second);
+            } else {
+                if (row.isNull("scopedDecision")) continue;
+                choice = decision(text(row, "scopedDecision"));
             }
-            String scopedDecision = row.optString("scopedDecision", null);
-            if (scopedDecision == null || row.isNull("scopedDecision")) continue;
             // Group membership is applied when looking up an origin. An inherited restriction
             // must not overwrite the saved choice at this exact target and scope.
-            var decision = decision(scopedDecision);
-            var key = new RuleStore.Key(kind, target, action, session);
             var proof = row.optJSONObject("policyEdit");
             if (proof != null && Boolean.FALSE.equals(row.opt("unsigned"))) {
                 try {
@@ -152,17 +162,17 @@ public final class BrowserRuleSnapshot {
                     var parsed = PolicyEditStatement.parse(raw);
                     // Core may report an inherited group proof in a site row.
                     if (parsed.targetKind() == kind && parsed.target().equals(target)
-                            && parsed.action() == action && parsed.to() == decision) {
+                            && parsed.action() == action && parsed.to() == choice) {
                         String signature = text(proof, "signatureBase64");
                         Instant accepted = time(row, "acceptedAt");
-                        edits.add(new RuleStore.Edit(key, decision, parsed.policyRevision(), raw, signature, accepted));
+                        edits.add(new RuleStore.Edit(key, choice, parsed.policyRevision(), raw, signature, accepted));
                         continue;
                     }
                 } catch (JSONException | RuntimeException malformedProof) {
                     // A proof that cannot be checked still leaves a possible tightening.
                 }
             }
-            edits.add(new RuleStore.Edit(key, decision, null, null, null));
+            if (scoped) edits.add(new RuleStore.Edit(key, choice, null, null, null));
         }
     }
 

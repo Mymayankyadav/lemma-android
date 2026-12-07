@@ -47,6 +47,9 @@ public final class RuleStoreConcurrencyTest {
         delayedSnapshotCannotUndoAnObservedBlock(true);
         delayedSnapshotCannotUndoAnObservedBlock(false);
         osL28EffectiveBlocksSurviveOnAFreshPhone();
+        osL28NullDefaultsDoNotPreventLoading();
+        osL28InheritedBlocksDoNotBecomeSiteEdits();
+        osL28ExactProofStillPersists();
         System.out.println("A8_RULE_STORE_CONCURRENCY_PASS");
     }
 
@@ -67,11 +70,70 @@ public final class RuleStoreConcurrencyTest {
                 "OS-L28's effective read Block disappeared on a fresh phone");
         check(snapshot.scoped(X.target(), Action.NAVIGATE, false) == Decision.BLOCKED,
                 "OS-L28's effective navigate Block disappeared on a fresh phone");
+        // A separate, explicit owner edit must survive a later effective Allow.
+        store.importEdits(List.of(block(X)));
         choices.getJSONObject(0).put("decision", "allow");
         var unsignedRelaxation = BrowserRuleSnapshot.load(() -> new RulesSnapshot(policy, new JSONArray()), null,
                 fixture.enrollment.defaultsRevision(), store);
         check(unsignedRelaxation.scoped(X.target(), Action.READ, false) == Decision.BLOCKED,
                 "An effective decision without an exact scoped proof relaxed a saved Block");
+    }
+
+    private static void osL28NullDefaultsDoNotPreventLoading() throws Exception {
+        var fixture = new Fixture(ignored -> Decision.ALLOW);
+        var choices = new JSONArray();
+        for (var action : Action.values()) {
+            choices.put(new JSONObject().put("action", action.wireName()).put("decision", JSONObject.NULL));
+        }
+        choices.put(new JSONObject().put("action", "secret.fill.password").put("decision", "passkey"));
+        var target = new JSONObject().put("kind", "site").put("target", X.target())
+                .put("permanent", choices).put("session", new JSONArray());
+        var policy = new JSONObject().put("revision", "d".repeat(64))
+                .put("defaultsRevision", fixture.enrollment.defaultsRevision())
+                .put("targets", new JSONArray().put(target));
+        var snapshot = BrowserRuleSnapshot.load(() -> new RulesSnapshot(policy, new JSONArray()), null,
+                fixture.enrollment.defaultsRevision(), fixture.open());
+        check(snapshot.scoped(X.target(), Action.READ, false) == null,
+                "A null legacy choice should leave the built-in rule in charge");
+        check(fixture.preferences.getAll().isEmpty(), "Null defaults wrote permanent site rules");
+    }
+
+    private static void osL28InheritedBlocksDoNotBecomeSiteEdits() throws Exception {
+        var fixture = new Fixture(ignored -> Decision.ALLOW);
+        String groupId = "12345678-1234-1234-1234-123456789abc";
+        var choices = new JSONArray().put(new JSONObject().put("action", "read").put("decision", "blocked"));
+        var targets = new JSONArray()
+                .put(new JSONObject().put("kind", "group").put("target", "_" + groupId).put("permanent", choices))
+                .put(new JSONObject().put("kind", "site").put("target", X.target()).put("permanent", choices));
+        var policy = new JSONObject().put("revision", "d".repeat(64))
+                .put("defaultsRevision", fixture.enrollment.defaultsRevision()).put("targets", targets);
+        var groups = new JSONArray().put(new JSONObject().put("id", groupId)
+                .put("sites", new JSONArray().put(X.target())));
+        var snapshot = BrowserRuleSnapshot.load(() -> new RulesSnapshot(policy, groups), null,
+                fixture.enrollment.defaultsRevision(), fixture.open());
+        check(snapshot.scoped(X.target(), Action.READ, false) == Decision.BLOCKED,
+                "An inherited restriction must constrain the current snapshot");
+        check(fixture.preferences.getAll().isEmpty(), "An inherited restriction became a durable site/group edit");
+        // Core's next authenticated snapshot reflects the owner's group change. Reopen
+        // the real storage to ensure a synthetic exact-site Block cannot survive it.
+        choices.getJSONObject(0).put("decision", "allow");
+        policy.put("revision", "e".repeat(64));
+        var changed = BrowserRuleSnapshot.load(() -> new RulesSnapshot(policy, groups), null,
+                fixture.enrollment.defaultsRevision(), fixture.open());
+        check(changed.scoped(X.target(), Action.READ, false) == Decision.ALLOW,
+                "Removing the inherited Block still required an unrelated site proof");
+        check(fixture.open().decision(X) == Decision.ALLOW, "Inherited policy contaminated durable owner choices");
+    }
+
+    private static void osL28ExactProofStillPersists() throws Exception {
+        var fixture = new Fixture(ignored -> Decision.BLOCKED);
+        var response = snapshot("f".repeat(64), fixture.enrollment.defaultsRevision(),
+                fixture.proof(Decision.BLOCKED, Decision.ALLOW, "a".repeat(64)));
+        response.policy().getJSONArray("targets").getJSONObject(0).getJSONArray("permanent")
+                .getJSONObject(0).remove("scopedDecision");
+        BrowserRuleSnapshot.load(() -> response, null, fixture.enrollment.defaultsRevision(), fixture.open());
+        check(fixture.open().decision(X) == Decision.ALLOW,
+                "An exact verified policy edit was discarded with the transient effective choices");
     }
 
     private static void unrelatedWritesPreserveTightenings() throws Exception {

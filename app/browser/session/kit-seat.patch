@@ -31,15 +31,16 @@ index c06ad07..5eb1898 100644
 -    initialPage: URI,
 +    private val initialPage: URI,
      theme: LemmaColors,
-@@ -85,2 +85,3 @@ class GeckoDriveSeat(
+@@ -85,2 +85,4 @@ class GeckoDriveSeat(
      paymentHandover: PaymentHandover?,
 +    private val deferOwnerPage: Boolean = false,
++    private val supervisedAutofill: Boolean = false,
  ) : AutoCloseable {
 @@ -94,3 +95,9 @@ class GeckoDriveSeat(
      private val scheduler = AndroidDriveScheduler()
 -    private val gecko = DriveGeckoView(activity)
 +    private val gecko = DriveGeckoView(activity).apply {
-+        if (deferOwnerPage) {
++        if (supervisedAutofill) {
 +            // The supervised host explicitly requests approved virtual fields.
 +            setAutofillEnabled(false)
 +            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS

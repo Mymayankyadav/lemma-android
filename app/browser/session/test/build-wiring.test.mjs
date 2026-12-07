@@ -44,6 +44,16 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
             'lookups/src/main/kotlin/org/lemma/browser/lookups/RecipeRuntime.kt']) {
             assert.ok(readFileSync(join(checkout, path), 'utf8').length > 0, `${path} must be supplied by the pinned Kit`);
         }
+        const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
+        const adapter = readFileSync(join(root,
+            'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/securefill/SecureFillKitAdapter.kt'), 'utf8');
+        // AF1 always defers the first page. That lifecycle choice must not turn off
+        // the owner's native Autofill service when A19's independent flag is off.
+        assert.match(seat, /private val supervisedAutofill: Boolean = false/);
+        assert.match(seat, /if \(supervisedAutofill\) \{[\s\S]*?setAutofillEnabled\(false\)/);
+        assert.doesNotMatch(seat, /if \(deferOwnerPage\) \{[^}]*setAutofillEnabled\(false\)/);
+        assert.match(adapter, /val passkeyEnabled = BrowserSafetySettings\.featureEnabled\(activity\)/);
+        assert.match(adapter, /paymentHandover, true, passkeyEnabled/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');
         const tampered = prepare();
         assert.notEqual(tampered.status, 0);

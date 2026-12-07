@@ -1,5 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.securefill;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 public final class AutofillPromptGateTest {
     public static void main(String[] args) {
         var gate = new AutofillPromptGate("vault/AutofillService", 7, 2_000);
@@ -19,7 +21,42 @@ public final class AutofillPromptGateTest {
         gate.retire();
         gate.inputShown();
         check(!owns(gate, true, "vault/AutofillService", 7, true, false, true), "A delayed callback cannot revive an ended request");
+        dispatchedPromptKeepsOnlyItsLiveHostAuthority();
         System.out.println("A19_AUTOFILL_PROMPT_PASS");
+    }
+
+    private static void dispatchedPromptKeepsOnlyItsLiveHostAuthority() {
+        String provider = "vault/AutofillService";
+        var activeStep = new AtomicBoolean(true);
+        var settingsEnabled = new AtomicBoolean(true);
+        var geckoFocused = new AtomicBoolean(true);
+        var authority = new AutofillRequestAuthority(() -> activeStep.get() && settingsEnabled.get(), geckoFocused::get);
+        var gate = new AutofillPromptGate(provider, 7, 2_000);
+
+        check(authority.canDispatch(), "Starting Android Autofill requires the live Gecko target");
+        gate.inputShown();
+        gate.inputHidden();
+        geckoFocused.set(false);
+        check(!authority.canDispatch(), "A vault window cannot dispatch another Autofill request");
+        check(owns(gate, authority.canMaintainPrompt(), provider, 7, true, false, true),
+                "The verified provider can keep its dispatched request while Gecko loses focus");
+        check(!owns(gate, authority.canMaintainPrompt(), provider, 7, true, false, false),
+                "Losing Gecko focus to another Activity cannot keep the request");
+
+        activeStep.set(false);
+        check(!owns(gate, authority.canMaintainPrompt(), provider, 7, true, false, true), "Stop withdraws the pending picker");
+        activeStep.set(true);
+        check(!authority.canMaintainPrompt(), "A retired step cannot revive when a host becomes available");
+
+        var switchedOff = new AutofillRequestAuthority(settingsEnabled::get, () -> true);
+        check(switchedOff.canDispatch(), "The current password rule permits dispatch");
+        settingsEnabled.set(false);
+        check(!switchedOff.canMaintainPrompt(), "Switching off passwords retires the picker");
+
+        var ended = new AutofillRequestAuthority(() -> true, () -> true);
+        check(ended.canDispatch(), "The active request can dispatch before the operation ends");
+        ended.retire();
+        check(!ended.canMaintainPrompt() && !ended.canDispatch(), "Cancellation or completion retires both capabilities");
     }
 
     private static boolean owns(AutofillPromptGate gate, boolean current, String service, int task,

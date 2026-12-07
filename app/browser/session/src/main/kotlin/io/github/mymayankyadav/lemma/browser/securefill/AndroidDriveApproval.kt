@@ -40,6 +40,7 @@ internal class AndroidDriveApproval(
     private data class Enrollment(
         val registration: ApprovalKeyGateway.Registration,
         val publicKey: PublicKey,
+        val time: ApprovalEnrollmentTime,
     )
 
     private class Attempt(val allowed: () -> Boolean) {
@@ -60,6 +61,7 @@ internal class AndroidDriveApproval(
     @Volatile private var resumed = activity.hasWindowFocus()
     private var pending: Attempt? = null
     private var needsReEnrollment = false
+    private var preparingEnrollment = false
     @Volatile private var closed = false
 
     private val onWindowFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
@@ -84,28 +86,38 @@ internal class AndroidDriveApproval(
 
     fun signStep(bytes: ByteArray, allowed: (String, String) -> Boolean): CompletableFuture<ByteArray?> {
         if (!available()) return CompletableFuture.completedFuture(null)
-        val checked = runCatching {
-            val frame = ApprovalFrame.parse(bytes)
-            val summary = JSONObject(frame.signingBytes().toString(Charsets.UTF_8)).getJSONObject("summary")
+        val frame = runCatching { ApprovalFrame.parse(bytes) }.getOrNull() ?: return CompletableFuture.completedFuture(null)
+        val parsed = runCatching {
+            val envelope = JSONObject(frame.signingBytes().toString(Charsets.UTF_8))
+            val summary = envelope.getJSONObject("summary")
             check(summary.getString("sessionId") == binding.permit.session().toString())
-            Triple(frame, summary.getString("origin"), summary.getString("action"))
+            Triple(envelope.getLong("issuedAtMs"), summary.getString("origin"), summary.getString("action"))
         }.getOrNull() ?: return CompletableFuture.completedFuture(null)
-        val (frame, origin, action) = checked
+        val (issuedAtMillis, origin, action) = parsed
         val enabled = { BrowserFillApprovalPrompt.isCurrent(frame) && allowed(origin, action) }
-        return sign(null, enabled) { enrollment, attempt ->
-            BrowserFillApprovalPrompt.signStep(activity, enrollment.registration, worker, frame, { live(attempt) }) { showing ->
+        return sign(issuedAtMillis, null, enabled) { enrollment, attempt ->
+            BrowserFillApprovalPrompt.signStep(activity, enrollment.registration, worker, frame,
+                { live(attempt) && enrolled() === enrollment }) { showing ->
                 nativeWindowChanged(attempt, showing)
             }
         }
     }
 
     fun signFill(frame: SecureFillFrame, finished: CompletionStage<Unit>, enabled: () -> Boolean) =
-        sign(finished, { enabled() && System.currentTimeMillis() < frame.expiresAtMillis }) { enrollment, attempt ->
+        sign(frame.issuedAtMillis, finished, { enabled() && System.currentTimeMillis() < frame.expiresAtMillis }) { enrollment, attempt ->
             BrowserFillApprovalPrompt.sign(activity, enrollment.registration, worker, frame.bytes,
-                frame.expiresAtMillis, frame.title, frame.site, { live(attempt) }) { showing ->
+                frame.expiresAtMillis, frame.title, frame.site, { live(attempt) && enrolled() === enrollment }) { showing ->
                 nativeWindowChanged(attempt, showing)
             }
         }
+
+    /** Prime the registration from the owner-approved Drive binding, before the Kit can issue a frame. */
+    fun prepareEnrollment() {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (!needsReEnrollment && enrolled() == null && availableForEnrollment() && activity.hasWindowFocus()) {
+            enroll(false)
+        }
+    }
 
     fun enrolledPublicKey(): PublicKey? = enrolled()?.takeIf { available() }?.publicKey
 
@@ -140,6 +152,7 @@ internal class AndroidDriveApproval(
     }
 
     private fun sign(
+        issuedAtMillis: Long,
         finished: CompletionStage<Unit>?,
         allowed: () -> Boolean,
         use: (Enrollment, Attempt) -> CompletableFuture<ApprovalSigner.Result>,
@@ -150,6 +163,14 @@ internal class AndroidDriveApproval(
             return CompletableFuture.completedFuture(null)
         }
         if (finished?.toCompletableFuture()?.isDone == true) return CompletableFuture.completedFuture(null)
+        val enrollment = enrolled()
+        if (!needsReEnrollment && enrollment == null) {
+            prepareEnrollment()
+            return CompletableFuture.completedFuture(null)
+        }
+        if (!needsReEnrollment && enrollment?.time?.accepts(issuedAtMillis) != true) {
+            return CompletableFuture.completedFuture(null)
+        }
         pending = attempt
         attempt.reply.whenComplete { _, _ ->
             if (attempt.reply.isCancelled) main.post { retire(attempt, null) }
@@ -159,54 +180,52 @@ internal class AndroidDriveApproval(
             else main.post { retire(attempt, null) }
         }
         if (live(attempt)) {
-            val enrollment = enrolled()
             when {
-                needsReEnrollment -> askToReEnroll(attempt, use)
+                needsReEnrollment -> askToReEnroll(attempt)
                 enrollment != null -> launch(attempt, enrollment, use)
-                else -> enroll(attempt, false, use)
+                else -> retire(attempt, null)
             }
         }
         return attempt.reply
     }
 
-    private fun enroll(
-        attempt: Attempt,
-        replace: Boolean,
-        use: (Enrollment, Attempt) -> CompletableFuture<ApprovalSigner.Result>,
-    ) {
+    private fun enroll(replace: Boolean, attempt: Attempt? = null) {
+        if (preparingEnrollment) {
+            attempt?.let { retire(it, null) }
+            return
+        }
+        preparingEnrollment = true
         val connection = binding.connection
         val credentials = connection.binding()
+        val authorized = { !closed && attempt?.reply?.isDone != true && binding.current() }
         worker.execute {
             val result = runCatching {
-                check(!attempt.reply.isDone && binding.current())
+                check(authorized())
                 val devices = DeviceKeyGateway.create(activity, CoreAccess.ORIGIN, credentials.key(), true)
                 val phone = connection.phone()
                 val device = devices.register(phone.owner(), credentials.token(), "Lemma Android")
                 check(device.deviceId() == phone.device() && device.deviceKey() == connection.keys().appDeviceKey())
-                check(!attempt.reply.isDone && binding.current())
+                check(authorized())
                 val gateway = ApprovalKeyGateway(activity, devices, true)
                 val registration = if (replace) gateway.reenroll(device, credentials.token())
                     else gateway.enroll(device, credentials.token())
                 check(registration.accountId() == phone.owner() && registration.deviceId() == phone.device())
                 val key = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(registration.publicKeySpki()))
-                Enrollment(registration, key)
+                Enrollment(registration, key, ApprovalEnrollmentTime(System.currentTimeMillis()))
             }
             main.post {
-                if (!live(attempt)) {
-                    retire(attempt, null)
-                } else {
+                preparingEnrollment = false
+                if (authorized() && (attempt == null || live(attempt))) {
                     val enrollment = result.getOrNull()
                     if (enrollment != null) {
                         needsReEnrollment = false
                         enrollments[binding.connection] = enrollment
-                        launch(attempt, enrollment, use)
                     } else if (!replace && result.exceptionOrNull() is ApprovalEnrollmentRequiredException) {
                         invalidateEnrollment()
-                        askToReEnroll(attempt, use)
-                    } else {
-                        retire(attempt, null)
                     }
                 }
+                // A replacement can only be used after a new sheet issues a fresh frame.
+                attempt?.let { retire(it, null) }
             }
         }
     }
@@ -241,17 +260,14 @@ internal class AndroidDriveApproval(
         }
     }
 
-    private fun askToReEnroll(
-        attempt: Attempt,
-        use: (Enrollment, Attempt) -> CompletableFuture<ApprovalSigner.Result>,
-    ) {
+    private fun askToReEnroll(attempt: Attempt) {
         if (!live(attempt) || !activity.hasWindowFocus()) {
             retire(attempt, null)
             return
         }
         val dialog = AlertDialog.Builder(activity)
             .setTitle("Set up the browser approval key again")
-            .setMessage("Your phone’s lock or biometric enrollment changed. Set up the key again to approve this step.")
+            .setMessage("Your phone’s lock or biometric enrollment changed. Set up the key again, then request a new approval.")
             .setPositiveButton("Set up key", null)
             .setNegativeButton("Cancel", null)
             .create()
@@ -271,7 +287,7 @@ internal class AndroidDriveApproval(
                         attempt.reEnrollmentReturning = true
                         attempt.reEnrollmentFocusUntil = SystemClock.uptimeMillis() + 1_000
                         dialog.dismiss()
-                        afterDialog(attempt, use, attempt.reEnrollmentFocusUntil)
+                        afterDialog(attempt, attempt.reEnrollmentFocusUntil)
                     }
                 }
             }
@@ -280,17 +296,13 @@ internal class AndroidDriveApproval(
         }
     }
 
-    private fun afterDialog(
-        attempt: Attempt,
-        use: (Enrollment, Attempt) -> CompletableFuture<ApprovalSigner.Result>,
-        deadline: Long,
-    ) {
+    private fun afterDialog(attempt: Attempt, deadline: Long) {
         if (!live(attempt) || SystemClock.uptimeMillis() >= deadline) retire(attempt, null)
         else if (activity.hasWindowFocus()) {
             attempt.reEnrollmentReturning = false
-            enroll(attempt, true, use)
+            enroll(true, attempt)
         }
-        else main.postDelayed({ afterDialog(attempt, use, deadline) }, 20)
+        else main.postDelayed({ afterDialog(attempt, deadline) }, 20)
     }
 
     private fun invalidateEnrollment() {
@@ -298,9 +310,11 @@ internal class AndroidDriveApproval(
         needsReEnrollment = true
     }
 
-    private fun available() = Build.VERSION.SDK_INT >= 30 && !closed && resumed && !activity.isFinishing &&
+    private fun availableForEnrollment() = Build.VERSION.SDK_INT >= 30 && !closed && resumed && !activity.isFinishing &&
         !activity.isDestroyed && !activity.isInPictureInPictureMode && power?.isInteractive == true &&
-        keyguard?.isKeyguardLocked == false && current()
+        keyguard?.isKeyguardLocked == false && binding.current()
+
+    private fun available() = availableForEnrollment() && current()
 
     private fun live(attempt: Attempt) = pending === attempt && !attempt.reply.isDone &&
         available() && attempt.allowed()

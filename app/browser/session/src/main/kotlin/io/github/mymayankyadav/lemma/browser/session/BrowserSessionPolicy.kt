@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import io.github.mymayankyadav.lemma.browser.securefill.ApprovalAuditProof
+import io.github.mymayankyadav.lemma.browser.securefill.SecureFillKitAdapter
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
@@ -37,7 +39,9 @@ internal class BrowserSessionPolicy private constructor(
     private val journal: BrowserSessionAudit,
     private val passkeys: BrowserSafetyPolicy,
 ) {
-    val audit = DriveAudit { journal.record(session, it.kind.name, it.outcome.name) }
+    val audit = DriveAudit { event ->
+        journal.record(session.toString(), event.kind.name, event.outcome.name, SecureFillKitAdapter.auditProof(event))
+    }
     val networkAudit = NetworkAudit { journal.record("guard-" + it.epoch, "network", it.phase.name) }
 
     fun recordPayment(status: String) = journal.record(session, "payment", status)
@@ -104,22 +108,32 @@ internal class BrowserSessionPolicy private constructor(
 }
 
 /** Commits the redacted phone audit before a step, history item, or network approval is published. */
-private class BrowserSessionAudit(context: Context) : SQLiteOpenHelper(context, "lemma-browser-session-audit", null, 1) {
+private class BrowserSessionAudit(context: Context) : SQLiteOpenHelper(context, "lemma-browser-session-audit", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE audit (timestamp INTEGER NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, outcome TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE audit (timestamp INTEGER NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, " +
+            "outcome TEXT NOT NULL, approval_frame_sha256 TEXT, approval_signature_der BLOB)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE audit ADD COLUMN approval_frame_sha256 TEXT")
+            db.execSQL("ALTER TABLE audit ADD COLUMN approval_signature_der BLOB")
+        }
+    }
 
     fun record(session: UUID, kind: String, outcome: String) = record(session.toString(), kind, outcome)
 
     @Synchronized
-    fun record(session: String, kind: String, outcome: String) {
+    fun record(session: String, kind: String, outcome: String, approval: ApprovalAuditProof? = null) {
         writableDatabase.insertOrThrow("audit", null, ContentValues().apply {
             put("timestamp", System.currentTimeMillis())
             put("session", session)
             put("kind", kind)
             put("outcome", outcome)
+            if (approval != null) {
+                put("approval_frame_sha256", approval.frameSha256)
+                put("approval_signature_der", approval.signatureDer())
+            }
         })
     }
 }

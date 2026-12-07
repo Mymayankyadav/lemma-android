@@ -11,6 +11,7 @@ import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveBrowser
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRuleInputs
+import org.lemma.browser.agent.DriveRulePolicy
 import org.lemma.browser.agent.DriveScheduler
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.DriveTab
@@ -56,10 +57,12 @@ object CommandRuleFenceTest {
         val fence = CommandRuleFence()
         val defaults = RuleDefaults.bundled()
         val engine = RuleEngine(defaults)
-        val policy = fence.policy(engine, { origin, action ->
+        val rules = fence.policy(engine, { origin, action ->
             DriveRuleInputs(RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision,
                 origin, action, Preset.STANDARD), approvedInSetup = true)
         }, classifyTarget = ::classifyBrowserTarget)
+        val policy = DriveRulePolicy(rules.engine, rules.rules, rules.expectedScriptWrite, rules.classifyTarget)
+        trustedMetadataOnlyForBoundClick(work, engine, defaults.revision)
 
         // Session setup and attach can succeed for an ordinary selected HTTPS page. That is not
         // authority to bypass the pinned defaults: actual AI reads and steps remain denied.
@@ -151,5 +154,49 @@ object CommandRuleFenceTest {
         check(result.join().map { it.outcome } == audited) { "Revocation lost the applied first step's receipt" }
         RetainedSessionSeatTest.runAll()
         println("A8_COMMAND_RULE_FENCE_PASS")
+    }
+
+    private fun trustedMetadataOnlyForBoundClick(work: Work, engine: RuleEngine, revision: String) {
+        val fence = CommandRuleFence()
+        val live = AtomicBoolean(true)
+        val localWork = Work(work.command(), work.claim(), work.permit()) { live.get() }
+        val page = URI("https://general.fixture.invalid/message")
+        val origin = checkNotNull(SessionPage.origin(page))
+        val click = DriveStep.Click(ElementRef("12345:1", "e1"))
+        val target = StepTarget(click.target, "button", "Send message", "submit", false, page, "post", emptyList(),
+            true, TargetRect(0f, 0f, 20f, 20f), displaySourceOrigin = origin.value)
+        val context = StepContext(click, "t1", page, page, target)
+        val inputs = { site: org.lemma.browser.rules.Origin, action: ActionClass ->
+            DriveRuleInputs(RuleRequest(work.command().owner().toString(), work.command().device().toString(),
+                work.permit().session().toString(), revision, site, action, Preset.STANDARD))
+        }
+        val guarded = fence.policy(engine, inputs, classifyTarget = { ActionClass.SEND })
+        val noTrustedClass = fence.policy(engine, inputs, classifyTarget = ::classifyBrowserTarget)
+        val plan = Any()
+        var reads = 0
+        val lookup = { exact: CommandRuleFence.ApprovalTarget ->
+            reads++
+            check(exact.command == work.command().id() && exact.rule.origin == origin && exact.rule.action == ActionClass.SEND)
+            check(exact.rule.sessionId == work.permit().session().toString() && exact.rule.policyRevision == revision)
+            check(exact.tabId == "t1" && exact.element == click.target)
+            plan
+        }
+        check(guarded.approvalFrom(context, lookup) == null)
+        fence.run(localWork, listOf(click)) {
+            check(guarded.approvalFrom(context, lookup) === plan)
+            var absentPlanLookups = 0
+            check(guarded.approvalFrom<Any>(context) { absentPlanLookups++; null } == null)
+            check(absentPlanLookups == 1)
+            check(noTrustedClass.approvalFrom(context, lookup) == null)
+            check(guarded.approvalFrom(context.copy(step = click.copy()), lookup) == null)
+            check(guarded.approvalFrom(context.copy(target = target.copy(ref = ElementRef("12345:2", "e1"))), lookup) == null)
+            check(guarded.approvalFrom(context.copy(displaySourceOrigin = "https://elsewhere.invalid"), lookup) == null)
+            check(guarded.approvalFrom(context.copy(target = target.copy(sensitive = true)), lookup) == null)
+            check(guarded.approvalFrom(context.copy(target = target.copy(previewComplete = false)), lookup) == null)
+            check(reads == 1)
+            check(guarded.approvalFrom(context) { live.set(false); plan } == null)
+            CompletableFuture.completedFuture(Unit)
+        }.join()
+        check(guarded.approvalFrom(context, lookup) == null)
     }
 }

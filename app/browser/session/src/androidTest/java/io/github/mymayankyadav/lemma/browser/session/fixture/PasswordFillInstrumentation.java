@@ -22,6 +22,8 @@ import org.mozilla.geckoview.GeckoView;
 
 /** Checks the host request boundary on a real Gecko password field without a selected vault. */
 public final class PasswordFillInstrumentation extends Instrumentation {
+    private static final String TEST_PACKAGE = "io.github.mymayankyadav.lemma.browser.test";
+
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         start();
@@ -32,7 +34,11 @@ public final class PasswordFillInstrumentation extends Instrumentation {
         int status = Activity.RESULT_CANCELED;
         Activity activity = null;
         try {
-            activity = startActivitySync(new Intent(getTargetContext(), BrowserSessionPresetInstrumentation.FixtureActivity.class)
+            var target = getTargetContext();
+            if (!TEST_PACKAGE.equals(getContext().getPackageName()) || !TEST_PACKAGE.equals(target.getPackageName())) {
+                throw new AssertionError("The password fixture must run inside the Canary browser test APK");
+            }
+            activity = startActivitySync(new Intent(target, BrowserSessionPresetInstrumentation.FixtureActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             verify(activity);
             result.putString("stream", "A19_PASSWORD_MANAGER_UNAVAILABLE_AND_STALE_TARGET_PASS");

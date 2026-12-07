@@ -2,12 +2,15 @@ package io.github.mymayankyadav.lemma.browser.securefill;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Extracts a code from an SMS shared by the owner. The caller owns the returned digits. */
 public final class SmsCodeExtractor {
     private static final String LETTER = "[\\p{L}\\p{M}_]";
     private static final String SEPARATOR = "[\\h\\-‐‑–]+";
+    private static final String RUPEE_ABBREVIATION = "(?:rs|रु|रू)";
+    private static final String CURRENCY = "(?:₹|inr|usd|" + RUPEE_ABBREVIATION + "\\.?)";
     private static final String OTHER_CODE_TYPE = "(?:area|country|coupon|discount|error|hsn|ifsc|postal(?:\\h+pin)?"
             + "|product|promo|referral|upi\\h+pin|zip|कूपन|छूट|डाक(?:\\h+पिन)?|यूपीआई\\h+पिन|उत्पाद)";
     private static final int IGNORE_CASE = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
@@ -19,15 +22,21 @@ public final class SmsCodeExtractor {
             + SEPARATOR + "\\z", IGNORE_CASE);
     private static final Pattern OTHER_NUMBER = Pattern.compile("(?<!" + LETTER + ")"
             + "(?:a\\h*/\\h*c|account|acct|amount|awb|balance|booking|card|helpline|invoice|mobile"
-            + "|order|parcel|phone|pin|pnr|ref(?:erence)?|shipment|ticket|tracking|train|transaction|inr|rs\\.?|usd|₹"
+            + "|order|parcel|phone|pin|pnr|ref(?:erence)?|shipment|ticket|tracking|train|transaction|" + CURRENCY
             + "|खाता|खाते|कार्ड|ट्रेन|टिकट|बुकिंग|ऑर्डर|पार्सल|फोन|मोबाइल|पिन|राशि|संदर्भ|"
             + OTHER_CODE_TYPE + SEPARATOR + "(?:code|कोड))"
             + "(?:\\h+(?:no\\.?|number|id|ending|ends|in|with|is|last|four|4|का|की|के|में|संख्या|नंबर|नम्बर|आईडी|आखिरी|अंतिम|चार|अंक)){0,5}"
             + "[\\h:#=*xX.\\-–•]*\\z", IGNORE_CASE);
+    private static final Pattern PAYMENT_ON_CARD = Pattern.compile("\\h+for\\h+(?:(?:an?|the|your|this)\\h+)?"
+            + "(?:payment|purchase|transaction)\\h+(?:of\\h+)?" + CURRENCY + "\\h*\\p{Nd}+(?:,\\p{Nd}+)*(?:\\.\\p{Nd}+)?"
+            + "\\h+on\\h+(?:(?:your|the)\\h+)?card\\h+is[\\h:#=]*", IGNORE_CASE);
     private static final Pattern OTHER_UNIT = Pattern.compile("\\h*(?:₹|(?:inr|rs|rupees?|usd|mins?|minutes?|"
             + "hours?|रुपये|रुपए|मिनट|घंटे)(?!" + LETTER + "))", IGNORE_CASE);
     private static final Pattern DIGITS = Pattern.compile("\\p{Nd}+");
-    private static final Pattern SENTENCE_END = Pattern.compile("[.!?;।॥]");
+    // Only the last alternative captures a break. The first two match periods inside an amount.
+    private static final Pattern SENTENCE_PUNCTUATION = Pattern.compile("(?<=\\p{Nd})\\.(?=\\p{Nd})"
+            + "|(?<![\\p{L}\\p{M}\\p{N}_])" + RUPEE_ABBREVIATION + "\\.(?=\\h*\\p{Nd})"
+            + "|([.!?;।॥])", IGNORE_CASE);
     private static final String NUMBER_JOINERS = ".,/-‐‑–:٫٬";
     private static final String IDENTIFIER_JOINERS = "-‐‑–/";
 
@@ -49,8 +58,9 @@ public final class SmsCodeExtractor {
 
         var number = DIGITS.matcher(message);
         var prefix = OTHER_NUMBER.matcher(message);
+        var payment = PAYMENT_ON_CARD.matcher(message);
         var units = OTHER_UNIT.matcher(message);
-        var sentenceEnd = SENTENCE_END.matcher(message);
+        var punctuation = SENTENCE_PUNCTUATION.matcher(message).useTransparentBounds(true);
         Span best = null;
         long bestDistance = Long.MAX_VALUE;
         boolean ambiguous = false;
@@ -59,16 +69,19 @@ public final class SmsCodeExtractor {
             int end = number.end();
             int size = message.codePointCount(start, end);
             if (size < 4 || size > 8 || joinedToNumber(message, start, end)
-                    || prefix.region(0, start).find() || units.region(end, message.length()).lookingAt()) continue;
+                    || units.region(end, message.length()).lookingAt()) continue;
+            boolean otherNumber = prefix.region(0, start).find();
             int attachedBefore = attachedBefore(message, start);
             int attachedAfter = attachedAfter(message, end);
             for (Span cue : labels) {
                 if ((attachedBefore >= 0 && cue.end != attachedBefore)
                         || (attachedAfter >= 0 && cue.start != attachedAfter)) continue;
+                // In this payment phrase, "is" refers back to the OTP label rather than to the card.
+                if (otherNumber && (cue.end > start || !payment.region(cue.end, start).matches())) continue;
                 int gapStart = Math.min(end, cue.end);
                 int gapEnd = Math.max(start, cue.start);
                 // An OTP mention in another sentence is not evidence that these digits are a code.
-                if (sentenceEnd.region(gapStart, gapEnd).find()) continue;
+                if (crossesSentence(punctuation, gapStart, gapEnd)) continue;
                 long distance = gapEnd - gapStart;
                 if (distance < bestDistance) {
                     best = new Span(start, end);
@@ -80,6 +93,14 @@ public final class SmsCodeExtractor {
             }
         }
         return best == null || ambiguous ? null : asciiDigits(message, best);
+    }
+
+    private static boolean crossesSentence(Matcher punctuation, int start, int end) {
+        punctuation.region(start, end);
+        while (punctuation.find()) {
+            if (punctuation.start(1) >= 0) return true;
+        }
+        return false;
     }
 
     private static int attachedBefore(String message, int start) {

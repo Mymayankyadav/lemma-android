@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.securefill
 
 import java.util.UUID
+import java.util.Base64
 
 object SecureFillFrameTest {
     private val session = UUID.fromString("d0ec0167-51f6-495f-8c2e-bb6cf506ea05")
@@ -34,10 +35,43 @@ object SecureFillFrameTest {
         check(parse(" $code") == null)
         check(parse(code.replace("\"sender\":", "\"sender\" :")) == null)
         check(parse(code.replace("लेम्मा\\\" - SMS", "लेम्मा\u202e - SMS")) == null)
+        enrollmentMustPrecedeTheFrame()
+        auditRetainsOnlyImmutableHashAndSignature()
         println("SecureFillFrameTest passed")
     }
 
-    private fun parse(frame: String) = SecureFillFrame.parse(frame.toByteArray(), session, now)
+    private fun enrollmentMustPrecedeTheFrame() {
+        val old = checkNotNull(parse(codeFrame(now - 590_000, now + 60_000)))
+        // Receipt expiry is only ten seconds away, but the signed frame was issued at now.
+        check(old.issuedAtMillis == now && old.expiresAtMillis == now + 10_000)
+        val first = ApprovalEnrollmentTime(now + 5)
+        check(!first.accepts(old.issuedAtMillis) && !first.accepts(now + 5))
+        val next = checkNotNull(parse(frame("password", "null", "null", now + 60_006), now + 6))
+        check(first.accepts(next.issuedAtMillis))
+        val replacement = ApprovalEnrollmentTime(now + 7)
+        check(!replacement.accepts(old.issuedAtMillis) && !replacement.accepts(next.issuedAtMillis))
+        val fresh = checkNotNull(parse(frame("password", "null", "null", now + 60_008), now + 8))
+        check(replacement.accepts(fresh.issuedAtMillis))
+    }
+
+    private fun auditRetainsOnlyImmutableHashAndSignature() {
+        val digest = "ab".repeat(32)
+        val der = byteArrayOf(0x30, 6, 2, 1, 1, 2, 1, 1)
+        val encoded = Base64.getEncoder().encodeToString(der)
+        val fill = ApprovalAuditProof.fromBase64(digest, encoded)
+        val passkey = ApprovalAuditProof(digest, der)
+        check(fill.frameSha256 == digest && fill.signatureDer().contentEquals(passkey.signatureDer()))
+        der[0] = 1
+        passkey.signatureDer()[0] = 1
+        check(passkey.signatureDer()[0] == 0x30.toByte())
+        check(runCatching { ApprovalAuditProof.fromBase64(digest, encoded.trimEnd('=')) }.isFailure)
+        check(runCatching { ApprovalAuditProof(digest.uppercase(), fill.signatureDer()) }.isFailure)
+        check(runCatching { ApprovalAuditProof(digest, der) }.isFailure)
+        val zero = byteArrayOf(0x30, 6, 2, 1, 0, 2, 1, 1)
+        check(runCatching { ApprovalAuditProof(digest, zero) }.isFailure)
+    }
+
+    private fun parse(frame: String, time: Long = now) = SecureFillFrame.parse(frame.toByteArray(), session, time)
 
     private fun codeFrame(arrival: Long, expires: Long) = frame("code", "$arrival", "\"लेम्मा\\\" - SMS\"", expires)
 
