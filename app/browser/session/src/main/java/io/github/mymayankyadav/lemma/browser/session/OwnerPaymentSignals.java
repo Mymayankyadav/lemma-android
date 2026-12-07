@@ -13,13 +13,15 @@ final class OwnerPaymentSignals {
 
     private OwnerPaymentSignals() {}
 
-    static BooleanSupplier beforeDeadline(Instant ends, Supplier<Instant> now, LongSupplier elapsedMillis) {
+    static BooleanSupplier beforeDeadline(Instant ends, Supplier<Instant> now, LongSupplier elapsedMillis,
+            BooleanSupplier authority) {
         long elapsedEnd = elapsedMillis.getAsLong() + Math.max(0, Duration.between(now.get(), ends).toMillis());
         return new BooleanSupplier() {
             private boolean expired;
 
             @Override public boolean getAsBoolean() {
-                expired = expired || elapsedMillis.getAsLong() >= elapsedEnd || !now.get().isBefore(ends);
+                expired = expired || !authority.getAsBoolean()
+                        || elapsedMillis.getAsLong() >= elapsedEnd || !now.get().isBefore(ends);
                 return !expired;
             }
         };

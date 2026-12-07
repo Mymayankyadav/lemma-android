@@ -12,15 +12,15 @@ public final class SmsCodeExtractor {
             + "|product|promo|referral|upi\\h+pin|zip|कूपन|छूट|डाक(?:\\h+पिन)?|यूपीआई\\h+पिन|उत्पाद)";
     private static final int IGNORE_CASE = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
     private static final Pattern CODE_LABEL = Pattern.compile("(?<!" + LETTER + ")"
-            + "(?:otp|code|one" + SEPARATOR + "time|ओ[\\h.\\-]*टी[\\h.\\-]*पी|कोड|वन"
+            + "(?:otp|code|one" + SEPARATOR + "time|ओ[\\h.\\-]*टी[\\h.\\-]*पी\\.?|कोड|वन"
             + SEPARATOR + "टाइम|एकबारगी|एक" + SEPARATOR + "बार)"
             + "(?!" + LETTER + ")", IGNORE_CASE);
     private static final Pattern OTHER_CODE = Pattern.compile("(?<!" + LETTER + ")" + OTHER_CODE_TYPE
             + SEPARATOR + "\\z", IGNORE_CASE);
     private static final Pattern OTHER_NUMBER = Pattern.compile("(?<!" + LETTER + ")"
             + "(?:a\\h*/\\h*c|account|acct|amount|awb|balance|booking|card|helpline|invoice|mobile"
-            + "|order|parcel|phone|pnr|ref(?:erence)?|shipment|ticket|tracking|train|transaction|inr|rs\\.?|usd|₹"
-            + "|खाता|खाते|कार्ड|ट्रेन|टिकट|बुकिंग|ऑर्डर|पार्सल|फोन|मोबाइल|राशि|संदर्भ|"
+            + "|order|parcel|phone|pin|pnr|ref(?:erence)?|shipment|ticket|tracking|train|transaction|inr|rs\\.?|usd|₹"
+            + "|खाता|खाते|कार्ड|ट्रेन|टिकट|बुकिंग|ऑर्डर|पार्सल|फोन|मोबाइल|पिन|राशि|संदर्भ|"
             + OTHER_CODE_TYPE + SEPARATOR + "(?:code|कोड))"
             + "(?:\\h+(?:no\\.?|number|id|ending|ends|in|with|is|last|four|4|का|की|के|में|संख्या|नंबर|नम्बर|आईडी|आखिरी|अंतिम|चार|अंक)){0,5}"
             + "[\\h:#=*xX.\\-–•]*\\z", IGNORE_CASE);
@@ -67,9 +67,9 @@ public final class SmsCodeExtractor {
                         || (attachedAfter >= 0 && cue.start != attachedAfter)) continue;
                 int gapStart = Math.min(end, cue.end);
                 int gapEnd = Math.max(start, cue.start);
+                // An OTP mention in another sentence is not evidence that these digits are a code.
+                if (sentenceEnd.region(gapStart, gapEnd).find()) continue;
                 long distance = gapEnd - gapStart;
-                // A label in the same sentence is more relevant than one across a message footer.
-                if (sentenceEnd.region(gapStart, gapEnd).find()) distance += message.length();
                 if (distance < bestDistance) {
                     best = new Span(start, end);
                     bestDistance = distance;

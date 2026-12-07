@@ -128,9 +128,19 @@ public final class BrowserRuleSnapshot {
             UUID session) throws JSONException {
         for (int i = 0; i < choices.length(); i++) {
             var row = choices.getJSONObject(i);
+            String wireAction = text(row, "action");
+            if (BrowserSafetyPolicy.isPasskeyAction(wireAction)) continue;
+            final Action action = action(wireAction);
+            if (!row.has("scopedDecision")) {
+                // OS-L28 publishes effective legacy decisions. Keep every tightening,
+                // but an inherited/effective proof cannot authorize a scoped relaxation.
+                var effective = decision(text(row, "decision"));
+                edits.add(new RuleStore.Edit(new RuleStore.Key(kind, target, action, session),
+                        effective, null, null, null));
+                continue;
+            }
             String scopedDecision = row.optString("scopedDecision", null);
             if (scopedDecision == null || row.isNull("scopedDecision")) continue;
-            final Action action = action(text(row, "action"));
             // Group membership is applied when looking up an origin. An inherited restriction
             // must not overwrite the saved choice at this exact target and scope.
             var decision = decision(scopedDecision);

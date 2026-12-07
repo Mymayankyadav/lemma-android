@@ -46,7 +46,32 @@ public final class RuleStoreConcurrencyTest {
         staleProofUsesTheLatestPersistedPrior();
         delayedSnapshotCannotUndoAnObservedBlock(true);
         delayedSnapshotCannotUndoAnObservedBlock(false);
+        osL28EffectiveBlocksSurviveOnAFreshPhone();
         System.out.println("A8_RULE_STORE_CONCURRENCY_PASS");
+    }
+
+    private static void osL28EffectiveBlocksSurviveOnAFreshPhone() throws Exception {
+        var fixture = new Fixture(ignored -> Decision.ALLOW);
+        var store = fixture.open();
+        var choices = new JSONArray()
+                .put(new JSONObject().put("action", "read").put("decision", "blocked").put("unsigned", false))
+                .put(new JSONObject().put("action", "navigate").put("decision", "blocked").put("unsigned", false))
+                .put(new JSONObject().put("action", "secret.fill.code").put("decision", "passkey").put("unsigned", false));
+        var target = new JSONObject().put("kind", "site").put("target", X.target()).put("permanent", choices);
+        var policy = new JSONObject().put("revision", "d".repeat(64))
+                .put("defaultsRevision", fixture.enrollment.defaultsRevision())
+                .put("targets", new JSONArray().put(target));
+        var snapshot = BrowserRuleSnapshot.load(() -> new RulesSnapshot(policy, new JSONArray()), null,
+                fixture.enrollment.defaultsRevision(), store);
+        check(snapshot.scoped(X.target(), Action.READ, false) == Decision.BLOCKED,
+                "OS-L28's effective read Block disappeared on a fresh phone");
+        check(snapshot.scoped(X.target(), Action.NAVIGATE, false) == Decision.BLOCKED,
+                "OS-L28's effective navigate Block disappeared on a fresh phone");
+        choices.getJSONObject(0).put("decision", "allow");
+        var unsignedRelaxation = BrowserRuleSnapshot.load(() -> new RulesSnapshot(policy, new JSONArray()), null,
+                fixture.enrollment.defaultsRevision(), store);
+        check(unsignedRelaxation.scoped(X.target(), Action.READ, false) == Decision.BLOCKED,
+                "An effective decision without an exact scoped proof relaxed a saved Block");
     }
 
     private static void unrelatedWritesPreserveTightenings() throws Exception {

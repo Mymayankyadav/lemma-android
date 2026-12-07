@@ -88,6 +88,11 @@ internal object SecureFillKitAdapter {
     @Suppress("UNUSED_PARAMETER")
     fun parseSecureFill(target: ElementRef, kind: String): DriveStep? = null
 
+    fun secureFieldKind(entry: JSONObject): String? = MaskedFillTarget.kind(entry)
+
+    fun allowsFieldCommand(fillKind: String?, command: String, requestedKind: String?): Boolean =
+        MaskedFillTarget.allowsCommand(fillKind, command, requestedKind)
+
     @Suppress("UNUSED_PARAMETER")
     fun writeStepOutcome(step: StepResult, row: JSONObject) {
         row.put("outcome", "refused").put("code", "unsupported")
@@ -181,7 +186,8 @@ internal class BrowserPorts private constructor(
     private fun fillFrame(bytes: ByteArray) = SecureFillFrame.parse(bytes, binding.permit.session(), System.currentTimeMillis())
 
     fun trustedPromptHasFocus(): Boolean = current() &&
-        (sms.isInitialized() && sms.value.trustedPromptHasFocus() || sheet.trustedPromptHasFocus() || approval.trustedPromptHasFocus())
+        (sms.isInitialized() && sms.value.trustedPromptHasFocus() || passwords.trustedPromptHasFocus() ||
+            sheet.trustedPromptHasFocus() || approval.trustedPromptHasFocus())
 
     fun cancel() {
         if (sms.isInitialized()) sms.value.cancel()

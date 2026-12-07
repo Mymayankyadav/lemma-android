@@ -12,7 +12,8 @@ mapfile -d '' -t sources < <(find "$root/gateway/keys/src/main/java" "$root/gate
 bridge="$root/bridge/native/src/main/java/io/github/mymayankyadav/lemma"
 "$JAVA_HOME/bin/javac" --release 17 -cp "$android_jar:$LEMMA_JSON_JAR" -d "$classes" "${sources[@]}" \
     "$bridge/bridge/PolicyEditStatement.java" "$bridge/gateway/keys/PolicyEditVerifier.java" \
-    "$here/BrowserSessionHostTest.java" "$here/RuleStoreConcurrencyTest.java" "$here/OwnerPaymentSignalsTest.java"
+    "$here/BrowserSessionHostTest.java" "$here/RuleStoreConcurrencyTest.java" "$here/OwnerPaymentSignalsTest.java" "$here/ParkedPaymentStopTest.java"
 "$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.browser.session.BrowserSessionHostTest
 "$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.browser.session.RuleStoreConcurrencyTest
 "$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.browser.session.OwnerPaymentSignalsTest
+"$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.browser.session.ParkedPaymentStopTest

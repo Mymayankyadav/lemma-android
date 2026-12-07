@@ -1,18 +1,29 @@
 diff --git a/agent/payment/DrivePaymentBoundary.kt b/agent/payment/DrivePaymentBoundary.kt
-index a2199bb..1bc64c3 100644
+index a2199bb..94fda0f 100644
 --- a/agent/payment/DrivePaymentBoundary.kt
 +++ b/agent/payment/DrivePaymentBoundary.kt
 @@ -73,2 +73,3 @@ internal class DrivePaymentBoundary(
      private val handover: PaymentHandover,
 +    private val ownerWindowCurrent: () -> Boolean = { true },
  ) : AutoCloseable {
-@@ -814,3 +815,3 @@ internal class DrivePaymentBoundary(
+@@ -151,2 +152,4 @@ internal class DrivePaymentBoundary(
+     val publishedStatus get() = PaymentStatus.YOUR_TURN.takeIf { publishedCheckout() != null }
++    private val hostNavigation = org.lemma.browser.core.OwnerPaymentNavigation()
++    internal fun permitsHostNavigation(uri: URI): Boolean = hostNavigation.permits(uri)
+
+@@ -217,3 +220,4 @@ internal class DrivePaymentBoundary(
+                     ?: return paymentNavigation(tab, request, topLevel = true) ?: navigation.onLoadRequest(session, request)
+-                val approval = navigation.onLoadRequest(session, request) ?: return GeckoResult.deny()
++                val approval = hostNavigation.during(destination, { ownerAvailable(tab) },
++                    { navigation.onLoadRequest(session, request) }) ?: return GeckoResult.deny()
+                 return approval.map { decision ->
+@@ -814,3 +818,3 @@ internal class DrivePaymentBoundary(
 
 -    private fun ownerAvailable(tab: Tab? = selected) = tab != null && publishedCheckout()?.tab === tab &&
 +    private fun ownerAvailable(tab: Tab? = selected) = tab != null && ownerWindowCurrent() && publishedCheckout()?.tab === tab &&
          activity.hasWindowFocus() &&
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index c06ad07..93afbc4 100644
+index c06ad07..5eb1898 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -75,3 +75,3 @@ class GeckoDriveSeat(
@@ -35,7 +46,13 @@ index c06ad07..93afbc4 100644
 +        }
 +    }
      private lateinit var runner: StepRunner
-@@ -124,2 +131,9 @@ class GeckoDriveSeat(
+@@ -104,3 +111,4 @@ class GeckoDriveSeat(
+     private var ready = false
+-    private val browser = GeckoDriveBrowser(gecko, runtime, extension, lifecycle::isAvailable, allowsUri, receiveDownload) { id, session ->
++    private val browser = GeckoDriveBrowser(gecko, runtime, extension, lifecycle::isAvailable,
++        { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
+         onTabSession(id, session)
+@@ -124,2 +132,9 @@ class GeckoDriveSeat(
      private var closed = false
 +    internal var hostOwnsKeepScreenOn = false
 +    internal var hostState: (DriveState) -> Unit = {}
@@ -45,7 +62,7 @@ index c06ad07..93afbc4 100644
 +    internal val autofillView: DriveGeckoView get() = gecko
 +    private var hostPaused = false
      private val hadKeepScreenOn = activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
-@@ -128,10 +142,7 @@ class GeckoDriveSeat(
+@@ -128,10 +143,7 @@ class GeckoDriveSeat(
      val view = DriveChrome(activity, theme, scheduler, { runner.pause(PauseReason.TAKE_OVER) }, {
 -        if (runner.giveBack()) {
 -            payment?.resolve(PaymentStatus.FINISHED)
@@ -59,27 +76,27 @@ index c06ad07..93afbc4 100644
 -            payment?.resolve(PaymentStatus.CANCELLED)
 +            cancelPaymentFromOwner()
          } finally {
-@@ -160,3 +171,3 @@ class GeckoDriveSeat(
+@@ -160,3 +172,3 @@ class GeckoDriveSeat(
              view.setBrowserView(gecko)
 -            browser.openOwnerPage(initialPage)
 +            if (!deferOwnerPage) browser.openOwnerPage(initialPage)
              ready = true
-@@ -179,3 +190,3 @@ class GeckoDriveSeat(
+@@ -179,3 +191,3 @@ class GeckoDriveSeat(
                  try {
 -                    handover.onStatus(status)
 +                    if (status != PaymentStatus.YOUR_TURN || hostPaymentCurrent()) handover.onStatus(status)
                  } catch (_: RuntimeException) {
-@@ -183,3 +194,3 @@ class GeckoDriveSeat(
+@@ -183,3 +195,3 @@ class GeckoDriveSeat(
                  }
 -            })
 +            }, { hostPaymentCurrent() })
              val watch = network.observePayments(boundary::gatewayRequest, boundary::ownerGateway, runner::stop)
-@@ -195,3 +206,3 @@ class GeckoDriveSeat(
+@@ -195,3 +207,3 @@ class GeckoDriveSeat(
              })
 -            browser.openOwnerPage(initialPage)
 +            if (!deferOwnerPage) browser.openOwnerPage(initialPage)
              ready = true
-@@ -202,2 +213,28 @@ class GeckoDriveSeat(
+@@ -202,2 +214,28 @@ class GeckoDriveSeat(
 
 +    internal fun pauseFromHost() {
 +        hostPaused = true
@@ -108,11 +125,11 @@ index c06ad07..93afbc4 100644
 +    }
 +
      fun showSetup(request: DriveSetupRequest, configure: (DriveSetupSelection) -> Boolean) {
-@@ -206,2 +243,3 @@ class GeckoDriveSeat(
+@@ -206,2 +244,3 @@ class GeckoDriveSeat(
              if (!ready || !lifecycle.isAvailable() || !configure(selection)) return@start false
 +            if (deferOwnerPage) browser.openOwnerPage(initialPage)
              client = request.client
-@@ -352,6 +390,9 @@ class GeckoDriveSeat(
+@@ -352,6 +391,9 @@ class GeckoDriveSeat(
          if (state.mode != DriveMode.DRIVING) reading?.let { completeRead(it, null) }
 -        val keepOn = state.mode == DriveMode.DRIVING || state.mode == DriveMode.WAITING_FOR_YOU
 -        if (keepOn) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

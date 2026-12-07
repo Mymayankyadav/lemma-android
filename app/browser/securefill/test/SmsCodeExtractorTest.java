@@ -40,6 +40,11 @@ public final class SmsCodeExtractorTest {
         absent("short numeric run", "Code 123.");
         absent("alphanumeric identifier", "Your code is ZX123456.");
         absent("ambiguous equidistant numbers", "1234 OTP 5678");
+        absent("ATM PIN after an unrelated OTP sentence", "The OTP was sent separately. Your ATM PIN is 4826.");
+        absent("Hindi PIN after an unrelated code sentence", "अपने बैंक ऐप में कोड देखें। आपका पिन ४५६७ है।");
+        absent("standalone PIN in the OTP sentence", "OTP requested; your PIN is 4826");
+        absent("standalone Hindi PIN in a code sentence", "कोड के लिए आपका पिन ४५६७ है");
+        absent("unlabelled number after an OTP sentence", "The OTP is in the app. Contact us on 482910.");
         absent("missing message", null);
         System.out.println("A19_SMS_EXTRACTION_PASS");
     }

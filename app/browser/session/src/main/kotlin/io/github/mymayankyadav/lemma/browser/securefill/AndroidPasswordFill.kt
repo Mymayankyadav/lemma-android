@@ -1,7 +1,13 @@
 package io.github.mymayankyadav.lemma.browser.securefill
 
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.KeyguardManager
+import android.content.ComponentName
 import android.graphics.Rect
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
 import android.view.View
 import android.view.autofill.AutofillManager
 import org.mozilla.geckoview.Autofill
@@ -17,8 +23,10 @@ internal class AndroidPasswordFill(
     private val view: () -> GeckoView?,
     private val tab: (String) -> GeckoSession?,
 ) : AutoCloseable {
-    private class Request(val manager: AutofillManager, val view: GeckoView) {
+    private class Request(val manager: AutofillManager, val view: GeckoView, val session: GeckoSession,
+        val service: ComponentName?, val allowed: () -> Boolean, val gate: AutofillPromptGate) {
         val importance = view.importantForAutofill
+        var callback: AutofillManager.AutofillCallback? = null
     }
 
     // All platform state here is confined to the Activity thread.
@@ -54,10 +62,22 @@ internal class AndroidPasswordFill(
 
                 // Retire any old platform context before advertising this fresh virtual identity.
                 manager.cancel()
-                val request = Request(manager, gecko)
+                val service = if (Build.VERSION.SDK_INT >= 28) manager.autofillServiceComponentName else null
+                val request = Request(manager, gecko, session, service, ::allowed,
+                    AutofillPromptGate(service?.flattenToString(), activity.taskId, SystemClock.elapsedRealtime() + 120_000))
                 started = request
                 pending = request
                 gecko.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+                request.callback = object : AutofillManager.AutofillCallback() {
+                    override fun onAutofillEvent(view: View, childId: Int, event: Int) {
+                        if (pending !== request || view !== gecko || childId != virtualId) return
+                        when (event) {
+                            EVENT_INPUT_SHOWN -> request.gate.inputShown()
+                            EVENT_INPUT_HIDDEN -> request.gate.inputHidden()
+                            EVENT_INPUT_UNAVAILABLE -> retire(request)
+                        }
+                    }
+                }.also(manager::registerCallback)
                 val bounds = Rect(field.screenRect)
                 if (bounds.isEmpty || focusedPassword(gecko, session, virtualId) !== field || pending !== request ||
                     view() !== gecko || tab(tabId) !== session || !allowed()
@@ -65,7 +85,7 @@ internal class AndroidPasswordFill(
                     return@runCatching false
                 }
                 manager.requestAutofill(gecko, virtualId, bounds)
-                true
+                pending === request && allowed()
             }.getOrDefault(false)
             if (!dispatched) started?.let(::retire)
             result.complete(dispatched)
@@ -84,9 +104,34 @@ internal class AndroidPasswordFill(
 
     fun cancel() = activity.runOnUiThread { pending?.let(::retire) }
 
+    fun trustedPromptHasFocus(): Boolean {
+        // isVisible is the public task-visibility signal from API 32. Older systems
+        // can fill in-window, but foreign vault windows cannot claim supervised focus.
+        if (Build.VERSION.SDK_INT < 32) return false
+        val request = pending ?: return false
+        return runCatching {
+            val selected = request.manager.autofillServiceComponentName
+            val manager = activity.getSystemService(ActivityManager::class.java) ?: return@runCatching false
+            val info = manager.appTasks.mapNotNull { runCatching { it.taskInfo }.getOrNull() }
+                .firstOrNull { it.taskId == activity.taskId } ?: return@runCatching false
+            val top = info.topActivity
+            val keyguard = activity.getSystemService(KeyguardManager::class.java) ?: return@runCatching false
+            val power = activity.getSystemService(PowerManager::class.java) ?: return@runCatching false
+            val current = !closed && !activity.isFinishing && !activity.isDestroyed && request.allowed() &&
+                view() === request.view && request.view.session === request.session && request.session.isOpen
+            request.gate.owns(SystemClock.elapsedRealtime(), current,
+                power.isInteractive && !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked,
+                !activity.isInMultiWindowMode && !activity.isInPictureInPictureMode,
+                selected?.flattenToString(), info.taskId, info.isVisible,
+                top == activity.componentName, top != null && top.packageName == request.service?.packageName)
+        }.getOrDefault(false)
+    }
+
     private fun retire(request: Request) {
         if (pending !== request) return
         pending = null
+        request.gate.retire()
+        request.callback?.let { runCatching { request.manager.unregisterCallback(it) } }
         request.view.importantForAutofill = request.importance
         runCatching { request.manager.cancel() }
     }

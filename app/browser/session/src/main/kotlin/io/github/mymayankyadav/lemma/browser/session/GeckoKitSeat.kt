@@ -66,10 +66,10 @@ class GeckoKitSeat(
         }, onStop, originalBinding?.let { binding -> PaymentHandover { binding.recordPayment(it.wireValue) } },
         { ports })
     private val paymentOwnership = originalBinding?.let { binding ->
-        val current = OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now, SystemClock::elapsedRealtime)
+        val current = OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now,
+            SystemClock::elapsedRealtime, binding::ownerPaymentCurrent)
         InstalledDriveRuntime.bindOwnerPayment(seat, runtime) {
-            !closed && current.asBoolean &&
-                binding.gateway.current(binding.connection) && BrowserSafetySettings.featureEnabled(activity)
+            !closed && current.asBoolean
         }
     }
     private val paymentStop = originalBinding?.let {

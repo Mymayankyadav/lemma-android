@@ -23,7 +23,7 @@ class GeckoKitCommands(
     private val history: GeckoKitHistory?,
     private val allowHistory: () -> Boolean,
 ) : BrowserSessionHost.Kit {
-    private data class Target(val kind: String, val options: Set<String>)
+    private data class Target(val kind: String, val options: Set<String>, val secureKind: String?)
     private data class Snapshot(val publicRef: String, val kitRef: String, val targets: Map<String, Target>)
     private var snapshot: Snapshot? = null
 
@@ -78,11 +78,12 @@ class GeckoKitCommands(
             if (label.isEmpty()) continue
             val ref = element.optString("ref").takeIf { it.matches(Regex("e[1-9][0-9]{0,10}")) } ?: continue
             if (element.optJSONObject("states")?.optBoolean("disabled") == true || ref in targets) continue
+            val secureKind = SecureFillKitAdapter.secureFieldKind(element)
             val kind = when (element.optString("role")) {
                 "link" -> "link"
                 "button", "summary" -> "button"
                 "textbox", "combobox", "spinbutton", "searchbox" ->
-                    if (element.has("value") || element.optJSONObject("states")?.optBoolean("readonly") == true) continue
+                    if (element.has("value") && secureKind == null || element.optJSONObject("states")?.optBoolean("readonly") == true) continue
                     else "field"
                 else -> continue
             }
@@ -90,7 +91,7 @@ class GeckoKitCommands(
             val options = mutableSetOf<String>()
             val choices = JSONArray()
             val source = element.optJSONArray("options")
-            if (kind == "field" && source != null) {
+            if (kind == "field" && secureKind == null && source != null) {
                 for (j in 0 until source.length()) {
                     val opt = source.getJSONObject(j)
                     if (opt.optBoolean("disabled")) continue
@@ -103,7 +104,7 @@ class GeckoKitCommands(
                 }
             }
             if (kind == "field" && choices.length() > 0) target.put("choices", choices)
-            targets[ref] = Target(kind, options)
+            targets[ref] = Target(kind, options, secureKind)
             entries.put(target)
             if (entries.length() == 20) break
         }
@@ -157,6 +158,8 @@ class GeckoKitCommands(
             require(WireValues.opaque(targetRef))
             val target = current.targets[targetRef]
                 ?: return completed(Outcome("stale_ref", JSONObject().put("target_ref", targetRef)))
+            require(SecureFillKitAdapter.allowsFieldCommand(target.secureKind, name,
+                step.opt("fill_kind") as? String))
             val element = ElementRef(current.kitRef, targetRef)
             val fields = step.length() - if (step.has("rule_ref") && WireValues.opaque(WireValues.text(step, "rule_ref"))) 1 else 0
             typed += when (name) {

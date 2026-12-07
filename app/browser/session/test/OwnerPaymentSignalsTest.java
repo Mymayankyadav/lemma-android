@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.session;
 
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -9,6 +10,7 @@ public final class OwnerPaymentSignalsTest {
     public static void main(String[] args) throws Exception {
         stopsOnlyTheCurrentSeat();
         expiresAgainstBothClocksAndCannotReopen();
+        stopRevokesAnOtherwiseCurrentParkedPayment();
         System.out.println("OwnerPaymentSignalsTest passed");
     }
 
@@ -38,8 +40,8 @@ public final class OwnerPaymentSignalsTest {
         var expiresAt = started.plusSeconds(5);
         var wall = new AtomicReference<>(started);
         var elapsed = new AtomicLong(20_000);
-        var wallGate = OwnerPaymentSignals.beforeDeadline(expiresAt, wall::get, elapsed::get);
-        var elapsedGate = OwnerPaymentSignals.beforeDeadline(expiresAt, wall::get, elapsed::get);
+        var wallGate = OwnerPaymentSignals.beforeDeadline(expiresAt, wall::get, elapsed::get, () -> true);
+        var elapsedGate = OwnerPaymentSignals.beforeDeadline(expiresAt, wall::get, elapsed::get, () -> true);
         if (!wallGate.getAsBoolean() || !elapsedGate.getAsBoolean()) throw new AssertionError("A fresh checkout was refused");
 
         wall.set(expiresAt);
@@ -48,5 +50,16 @@ public final class OwnerPaymentSignalsTest {
         if (wallGate.getAsBoolean()) throw new AssertionError("Clock rollback restored an expired tap window");
         elapsed.set(25_000);
         if (elapsedGate.getAsBoolean()) throw new AssertionError("Clock rollback prolonged the native tap window");
+    }
+
+    private static void stopRevokesAnOtherwiseCurrentParkedPayment() {
+        var now = Instant.parse("2026-12-07T12:00:00Z");
+        var authority = new AtomicBoolean(true);
+        var payment = OwnerPaymentSignals.beforeDeadline(now.plusSeconds(900), () -> now, () -> 20_000, authority::get);
+        if (!payment.getAsBoolean()) throw new AssertionError("Parking itself ended the owner's authorization");
+        authority.set(false);
+        if (payment.getAsBoolean()) throw new AssertionError("Account Stop left a parked payment active");
+        authority.set(true);
+        if (payment.getAsBoolean()) throw new AssertionError("A later authorization revived an old parked checkout");
     }
 }

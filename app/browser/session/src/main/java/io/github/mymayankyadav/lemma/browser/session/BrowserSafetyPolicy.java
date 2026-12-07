@@ -1,6 +1,8 @@
 package io.github.mymayankyadav.lemma.browser.session;
 
 import java.net.URI;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
@@ -12,8 +14,8 @@ import org.json.JSONObject;
 public final class BrowserSafetyPolicy {
     private static final String CODE = "secret.fill.code";
     private static final String PASSWORD = "secret.fill.password";
-    private static final Set<String> PASSKEY_ACTIONS = Set.of("order", "send", "account.create", "account.change",
-        "delete", CODE, PASSWORD);
+    private static final Set<String> PASSKEY_ACTIONS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        "order", "send", "account.create", "account.change", "delete", CODE, PASSWORD)));
     private final boolean codes;
     private final boolean passwords;
     private final Set<String> blockedCodes;
@@ -25,14 +27,14 @@ public final class BrowserSafetyPolicy {
             Set<String> blockedPasswords, String revision, Set<String> blockedActions) {
         this.codes = codes;
         this.passwords = passwords;
-        this.blockedCodes = Set.copyOf(blockedCodes);
-        this.blockedPasswords = Set.copyOf(blockedPasswords);
+        this.blockedCodes = Collections.unmodifiableSet(new HashSet<>(blockedCodes));
+        this.blockedPasswords = Collections.unmodifiableSet(new HashSet<>(blockedPasswords));
         this.revision = revision;
-        this.blockedActions = Set.copyOf(blockedActions);
+        this.blockedActions = Collections.unmodifiableSet(new HashSet<>(blockedActions));
     }
 
     public static BrowserSafetyPolicy denied() {
-        return new BrowserSafetyPolicy(false, false, Set.of(), Set.of(), "", Set.of());
+        return new BrowserSafetyPolicy(false, false, Collections.emptySet(), Collections.emptySet(), "", Collections.emptySet());
     }
 
     /** Only accepts the result of AndroidLifeGateway.rules for this active connection. */
@@ -82,6 +84,7 @@ public final class BrowserSafetyPolicy {
     }
 
     public String revision() { return revision; }
+    static boolean isPasskeyAction(String action) { return PASSKEY_ACTIONS.contains(action); }
     public boolean allowsCode(String origin) { return codes && canonicalOrigin(origin) && !blockedCodes.contains(origin); }
     public boolean allowsPassword(String origin) { return passwords && canonicalOrigin(origin) && !blockedPasswords.contains(origin); }
     public boolean allowsPasskey(String origin, String action) {

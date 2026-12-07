@@ -20,7 +20,11 @@ class BrowserSecureFillBinding private constructor(
     val permit get() = window.approval().permit()
     @Volatile private var revoked = false
 
-    fun current(): Boolean = !revoked && enabled() && permit.mode() == Mode.DRIVE &&
+    fun current(): Boolean = !revoked && ownerPaymentCurrent()
+
+    // Parking withdraws AI ports, but owner handover keeps this original authorization.
+    // AuthorizedPermit.current still observes account Stop epochs, local Stop and sign-out.
+    fun ownerPaymentCurrent(): Boolean = enabled() && permit.mode() == Mode.DRIVE &&
         Instant.now().isBefore(permit.ends()) && gateway.current(connection) && window.approval().current()
 
     fun recordPayment(status: String) {

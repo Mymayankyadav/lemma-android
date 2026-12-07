@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.view.View;
 import android.view.autofill.AutofillManager;
 import io.github.mymayankyadav.lemma.browser.securefill.AndroidPasswordFill;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSafetyPolicy;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import kotlin.Unit;
@@ -45,6 +46,11 @@ public final class PasswordFillInstrumentation extends Instrumentation {
     }
 
     private void verify(Activity activity) {
+        // Run this fixture on API 30 as well as 36: default-off session admission must not call Set.copyOf.
+        var disabled = BrowserSafetyPolicy.denied();
+        if (disabled.allowsCode("https://fixture.invalid") || disabled.allowsPassword("https://fixture.invalid")) {
+            throw new AssertionError("Default-off browser safety opened secret authority");
+        }
         var lookups = new AtomicInteger();
         String service = activity.getSystemServiceName(AutofillManager.class);
         var services = new ContextWrapper(activity) {
