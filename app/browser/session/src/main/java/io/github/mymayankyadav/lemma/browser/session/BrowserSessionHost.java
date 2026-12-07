@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.session;
 
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
@@ -50,6 +51,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     public interface Gateway {
         CompletionStage<Started> start(Setup setup);
         CompletionStage<Started> resume(Started paused);
+        CompletionStage<UUID> approveAttach(UUID session, String reference, UUID request, UUID client);
         AutoCloseable connect(Permit permit, CommandGateway.Recipient kit);
         void pause(UUID session, Pause reason);
         /** Stops the account's active windows locally before issuing Core Stop. */
@@ -62,6 +64,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         void active(Mode mode);
         void keepScreenOn(boolean on);
         void attach(Attach line);
+        void attachApproval(boolean approved);
         void paused(Pause reason);
         void idle();
         void unavailable();
@@ -94,6 +97,8 @@ public final class BrowserSessionHost implements AutoCloseable {
     private AutoCloseable hideAttach;
     private boolean closed;
     private boolean attachConsumed;
+    private boolean approvingAttach;
+    private UUID approvedAttachGrant;
     private boolean starting;
     private boolean resuming;
 
@@ -136,6 +141,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                     return;
                 }
                 attachConsumed = false;
+                approvedAttachGrant = null;
                 activate(started);
             }));
         } catch (RuntimeException unavailable) {
@@ -221,6 +227,9 @@ public final class BrowserSessionHost implements AutoCloseable {
         var args = work.claim().args();
         if (attachConsumed || line == null || !clock.instant().isBefore(line.expires()) || args.length() != 1
                 || !line.reference().equals(args.opt("attach_ref"))) return Outcome.refused("expired");
+        if (approvedAttachGrant != null && !approvedAttachGrant.equals(work.command().grant())) {
+            return Outcome.refused("denied");
+        }
         attachConsumed = true;
         surface.attach(null);
         var payload = new org.json.JSONObject();
@@ -271,6 +280,38 @@ public final class BrowserSessionHost implements AutoCloseable {
                 && clock.instant().isBefore(attach.expires()) && approvals.allows(running.permit());
     }
 
+    public boolean mayApproveAttach(AccessRequest request) {
+        Started current = running;
+        if (closed || approvingAttach || approvedAttachGrant != null || current == null || current.attach() == null) return false;
+        return "attach".equals(request.flow()) && current.permit().session().equals(request.session())
+                && current.permit().mode() == request.mode() && clock.instant().isBefore(request.expires())
+                && mayShare(current.attach());
+    }
+
+    /** Confirms an unfamiliar chat against the original attach session, without starting a new session. */
+    public void approveAttach(AccessRequest request) {
+        if (!mayApproveAttach(request)) return;
+        Started current = running;
+        long approvalAttempt = attempt;
+        approvingAttach = true;
+        try {
+            gateway.approveAttach(current.permit().session(), current.attach().reference(), request.id(), request.client())
+                    .whenComplete((grant, failure) -> ui.execute(() -> {
+                        if (running != current || approvalAttempt != attempt) return;
+                        approvingAttach = false;
+                        if (failure != null || grant == null || !mayShare(current.attach())) {
+                            surface.attachApproval(false);
+                            return;
+                        }
+                        approvedAttachGrant = grant;
+                        surface.attachApproval(true);
+                    }));
+        } catch (RuntimeException unavailable) {
+            approvingAttach = false;
+            surface.attachApproval(false);
+        }
+    }
+
     public void resume() {
         Started previous = paused;
         if (closed || starting || resuming || running != null || previous == null || !surface.visibleAndUnlocked()) {
@@ -311,6 +352,7 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     private void detach(Started previous) {
         running = null;
+        approvingAttach = false;
         approvals.revoke(previous.permit().session());
         release(subscription);
         subscription = null;

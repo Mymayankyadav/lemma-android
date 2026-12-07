@@ -7,6 +7,7 @@ import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.Scope;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.TargetKind;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import java.security.KeyPairGenerator;
@@ -39,6 +40,7 @@ public final class BrowserSessionHostTest {
         repeatedResumeDoesNotDuplicateTheRequest();
         receiptExpiringDuringActivationIsRefused();
         attachFlowAgainstFakeGateway();
+        unfamiliarChatApprovalUsesTheExistingAttachSession();
         lateStartDoesNotConnect();
         commandExpiryStopsTheKit();
         importedLooseningRequiresThePhonesProof();
@@ -119,12 +121,42 @@ public final class BrowserSessionHostTest {
     }
 
     private static Work attachment(String code) throws org.json.JSONException {
+        return attachment(code, UUID.randomUUID());
+    }
+
+    private static Work attachment(String code, UUID grant) throws org.json.JSONException {
         UUID id = UUID.randomUUID();
         var command = new Queued(id, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), null,
-                UUID.randomUUID(), 7, 1, 1, Kind.ATTACH, NOW, NOW.plusSeconds(20), "test");
+                grant, 7, 1, 1, Kind.ATTACH, NOW, NOW.plusSeconds(20), "test");
         var fields = new JSONObject().put("attach_ref", code);
         var claim = new Claimed(id, command.device(), null, 1, command.kind(), NOW, command.expires(), "test", fields);
         return new Work(command, claim, STARTED.permit(), () -> true);
+    }
+
+    private static void unfamiliarChatApprovalUsesTheExistingAttachSession() throws Exception {
+        try (var fake = new Fixture()) {
+            var request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.DRIVE,
+                    "attach", SID, java.util.List.of(), "", 15, NOW.plusSeconds(120));
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            var wrongSession = new AccessRequest(UUID.randomUUID(), request.client(), "Fixture chat", Mode.DRIVE,
+                    "attach", UUID.randomUUID(), java.util.List.of(), "", 15, request.expires());
+            fake.host.approveAttach(wrongSession);
+            check(fake.approvedRequest == null, "approval drifted to a different session");
+            fake.host.pause(Pause.BACKGROUND);
+            fake.host.approveAttach(request);
+            check(fake.approvedRequest == null, "a paused session approved an attachment");
+            fake.host.resume();
+            fake.host.approveAttach(request);
+            check(request.id().equals(fake.approvedRequest) && request.client().equals(fake.approvedClient)
+                    && SID.equals(fake.approvedSession) && LINE.reference().equals(fake.approvedReference)
+                    && fake.startCalls == 1 && fake.attachApprovalSucceeded,
+                    "the owner approval did not bind the existing attachment and requesting client");
+            check(fake.recipient.run(attachment(LINE.reference())).get().status().equals("refused"),
+                    "the attach command used a different grant");
+            check(fake.recipient.run(attachment(LINE.reference(), fake.attachGrant)).get().status().equals("done"),
+                    "the approved client could not attach");
+        }
     }
 
     private static void lateStartDoesNotConnect() {
@@ -254,15 +286,29 @@ public final class BrowserSessionHostTest {
         }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
         boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped, expectsUnavailable, sawUnavailable;
         boolean visible = true;
-        int resumeCalls;
+        int resumeCalls, startCalls;
+        UUID approvedRequest, approvedClient, approvedSession;
+        final UUID attachGrant = UUID.randomUUID();
+        String approvedReference;
+        boolean attachApprovalSucceeded;
         Pause paused;
         Attach line;
         Recipient recipient;
 
-        public CompletableFuture<Started> start(Setup selection) { return started; }
+        public CompletableFuture<Started> start(Setup selection) {
+            startCalls++;
+            return started;
+        }
         public CompletableFuture<Started> resume(Started paused) {
             resumeCalls++;
             return resumeReply;
+        }
+        public CompletableFuture<UUID> approveAttach(UUID session, String reference, UUID request, UUID client) {
+            approvedSession = session;
+            approvedReference = reference;
+            approvedRequest = request;
+            approvedClient = client;
+            return CompletableFuture.completedFuture(attachGrant);
         }
         public AutoCloseable connect(Permit permit, Recipient recipient) {
             this.recipient = recipient;
@@ -276,6 +322,7 @@ public final class BrowserSessionHostTest {
         public void active(Mode mode) {}
         public void keepScreenOn(boolean on) { keepOn = on; }
         public void attach(Attach line) { this.line = line; }
+        public void attachApproval(boolean approved) { attachApprovalSucceeded = approved; }
         public void paused(Pause reason) { paused = reason; }
         public void idle() { idle = true; }
         public void unavailable() {

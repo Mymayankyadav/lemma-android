@@ -26,6 +26,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 import java.time.Clock;
 import java.util.UUID;
 
@@ -114,7 +115,24 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     public void request(AccessRequest request) {
-        if (request.mode() != Mode.LOOKUP) setup(request.mode(), request);
+        if (request.mode() == Mode.LOOKUP) return;
+        if (!"attach".equals(request.flow())) {
+            setup(request.mode(), request);
+            return;
+        }
+        if (!host.mayApproveAttach(request)) {
+            Toast.makeText(activity, "Resume the session that created the attach code first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (setup != null) return;
+        setup = new AlertDialog.Builder(activity)
+                .setTitle("Allow this chat to attach?")
+                .setMessage(request.label())
+                .setNegativeButton("Not now", null)
+                .setPositiveButton("Allow", (dialog, button) -> host.approveAttach(request))
+                .create();
+        setup.setOnDismissListener(ignored -> setup = null);
+        setup.show();
     }
 
     @Override public boolean visibleAndUnlocked() {
@@ -219,6 +237,11 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             clipboard.setPrimaryClip(clip);
         }));
         share.addView(buttons);
+    }
+
+    @Override public void attachApproval(boolean approved) {
+        Toast.makeText(activity, approved ? "Chat approved" : "This request could not be approved",
+                Toast.LENGTH_SHORT).show();
     }
 
     @Override public void paused(Pause reason) {
