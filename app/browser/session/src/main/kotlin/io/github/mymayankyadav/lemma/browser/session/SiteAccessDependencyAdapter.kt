@@ -72,9 +72,17 @@ internal object SiteAccessDependencyAdapter {
         fun enabled(connection: Connection): Boolean
         fun attach(connection: Connection, session: UUID, receiver: Receiver): AutoCloseable
         fun attachSettings(connection: Connection, receiver: Settings): AutoCloseable
-        /** Acknowledge the exact signed v2 grant DeviceResult. The receiver's future does not publish it again. */
-        fun mirrorGrant(connection: Connection, claim: RequestClaim, approvalKeyId: String, proof: SignedSiteGrant,
-                        current: BooleanSupplier)
+        /** Build and A5-sign the v2 DeviceResult without uploading it; preserve its exact JSON and DER. */
+        fun prepareGrantResult(connection: Connection, claim: RequestClaim, approvalKeyId: String,
+                               proof: SignedSiteGrant, current: BooleanSupplier): SiteGrantStore.GrantResult
+        /** Replay exact persisted bytes. True means HTTP 204; false means the command needs inventory reconciliation.
+         * Transport ambiguity throws. Never regenerate a signature or treat HTTP 409 as acknowledgment. */
+        fun mirrorGrant(connection: Connection, delivery: SiteGrantStore.Delivery, current: BooleanSupplier): Boolean
+        /** life_site_access_sync -> life_phone_command -> signed SiteAccessListDeviceResult -> device-result.
+         * Apply queued revokes first, send the COMPLETE inventory, and acknowledge only its exact accepted result.
+         * This null-session v2 result uses the authorized A5 binding; it must not bypass A5 validation. */
+        fun synchronizeSiteAccess(connection: Connection, defaultsRevision: String, approvalKeyId: String,
+                                  grants: SiteGrantStore.Snapshot, installed: List<SiteEntry>, current: BooleanSupplier)
         fun mirrorPhoneRevocation(connection: Connection, selector: Revocation)
         /** Resolve the already-created owner operation to its authenticated queued device command. */
         fun resolvePhoneRevocation(connection: Connection, request: PhoneRevoke): CompletableFuture<QueuedRevoke>
@@ -83,13 +91,11 @@ internal object SiteAccessDependencyAdapter {
         fun installedSiteSince(connection: Connection, defaultsRevision: String): Map<String, Instant>
         fun publishWhatItSaw(connection: Connection, rowId: Long, row: AuditRow)
 
-        /** The published MCP path queues requests for Claude. A local step also needs a verified queued command. */
-        fun resolveStepRequest(connection: Connection, session: UUID, origin: String, reason: String): CompletableFuture<QueuedRequest>
     }
 
     /** OS-L38 binds these to authenticated device commands and the same-account native settings bridge. */
     interface Settings {
-        fun siteAccessList(): List<SiteEntry>
+        fun siteAccessList(): CompletableFuture<List<SiteEntry>>
         fun siteAccessRevoke(request: PhoneRevoke): CompletableFuture<RevokeReceipt>
         fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeReceipt>
     }
@@ -157,12 +163,16 @@ internal object SiteAccessDependencyAdapter {
             override fun siteBlocked(origin: String) = localRules.siteBlocked(origin)
         }
         val coordinator = SiteAccessCoordinator.forSettings(pin.ownerId(), pin.phoneId(), policy(ports, defaults, engine), store,
-            mutations(ports, connection, installedRules, connected), journal, Clock.systemUTC(), worker)
+            mutations(ports, connection, installedRules, connected, approvalKeyId = pin.approvalKeyId()),
+            journal, Clock.systemUTC(), worker)
         val receiver = object : Settings {
-            override fun siteAccessList(): List<SiteEntry> {
+            override fun siteAccessList(): CompletableFuture<List<SiteEntry>> {
                 check(connected())
                 journal.flush()
-                return windows[connection]?.siteAccessList() ?: withInstalledSince(ports, connection, coordinator.list(null))
+                return windows[connection]?.siteAccessList() ?: coordinator.synchronize(null).thenApply {
+                    check(connected())
+                    withInstalledSince(ports, connection, coordinator.list(null))
+                }
             }
 
             override fun siteAccessRevoke(request: PhoneRevoke): CompletableFuture<RevokeReceipt> {
@@ -179,6 +189,7 @@ internal object SiteAccessDependencyAdapter {
         }
         return try {
             val settings = ports.gateway.attachSettings(connection, receiver)
+            receiver.siteAccessList() // Restore/reconcile before exposing a locally recovered inventory.
             journal.flush()
             AutoCloseable { try { settings.close() } finally { journal.close() } }
         } catch (failure: RuntimeException) {
@@ -208,12 +219,29 @@ internal object SiteAccessDependencyAdapter {
     }
 
     private fun mutations(ports: Dependencies, connection: Connection, local: InstalledRules, connected: () -> Boolean,
-                          grantClaim: ((String, String) -> RequestClaim)? = null, approvalKeyId: String? = null) = object : Gateway {
-        override fun mirrorGrant(requestId: String, sessionId: String, grant: SignedSiteGrant, current: BooleanSupplier) {
-            val claim = checkNotNull(grantClaim).invoke(requestId, sessionId)
+                          grantClaim: ((String, String) -> RequestClaim?)? = null, approvalKeyId: String? = null) = object : Gateway {
+        override fun prepareGrant(requestId: String, sessionId: String, grant: SignedSiteGrant,
+                                  current: BooleanSupplier): SiteGrantStore.GrantResult? {
+            check(connected() && current.asBoolean)
+            val claim = checkNotNull(grantClaim).invoke(requestId, sessionId) ?: return null
             val stillCurrent = BooleanSupplier { current.asBoolean && connected() && claim.command.isCurrentFor(connection) }
             check(stillCurrent.asBoolean)
-            ports.gateway.mirrorGrant(connection, claim, checkNotNull(approvalKeyId), grant, stillCurrent)
+            return ports.gateway.prepareGrantResult(connection, claim, checkNotNull(approvalKeyId), grant, stillCurrent)
+        }
+
+        override fun mirrorGrant(delivery: SiteGrantStore.Delivery, current: BooleanSupplier): Boolean {
+            val proof = delivery.proof().statement()
+            check(proof.ownerId() == connection.phone().owner().toString() && proof.phoneId() == connection.phone().device().toString())
+            val stillCurrent = BooleanSupplier { connected() && current.asBoolean }
+            check(stillCurrent.asBoolean)
+            return ports.gateway.mirrorGrant(connection, delivery, stillCurrent)
+        }
+
+        override fun synchronizeGrants(grants: SiteGrantStore.Snapshot, installed: List<SiteEntry>, current: BooleanSupplier) {
+            val stillCurrent = BooleanSupplier { connected() && current.asBoolean }
+            check(stillCurrent.asBoolean)
+            ports.gateway.synchronizeSiteAccess(connection, connection.defaultsRevision(), checkNotNull(approvalKeyId),
+                grants, withInstalledSince(ports, connection, installed), stillCurrent)
         }
 
         override fun mirrorRevocation(selector: Revocation, source: Source) {
@@ -232,12 +260,19 @@ internal object SiteAccessDependencyAdapter {
     }
 
     private fun phoneRevoke(ports: Dependencies, connection: Connection, coordinator: SiteAccessCoordinator,
-                            request: PhoneRevoke, session: Session?, connected: () -> Boolean): CompletableFuture<RevokeReceipt> =
-        ports.gateway.resolvePhoneRevocation(connection, request).thenCompose { command ->
-            check(connected() && command.operationId == request.operationId && command.selector == request.selector
-                && command.source == Source.PHONE)
-            revokeCommand(ports, connection, coordinator, command, session, connected)
+                            request: PhoneRevoke, session: Session?, connected: () -> Boolean): CompletableFuture<RevokeReceipt> {
+        check(connected())
+        // This is already the same-account Settings operation. Tighten at receipt, including when
+        // resolving its queued command is offline; resolving identity must never extend access.
+        return coordinator.revokeFromCommand(request.selector, Source.PHONE, session).thenCompose { result ->
+            check(result.revoked() && connected())
+            ports.gateway.resolvePhoneRevocation(connection, request)
+        }.thenCompose { command ->
+            check(connected() && command.command.isCurrentFor(connection) && command.operationId == request.operationId
+                && command.selector == request.selector && command.source == Source.PHONE)
+            ports.gateway.acknowledgeRevocation(connection, command).thenApply { RevokeReceipt(command.operationId) }
         }
+    }
 
     private fun revokeCommand(ports: Dependencies, connection: Connection, coordinator: SiteAccessCoordinator, command: QueuedRevoke,
                               session: Session?, connected: () -> Boolean): CompletableFuture<RevokeReceipt> {
@@ -287,6 +322,7 @@ internal object SiteAccessDependencyAdapter {
         private val closed = AtomicBoolean(false)
         private val requested = mutableSetOf<String>()
         private val claims = ConcurrentHashMap<UUID, PendingClaim>()
+        private val localRequests = ConcurrentHashMap.newKeySet<UUID>()
         private val session = Session(sessionId.toString(), ends) { !ended.get() && connected() && current() }
         private val main = Handler(Looper.getMainLooper())
         private var transport: AutoCloseable? = null
@@ -303,6 +339,7 @@ internal object SiteAccessDependencyAdapter {
                 windows[connection] = this
             }
             audit.flush()
+            coordinator.synchronize(session)
         }
 
         fun cancelPending() = coordinator.cancelPending()
@@ -334,16 +371,23 @@ internal object SiteAccessDependencyAdapter {
             return reply
         }
 
-        private fun grantClaim(requestId: String, sessionId: String): RequestClaim {
-            val claim = checkNotNull(claims[UUID.fromString(requestId)]).claim
+        private fun grantClaim(requestId: String, sessionId: String): RequestClaim? {
+            val id = UUID.fromString(requestId)
+            check(sessionId == this.sessionId.toString())
+            if (id in localRequests) return null // OS-L38's signed inventory supports a local Drive approval.
+            val claim = checkNotNull(claims[id]).claim
             check(claim.sessionId.toString() == sessionId)
             return claim
         }
 
-        override fun siteAccessList(): List<SiteEntry> {
+        override fun siteAccessList(): CompletableFuture<List<SiteEntry>> {
             check(connected())
             audit.flush()
-            return withInstalledSince(ports, connection, coordinator.list(session.takeUnless { ended.get() }))
+            val live = session.takeUnless { ended.get() }
+            return coordinator.synchronize(live).thenApply {
+                check(connected())
+                withInstalledSince(ports, connection, coordinator.list(live))
+            }
         }
 
         override fun siteAccessRevoke(request: PhoneRevoke): CompletableFuture<RevokeReceipt> {
@@ -371,11 +415,10 @@ internal object SiteAccessDependencyAdapter {
                         worker.execute {
                             try {
                                 if (!session.current().asBoolean) { release(); return@execute }
-                                ports.gateway.resolveStepRequest(connection, sessionId, origin, task)
-                                    .thenCompose { queued ->
-                                        check(queued.origin == origin)
-                                        receive(queued, Source.STEP)
-                                    }.whenComplete { _, _ -> release() }
+                                val id = UUID.randomUUID()
+                                localRequests.add(id)
+                                coordinator.request(Request(id.toString(), origin, Level.READ_ONLY, task, Source.STEP), session)
+                                    .whenComplete { _, _ -> localRequests.remove(id); release() }
                             } catch (_: Exception) { release() }
                         }
                     } catch (_: java.util.concurrent.RejectedExecutionException) { release() }
@@ -386,7 +429,10 @@ internal object SiteAccessDependencyAdapter {
 
         fun end() {
             if (ended.compareAndSet(false, true)) {
-                try { coordinator.endSession(session) } finally { claims.clear() }
+                try {
+                    coordinator.endSession(session)
+                    coordinator.synchronize(null)
+                } finally { claims.clear(); localRequests.clear() }
             }
         }
 
@@ -411,6 +457,11 @@ internal object SiteAccessDependencyAdapter {
 
         override fun record(row: AuditRow) {
             audit.record(row)
+            flush()
+        }
+
+        override fun recordGrantOnce(grantId: String, row: AuditRow) {
+            audit.recordGrantOnce(grantId, row)
             flush()
         }
 

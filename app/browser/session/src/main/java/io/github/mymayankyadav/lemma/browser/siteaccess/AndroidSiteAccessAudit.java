@@ -18,22 +18,36 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
     public record PendingRow(long id, SiteAccessCoordinator.AuditRow row) {}
 
     public AndroidSiteAccessAudit(Context context, String ownerId, String phoneId) {
-        super(context.getApplicationContext(), databaseName(context, ownerId, phoneId), null, 1);
+        super(context.getApplicationContext(), databaseName(context, ownerId, phoneId), null, 2);
     }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE site_access_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 + "event TEXT NOT NULL, session_id TEXT, origin TEXT, level TEXT, duration TEXT, "
-                + "timestamp_ms INTEGER NOT NULL, source TEXT, refusal TEXT, delivered INTEGER NOT NULL DEFAULT 0)");
+                + "timestamp_ms INTEGER NOT NULL, source TEXT, refusal TEXT, delivered INTEGER NOT NULL DEFAULT 0, event_key TEXT)");
         db.execSQL("CREATE INDEX site_access_audit_pending ON site_access_audit(delivered, id)");
+        db.execSQL("CREATE UNIQUE INDEX site_access_audit_key ON site_access_audit(event_key)");
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        throw new IllegalStateException("Unsupported site-access audit version");
+        if (oldVersion == 1 && newVersion == 2) {
+            db.execSQL("ALTER TABLE site_access_audit ADD COLUMN event_key TEXT");
+            db.execSQL("CREATE UNIQUE INDEX site_access_audit_key ON site_access_audit(event_key)");
+        } else throw new IllegalStateException("Unsupported site-access audit version");
     }
 
     /** A failed insert propagates, so the coordinator cannot publish an unaudited grant. */
     @Override public synchronized void record(SiteAccessCoordinator.AuditRow row) {
+        insert(row, null);
+    }
+
+    @Override public synchronized void recordGrantOnce(String grantId, SiteAccessCoordinator.AuditRow row) {
+        if (!SiteGrant.validId(grantId) || row.event() != SiteAccessCoordinator.Event.GRANT)
+            throw new IllegalArgumentException("Invalid grant audit identity");
+        insert(row, "grant:" + grantId);
+    }
+
+    private void insert(SiteAccessCoordinator.AuditRow row, String key) {
         Objects.requireNonNull(row);
         Objects.requireNonNull(row.event());
         Objects.requireNonNull(row.time());
@@ -50,7 +64,18 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
         values.put("timestamp_ms", row.time().toEpochMilli());
         values.put("source", row.source() == null ? null : row.source().wireName);
         values.put("refusal", row.refusal() == null ? null : row.refusal().wireName);
-        getWritableDatabase().insertOrThrow("site_access_audit", null, values);
+        values.put("event_key", key);
+        if (key == null) getWritableDatabase().insertOrThrow("site_access_audit", null, values);
+        else {
+            // A crash after this commit but before delivery cleanup must not duplicate the grant event.
+            var db = getWritableDatabase();
+            db.beginTransaction();
+            try (Cursor existing = db.query("site_access_audit", new String[] {"id"}, "event_key = ?",
+                    new String[] {key}, null, null, null)) {
+                if (!existing.moveToFirst()) db.insertOrThrow("site_access_audit", null, values);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+        }
     }
 
     /** The dependency adapter publishes these exact rows through the authenticated gateway. */

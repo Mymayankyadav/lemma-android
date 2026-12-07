@@ -19,7 +19,7 @@ import java.util.Set;
 
 /** Current grants and durable revocations for one verified owner and phone. */
 public final class SiteGrantStore {
-    private static final int STATE_FORMAT = 2;
+    private static final int STATE_FORMAT = 3;
     private static final int MAX_ENTRIES = 16_384;
 
     public record Enrollment(String ownerId, String phoneId, String rulesKeyId, byte[] rulesSpki,
@@ -46,8 +46,40 @@ public final class SiteGrantStore {
 
     public record Revocation(boolean accepted, SiteGrant statement) {}
 
+    /** Exact A5 result bytes: a newly signed retry is not idempotent at Core. */
+    public record GrantResult(byte[] resultUtf8, byte[] signatureDer) {
+        public GrantResult {
+            if (resultUtf8 == null || resultUtf8.length == 0 || resultUtf8.length > 1_048_576
+                    || signatureDer == null || signatureDer.length == 0 || signatureDer.length > 128)
+                throw new IllegalArgumentException("Invalid grant result envelope");
+            resultUtf8 = resultUtf8.clone();
+            signatureDer = signatureDer.clone();
+        }
+        @Override public byte[] resultUtf8() { return resultUtf8.clone(); }
+        @Override public byte[] signatureDer() { return signatureDer.clone(); }
+        @Override public boolean equals(Object other) {
+            return other instanceof GrantResult value && java.util.Arrays.equals(resultUtf8, value.resultUtf8)
+                    && java.util.Arrays.equals(signatureDer, value.signatureDer);
+        }
+        @Override public int hashCode() {
+            return 31 * java.util.Arrays.hashCode(resultUtf8) + java.util.Arrays.hashCode(signatureDer);
+        }
+    }
+
+    /** Activation and its redacted audit/delivery intent share one authenticated durable commit. */
+    public record Delivery(String requestId, String sessionId, String source, long auditTimeMillis,
+            SignedSiteGrant proof, GrantResult result) {
+        public Delivery {
+            if (!SiteGrant.validId(requestId) || !SiteGrant.validId(sessionId)
+                    || !("step".equals(source) || "chat".equals(source)) || auditTimeMillis < 0
+                    || proof == null || (result == null && !"step".equals(source))
+                    || (proof.statement().sessionId() != null && !sessionId.equals(proof.statement().sessionId())))
+                throw new IllegalArgumentException("Invalid grant delivery");
+        }
+    }
+
     private record State(Map<String, SignedSiteGrant> grants, Map<String, SiteGrant> revoked,
-            Map<String, String> pendingSessions) {}
+            Map<String, String> pendingSessions, Map<String, Delivery> deliveries) {}
 
     private final Enrollment enrollment;
     private final SealedSiteGrantFile file;
@@ -138,7 +170,13 @@ public final class SiteGrantStore {
 
     /** Activates the exact staged proof only in the window that submitted it. */
     synchronized boolean activate(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        return activate(proof, sessionId, defaultsRevision, nowEpochSeconds, null);
+    }
+
+    synchronized boolean activate(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds,
+            Delivery delivery) {
         if (!admissible(proof, sessionId, defaultsRevision, nowEpochSeconds)) return false;
+        if (delivery != null && (!proof.equals(delivery.proof()) || !sessionId.equals(delivery.sessionId()))) return false;
         SiteGrant claims = proof.statement();
         String id = claims.grantId();
         if (!sessionId.equals(livePending.get(id))) return false;
@@ -148,10 +186,28 @@ public final class SiteGrantStore {
                     || !sessionId.equals(current.pendingSessions.get(id))
                     || hasActiveOrigin(current, claims.origin(), sessionId, defaultsRevision, nowEpochSeconds)) return false;
             current.pendingSessions.remove(id);
+            if (delivery != null) current.deliveries.put(id, delivery);
             transaction.replace(encode(current));
             livePending.remove(id);
             if (claims.sessionId() != null) liveSessionGrants.put(id, sessionId);
             return true;
+        });
+    }
+
+    /** Retains ended/revoked intents for audit and full-snapshot reconciliation, never for renewed authority. */
+    public synchronized List<Delivery> pendingDeliveries() {
+        return file.access(transaction -> List.copyOf(decode(transaction.read()).deliveries.values()));
+    }
+
+    public synchronized void acknowledgeDelivery(Delivery delivered) {
+        file.access(transaction -> {
+            State current = decode(transaction.read());
+            String id = delivered.proof().statement().grantId();
+            if (delivered.equals(current.deliveries.get(id))) {
+                current.deliveries.remove(id);
+                transaction.replace(encode(current));
+            }
+            return null;
         });
     }
 
@@ -218,11 +274,11 @@ public final class SiteGrantStore {
     }
 
     private State decode(byte[] contents) throws IOException {
-        var state = new State(new LinkedHashMap<>(), new HashMap<>(), new HashMap<>());
+        var state = new State(new LinkedHashMap<>(), new HashMap<>(), new HashMap<>(), new LinkedHashMap<>());
         if (contents == null) return state;
         try (var input = new DataInputStream(new ByteArrayInputStream(contents))) {
             int format = input.readInt();
-            if (format != 1 && format != STATE_FORMAT) throw new IOException("Unrecognized site-grant state");
+            if (format < 1 || format > STATE_FORMAT) throw new IOException("Unrecognized site-grant state");
             int grantCount = count(input.readInt());
             for (int i = 0; i < grantCount; i++) {
                 SiteGrant grant = readClaims(input);
@@ -241,7 +297,7 @@ public final class SiteGrantStore {
                 }
                 state.revoked.put(id, claims);
             }
-            if (format == STATE_FORMAT) {
+            if (format >= 2) {
                 int pendingCount = count(input.readInt());
                 for (int i = 0; i < pendingCount; i++) {
                     String id = input.readUTF();
@@ -252,6 +308,23 @@ public final class SiteGrantStore {
                             || state.pendingSessions.putIfAbsent(id, session) != null) {
                         throw new IOException("Invalid pending site grant");
                     }
+                }
+            }
+            if (format >= 3) {
+                int deliveries = count(input.readInt());
+                for (int i = 0; i < deliveries; i++) {
+                    String request = input.readUTF();
+                    String session = input.readUTF();
+                    String source = input.readUTF();
+                    long time = input.readLong();
+                    var proof = new SignedSiteGrant(readClaims(input), input.readUTF(), input.readUTF());
+                    var delivery = new Delivery(request, session, source, time, proof, input.readBoolean()
+                            ? new GrantResult(readBytes(input, 1_048_576), readBytes(input, 128)) : null);
+                    String id = proof.statement().grantId();
+                    if (!binds(proof.statement()) || !signatures.verifies(proof)
+                            || (!proof.equals(state.grants.get(id)) && !state.revoked.containsKey(id))
+                            || state.deliveries.putIfAbsent(id, delivery) != null)
+                        throw new IOException("Invalid stored grant delivery");
                 }
             }
             if (input.read() != -1) throw new IOException("Unexpected site-grant state data");
@@ -282,8 +355,36 @@ public final class SiteGrantStore {
                 output.writeUTF(entry.getKey());
                 output.writeUTF(entry.getValue());
             }
+            output.writeInt(count(state.deliveries.size()));
+            for (Delivery delivery : state.deliveries.values()) {
+                output.writeUTF(delivery.requestId());
+                output.writeUTF(delivery.sessionId());
+                output.writeUTF(delivery.source());
+                output.writeLong(delivery.auditTimeMillis());
+                writeClaims(output, delivery.proof().statement());
+                output.writeUTF(delivery.proof().signatureBase64());
+                output.writeUTF(delivery.proof().passkeySignatureBase64());
+                output.writeBoolean(delivery.result() != null);
+                if (delivery.result() != null) {
+                    writeBytes(output, delivery.result().resultUtf8());
+                    writeBytes(output, delivery.result().signatureDer());
+                }
+            }
         }
         return bytes.toByteArray();
+    }
+
+    private static byte[] readBytes(DataInputStream input, int limit) throws IOException {
+        int size = input.readInt();
+        if (size < 1 || size > limit) throw new IOException("Invalid delivery length");
+        byte[] bytes = new byte[size];
+        input.readFully(bytes);
+        return bytes;
+    }
+
+    private static void writeBytes(DataOutputStream output, byte[] bytes) throws IOException {
+        output.writeInt(bytes.length);
+        output.write(bytes);
     }
 
     private static int count(int entries) throws IOException {

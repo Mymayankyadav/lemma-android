@@ -68,8 +68,10 @@ object InstalledDriveRuntime {
         })
         val channel = AuditChannel(sink.endpoint(activity))
         val configuration = policy.configuration().put("strictGet", true)
+            .put("siteAccess", policy.siteAccessEnabled())
             .put("ownerBootstrap", ownerPage.toASCIIString())
-        val scope = DriveScope(configuration, channel, ownerWatching = policy::ownerWatching) { from, to, action ->
+        val scope = DriveScope(configuration, channel, ownerWatching = policy::ownerWatching,
+            safeRead = policy::allowsSafeRead, allowsRelease = policy::allowsRelease) { from, to, action ->
             GeckoResult.fromValue(policy.evaluate(from, to, action))
         }
 
@@ -164,8 +166,9 @@ object InstalledDriveRuntime {
                 if (decision.phase == NetworkAuditPhase.DENIAL && decision.epoch == revision.get()) denied.incrementAndGet()
             })
             val channel = AuditChannel(sink.endpoint(activity))
-            val scope = DriveScope(policy.configuration().put("strictGet", true), channel,
-                ownerWatching = policy::ownerWatching) { from, to, action ->
+            val scope = DriveScope(policy.configuration().put("strictGet", true).put("siteAccess", policy.siteAccessEnabled()), channel,
+                ownerWatching = policy::ownerWatching, safeRead = policy::allowsSafeRead,
+                allowsRelease = policy::allowsRelease) { from, to, action ->
                 GeckoResult.fromValue(policy.evaluate(from, to, action))
             }
             network.drive(scope).accept({

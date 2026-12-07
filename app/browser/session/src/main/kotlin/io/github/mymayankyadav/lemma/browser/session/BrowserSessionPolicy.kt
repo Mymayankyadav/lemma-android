@@ -92,6 +92,7 @@ internal class BrowserSessionPolicy private constructor(
             val snapshot = BrowserRuleSnapshot.load(gateway, connection, session, stores)
             val siteAccess = openSiteAccess(defaults, stores)
             return BrowserSessionPolicy(siteAccess?.engine ?: engine, owner, phone, session, preset, snapshot, journal, siteAccess)
+                .also { if (siteAccess != null) InstalledRuleEvaluation.bindOriginInputs(it.engine, it::inputs) }
         }
 
         fun origin(uri: URI): Origin? = SessionPage.origin(uri)

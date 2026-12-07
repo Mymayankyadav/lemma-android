@@ -16,6 +16,20 @@ import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.*
 import io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollment
 import org.json.JSONObject
+import org.lemma.browser.agent.DriveGeckoView
+import org.lemma.browser.agent.GeckoDriveBrowser
+import org.lemma.browser.agent.DriveRuleInputs
+import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.ElementRef
+import org.lemma.browser.agent.PageMapper
+import org.lemma.browser.agent.PageRead
+import org.lemma.browser.agent.PageScope
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoRuntimeSettings
+import org.mozilla.geckoview.WebExtension
+import java.net.URI
+import java.net.ServerSocket
+import java.net.InetAddress
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.*
 import java.security.KeyPair
@@ -86,9 +100,18 @@ object SiteAccessBindingInstrumentation {
                 check(admitted.get(5, TimeUnit.SECONDS).status() == "done")
 
                 // Phone Settings keeps Core's operation ID and resolves that operation's verified command.
-                val grant = ui { f.binding.siteAccessList().single { it.origin() == origin } }
+                val grant = ui { f.binding.siteAccessList().join().single { it.origin() == origin } }
                 val phone = Adapter.PhoneRevoke(UUID.randomUUID(), Revocation(grant.grantId(), null))
+                ui { f.port.pendingPhoneRevoke = CompletableFuture() }
                 val revoked = ui { f.binding.siteAccessRevoke(phone) }
+                ui {
+                    check(!revoked.isDone)
+                    check(f.evaluate(origin) == Decision.BLOCKED) { "Command resolution delayed the phone's local revoke" }
+                    check(AndroidSiteGrantStore.open(activity, f.pin).snapshot(null, f.defaults.revision,
+                        Instant.now().epochSecond).revokedGrantIds().contains(grant.grantId()))
+                    f.port.pendingPhoneRevoke!!.complete(f.revoke(phone.selector, Source.PHONE, phone.operationId))
+                    f.port.pendingPhoneRevoke = null
+                }
                 check(revoked.get(5, TimeUnit.SECONDS).operationId == phone.operationId)
                 ui {
                     check(f.port.acknowledged.last().source == Source.PHONE)
@@ -114,22 +137,22 @@ object SiteAccessBindingInstrumentation {
                 ui { checkNotNull(f.port.receiver).deviceSiteAccessRevoke(installedCommand) }.get(5, TimeUnit.SECONDS)
                 ui {
                     check(f.evaluate(installed) == Decision.BLOCKED)
-                    check(f.binding.siteAccessList().none { it.origin() == installed })
+                    check(f.binding.siteAccessList().join().none { it.origin() == installed })
                 }
 
                 // A failed enqueue releases only this attempt; a later notListed step retries normally.
                 val retryOrigin = "https://retry.a20.fixture.invalid"
                 ui {
-                    f.port.failNextStep = true
+                    f.worker.rejectNext = true
                     check(f.evaluate(retryOrigin, step = true) == Decision.BLOCKED)
-                    check(f.port.stepRequests == 1 && !f.binding.obscuresPage())
+                    check(f.port.stepRequests == 0 && !f.binding.obscuresPage())
                     check(f.evaluate(retryOrigin, step = true) == Decision.BLOCKED)
                 }
                 await { button("Don't")?.isEnabled == true }
                 ui {
-                    check(f.port.stepRequests == 2)
+                    check(f.port.stepRequests == 1)
                     f.evaluate(retryOrigin, step = true)
-                    check(f.port.stepRequests == 2) { "A covered pending approval was duplicated" }
+                    check(f.port.stepRequests == 1) { "A covered pending approval was duplicated" }
                     button("Don't")!!.performClick()
                 }
                 await { !f.binding.obscuresPage() }
@@ -144,9 +167,107 @@ object SiteAccessBindingInstrumentation {
                     f.evaluate(retryOrigin, step = true)
                 }
                 await { button("Don't")?.isEnabled == true }
-                ui { check(f.port.stepRequests == 3); button("Don't")!!.performClick() }
+                ui { check(f.port.stepRequests == 2); button("Don't")!!.performClick() }
             } finally { ui { host.host.close() } }
+            geckoPreparation(instrumentation, activity, f)
         } finally { ui { f.binding.close() } }
+    }
+
+    /** Actual Gecko/PageMapper preparation: no destination DNS or fake renderer is involved. */
+    private fun geckoPreparation(instrumentation: Instrumentation, activity: Activity, f: Fixture) {
+        fun <T> ui(action: () -> T): T {
+            var result: kotlin.Result<T>? = null
+            instrumentation.runOnMainSync { result = runCatching(action) }
+            return checkNotNull(result).getOrThrow()
+        }
+        val destination = URI("https://gecko.a20.fixture.invalid/catalogue")
+        val origin = checkNotNull(SessionPage.origin(destination))
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
+            val source = URI("http://127.0.0.1:${server.localPort}/a20")
+            val html = "<html><body><h1>Public catalogue</h1><a href='$destination'>Cross origin book</a></body></html>".toByteArray()
+            Thread({
+                while (!server.isClosed) {
+                    try {
+                        server.accept().use { client ->
+                            client.soTimeout = 2_000
+                            val reader = client.getInputStream().bufferedReader()
+                            while (!reader.readLine().isNullOrEmpty()) { /* consume HTTP headers */ }
+                            client.getOutputStream().apply {
+                                write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
+                                    "Content-Length: ${html.size}\r\nConnection: close\r\n\r\n").toByteArray())
+                                write(html); flush()
+                            }
+                        }
+                    } catch (_: java.io.IOException) { if (server.isClosed) break }
+                }
+            }, "a20-gecko-fixture").apply { isDaemon = true; start() }
+            val runtime = ui { GeckoRuntime.create(activity.applicationContext, GeckoRuntimeSettings.Builder().build()) }
+            val extension = CompletableFuture<WebExtension>()
+            ui { PageMapper.install(runtime).accept({ extension.complete(it) }, { extension.completeExceptionally(it) }) }
+            val mapper = extension.get(15, TimeUnit.SECONDS)
+            val fence = CommandRuleFence()
+            var requests = 0
+            val browser = ui {
+                val view = DriveGeckoView(activity)
+                activity.setContentView(view)
+                GeckoDriveBrowser(view, runtime, mapper, { activity.hasWindowFocus() }, { uri ->
+                    uri == source || SessionPage.origin(uri)?.let {
+                        InstalledRuleEvaluation.evaluateOrigin(f.engine, it, ActionClass.NAVIGATE) in
+                            setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+                    } == true
+                }, { false }).apply {
+                    onBlockedDestination = { uri ->
+                        requests++
+                        SessionPage.origin(uri)?.let { fence.requestSiteAccess(f.engine, it, f::inputs) }
+                    }
+                    openOwnerPage(source)
+                }
+            }
+            fun ref(): ElementRef {
+                val deadline = SystemClock.uptimeMillis() + 15_000
+                while (true) {
+                    val read = ui { browser.read(PageRead(PageScope.PAGE)) }
+                    val page = runCatching { read.get(4, TimeUnit.SECONDS).data }.getOrNull()
+                    if (page != null) {
+                        val elements = page.optJSONArray("elements")
+                        if (elements != null) for (i in 0 until elements.length()) {
+                            val element = elements.getJSONObject(i)
+                            if (element.optString("name") == "Cross origin book")
+                                return ElementRef(page.getString("id"), element.getString("ref"))
+                        }
+                    }
+                    check(SystemClock.uptimeMillis() < deadline) { "Real Gecko did not map the fixture link" }
+                    SystemClock.sleep(30)
+                }
+            }
+            fun prepare() = ref().let { target -> ui { fence.run(f.work()) { browser.prepare(DriveStep.Click(target)) } }
+                .get(5, TimeUnit.SECONDS)
+            fun approve() {
+                val deadline = SystemClock.uptimeMillis() + 5_000
+                while (!ui {
+                        val button = find(activity.findViewById(android.R.id.content), "Approve with passkey") as? Button
+                        if (button?.isEnabled == true) { button.performClick(); true } else false
+                    }) {
+                    check(SystemClock.uptimeMillis() < deadline) { "Real navigation did not open the site-access sheet" }
+                    SystemClock.sleep(20)
+                }
+                val delivered = ui { f.binding.siteAccessList() }.get(5, TimeUnit.SECONDS)
+                check(delivered.any { it.origin() == origin.value })
+            }
+            try {
+                check(prepare() == null && requests == 1) { "Gecko bypassed the screened notListed discovery" }
+                approve()
+                check(prepare()?.context?.destination == destination) { "Gecko still rejects the approved origin" }
+                check(ui { InstalledRuleEvaluation.allowsSetupRead(f.engine, origin,
+                    f.inputs(origin, ActionClass.NAVIGATE).request) }) { "The installed guard cannot evaluate the granted origin" }
+                val grant = ui { f.binding.siteAccessList() }.get(5, TimeUnit.SECONDS).single { it.origin() == origin.value }
+                ui { f.binding.deviceSiteAccessRevoke(f.revoke(Revocation(grant.grantId(), null), Source.WEB)) }.get(5, TimeUnit.SECONDS)
+                check(!ui { InstalledRuleEvaluation.allowsSetupRead(f.engine, origin,
+                    f.inputs(origin, ActionClass.NAVIGATE).request) }) { "The guard retained revoked access" }
+                check(prepare() == null) { "Gecko admitted the revoked destination" }
+                ui { f.binding.cancelPending() }
+            } finally { ui { browser.close(); runtime.shutdown() } }
+        }
     }
 
     private class Fixture(activity: Activity) {
@@ -178,7 +299,7 @@ object SiteAccessBindingInstrumentation {
                 if (baseline != Decision.BLOCKED) return Adapter.Evaluation(baseline, null)
                 val proof = grants.singleOrNull { it.statement().origin() == request.origin.value
                     && it.statement().grantId() !in revokedGrantIds }
-                return if (proof != null && request.action == ActionClass.READ) Adapter.Evaluation(Decision.SESSION_ONLY, null)
+                return if (proof != null && request.action in setOf(ActionClass.READ, ActionClass.NAVIGATE)) Adapter.Evaluation(Decision.SESSION_ONLY, null)
                     else Adapter.Evaluation(Decision.BLOCKED, Adapter.UnlistedOriginBlockReason.NOT_LISTED)
             }
         }
@@ -194,6 +315,19 @@ object SiteAccessBindingInstrumentation {
                     sign(approvalKey, statement.approvalSigningBytes(approvalId))))
             }, { false }, approvalId, Adapter.NativeApproval(activity), AndroidSiteGrantStore.open(activity, pin),
             Adapter.Journal(activity, ports, connection, { present.get() }, worker), worker)
+
+        init { InstalledRuleEvaluation.bindOriginInputs(engine, ::inputs) }
+        fun inputs(origin: Origin, action: ActionClass) = DriveRuleInputs(
+            RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision, origin, action, Preset.STANDARD),
+            approvedInSetup = action == ActionClass.READ)
+        fun work(): Work {
+            val id = UUID.randomUUID()
+            val now = Instant.now()
+            val permit = Permit(Mode.DRIVE, session, UUID.randomUUID(), UUID.randomUUID(), 1, now.plusSeconds(120))
+            return Work(Queued(id, owner, phone, UUID.randomUUID(), session, permit.grant(), 1, 1, 1,
+                Kind.ACT, now, now.plusSeconds(30), "gecko-fixture"),
+                Claimed(id, phone, session, 1, Kind.ACT, now, now.plusSeconds(30), "gecko-fixture", JSONObject()), permit) { present.get() }
+        }
 
         fun queued(origin: String): Adapter.QueuedRequest {
             val id = UUID.randomUUID()
@@ -213,7 +347,7 @@ object SiteAccessBindingInstrumentation {
         var mirrors = 0
         var phoneMutations = 0
         var stepRequests = 0
-        var failNextStep = false
+        var pendingPhoneRevoke: CompletableFuture<Adapter.QueuedRevoke>? = null
         val acknowledged = mutableListOf<Adapter.QueuedRevoke>()
         override fun enabled(connection: Connection) = true
         override fun attach(connection: Connection, session: UUID, receiver: Adapter.Receiver): AutoCloseable {
@@ -221,36 +355,42 @@ object SiteAccessBindingInstrumentation {
             return AutoCloseable { this.receiver = null }
         }
         override fun attachSettings(connection: Connection, receiver: Adapter.Settings) = AutoCloseable {}
-        override fun mirrorGrant(connection: Connection, claim: Adapter.RequestClaim, approvalKeyId: String,
-            proof: SignedSiteGrant, current: BooleanSupplier) {
+        override fun prepareGrantResult(connection: Connection, claim: Adapter.RequestClaim, approvalKeyId: String,
+            proof: SignedSiteGrant, current: BooleanSupplier): SiteGrantStore.GrantResult {
             check(current.asBoolean && approvalKeyId == f.approvalId && claim.sessionId == f.session)
-            check(f.evaluate(proof.statement().origin()) == Decision.SESSION_ONLY)
+            return SiteGrantStore.GrantResult(claim.requestId.toString().toByteArray(), byteArrayOf(1, 2, 3))
+        }
+        override fun mirrorGrant(connection: Connection, delivery: SiteGrantStore.Delivery, current: BooleanSupplier): Boolean {
+            check(current.asBoolean && f.evaluate(delivery.proof().statement().origin()) == Decision.SESSION_ONLY)
             mirrors++
+            return true
+        }
+        override fun synchronizeSiteAccess(connection: Connection, defaultsRevision: String, approvalKeyId: String,
+            grants: SiteGrantStore.Snapshot, installed: List<SiteEntry>, current: BooleanSupplier) {
+            check(current.asBoolean && defaultsRevision == f.defaults.revision && approvalKeyId == f.approvalId)
         }
         override fun mirrorPhoneRevocation(connection: Connection, selector: Revocation) { phoneMutations++ }
         override fun resolvePhoneRevocation(connection: Connection, request: Adapter.PhoneRevoke) =
-            CompletableFuture.completedFuture(f.revoke(request.selector, Source.PHONE, request.operationId))
+            pendingPhoneRevoke ?: CompletableFuture.completedFuture(f.revoke(request.selector, Source.PHONE, request.operationId))
         override fun acknowledgeRevocation(connection: Connection, command: Adapter.QueuedRevoke): CompletableFuture<Unit> {
             acknowledged.add(command)
             return CompletableFuture.completedFuture(Unit)
         }
         override fun installedSiteSince(connection: Connection, defaultsRevision: String) =
             listOf("reference", "general", "transaction").associate { "https://$it.fixture.invalid" to Instant.parse("2026-12-07T00:00:00Z") }
-        override fun publishWhatItSaw(connection: Connection, rowId: Long, row: AuditRow) = Unit
-        override fun resolveStepRequest(connection: Connection, session: UUID, origin: String, reason: String): CompletableFuture<Adapter.QueuedRequest> {
-            stepRequests++
-            if (failNextStep) {
-                failNextStep = false
-                return CompletableFuture<Adapter.QueuedRequest>().apply { completeExceptionally(IllegalStateException("offline fixture")) }
-            }
-            return CompletableFuture.completedFuture(f.queued(origin))
+        override fun publishWhatItSaw(connection: Connection, rowId: Long, row: AuditRow) {
+            if (row.event() == Event.REQUEST && row.source() == Source.STEP) stepRequests++
         }
     }
 
     private class Worker : Executor {
         var hold = false
+        var rejectNext = false
         private val queued = java.util.ArrayDeque<Runnable>()
-        override fun execute(action: Runnable) { if (hold) queued.addLast(action) else action.run() }
+        override fun execute(action: Runnable) {
+            if (rejectNext) { rejectNext = false; throw java.util.concurrent.RejectedExecutionException("fixture busy") }
+            if (hold) queued.addLast(action) else action.run()
+        }
         fun drain() { while (!queued.isEmpty()) queued.removeFirst().run() }
     }
 

@@ -175,4 +175,46 @@ test('installed network guard', async t => {
     await guard.configure('drive', { site, safe: [], guarded: [], gatewayHosts: [] });
     await expectDecision(guard, request(catalogue), true, 'get');
   });
+
+  await t.test('site access admits only an exact trusted route with current native origin rules', async () => {
+    const destination = 'https://approved.fixture.test/catalogue';
+    let granted = false;
+    const guard = bridge(event => ({ id: event.id, epoch: event.epoch,
+      decision: granted && event.action === 'a20.safe-read' ? 'allow' : 'blocked' }));
+    await drive(guard, { siteAccess: true, safe: [{ method: 'GET', url: destination }] });
+    await expectDecision(guard, request(destination), false, 'rule-block');
+    granted = true;
+    await expectDecision(guard, request(destination), true, 'rule-allow');
+    assert.equal(guard.holds.at(-1).initiator, site);
+    assert.equal(guard.holds.at(-1).destination, 'https://approved.fixture.test');
+    assert.equal(guard.holds.at(-1).action, 'a20.safe-read');
+    await expectDecision(guard, request(destination + '?changed=1'), false, 'unclassified-get');
+    await expectDecision(guard, request(destination, { documentUrl: 'https://different.fixture.test/page' }), false, 'unclassified-get');
+    await expectDecision(guard, request(destination, { method: 'POST' }), false, 'rule-block');
+    assert.equal(guard.holds.at(-1).action, 'form.submit');
+    granted = false;
+    await expectDecision(guard, request(destination), false, 'rule-block');
+  });
+
+  await t.test('a revoked grant cannot release a previously allowed foreign route after audit', async () => {
+    const destination = 'https://approved.fixture.test/catalogue';
+    let granted = true;
+    let pending;
+    let finishAudit;
+    const guard = bridge(event => ({ id: event.id, epoch: event.epoch, decision: granted ? 'allow' : 'blocked' }), {
+      audit: event => {
+        if (!event.allow) return receipt(event);
+        pending = event;
+        return new Promise(resolve => { finishAudit = () => resolve({ ...receipt(event), audited: granted }); });
+      },
+    });
+    await drive(guard, { siteAccess: true, safe: [{ method: 'GET', url: destination }] });
+    const result = guard.request(request(destination));
+    while (!pending) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pending.action, 'a20.safe-read', 'the native pre-release check must retain the trusted request classification');
+    granted = false;
+    finishAudit();
+    assert.deepEqual(await result, { cancel: true });
+    assert.equal(guard.audits().at(-1).reason, 'audit-unavailable');
+  });
 });

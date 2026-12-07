@@ -15,6 +15,7 @@ final class SiteAccessAuditInstrumentationChecks {
         String owner = UUID.randomUUID().toString();
         String phone = UUID.randomUUID().toString();
         String session = UUID.randomUUID().toString();
+        String grant = UUID.randomUUID().toString();
         String origin = "https://catalogue.fixture.invalid:8443";
         Instant time = Instant.ofEpochMilli(1_700_000_120_123L);
         var rows = java.util.Arrays.asList(
@@ -26,7 +27,10 @@ final class SiteAccessAuditInstrumentationChecks {
         String database;
         try (var audit = new AndroidSiteAccessAudit(context, owner, phone)) {
             database = audit.getDatabaseName();
-            for (var row : rows) audit.record(row);
+            for (var row : rows) {
+                if (row.event() == SiteAccessCoordinator.Event.GRANT) audit.recordGrantOnce(grant, row);
+                else audit.record(row);
+            }
             check(audit.pendingRows(100).stream().map(AndroidSiteAccessAudit.PendingRow::row)
                     .collect(java.util.stream.Collectors.toList()).equals(rows),
                     "Audit lost the exact event, site, level, duration, time or provenance");
@@ -35,7 +39,7 @@ final class SiteAccessAuditInstrumentationChecks {
                 while (cursor.moveToNext()) columns.add(cursor.getString(cursor.getColumnIndexOrThrow("name")));
             }
             check(columns.equals(new HashSet<>(java.util.Arrays.asList("id", "event", "session_id", "origin", "level", "duration",
-                    "timestamp_ms", "source", "refusal", "delivered"))),
+                    "timestamp_ms", "source", "refusal", "delivered", "event_key"))),
                     "The audit schema can retain unapproved free text");
             try {
                 audit.record(row(SiteAccessCoordinator.Event.REQUEST, session,
@@ -47,10 +51,11 @@ final class SiteAccessAuditInstrumentationChecks {
         }
         try {
             try (var restored = new AndroidSiteAccessAudit(context, owner, phone)) {
+                restored.recordGrantOnce(grant, rows.get(1));
                 var pending = restored.pendingRows(100);
                 check(pending.stream().map(AndroidSiteAccessAudit.PendingRow::row)
                         .collect(java.util.stream.Collectors.toList()).equals(rows),
-                        "A restart lost pending What it saw rows");
+                        "A restart lost rows or duplicated the recovered grant audit intent");
                 restored.acknowledge(pending.get(0).id());
                 check(restored.pendingRows(1).get(0).row().equals(rows.get(1)),
                         "An acknowledgment dropped or reordered another pending audit row");

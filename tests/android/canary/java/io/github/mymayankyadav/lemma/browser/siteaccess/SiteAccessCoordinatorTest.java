@@ -58,7 +58,11 @@ public final class SiteAccessCoordinatorTest {
             revokesFromIdleSettings(new Fixture(temp.resolve("idle")));
             expiresSessionGrants(new Fixture(temp.resolve("end")));
             activatesBeforePublishingFinalResult(new Fixture(temp.resolve("pending")));
-            doesNotGrantAfterMirrorFailure(new Fixture(temp.resolve("mirror")));
+            recoversExactResultAfterMirrorFailure(new Fixture(temp.resolve("mirror")));
+            recoversCrashBeforeFirstUpload(new Fixture(temp.resolve("crash")));
+            reconcilesExpiredCommandAndEndedSession(new Fixture(temp.resolve("expired")));
+            doesNotReplayRevokedDelivery(new Fixture(temp.resolve("revoked-delivery")));
+            localStepUsesSignedInventory(new Fixture(temp.resolve("local-step")));
             doesNotMirrorAfterStorageFailure(new Fixture(temp.resolve("stage-failed")));
             doesNotGrantAfterActivationFailure(new Fixture(temp.resolve("activate-failed")));
             finalReceiptNeedsNoFurtherStorageWrite(new Fixture(temp.resolve("acknowledged")));
@@ -230,13 +234,90 @@ public final class SiteAccessCoordinatorTest {
                 "idle Settings durably revokes the grant after restart");
     }
 
-    private static void doesNotGrantAfterMirrorFailure(Fixture f) {
+    private static void recoversExactResultAfterMirrorFailure(Fixture f) {
         f.gateway.failMirror = true;
-        var result = grant(f, "mirror-failure", ORIGIN, READ_FOR_SESSION);
-        var saved = f.coordinator.snapshot(f.session);
-        check(result.refusal() == Refusal.INVALID && saved.grants().isEmpty()
-                && saved.revokedGrantIds().contains(f.lastSigned.grantId())
-                && f.gateway.revokes.size() == 1, "a failed mirror removes the unreported local grant");
+        var reply = approve(f, "mirror-failure", ORIGIN, EVERYDAY_PERMANENT);
+        f.worker.drain();
+        check(reply.isCompletedExceptionally(), "transport uncertainty is not a terminal refusal of the committed grant");
+        var delivery = f.openStore().pendingDeliveries().get(0);
+        check(f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).grants().equals(List.of(delivery.proof())),
+                "activation and exact-result delivery survive together");
+        f.gateway.failMirror = false;
+        var recovered = f.settings().synchronize(null);
+        f.worker.drain();
+        recovered.join();
+        check(f.gateway.lastDelivery.equals(delivery) && f.openStore().pendingDeliveries().isEmpty()
+                        && f.gateway.mirrors == 2 && f.signatures == 1,
+                "a lost acknowledgment retries the identical JSON and DER without another approval");
+    }
+
+    private static final class ProcessExit extends Error {}
+
+    private static void recoversCrashBeforeFirstUpload(Fixture f) {
+        f.crashBeforeAudit = true;
+        approve(f, "crash", ORIGIN, EVERYDAY_PERMANENT);
+        try { f.worker.drain(); throw new AssertionError("fixture failed to exit"); }
+        catch (ProcessExit expected) { /* Process state is discarded below. */ }
+        var delivery = f.openStore().pendingDeliveries().get(0);
+        check(f.gateway.mirrors == 0 && f.audit.stream().noneMatch(row -> row.event() == Event.GRANT),
+                "the crash occurs after activation but before audit projection or first upload");
+        f.crashBeforeAudit = false;
+        var recovered = f.settings().synchronize(null);
+        f.worker.drain();
+        recovered.join();
+        check(f.gateway.lastDelivery.equals(delivery) && f.openStore().pendingDeliveries().isEmpty()
+                        && f.audit.stream().filter(row -> row.event() == Event.GRANT).count() == 1,
+                "a new coordinator recovers the exact activated proof, result and redacted audit intent");
+    }
+
+    private static void reconcilesExpiredCommandAndEndedSession(Fixture f) {
+        f.gateway.failMirror = true;
+        approve(f, "expired-command", ORIGIN, EVERYDAY_PERMANENT);
+        f.worker.drain();
+        f.gateway.failMirror = false;
+        f.gateway.expiredCommand = true;
+        var recovered = f.settings().synchronize(null);
+        f.worker.drain(); recovered.join();
+        check(f.gateway.inventory.grants().size() == 1 && f.openStore().pendingDeliveries().isEmpty(),
+                "a fresh full signed inventory reconciles the permanent grant after the original command expires");
+        f.gateway.expiredCommand = false;
+        f.gateway.failMirror = true;
+        approve(f, "ended-session", "https://session.fixture.invalid", READ_FOR_SESSION);
+        f.worker.drain();
+        int attempted = f.gateway.mirrors;
+        f.coordinator.endSession(f.session);
+        f.gateway.failMirror = false;
+        var ended = f.settings().synchronize(null);
+        f.worker.drain(); ended.join();
+        check(f.gateway.mirrors == attempted && f.gateway.inventory.grants().size() == 1
+                        && f.gateway.inventory.grants().get(0).statement().sessionId() == null,
+                "restore omits the ended session and sends the complete current permanent inventory");
+    }
+
+    private static void doesNotReplayRevokedDelivery(Fixture f) {
+        f.gateway.failMirror = true;
+        approve(f, "revoke-before-retry", ORIGIN, EVERYDAY_PERMANENT);
+        f.worker.drain();
+        String id = f.lastSigned.grantId();
+        var revoke = f.settings().revokeFromCommand(new Revocation(id, null), Source.WEB, null);
+        f.worker.drain(); revoke.join();
+        int attempted = f.gateway.mirrors;
+        f.gateway.failMirror = false;
+        var recovered = f.settings().synchronize(null);
+        f.worker.drain(); recovered.join();
+        check(f.gateway.mirrors == attempted && f.gateway.inventory.grants().isEmpty()
+                        && f.openStore().pendingDeliveries().isEmpty(),
+                "recovery never uploads the stale positive envelope after local revoke");
+    }
+
+    private static void localStepUsesSignedInventory(Fixture f) {
+        f.gateway.localStep = true;
+        var result = f.coordinator.request(new Request("local-step", ORIGIN, Level.READ_ONLY, REASON, Source.STEP), f.session);
+        f.ui.approve(READ_FOR_SESSION);
+        f.worker.drain();
+        check(result.join().granted() && f.gateway.mirrors == 0 && f.gateway.inventory.grants().size() == 1
+                        && f.openStore().pendingDeliveries().isEmpty(),
+                "a local step syncs the full signed inventory without inventing an MCP command or result");
     }
 
     private static void activatesBeforePublishingFinalResult(Fixture f) {
@@ -270,8 +351,9 @@ public final class SiteAccessCoordinatorTest {
         var reopened = f.openStore().snapshot(null, REVISION, NOW.getEpochSecond());
         check(result.refusal() == Refusal.INVALID && f.gateway.mirrors == 0
                         && reopened.grants().isEmpty() && reopened.revokedGrantIds().contains(f.lastSigned.grantId())
-                        && f.gateway.revokes.isEmpty(),
-                "a failed activation never publishes granted to Core");
+                        && f.gateway.revokes.isEmpty() && f.audit.stream().noneMatch(row -> row.event() == Event.GRANT)
+                        && f.openStore().pendingDeliveries().isEmpty(),
+                "failed activation publishes neither a granted result nor a definitive grant audit");
     }
 
     private static void finalReceiptNeedsNoFurtherStorageWrite(Fixture f) {
@@ -280,18 +362,23 @@ public final class SiteAccessCoordinatorTest {
             f.present.set(false); // The transport retires its claim after accepting the final result.
         };
         var result = grant(f, "final-receipt", ORIGIN, EVERYDAY_PERMANENT);
-        check(result.granted() && f.ring.failNextCommit
+        check(result.granted() && !f.openStore().pendingDeliveries().isEmpty()
                         && f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).grants().equals(List.of(f.gateway.lastMirror)),
                 "an accepted final result needs no later storage write or still-pending command claim");
     }
 
     private static void doesNotGrantAfterAuditFailure(Fixture f) {
         f.failGrantAudit = true;
-        var result = grant(f, "audit-failure", ORIGIN, READ_FOR_SESSION);
-        var snapshot = f.coordinator.snapshot(f.session);
-        check(result.refusal() == Refusal.INVALID && f.gateway.mirrors == 0 && f.gateway.revokes.isEmpty()
-                        && snapshot.grants().isEmpty() && snapshot.revokedGrantIds().contains(f.lastSigned.grantId()),
-                "a grant whose durable audit failed is tombstoned before any mirror or response");
+        var result = approve(f, "audit-failure", ORIGIN, EVERYDAY_PERMANENT);
+        f.worker.drain();
+        check(result.isCompletedExceptionally() && f.gateway.mirrors == 0
+                        && f.openStore().pendingDeliveries().size() == 1,
+                "failed audit projection withholds remote publication and retains its atomic durable intent");
+        f.failGrantAudit = false;
+        var retry = f.settings().synchronize(null);
+        f.worker.drain(); retry.join();
+        check(f.audit.stream().filter(row -> row.event() == Event.GRANT).count() == 1 && f.gateway.mirrors == 1,
+                "the same committed grant is audited once and delivered after storage becomes available");
     }
 
     private static void doesNotSendAnInvalidProof(Fixture f) {
@@ -326,10 +413,15 @@ public final class SiteAccessCoordinatorTest {
     }
 
     private static Result grant(Fixture f, String id, String origin, Selection selection) {
-        var reply = f.coordinator.request(new Request(id, origin, selection.level(), REASON, Source.CHAT), f.session);
-        f.ui.approve(selection);
+        var reply = approve(f, id, origin, selection);
         f.worker.drain();
         return reply.join();
+    }
+
+    private static CompletableFuture<Result> approve(Fixture f, String id, String origin, Selection selection) {
+        var reply = f.coordinator.request(new Request(id, origin, selection.level(), REASON, Source.CHAT), f.session);
+        f.ui.approve(selection);
+        return reply;
     }
 
     private static final class Fixture {
@@ -348,7 +440,17 @@ public final class SiteAccessCoordinatorTest {
         SiteGrant lastSigned;
         boolean failGrantAudit;
         boolean failActivation;
+        boolean crashBeforeAudit;
         boolean invalidProof;
+        final HashSet<String> auditedGrants = new HashSet<>();
+        final Audit journal = new Audit() {
+            public void record(AuditRow row) { audit.add(row); }
+            public void recordGrantOnce(String id, AuditRow row) {
+                if (crashBeforeAudit) throw new ProcessExit();
+                if (failGrantAudit) throw new IllegalStateException("audit write failed");
+                if (auditedGrants.add(id)) audit.add(row);
+            }
+        };
 
         Fixture(Path directory) throws GeneralSecurityException {
             this.directory = directory;
@@ -363,6 +465,7 @@ public final class SiteAccessCoordinatorTest {
                 public List<InstalledSite> installedSites() { return List.of(new InstalledSite(INSTALLED, Level.TRANSACTION)); }
                 public boolean requestable(String origin) { return !NEVER.equals(origin); }
             };
+            gateway.onPrepare = () -> { if (failActivation) ring.failNextCommit = true; };
             coordinator = new SiteAccessCoordinator(OWNER, PHONE, policy, openStore(), statement -> {
                 signatures++;
                 lastSigned = statement;
@@ -370,12 +473,11 @@ public final class SiteAccessCoordinatorTest {
                 return CompletableFuture.completedFuture(new SignedSiteGrant(statement,
                         signature(rules.getPrivate(), statement.signingBytes()),
                         signature(approval.getPrivate(), statement.approvalSigningBytes(APPROVAL))));
-            }, ui, gateway, row -> {
-                if (failGrantAudit && row.event() == Event.GRANT) throw new IllegalStateException("audit write failed");
-                if (failActivation && row.event() == Event.GRANT) ring.failNextCommit = true;
-                audit.add(row);
-            }, Clock.fixed(NOW, ZoneOffset.UTC), Runnable::run, worker);
+            }, ui, gateway, journal, Clock.fixed(NOW, ZoneOffset.UTC), Runnable::run, worker);
         }
+
+        SiteAccessCoordinator settings() { return SiteAccessCoordinator.forSettings(OWNER, PHONE, policy, openStore(),
+                gateway, journal, Clock.fixed(NOW, ZoneOffset.UTC), worker); }
 
         SiteGrantStore openStore() { return new SiteGrantStore(enrollment, new SealedSiteGrantFile(directory, OWNER, PHONE, () -> ring)); }
     }
@@ -410,6 +512,11 @@ public final class SiteAccessCoordinatorTest {
     private static final class Relay implements Gateway {
         int mirrors;
         boolean failMirror;
+        boolean expiredCommand;
+        boolean localStep;
+        Runnable onPrepare = () -> {};
+        SiteGrantStore.Delivery lastDelivery;
+        SiteGrantStore.Snapshot inventory;
         String lastRequestId;
         String lastSessionId;
         SignedSiteGrant lastMirror;
@@ -418,15 +525,30 @@ public final class SiteAccessCoordinatorTest {
         final List<Revocation> revokes = new ArrayList<>();
         final HashSet<String> blocked = new HashSet<>();
 
-        public void mirrorGrant(String requestId, String sessionId, SignedSiteGrant proof, BooleanSupplier current)
-                throws IOException {
-            check(current.getAsBoolean(), "mirror checks the live approval");
+        public SiteGrantStore.GrantResult prepareGrant(String requestId, String sessionId, SignedSiteGrant proof,
+                BooleanSupplier current) {
+            check(current.getAsBoolean(), "preparation is bound to the live approval");
+            onPrepare.run();
+            if (localStep) return null;
+            return new SiteGrantStore.GrantResult(("exact-json-" + requestId).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    new byte[] {1, 2, 3, 4});
+        }
+
+        public boolean mirrorGrant(SiteGrantStore.Delivery delivery, BooleanSupplier current) throws IOException {
+            check(current.getAsBoolean(), "mirror checks that the grant is still effective");
             mirrors++;
-            lastRequestId = requestId;
-            lastSessionId = sessionId;
-            lastMirror = proof;
-            onMirror.accept(proof);
+            lastDelivery = delivery;
+            lastRequestId = delivery.requestId();
+            lastSessionId = delivery.sessionId();
+            lastMirror = delivery.proof();
+            onMirror.accept(lastMirror);
             if (failMirror) throw new IOException("fixture unavailable");
+            return !expiredCommand;
+        }
+
+        public void synchronizeGrants(SiteGrantStore.Snapshot grants, List<SiteEntry> installed, BooleanSupplier current) {
+            check(current.getAsBoolean(), "the complete inventory is still current at release");
+            inventory = grants;
         }
 
         public void mirrorRevocation(Revocation selector, Source source) {

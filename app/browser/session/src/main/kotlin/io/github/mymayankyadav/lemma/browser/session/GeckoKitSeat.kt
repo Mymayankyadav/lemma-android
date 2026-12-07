@@ -19,6 +19,7 @@ import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.rules.RuleEngine
+import org.lemma.browser.rules.Decision
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.WebExtension
@@ -46,7 +47,16 @@ class GeckoKitSeat(
     private val fence = CommandRuleFence()
     private val seat = GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
         fence.policy(engine, inputs, expectedScriptWrite, classifyTarget), guard, audit,
-        allowsUri, receiveDownload, onTabSession, onStop, null, true)
+        { uri ->
+            if (allowsUri(uri)) true else {
+                val origin = SessionPage.origin(uri)
+                if (origin == null) false else {
+                    InstalledRuleEvaluation.evaluateOrigin(engine, origin, ActionClass.NAVIGATE) in
+                        setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+                }
+            }
+        }, receiveDownload, onTabSession, onStop, null, true,
+        { uri -> SessionPage.origin(uri)?.let { fence.requestSiteAccess(engine, it, inputs) } })
 
     val view get() = seat.view
 

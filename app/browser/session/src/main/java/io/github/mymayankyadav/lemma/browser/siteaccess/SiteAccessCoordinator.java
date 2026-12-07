@@ -109,7 +109,13 @@ public final class SiteAccessCoordinator {
     }
 
     public interface Gateway {
-        void mirrorGrant(String requestId, String sessionId, SignedSiteGrant grant, BooleanSupplier current) throws Exception;
+        /** A local STEP has no MCP request envelope and returns null; its proof uses signed inventory sync. */
+        SiteGrantStore.GrantResult prepareGrant(String requestId, String sessionId, SignedSiteGrant grant,
+                BooleanSupplier current) throws Exception;
+        /** True only for the exact result's acknowledgment; false requests a fresh signed inventory. */
+        boolean mirrorGrant(SiteGrantStore.Delivery delivery, BooleanSupplier current) throws Exception;
+        void synchronizeGrants(SiteGrantStore.Snapshot grants, List<SiteEntry> installed,
+                BooleanSupplier current) throws Exception;
         void mirrorRevocation(Revocation selector, Source source) throws Exception;
         void blockInstalledSite(String origin);
         boolean installedSiteBlocked(String origin);
@@ -118,6 +124,7 @@ public final class SiteAccessCoordinator {
     @FunctionalInterface
     public interface Audit {
         void record(AuditRow row);
+        default void recordGrantOnce(String grantId, AuditRow row) { record(row); }
     }
 
     private record RequestKey(String session, String id) {}
@@ -132,6 +139,7 @@ public final class SiteAccessCoordinator {
     }
 
     private static final Map<Account, RevokeFence> REVOCATIONS = new ConcurrentHashMap<>();
+    private static final Map<Account, Object> DELIVERIES = new ConcurrentHashMap<>();
 
     private static final class Pending {
         final RequestKey key;
@@ -161,6 +169,7 @@ public final class SiteAccessCoordinator {
     private final Audit audit;
     private final Clock clock;
     private final Executor worker;
+    private final Object deliveryLock;
     private final Map<String, InstalledSite> installed = new HashMap<>();
     private final Map<RequestKey, Pending> requests = new HashMap<>();
     private final Set<String> revokingIds;
@@ -190,6 +199,7 @@ public final class SiteAccessCoordinator {
         this.audit = Objects.requireNonNull(audit);
         this.clock = Objects.requireNonNull(clock);
         this.worker = Objects.requireNonNull(worker);
+        deliveryLock = DELIVERIES.computeIfAbsent(new Account(ownerId, phoneId), ignored -> new Object());
         var fences = REVOCATIONS.computeIfAbsent(new Account(ownerId, phoneId), ignored ->
                 new RevokeFence(ConcurrentHashMap.newKeySet(), ConcurrentHashMap.newKeySet(), new ConcurrentHashMap<>()));
         revokingIds = fences.grantIds;
@@ -293,56 +303,105 @@ public final class SiteAccessCoordinator {
         var proof = answer.grant;
         var selected = answer.selection;
         var statement = proof.statement();
-        boolean stagingAttempted = false;
-        boolean mirrorAttempted = false;
-        try {
-            synchronized (this) {
-                if (!validApproval(pending, selected, statement)) {
-                    refuse(pending, selected, Refusal.INVALID);
-                    return;
-                }
-                stagingAttempted = true;
-                if (!store.putPending(proof, pending.session.id, policy.defaultsRevision(), clock.instant().getEpochSecond())) {
-                    refuse(pending, selected, Refusal.INVALID);
-                    return;
-                }
-                if (!live(pending) || revokingIds.contains(statement.grantId())
-                        || !policy.defaultsRevision().equals(statement.defaultsRevision())) {
-                    throw new IllegalStateException("Site approval ended before the mirror");
-                }
-                record(Event.GRANT, pending.session.id, pending.origin, selected.level, selected.duration,
-                        pending.source, null);
-                // Core stores the final DeviceResult, so the phone must already be able to honor it.
-                if (!validApproval(pending, selected, statement)
-                        || !store.activate(proof, pending.session.id, policy.defaultsRevision(), clock.instant().getEpochSecond())) {
-                    throw new IllegalStateException("Cannot activate the approved site grant");
-                }
-            }
-            mirrorAttempted = true;
-            gateway.mirrorGrant(pending.key.id, pending.session.id, proof, () -> {
-                synchronized (this) {
-                    var saved = snapshot(pending.session);
-                    return live(pending) && !saved.revokedGrantIds().contains(statement.grantId())
-                            && saved.grants().contains(proof);
-                }
-            });
-            synchronized (this) {
-                // No fallible activation write may follow Core's immutable final answer.
-                finish(pending, new Result(selected, statement.grantId(), null));
-                return;
-            }
-        } catch (Exception unavailable) {
-            // Continue through the common rollback before reporting the refusal.
-        }
-        if (stagingAttempted) fenceUnconfirmedGrant(statement.grantId());
-        if (mirrorAttempted) {
+        boolean staged = false;
+        boolean activated = false;
+        synchronized (deliveryLock) {
             try {
-                gateway.mirrorRevocation(new Revocation(statement.grantId(), null), Source.PHONE);
+                synchronized (this) {
+                    if (!validApproval(pending, selected, statement)) {
+                        refuse(pending, selected, Refusal.INVALID);
+                        return;
+                    }
+                    staged = true;
+                    if (!store.putPending(proof, pending.session.id, policy.defaultsRevision(), clock.instant().getEpochSecond()))
+                        throw new IllegalStateException("Cannot stage site grant");
+                }
+                // Prepare the exact signed result before activation, without publishing it.
+                var envelope = gateway.prepareGrant(pending.key.id, pending.session.id, proof, () -> live(pending));
+                var delivery = new SiteGrantStore.Delivery(pending.key.id, pending.session.id, pending.source.wireName,
+                        clock.instant().toEpochMilli(), proof, envelope);
+                synchronized (this) {
+                    if (!validApproval(pending, selected, statement)
+                            || !store.activate(proof, pending.session.id, policy.defaultsRevision(),
+                                    clock.instant().getEpochSecond(), delivery))
+                        throw new IllegalStateException("Cannot activate the approved site grant");
+                    activated = true;
+                    // The durable decision now survives the approval window and owns its delivery.
+                    if (visible == pending) visible = null;
+                }
+                deliverPending(pending.session, false);
+                synchronized (this) { finish(pending, new Result(selected, statement.grantId(), null)); }
             } catch (Exception unavailable) {
-                // The phone cannot use the proof. The gateway can retry its remote cleanup.
+                if (activated) {
+                    // A transport/audit failure is not a refusal of an already committed owner decision.
+                    // Its exact result and audit intent remain for attach/Settings recovery.
+                    pending.result.completeExceptionally(unavailable);
+                } else {
+                    if (staged) fenceUnconfirmedGrant(statement.grantId());
+                    refuse(pending, selected, Refusal.INVALID);
+                }
             }
         }
-        refuse(pending, selected, Refusal.INVALID);
+    }
+
+    /** Recovery also publishes a fresh complete inventory, so Core can list/revoke every local grant. */
+    public CompletableFuture<Void> synchronize(Session session) {
+        var result = new CompletableFuture<Void>();
+        try {
+            worker.execute(() -> {
+                try {
+                    synchronized (deliveryLock) { deliverPending(session, true); }
+                    result.complete(null);
+                } catch (Exception unavailable) { result.completeExceptionally(unavailable); }
+            });
+        } catch (RuntimeException unavailable) { result.completeExceptionally(unavailable); }
+        return result;
+    }
+
+    private void deliverPending(Session session, boolean fullInventory) throws Exception {
+        var deliveries = store.pendingDeliveries();
+        var reconciled = new ArrayList<SiteGrantStore.Delivery>();
+        for (var delivery : deliveries) {
+            var proof = delivery.proof();
+            var grant = proof.statement();
+            var choice = entry(grant, SiteStatus.ACTIVE);
+            audit.recordGrantOnce(grant.grantId(), new AuditRow(Event.GRANT, delivery.sessionId(), grant.origin(),
+                    choice.level, choice.duration, Instant.ofEpochMilli(delivery.auditTimeMillis()),
+                    "step".equals(delivery.source()) ? Source.STEP : Source.CHAT, null));
+            BooleanSupplier active = () -> {
+                var saved = snapshot(session);
+                return saved.grants().contains(proof) && !saved.revokedGrantIds().contains(grant.grantId());
+            };
+            if (delivery.result() != null && active.getAsBoolean() && gateway.mirrorGrant(delivery, active)) {
+                acknowledge(delivery);
+            } else {
+                // Never replay a revoked/ended proof. An expired command needs Core's signed inventory route.
+                fullInventory = true;
+                reconciled.add(delivery);
+            }
+        }
+        if (fullInventory) {
+            var grants = activeInventory(session);
+            var sites = list(session).stream().filter(site -> site.source == SiteSource.INSTALLED
+                    && site.status == SiteStatus.ACTIVE).toList();
+            gateway.synchronizeGrants(grants, sites, () -> grants.equals(activeInventory(session))
+                    && sites.equals(list(session).stream().filter(site -> site.source == SiteSource.INSTALLED
+                            && site.status == SiteStatus.ACTIVE).toList()));
+            for (var delivery : reconciled) acknowledge(delivery);
+        }
+    }
+
+    private SiteGrantStore.Snapshot activeInventory(Session session) {
+        var saved = snapshot(session);
+        return new SiteGrantStore.Snapshot(saved.grants().stream()
+                .filter(proof -> !saved.revokedGrantIds().contains(proof.statement().grantId())).toList(), saved.revokedGrantIds());
+    }
+
+    private void acknowledge(SiteGrantStore.Delivery delivery) {
+        try { store.acknowledgeDelivery(delivery); }
+        catch (RuntimeException unavailable) {
+            // The result is already acknowledged. Retaining exact bytes is safe for an idempotent retry.
+        }
     }
 
     private void fenceUnconfirmedGrant(String grantId) {
@@ -450,17 +509,18 @@ public final class SiteAccessCoordinator {
     }
 
     /** Establish the local fence at receipt, before handing off the durable write or gateway work. */
-    public synchronized CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session) {
+    public CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session) {
         return revoke(selector, source, session, false);
     }
 
     /** Core already tightened this authenticated operation; the command receiver sends its signed acknowledgment. */
-    public synchronized CompletableFuture<RevokeResult> revokeFromCommand(Revocation selector, Source source, Session session) {
+    public CompletableFuture<RevokeResult> revokeFromCommand(Revocation selector, Source source, Session session) {
         return revoke(selector, source, session, true);
     }
 
     private CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session, boolean fromCommand) {
         Objects.requireNonNull(selector);
+        synchronized (this) {
         if ((source != Source.PHONE && source != Source.WEB && source != Source.IPAD)
                 || (selector.grantId == null) == (selector.installedOrigin == null)
                 || (selector.grantId != null && !SiteGrant.validId(selector.grantId))
@@ -469,9 +529,12 @@ public final class SiteAccessCoordinator {
         }
         if (selector.grantId != null) revokingIds.add(selector.grantId);
         else revokingOrigins.add(selector.installedOrigin);
+        }
         var result = new CompletableFuture<RevokeResult>();
         try {
-            worker.execute(() -> applyRevoke(selector, source, session, fromCommand, result));
+            worker.execute(() -> {
+                synchronized (deliveryLock) { applyRevoke(selector, source, session, fromCommand, result); }
+            });
         } catch (RuntimeException unavailable) {
             result.completeExceptionally(unavailable);
         }
