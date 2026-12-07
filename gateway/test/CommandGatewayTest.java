@@ -18,6 +18,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.UnaryOperator;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Fake Core and phone kit. Assertions are against routed and uploaded work at the gateway boundary. */
@@ -48,6 +49,7 @@ public final class CommandGatewayTest {
         ownerlessStopWhenPolicyIsUnavailable();
         stopWakeDuringPolicyReadIsChecked();
         wrongAndStalePushes();
+        ruleReadRejectsMembershipFromAnotherRevision();
         System.out.println("A6_GATEWAY_PASS");
     }
 
@@ -330,6 +332,26 @@ public final class CommandGatewayTest {
             check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && reads.get() == 2 && !window.active()
                     && !work.active().getAsBoolean(), "second Stop hint was lost during the stale policy read");
         }
+    }
+
+    static void ruleReadRejectsMembershipFromAnotherRevision() throws Exception {
+        var allowed = new JSONObject().put("revision", "a".repeat(64))
+                .put("defaultsRevision", "d".repeat(64)).put("sessionId", SESSION.toString());
+        var tightened = new JSONObject(allowed.toString()).put("revision", "b".repeat(64));
+        var members = new JSONArray().put(new JSONObject().put("id", OTHER.toString())
+                .put("sites", new JSONArray().put("https://new.example")));
+        var policyReads = new AtomicInteger();
+        try {
+            AndroidLifeGateway.readRules(() -> policyReads.getAndIncrement() == 0 ? allowed : tightened, () -> {
+                check(policyReads.get() == 1, "membership read must be between policy reads");
+                return members;
+            });
+            throw new AssertionError("old rule proof could be applied to a new member");
+        } catch (IOException changed) {
+            check(policyReads.get() == 2, "the policy read did not confirm the membership revision");
+        }
+        var snapshot = AndroidLifeGateway.readRules(() -> tightened, () -> members);
+        check(snapshot.policy() == tightened && snapshot.groups() == members, "stable rule read was rejected");
     }
 
     static final class FakeCore implements Backend {
