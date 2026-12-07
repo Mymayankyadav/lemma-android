@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, mkdtempSync, appendFileSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,21 +13,24 @@ const browserKotlin = `${session}/src/main/kotlin/io/github/mymayankyadav/lemma/
 const read = (path) => readFileSync(join(root, path), 'utf8');
 
 test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive takeover', () => {
-    const adapter = read(`${browserKotlin}/securefill/SecureFillKitAdapter.kt`);
     const host = read(`${browserKotlin}/session/GeckoKitSeat.kt`);
+    const ports = read(`${browserKotlin}/securefill/BrowserPorts.kt`);
     const binding = read(`${browserKotlin}/session/BrowserSecureFillBinding.kt`);
     const patch = read(`${session}/kit-seat.patch`);
 
     // The rollout must be on even when an authenticated Drive binding owns the seat.
-    assert.match(adapter, /val passkeyEnabled = BrowserSafetySettings\.featureEnabled\(activity\)/);
-    assert.match(adapter, /val supervisedAutofill = passkeyEnabled && browserPorts\(\)\?\.ownsDriveAutofill\(\) == true/);
-    assert.match(adapter, /paymentHandover, true, supervisedAutofill/);
+    assert.match(binding, /\{ BrowserSafetySettings\.featureEnabled\(context\) \}/);
+    assert.match(host, /val supervised = ports\?\.ownsDriveAutofill\(\) == true/);
+    assert.match(host, /deferOwnerPage = true, supervisedAutofill = supervised/);
+    assert.match(host, /policy = if \(supervised\) policy\.withSecureFill\(BrowserPorts\.secureFill \{ ports \}\) else policy/);
+    assert.match(host, /approvalAuthority = if \(supervised\) BrowserPorts\.approvalAuthority \{ ports \} else null/);
     // Watch uses the same Gecko seat but a Watch permit cannot own Drive ports.
     assert.match(binding, /fun current\(\): Boolean = !revoked && ownerPaymentCurrent\(\)/);
     assert.match(binding, /fun ownerPaymentCurrent\(\): Boolean = enabled\(\) && permit\.mode\(\) == Mode\.DRIVE/);
     assert.match(binding, /bindings\[context\]\?\.takeIf \{ it\.current\(\) \}/);
     assert.match(host, /val originalBinding = BrowserSecureFillBinding\.current\(activity\)\s+private var ports = originalBinding\?\.let\(::openPorts\)/);
-    assert.match(adapter, /fun ownsDriveAutofill\(\): Boolean = !closed && binding\.current\(\)/);
+    assert.match(ports, /fun ownsDriveAutofill\(\): Boolean = !closed && binding\.current\(\)/);
+    assert.equal(existsSync(join(root, `${browserKotlin}/securefill/SecureFillKitAdapter.kt`)), false);
 
     assert.match(patch, /private val supervisedAutofill: Boolean = false/);
     assert.match(patch, /if \(supervisedAutofill\) setAutofillSuppressed\(true\)/);
@@ -69,12 +72,16 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         const pin = readFileSync(join(root, 'app/browser/kit.sha'), 'utf8').trim();
         assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: checkout, encoding: 'utf8' }).trim(), pin);
         assert.equal(prepare().stdout.trim(), checkout);
-        for (const path of ['agent/StepRunner.kt', 'guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt',
+        for (const path of ['agent/StepRunner.kt', 'agent/approval/ApprovalFrame.kt', 'secure-fill/src/main/kotlin/SecureFill.kt',
+            'secure-fill/src/main/java/org/mozilla/geckoview/LemmaAutofillNodeIdentity.java',
+            'guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt',
             'lookups/src/main/kotlin/org/lemma/browser/lookups/RecipeRuntime.kt']) {
             assert.ok(readFileSync(join(checkout, path), 'utf8').length > 0, `${path} must be supplied by the pinned Kit`);
         }
         const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
         assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
+        const coreBuild = readFileSync(join(checkout, 'browser-core/build.gradle'), 'utf8');
+        assert.match(coreBuild, /apply from: new File\(projectDir\.parentFile, 'secure-fill\/build.gradle'\)/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');
         const tampered = prepare();
         assert.notEqual(tampered.status, 0);

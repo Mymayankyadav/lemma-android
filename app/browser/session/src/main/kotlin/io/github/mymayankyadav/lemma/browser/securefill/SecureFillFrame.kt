@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.securefill
 
 import org.json.JSONObject
 import org.lemma.browser.rules.Origin
+import org.lemma.browser.securefill.FillKind
 import java.net.URI
 import java.util.UUID
 
@@ -9,12 +10,15 @@ import java.util.UUID
 internal class SecureFillFrame private constructor(
     val bytes: ByteArray,
     val origin: Origin,
-    val code: Boolean,
+    val kind: FillKind,
     val issuedAtMillis: Long,
     val expiresAtMillis: Long,
 ) {
     val site: String = checkNotNull(URI(origin.value).rawAuthority)
-    val title: String = if (code) "Approve filling a one-time code" else "Approve filling a saved password"
+    val title: String = when (kind) {
+        FillKind.CODE -> "Approve filling a one-time code"
+        FillKind.PASSWORD -> "Approve filling a saved password"
+    }
 
     companion object {
         private const val APPROVAL_LIFETIME = 60_000L
@@ -29,10 +33,9 @@ internal class SecureFillFrame private constructor(
             return runCatching {
                 val copy = bytes.copyOf()
                 val json = JSONObject(copy.toString(Charsets.UTF_8))
-                val kind = json.get("kind") as String
-                val code = kind == "code"
-                require(code || kind == "password")
-                require(json.get("action") == "secret.fill.$kind")
+                val wireName = json.get("kind") as String
+                val kind = FillKind.entries.first { it.wireName == wireName }
+                require(json.get("action") == "secret.fill.${kind.wireName}")
                 val expiration = number(json.get("expiresAtMillis"))
                 require(expiration in (now + 1)..(now + APPROVAL_LIFETIME))
                 val origin = checkNotNull(Origin.parse(json.get("origin") as String))
@@ -44,7 +47,7 @@ internal class SecureFillFrame private constructor(
                 require(number(json.get("version")) == 1L)
 
                 var deadline = expiration
-                if (code) {
+                if (kind == FillKind.CODE) {
                     val sender = json.get("sender") as String
                     require(sender.length in 1..80 && sender.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() })
                     val arrival = number(json.get("arrivalMillis"))
@@ -61,7 +64,7 @@ internal class SecureFillFrame private constructor(
                     "\"$key\":" + if (value is String) quote(value) else value.toString()
                 }
                 require(copy.contentEquals(canonical.toByteArray(Charsets.UTF_8)))
-                SecureFillFrame(copy, origin, code, expiration - APPROVAL_LIFETIME, deadline)
+                SecureFillFrame(copy, origin, kind, expiration - APPROVAL_LIFETIME, deadline)
             }.getOrNull()
         }
 

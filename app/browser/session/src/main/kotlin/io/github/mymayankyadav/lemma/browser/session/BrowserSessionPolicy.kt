@@ -5,7 +5,6 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import io.github.mymayankyadav.lemma.browser.securefill.ApprovalAuditProof
-import io.github.mymayankyadav.lemma.browser.securefill.SecureFillKitAdapter
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
@@ -40,7 +39,7 @@ internal class BrowserSessionPolicy private constructor(
     private val passkeys: BrowserSafetyPolicy,
 ) {
     val audit = DriveAudit { event ->
-        journal.record(session.toString(), event.kind.name, event.outcome.name, SecureFillKitAdapter.auditProof(event))
+        journal.record(session.toString(), event.kind.name, event.outcome.name, ApprovalAuditProof.fromEvent(event))
     }
     val networkAudit = NetworkAudit { journal.record("guard-" + it.epoch, "network", it.phase.name) }
 

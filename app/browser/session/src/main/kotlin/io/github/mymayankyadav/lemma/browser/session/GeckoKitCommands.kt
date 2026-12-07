@@ -1,11 +1,11 @@
 package io.github.mymayankyadav.lemma.browser.session
 
+import io.github.mymayankyadav.lemma.browser.securefill.MaskedFillTarget
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import io.github.mymayankyadav.lemma.gateway.WireValues
-import io.github.mymayankyadav.lemma.browser.securefill.SecureFillKitAdapter
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveStep
@@ -13,6 +13,7 @@ import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.ScrollDirection
 import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.agent.StepResult
+import org.lemma.browser.securefill.FillKind
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
@@ -78,7 +79,7 @@ class GeckoKitCommands(
             if (label.isEmpty()) continue
             val ref = element.optString("ref").takeIf { it.matches(Regex("e[1-9][0-9]{0,10}")) } ?: continue
             if (element.optJSONObject("states")?.optBoolean("disabled") == true || ref in targets) continue
-            val secureKind = SecureFillKitAdapter.secureFieldKind(element)
+            val secureKind = MaskedFillTarget.kind(element)
             val kind = when (element.optString("role")) {
                 "link" -> "link"
                 "button", "summary" -> "button"
@@ -158,7 +159,7 @@ class GeckoKitCommands(
             require(WireValues.opaque(targetRef))
             val target = current.targets[targetRef]
                 ?: return completed(Outcome("stale_ref", JSONObject().put("target_ref", targetRef)))
-            require(SecureFillKitAdapter.allowsFieldCommand(target.secureKind, name,
+            require(MaskedFillTarget.allowsCommand(target.secureKind, name,
                 step.opt("fill_kind") as? String))
             val element = ElementRef(current.kitRef, targetRef)
             val fields = step.length() - if (step.has("rule_ref") && WireValues.opaque(WireValues.text(step, "rule_ref"))) 1 else 0
@@ -178,10 +179,12 @@ class GeckoKitCommands(
                 }
                 "secure_fill" -> {
                     require(step.length() == 3 && target.kind == "field")
-                    val kind = WireValues.text(step, "fill_kind")
-                    require(kind == "code" || kind == "password")
-                    SecureFillKitAdapter.parseSecureFill(element, kind)
-                        ?: return completed(Outcome.refused("unsupported"))
+                    val kind = when (WireValues.text(step, "fill_kind")) {
+                        FillKind.CODE.wireName -> FillKind.CODE
+                        FillKind.PASSWORD.wireName -> FillKind.PASSWORD
+                        else -> throw IllegalArgumentException("Invalid secure fill kind")
+                    }
+                    DriveStep.SecureFill(element, kind)
                 }
                 "select" -> {
                     val option = WireValues.text(step, "option_ref")
@@ -202,9 +205,10 @@ class GeckoKitCommands(
         results.forEachIndexed { index, step ->
             val row = JSONObject().put("step_index", index)
             when (step.outcome) {
-                StepOutcome.APPLIED -> row.put("outcome", "applied")
-                StepOutcome.BLOCKED, StepOutcome.FAILED -> row.put("outcome", "refused")
-                    .put("code", if (step.outcome == StepOutcome.BLOCKED) "denied" else "offline")
+                StepOutcome.APPLIED, StepOutcome.FILLED -> row.put("outcome", "applied")
+                StepOutcome.BLOCKED, StepOutcome.DECLINED -> row.put("outcome", "refused").put("code", "denied")
+                StepOutcome.FAILED -> row.put("outcome", "refused").put("code", "offline")
+                StepOutcome.EXPIRED -> row.put("outcome", "refused").put("code", "expired")
                 StepOutcome.PAUSED -> {
                     status = "paused"
                     row.put("outcome", "paused").put("reason", "owner_required")
@@ -213,7 +217,6 @@ class GeckoKitCommands(
                     status = "handed_over"
                     row.put("outcome", "paused").put("reason", "owner_required")
                 }
-                else -> SecureFillKitAdapter.writeStepOutcome(step, row)
             }
             rows.put(row)
         }

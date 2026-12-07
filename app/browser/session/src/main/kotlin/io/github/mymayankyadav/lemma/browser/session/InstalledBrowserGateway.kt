@@ -17,6 +17,7 @@ import io.github.mymayankyadav.lemma.gateway.CommandGateway.Lease
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Recipient
+import java.net.URI
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -36,7 +37,7 @@ internal class InstalledBrowserGateway(
         val connection: Connection,
         val window: BrowserWindow,
         val setup: Setup,
-        val address: String?,
+        val address: URI?,
         val policy: BrowserSessionPolicy,
     ) {
         val permit: Permit get() = window.approval().permit()
@@ -54,8 +55,11 @@ internal class InstalledBrowserGateway(
     @Volatile private var lastConnection: Connection? = null
     @Volatile private var closed = false
 
+    fun hasStartPage(): Boolean = SessionPage.selected(selectedAddress()) != null
+
     override fun start(setup: Setup): CompletableFuture<Started> {
-        val address = selectedAddress()
+        val address = SessionPage.selected(selectedAddress())
+            ?: return failed(IllegalStateException("Open an HTTPS page before starting a session"))
         val gateway = try { runtime() } catch (failure: Exception) { return failed(failure) }
         val intent = try { gateway.beginOwnerIntent() } catch (failure: Exception) { return failed(failure) }
         val request = attempt.incrementAndGet()
@@ -168,7 +172,7 @@ internal class InstalledBrowserGateway(
         }
 
     private fun bind(gateway: AndroidLifeGateway, connection: Connection, window: BrowserWindow,
-                     setup: Setup, address: String?): BrowserBinding {
+                     setup: Setup, address: URI?): BrowserBinding {
         val session = window.approval().permit().session()
         return try {
             val policy = BrowserSessionPolicy.load(context, gateway, connection, session, setup)

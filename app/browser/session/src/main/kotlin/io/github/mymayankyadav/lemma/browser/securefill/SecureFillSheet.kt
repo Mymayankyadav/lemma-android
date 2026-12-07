@@ -6,16 +6,23 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.WindowManager
+import org.lemma.browser.rules.Origin
+import org.lemma.browser.securefill.FillChoice
+import org.lemma.browser.securefill.FillKind
+import org.lemma.browser.securefill.FillSheet
+import org.lemma.browser.securefill.FillSheetRequest
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 
 /** Presents only the site's origin and the masked information supplied by the Kit. */
-internal class SecureFillSheet(private val activity: Activity) {
-    enum class Choice { APPROVE, DECLINE, YOUR_TURN }
-
+internal class SecureFillSheet(
+    private val activity: Activity,
+    private val task: String,
+    private val allows: (Origin, FillKind) -> Boolean,
+) : FillSheet {
     private class Review(val dialog: AlertDialog) {
-        val reply = CompletableFuture<Choice>()
+        val reply = CompletableFuture<FillChoice>()
         var approvalChosen = false
         var focusDeadline = SystemClock.uptimeMillis() + 400
         var observedFocus = false
@@ -24,21 +31,18 @@ internal class SecureFillSheet(private val activity: Activity) {
     private val main = Handler(Looper.getMainLooper())
     private var visible: Review? = null
 
-    fun show(
-        site: String,
-        task: String,
-        code: Boolean,
-        sender: String?,
-        expiresAtMillis: Long?,
-        maskedCode: String?,
-        finished: CompletionStage<Unit>,
-        current: () -> Boolean,
-    ): CompletionStage<Choice> {
-        if (visible != null || !current() || !activity.hasWindowFocus() || finished.toCompletableFuture().isDone) {
-            return CompletableFuture.completedFuture(Choice.YOUR_TURN)
+    override fun show(request: FillSheetRequest, finished: CompletionStage<Unit>): CompletionStage<FillChoice> {
+        val site = request.site.value
+        val code = request.kind == FillKind.CODE
+        val sender = request.sender
+        val expiresAtMillis = request.codeExpiresAtMillis
+        val maskedCode = request.maskedCode
+        fun current() = allows(request.site, request.kind) && !finished.toCompletableFuture().isDone
+        if (visible != null || !current() || !activity.hasWindowFocus()) {
+            return CompletableFuture.completedFuture(FillChoice.YOUR_TURN)
         }
         if (code && (sender == null || expiresAtMillis == null || maskedCode != "••••")) {
-            return CompletableFuture.completedFuture(Choice.DECLINE)
+            return CompletableFuture.completedFuture(FillChoice.DECLINE)
         }
         val dialog = AlertDialog.Builder(activity)
             .setTitle(if (code) "Fill one-time code" else "Fill saved password")
@@ -50,11 +54,11 @@ internal class SecureFillSheet(private val activity: Activity) {
         val review = Review(dialog)
         visible = review
         dialog.setOnDismissListener {
-            if (!review.approvalChosen) settle(review, Choice.DECLINE)
+            if (!review.approvalChosen) settle(review, FillChoice.DECLINE)
         }
         finished.whenComplete { _, _ ->
-            if (Looper.myLooper() == Looper.getMainLooper()) settle(review, Choice.DECLINE)
-            else main.post { settle(review, Choice.DECLINE) }
+            if (Looper.myLooper() == Looper.getMainLooper()) settle(review, FillChoice.DECLINE)
+            else main.post { settle(review, FillChoice.DECLINE) }
         }
         if (visible !== review) return review.reply
         try {
@@ -62,8 +66,8 @@ internal class SecureFillSheet(private val activity: Activity) {
             dialog.show()
             val shown = SystemClock.uptimeMillis()
             val timeout = shown + 120_000
-            val choices = mapOf(AlertDialog.BUTTON_POSITIVE to Choice.APPROVE, AlertDialog.BUTTON_NEUTRAL to Choice.YOUR_TURN,
-                AlertDialog.BUTTON_NEGATIVE to Choice.DECLINE)
+            val choices = mapOf(AlertDialog.BUTTON_POSITIVE to FillChoice.APPROVE,
+                AlertDialog.BUTTON_NEUTRAL to FillChoice.YOUR_TURN, AlertDialog.BUTTON_NEGATIVE to FillChoice.DECLINE)
             val buttons = choices.mapKeys { (id, _) -> dialog.getButton(id) }
             for ((button, choice) in buttons) {
                 button.isEnabled = false
@@ -73,11 +77,11 @@ internal class SecureFillSheet(private val activity: Activity) {
                     val focused = dialog.window?.decorView?.hasWindowFocus() == true
                     if (visible === review && focused && current() && now in (shown + 400) until timeout &&
                         (expiresAtMillis == null || System.currentTimeMillis() < expiresAtMillis)) {
-                        if (choice == Choice.APPROVE) {
+                        if (choice == FillChoice.APPROVE) {
                             review.approvalChosen = true
                             review.focusDeadline = now + 1_000
                             dialog.dismiss()
-                            afterDismissal(review, current, minOf(timeout, now + 1_000))
+                            afterDismissal(review, ::current, minOf(timeout, now + 1_000))
                         } else settle(review, choice)
                     }
                 }
@@ -87,7 +91,7 @@ internal class SecureFillSheet(private val activity: Activity) {
                 val now = SystemClock.uptimeMillis()
                 val codeLeft = expiresAtMillis?.minus(System.currentTimeMillis())
                 if (!current() || now >= timeout || codeLeft != null && codeLeft <= 0) {
-                    settle(review, Choice.DECLINE)
+                    settle(review, FillChoice.DECLINE)
                     return
                 }
                 dialog.setMessage(buildString {
@@ -105,7 +109,7 @@ internal class SecureFillSheet(private val activity: Activity) {
             }
             tick()
         } catch (_: RuntimeException) {
-            settle(review, Choice.DECLINE)
+            settle(review, FillChoice.DECLINE)
         }
         return review.reply
     }
@@ -113,12 +117,12 @@ internal class SecureFillSheet(private val activity: Activity) {
     private fun afterDismissal(review: Review, current: () -> Boolean, deadline: Long) {
         if (visible !== review) return
         val now = SystemClock.uptimeMillis()
-        if (!current() || now >= deadline) settle(review, Choice.DECLINE)
-        else if (activity.hasWindowFocus()) settle(review, Choice.APPROVE)
+        if (!current() || now >= deadline) settle(review, FillChoice.DECLINE)
+        else if (activity.hasWindowFocus()) settle(review, FillChoice.APPROVE)
         else main.postAtTime({ afterDismissal(review, current, deadline) }, review, now + 20)
     }
 
-    private fun settle(review: Review, choice: Choice) {
+    private fun settle(review: Review, choice: FillChoice) {
         if (visible !== review) return
         visible = null
         main.removeCallbacksAndMessages(review)
@@ -136,5 +140,5 @@ internal class SecureFillSheet(private val activity: Activity) {
             SystemClock.uptimeMillis() < review.focusDeadline
     }
 
-    fun cancel() { visible?.let { settle(it, Choice.DECLINE) } }
+    fun cancel() { visible?.let { settle(it, FillChoice.DECLINE) } }
 }

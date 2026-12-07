@@ -1,7 +1,26 @@
 package io.github.mymayankyadav.lemma.browser.securefill
 
-import java.util.UUID
+import org.lemma.browser.agent.DriveAuditEvent
+import org.lemma.browser.agent.ElementRef
+import org.lemma.browser.agent.StepKind
+import org.lemma.browser.agent.StepOutcome
+import org.lemma.browser.agent.approval.ApprovalAuthority
+import org.lemma.browser.agent.approval.ApprovalDetails
+import org.lemma.browser.agent.approval.ApprovalSignature
+import org.lemma.browser.agent.approval.ApprovalSummary
+import org.lemma.browser.agent.approval.VerifiedApprovalProof
+import org.lemma.browser.rules.Origin
+import org.lemma.browser.rules.PasskeyRequirement
+import org.lemma.browser.securefill.FillKind
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
 
 object SecureFillFrameTest {
     private val session = UUID.fromString("d0ec0167-51f6-495f-8c2e-bb6cf506ea05")
@@ -13,11 +32,11 @@ object SecureFillFrameTest {
         val approvedCode = checkNotNull(parse(code))
         check(approvedCode.bytes.contentEquals(code.toByteArray()))
         check(approvedCode.expiresAtMillis == now + 10_000)
-        check(approvedCode.code && approvedCode.origin.value == "https://signin.example")
+        check(approvedCode.kind == FillKind.CODE && approvedCode.origin.value == "https://signin.example")
         val password = frame("password", "null", "null", now + 60_000)
         val approvedPassword = checkNotNull(parse(password))
         check(approvedPassword.bytes.contentEquals(password.toByteArray()))
-        check(!approvedPassword.code && approvedPassword.expiresAtMillis == now + 60_000)
+        check(approvedPassword.kind == FillKind.PASSWORD && approvedPassword.expiresAtMillis == now + 60_000)
         check(SecureFillFrame.parse(code.toByteArray(), UUID.randomUUID(), now) == null)
         check(parse(codeFrame(now - 600_000, now + 60_000)) == null)
         check(parse(codeFrame(now + 1, now + 60_000)) == null)
@@ -37,6 +56,7 @@ object SecureFillFrameTest {
         check(parse(code.replace("लेम्मा\\\" - SMS", "लेम्मा\u202e - SMS")) == null)
         enrollmentMustPrecedeTheFrame()
         auditRetainsOnlyImmutableHashAndSignature()
+        auditAcceptsRealPasskeyProof()
         println("SecureFillFrameTest passed")
     }
 
@@ -69,6 +89,35 @@ object SecureFillFrameTest {
         check(runCatching { ApprovalAuditProof(digest, der) }.isFailure)
         val zero = byteArrayOf(0x30, 6, 2, 1, 0, 2, 1, 1)
         check(runCatching { ApprovalAuditProof(digest, zero) }.isFailure)
+    }
+
+    private fun auditAcceptsRealPasskeyProof() {
+        val key = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val origin = checkNotNull(Origin.parse("https://mail.fixture.invalid"))
+        val summary = ApprovalSummary(session.toString(), "fixture-step", "t1", origin,
+            ElementRef("1760241400123:7", "e12"),
+            ApprovalDetails.Send(listOf("owner@example.invalid"), emptyList(), emptyList(), "Fixture subject", "Fixture body"))
+        val requirement = PasskeyRequirement(summary.details.action, origin, summary.digest)
+        val authority = ApprovalAuthority({ frame ->
+            val der = Signature.getInstance("SHA256withECDSA").run {
+                initSign(key.private)
+                update(frame.bytes())
+                sign()
+            }
+            CompletableFuture.completedFuture(ApprovalSignature(der))
+        }, { key.public }, clock = Clock.fixed(Instant.ofEpochMilli(now), ZoneOffset.UTC))
+        val signed = checkNotNull(authority.requestSignature(summary).toCompletableFuture().join())
+        check(authority.verifyAndConsume(signed, summary) { requirement })
+        check(!authority.verifyAndConsume(signed, summary) { requirement })
+        val event = DriveAuditEvent(StepKind.CLICK, "t1", origin.value, StepOutcome.APPLIED,
+            approval = VerifiedApprovalProof(signed))
+        val proof = checkNotNull(ApprovalAuditProof.fromEvent(event))
+        check(proof.frameSha256 == signed.frame.digest)
+        check(proof.signatureDer().contentEquals(signed.signature.bytes()))
+        proof.signatureDer().fill(0)
+        check(proof.signatureDer().contentEquals(signed.signature.bytes()))
     }
 
     private fun parse(frame: String, time: Long = now) = SecureFillFrame.parse(frame.toByteArray(), session, time)

@@ -16,12 +16,14 @@ import io.github.mymayankyadav.lemma.browser.session.BrowserSecureFillBinding
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
 import io.github.mymayankyadav.lemma.gateway.CoreAccess
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalEnrollmentRequiredException
-import io.github.mymayankyadav.lemma.gateway.keys.ApprovalFrame
+import io.github.mymayankyadav.lemma.gateway.keys.ApprovalFrame as NativeApprovalFrame
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalKeyGateway
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalSigner
 import io.github.mymayankyadav.lemma.gateway.keys.BrowserFillApprovalPrompt
 import io.github.mymayankyadav.lemma.gateway.keys.DeviceKeyGateway
-import org.json.JSONObject
+import org.lemma.browser.agent.approval.ApprovalFrame
+import org.lemma.browser.agent.approval.ApprovalSignature
+import org.lemma.browser.agent.approval.ApprovalSummary
 import java.security.KeyFactory
 import java.security.PublicKey
 import java.security.spec.X509EncodedKeySpec
@@ -84,23 +86,26 @@ internal class AndroidDriveApproval(
         activity.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(onWindowFocus)
     }
 
-    fun signStep(bytes: ByteArray, allowed: (String, String) -> Boolean): CompletableFuture<ByteArray?> {
-        if (!available()) return CompletableFuture.completedFuture(null)
-        val frame = runCatching { ApprovalFrame.parse(bytes) }.getOrNull() ?: return CompletableFuture.completedFuture(null)
-        val parsed = runCatching {
-            val envelope = JSONObject(frame.signingBytes().toString(Charsets.UTF_8))
-            val summary = envelope.getJSONObject("summary")
-            check(summary.getString("sessionId") == binding.permit.session().toString())
-            Triple(envelope.getLong("issuedAtMs"), summary.getString("origin"), summary.getString("action"))
-        }.getOrNull() ?: return CompletableFuture.completedFuture(null)
-        val (issuedAtMillis, origin, action) = parsed
-        val enabled = { BrowserFillApprovalPrompt.isCurrent(frame) && allowed(origin, action) }
-        return sign(issuedAtMillis, null, enabled) { enrollment, attempt ->
-            BrowserFillApprovalPrompt.signStep(activity, enrollment.registration, worker, frame,
+    fun signStep(frame: ApprovalFrame, allowed: (ApprovalSummary) -> Boolean): CompletableFuture<ApprovalSignature?> {
+        val summary = frame.summary
+        if (!available() || summary.sessionId != binding.permit.session().toString() || !allowed(summary)) {
+            return CompletableFuture.completedFuture(null)
+        }
+        val nativeFrame = runCatching { NativeApprovalFrame.parse(frame.bytes()) }.getOrNull()
+            ?: return CompletableFuture.completedFuture(null)
+        val enabled = { BrowserFillApprovalPrompt.isCurrent(nativeFrame) && allowed(summary) }
+        val native = sign(frame.issuedAtMs, null, enabled) { enrollment, attempt ->
+            BrowserFillApprovalPrompt.signStep(activity, enrollment.registration, worker, nativeFrame,
                 { live(attempt) && enrolled() === enrollment }) { showing ->
                 nativeWindowChanged(attempt, showing)
             }
         }
+        val reply = CompletableFuture<ApprovalSignature?>()
+        native.whenComplete { bytes, error ->
+            reply.complete(bytes?.takeIf { error == null && it.size in 8..72 }?.let(::ApprovalSignature))
+        }
+        reply.whenComplete { _, _ -> if (reply.isCancelled) native.cancel(false) }
+        return reply
     }
 
     fun signFill(frame: SecureFillFrame, finished: CompletionStage<Unit>, enabled: () -> Boolean) =

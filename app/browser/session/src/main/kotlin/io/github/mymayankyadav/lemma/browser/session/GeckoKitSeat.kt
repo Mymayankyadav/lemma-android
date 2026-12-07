@@ -4,11 +4,11 @@ import android.app.Activity
 import android.os.SystemClock
 import io.github.mymayankyadav.lemma.browser.securefill.AndroidPasswordFill
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserPorts
-import io.github.mymayankyadav.lemma.browser.securefill.SecureFillKitAdapter
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRuleInputs
+import org.lemma.browser.agent.DriveRulePolicy
 import org.lemma.browser.agent.DriveState
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.RequestEndpoint
@@ -17,6 +17,7 @@ import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.agent.payment.PaymentHandover
 import org.lemma.browser.approvals.DriveSetupRequest
 import org.lemma.browser.approvals.DriveSetupSelection
+import org.lemma.browser.approvals.GeckoDriveSeat
 import org.lemma.browser.approvals.LemmaColors
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.rules.ActionClass
@@ -52,23 +53,39 @@ class GeckoKitSeat(
     private var closed = false
     private val originalBinding = BrowserSecureFillBinding.current(activity)
     private var ports = originalBinding?.let(::openPorts)
-    private val seat = SecureFillKitAdapter.createSeat(activity, runtime, extension, initialPage, theme,
-        fence.policy(engine, { origin, action ->
+    private val seat = run {
+        val supervised = ports?.ownsDriveAutofill() == true
+        val guarded = fence.policy(engine, { origin, action ->
             when (action) {
                 ActionClass.SECRET_FILL_CODE, ActionClass.SECRET_FILL_PASSWORD ->
                     if (ports?.allows(origin, action) == true) inputs(origin, action) else null
                 else -> inputs(origin, action)
             }
-        }, expectedScriptWrite, classifyTarget), guard, audit, allowsUri, receiveDownload, { id, session ->
-            tabs.entries.removeAll { !it.value.isOpen }
-            tabs[id] = session
-            onTabSession(id, session)
-        }, onStop, originalBinding?.let { binding -> PaymentHandover { binding.recordPayment(it.wireValue) } },
-        { ports })
+        }, expectedScriptWrite, classifyTarget)
+        val policy = DriveRulePolicy(guarded.engine, guarded.rules, guarded.expectedScriptWrite,
+            approvalMetadata = { context -> guarded.approvalFrom(context) { ports?.approvalMetadata(it) } },
+            passkeyEnabled = supervised, classifyTarget = guarded.classifyTarget)
+        GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
+            policy = if (supervised) policy.withSecureFill(BrowserPorts.secureFill { ports }) else policy,
+            guard = guard, audit = audit, allowsUri = allowsUri, receiveDownload = receiveDownload,
+            onTabSession = { id, session ->
+                tabs.entries.removeAll { !it.value.isOpen }
+                tabs[id] = session
+                onTabSession(id, session)
+            },
+            approvalAuthority = if (supervised) BrowserPorts.approvalAuthority { ports } else null,
+            onStop = onStop,
+            paymentHandover = originalBinding?.let { binding -> PaymentHandover { binding.recordPayment(it.wireValue) } },
+            deferOwnerPage = true, supervisedAutofill = supervised)
+    }
     private val paymentWatch = originalBinding?.let { binding ->
         val current = OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now,
             SystemClock::elapsedRealtime, binding::ownerPaymentCurrent)
-        OwnerPaymentStopMonitor(binding.connection.commands(), current, SystemClock::elapsedRealtime)
+        OwnerPaymentStopMonitor({
+            binding.ownerPaymentCurrent() &&
+                binding.gateway.rules(binding.connection).policy().opt("sessionId") == binding.permit.session().toString() &&
+                binding.ownerPaymentCurrent()
+        }, current, SystemClock::elapsedRealtime)
     }
     private val paymentOwnership = paymentWatch?.let { watch ->
         try {
@@ -91,8 +108,8 @@ class GeckoKitSeat(
 
     fun onPictureInPictureModeChanged(active: Boolean) = seat.onPictureInPictureModeChanged(active)
 
-    internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit) =
-        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume)
+    internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit, stop: () -> Unit) =
+        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume, stop)
 
     internal fun pauseRetainingPage() {
         closePorts()

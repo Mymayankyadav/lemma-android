@@ -104,6 +104,16 @@ final class CorePhoneOperations {
         long epoch = enabledPolicy(connection);
         if (epoch != permit.epoch()) throw new IOException("This browser session has expired.");
         requireAuthorization(connection, authorization);
+        if (permit.client() == null && paused.attachment() != null) {
+            // A phone-started window can still be waiting for attach or have completed its signed attach.
+            var current = readBrowserSession(connection, permit.session(), permit.mode(), epoch);
+            boolean awaitingAttach = current.client() == null && "waiting_for_chat".equals(current.state());
+            if (awaitingAttach || "active".equals(current.state())) {
+                if (current.ends().isBefore(permit.ends())) throw new IOException("Core did not resume this browser session.");
+                return new BrowserWindow(authorization.complete(permit), paused.attachment());
+            }
+            requireAuthorization(connection, authorization);
+        }
         var response = core.writeRows(connection.binding(), sessionPath(connection, permit.session())
                         + "&generation=eq." + epoch + "&state=in.(paused,handed_over)",
                 "PATCH", fields("state", "active", "pause_reason", null));
@@ -130,8 +140,9 @@ final class CorePhoneOperations {
     }
 
     void pauseBrowser(Connection connection, UUID session, boolean handedOver) throws IOException {
+        // The phone has paused its command lease. Core still needs the unbound row to admit an attach request.
         core.writeRows(connection.binding(), sessionPath(connection, session)
-                        + "&state=in.(active,waiting_for_chat)", "PATCH",
+                        + "&state=eq.active&client_id=not.is.null", "PATCH",
                 fields("state", handedOver ? "handed_over" : "paused",
                         "pause_reason", handedOver ? "owner_touch" : "left_browser"));
     }

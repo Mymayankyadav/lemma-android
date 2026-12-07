@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -27,7 +28,9 @@ import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
@@ -40,6 +43,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private static final String[] PRESETS = {"research", "shopping", "errands", "custom"};
     private final Activity activity;
     private final BrowserSessionHost host;
+    private final BooleanSupplier hasStartPage;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final TextView status;
     private final TextView notifications;
@@ -48,6 +52,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private final Button resume;
     private final Button stop;
     private LinearLayout setup;
+    private View pageSelection;
     private boolean resumed;
     private boolean topResumed = Build.VERSION.SDK_INT < 29;
     private boolean addedKeepOn;
@@ -64,9 +69,10 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         }
     };
 
-    public BrowserSessionPane(Activity activity, Gateway gateway, Kit kit) {
+    public BrowserSessionPane(Activity activity, Gateway gateway, Kit kit, BooleanSupplier hasStartPage) {
         super(activity);
         this.activity = activity;
+        this.hasStartPage = hasStartPage;
         setOrientation(VERTICAL);
         Clock clock = Clock.systemUTC();
         host = new BrowserSessionHost(gateway, this, kit, new ApprovalStore(clock), clock, main::post,
@@ -144,12 +150,12 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             main.postDelayed(promptVisibilityCheck, 50);
             return;
         }
-        dismissSetup();
+        if (pageSelection == null) dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
 
     public void ownerTookOver() {
-        dismissSetup();
+        if (pageSelection == null) dismissSetup();
         host.pause(Pause.TAKE_OVER);
     }
 
@@ -158,6 +164,11 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     public void stopSession() {
         dismissSetup();
         host.stop();
+    }
+
+    public void sessionEnded() {
+        dismissSetup();
+        host.pause(Pause.EXPIRED);
     }
 
     public void setNotificationsAvailable(boolean available) {
@@ -243,6 +254,11 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         history.setText("Allow history search");
         form.addView(history);
         showSetup(form, "Cancel", "Start", () -> {
+            if (!requestAvailable(request)) return;
+            if (!hasStartPage.getAsBoolean()) {
+                choosePage(form, request);
+                return;
+            }
             if (task.getText().toString().trim().isEmpty()) {
                 task.setError("Enter a task");
                 return;
@@ -255,6 +271,38 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             dismissSetup();
             host.start(selection);
         });
+    }
+
+    private boolean requestAvailable(AccessRequest request) {
+        if (request == null || Instant.now().isBefore(request.expires())) return true;
+        dismissSetup();
+        requestUnavailable(null);
+        return false;
+    }
+
+    private void choosePage(LinearLayout form, AccessRequest request) {
+        var chooser = setupForm("Open an HTTPS page in this browser");
+        var actions = new LinearLayout(activity);
+        actions.addView(button("Cancel", this::dismissSetup));
+        actions.addView(button("Continue setup", () -> {
+            if (pageSelection != chooser || !visibleAndUnlocked() || !requestAvailable(request)) return;
+            if (!hasStartPage.getAsBoolean()) return;
+            clearPageSelection();
+            form.setVisibility(VISIBLE);
+        }));
+        chooser.addView(actions);
+        // The retained draft carries no consent. The owner must return and tap Start.
+        pageSelection = chooser;
+        form.setVisibility(GONE);
+        controls.setVisibility(GONE);
+        addView(chooser);
+    }
+
+    private void clearPageSelection() {
+        if (pageSelection == null) return;
+        removeView(pageSelection);
+        pageSelection = null;
+        controls.setVisibility(VISIBLE);
     }
 
     private LinearLayout setupForm(String title) {
@@ -273,15 +321,16 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         var actions = new LinearLayout(activity);
         actions.addView(button(cancel, this::dismissSetup));
         actions.addView(button(confirm, () -> {
-            if (setup == form && visibleAndUnlocked()) onConfirm.run();
+            if (setup == form && form.isShown() && visibleAndUnlocked()) onConfirm.run();
         }));
         form.addView(actions);
-        // The owner confirms in the browser's window, so losing its focus always withdraws consent.
+        // A confirmation is only accepted in the visible, unlocked browser's window.
         setup = form;
         addView(form);
     }
 
     private void dismissSetup() {
+        clearPageSelection();
         var form = setup;
         setup = null;
         if (form != null) removeView(form);
@@ -315,7 +364,11 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         buttons.addView(button("Open Claude", () -> {
             if (!host.mayShare(line)) return;
             try {
-                activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(line.claudeLink().toASCIIString())));
+                var link = new Intent(Intent.ACTION_VIEW, Uri.parse(line.claudeLink().toASCIIString()))
+                        .addCategory(Intent.CATEGORY_BROWSABLE);
+                var ownBrowser = new ComponentName(activity, activity.getClass());
+                activity.startActivity(Intent.createChooser(link, null)
+                        .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[] {ownBrowser}));
             } catch (ActivityNotFoundException unavailable) {
                 status.setText("Claude could not be opened. Copy the line to paste it into a chat.");
             }

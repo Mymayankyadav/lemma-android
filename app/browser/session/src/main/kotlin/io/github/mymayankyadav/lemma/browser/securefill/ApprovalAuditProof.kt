@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.securefill
 
+import org.lemma.browser.agent.DriveAuditEvent
 import java.util.Base64
 
 /** The only signed approval material that can reach the Android audit. */
@@ -14,6 +15,10 @@ internal class ApprovalAuditProof(val frameSha256: String, signatureDer: ByteArr
     fun signatureDer(): ByteArray = signature.copyOf()
 
     companion object {
+        fun fromEvent(event: DriveAuditEvent): ApprovalAuditProof? =
+            event.secureFillEvidence?.let { fromBase64(it.stepSummaryDigest, it.signature) }
+                ?: event.approval?.let { ApprovalAuditProof(it.frameSha256, it.signature.bytes()) }
+
         fun fromBase64(frameSha256: String, signature: String): ApprovalAuditProof {
             require(signature.length in 12..96)
             val der = Base64.getDecoder().decode(signature)

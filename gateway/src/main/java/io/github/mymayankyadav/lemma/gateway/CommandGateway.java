@@ -62,24 +62,32 @@ public final class CommandGateway implements AutoCloseable {
     /** Local approval captured when the owner begins the first-party window request. */
     public final class Authorization {
         private final Object generation;
+        private final Object pendingGeneration;
 
         private final BooleanSupplier ownerIntent;
 
-        private Authorization(Object generation, BooleanSupplier ownerIntent) {
+        private Authorization(Object generation, Object pendingGeneration, BooleanSupplier ownerIntent) {
             this.generation = generation;
+            this.pendingGeneration = pendingGeneration;
             this.ownerIntent = ownerIntent;
         }
 
         boolean currentFor(CommandGateway gateway) {
             return gateway == CommandGateway.this && backend.signedIn(phone) && !closed
-                    && generation == authorizationGeneration && ownerIntent.getAsBoolean();
+                    && generation == authorizationGeneration && pendingGeneration == pendingAuthorizationGeneration
+                    && ownerIntent.getAsBoolean();
         }
 
         /** Called with the verified Core receipt for that same request. */
         public AuthorizedPermit complete(Permit permit) {
-            var approved = new AuthorizedPermit(generation, Objects.requireNonNull(permit), ownerIntent);
-            if (!approved.current()) throw new IllegalStateException("Phone access is unavailable");
-            return approved;
+            Objects.requireNonNull(permit);
+            synchronized (lock) {
+                if (!currentFor(CommandGateway.this)) throw new IllegalStateException("Phone access is unavailable");
+                var boundIntent = ownerIntent instanceof OwnerIntentFence.Ticket ticket ? ticket.bind() : ownerIntent;
+                var approved = new AuthorizedPermit(generation, permit, boundIntent);
+                if (!approved.current()) throw new IllegalStateException("Phone access is unavailable");
+                return approved;
+            }
         }
     }
 
@@ -198,6 +206,7 @@ public final class CommandGateway implements AutoCloseable {
     private final Signer signer;
     private final Clock clock;
     private final Consumer<Refusal> rejected;
+    private final Runnable revokeOwnerIntents;
     private final List<Window> windows = new ArrayList<>();
     private final Map<String, Instant> used = new HashMap<>();
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
@@ -215,15 +224,22 @@ public final class CommandGateway implements AutoCloseable {
     private ScheduledFuture<?> authCheck;
     private Window inFlightAct;
     private volatile Object authorizationGeneration = new Object();
+    private volatile Object pendingAuthorizationGeneration = new Object();
     private volatile long stoppedThrough = -1;
     private volatile boolean closed;
 
     public CommandGateway(Phone phone, Backend backend, Signer signer, Clock clock, Consumer<Refusal> rejected) {
+        this(phone, backend, signer, clock, rejected, () -> {});
+    }
+
+    CommandGateway(Phone phone, Backend backend, Signer signer, Clock clock, Consumer<Refusal> rejected,
+            Runnable revokeOwnerIntents) {
         this.phone = Objects.requireNonNull(phone);
         this.backend = Objects.requireNonNull(backend);
         this.signer = Objects.requireNonNull(signer);
         this.clock = Objects.requireNonNull(clock);
         this.rejected = Objects.requireNonNull(rejected);
+        this.revokeOwnerIntents = Objects.requireNonNull(revokeOwnerIntents);
         timers.setRemoveOnCancelPolicy(true);
     }
 
@@ -234,7 +250,14 @@ public final class CommandGateway implements AutoCloseable {
         Objects.requireNonNull(ownerIntent);
         synchronized (lock) {
             if (closed || !ownerIntent.getAsBoolean()) throw new IllegalStateException("Phone access is unavailable");
-            return new Authorization(authorizationGeneration, ownerIntent);
+            return new Authorization(authorizationGeneration, pendingAuthorizationGeneration, ownerIntent);
+        }
+    }
+
+    /** Stop cancels every outstanding confirmation without revoking an already verified receipt. */
+    void cancelPendingAuthorizations() {
+        synchronized (lock) {
+            pendingAuthorizationGeneration = new Object();
         }
     }
 
@@ -304,6 +327,7 @@ public final class CommandGateway implements AutoCloseable {
 
     /** Authenticated FCM delivery with no owner field is verified against Core before applying Stop. */
     public void checkStop() {
+        cancelPendingAuthorizations();
         stopPending.set(true);
         if (!closed && checkingStop.compareAndSet(false, true)) {
             // Stop must not be queued behind a kit operation or an upload.
@@ -330,7 +354,7 @@ public final class CommandGateway implements AutoCloseable {
                 } finally {
                     deadline.cancel(false);
                 }
-                if (policy == null) {
+                if (policy == null || policy.epoch() < 0) {
                     closeOnUnverifiedStop();
                 } else {
                     stopBefore(policy.epoch());
@@ -397,6 +421,7 @@ public final class CommandGateway implements AutoCloseable {
     private void closeOnUnverifiedStop() {
         List<Window> ending;
         synchronized (lock) {
+            if (!closed) revokeOwnerIntents.run();
             authorizationGeneration = new Object();
             ending = new ArrayList<>(windows);
             // A paused window is detached from Realtime and may still owe an ACT receipt.

@@ -41,6 +41,8 @@ public final class BrowserSessionHostTest {
         delayedNotificationReadWaitsForTheVisibleOwner();
         attachNoticeSurvivesFocusLossAndExplicitResume();
         backgroundPausesAndRequiresOwnerResume();
+        pausedExpiryEndsOnlyTheBrowser();
+        gatewayRevocationEndsTheSeat();
         repeatedResumeDoesNotDuplicateTheRequest();
         failedResumeCanBeRetried();
         startRequiringCoreUpdateDoesNotActivate();
@@ -82,6 +84,32 @@ public final class BrowserSessionHostTest {
             fake.host.pause(Pause.LOCKED);
             check(!fake.connected && !fake.keepOn && fake.paused == Pause.LOCKED,
                     "locking left the supervised seat running");
+        }
+    }
+
+    private static void pausedExpiryEndsOnlyTheBrowser() {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            fake.host.pause(Pause.BACKGROUND);
+            check(!fake.kitEnded && !fake.connected, "backgrounding should retain the browser seat");
+            fake.clock.now = STARTED.permit().ends();
+            check(fake.expire != null, "the paused seat must retain its original deadline");
+            fake.expire.run();
+            check(fake.kitEnded && fake.paused == Pause.EXPIRED && fake.stopCalls == 0,
+                    "expiring a paused browser must end that seat without an owner-wide Stop");
+            fake.host.resume();
+            check(fake.resumeCalls == 0, "an expired browser can no longer resume");
+        }
+    }
+
+    private static void gatewayRevocationEndsTheSeat() {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            fake.recipient.stopped();
+            check(fake.kitEnded && !fake.connected && !fake.keepOn && fake.stopCalls == 0,
+                    "gateway revocation must dispose the seat without issuing another Stop");
         }
     }
 
@@ -738,21 +766,27 @@ public final class BrowserSessionHostTest {
         CompletableFuture<Started> resumeReply = CompletableFuture.completedFuture(STARTED);
         final CompletableFuture<Outcome> kitWork = new CompletableFuture<>();
         final FakeClock clock = new FakeClock();
+        Runnable expire;
         final BrowserSessionHost host = new BrowserSessionHost(this, this, new Kit() {
             @Override public CompletableFuture<Outcome> execute(Work work) {
                 kitStarted = true;
                 return kitWork;
             }
             @Override public void pause() { kitStopped = true; }
-        }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
+            @Override public void end() { kitStopped = true; kitEnded = true; }
+        }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> {
+            if (delay != 900_000) return () -> {};
+            expire = task;
+            return () -> expire = null;
+        });
         boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped, expectsUnavailable, sawUnavailable;
-        boolean canRetry, stopOnConnect, leasePaused;
+        boolean canRetry, stopOnConnect, leasePaused, kitEnded;
         CommandGateway nativeGateway;
         CommandGateway.AuthorizedPermit nativeApproval;
         boolean stopThrowsAfterRevocation;
         boolean visible = true;
         boolean updateCanResume;
-        int resumeCalls, startCalls, cancelPendingCalls, connectCalls, screenOnCalls;
+        int resumeCalls, startCalls, cancelPendingCalls, connectCalls, screenOnCalls, stopCalls;
         int needsUpdateCalls, attachNeedsUpdateCalls, attachApprovalCalls;
         AccessRequest reviewedAttach;
         UUID approvedRequest, approvedClient, approvedSession;
@@ -811,6 +845,7 @@ public final class BrowserSessionHostTest {
         public void pause(UUID id, Pause reason) { markedPaused = id.equals(SID); }
         public void cancelPending() { cancelPendingCalls++; }
         public void stop() {
+            stopCalls++;
             if (nativeGateway != null) nativeGateway.stopLocal();
             connected = false;
             if (stopThrowsAfterRevocation) throw new IllegalStateException("Core is offline");

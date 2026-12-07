@@ -7,7 +7,9 @@ import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Queued
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.json.JSONObject
+import org.lemma.browser.agent.ApprovalRequest
 import org.lemma.browser.agent.DriveAudit
+import org.lemma.browser.agent.DriveApprovalMetadata
 import org.lemma.browser.agent.DriveBrowser
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRuleInputs
@@ -19,6 +21,7 @@ import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.GuardLease
 import org.lemma.browser.agent.PauseReason
 import org.lemma.browser.agent.PreparedBrowserStep
+import org.lemma.browser.agent.RequestField
 import org.lemma.browser.agent.ScrollDirection
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepOutcome
@@ -26,6 +29,8 @@ import org.lemma.browser.agent.StepRunner
 import org.lemma.browser.agent.StepPermission
 import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.agent.TargetRect
+import org.lemma.browser.agent.approval.ApprovalDetails
+import org.lemma.browser.agent.approval.ApprovalRequestCommitment
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Preset
@@ -56,7 +61,7 @@ object CommandRuleFenceTest {
         val work = Work(command, claim, Permit(Mode.DRIVE, session, client, grant, 7, expires)) { live.get() }
         val fence = CommandRuleFence()
         val defaults = RuleDefaults.bundled()
-        val engine = RuleEngine(defaults)
+        val engine = RuleEngine(defaults, passkeyEnabled = true)
         val rules = fence.policy(engine, { origin, action ->
             DriveRuleInputs(RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision,
                 origin, action, Preset.STANDARD), approvedInSetup = true)
@@ -66,11 +71,12 @@ object CommandRuleFenceTest {
 
         // Session setup and attach can succeed for an ordinary selected HTTPS page. That is not
         // authority to bypass the pinned defaults: actual AI reads and steps remain denied.
-        val selectedPage = URI("https://example.com/owner-selected")
+        val selectedPage = checkNotNull(SessionPage.selected("https://example.com/owner-selected"))
         val selectedOrigin = checkNotNull(SessionPage.origin(selectedPage))
         check(selectedOrigin.value == "https://example.com")
-        check(SessionPage.origin(URI("about:blank")) == null)
-        check(SessionPage.origin(URI("https://owner@example.com/")) == null)
+        for (address in listOf(null, "about:blank", "http://example.com/", "https://", "https://owner@example.com/")) {
+            check(SessionPage.selected(address) == null)
+        }
         val fixtureOrigin = checkNotNull(SessionPage.origin(URI("https://general.fixture.invalid/")))
         fun read(origin: org.lemma.browser.rules.Origin) = RuleRequest(owner.toString(), phone.toString(),
             session.toString(), defaults.revision, origin, ActionClass.READ, Preset.STANDARD)
@@ -152,6 +158,7 @@ object CommandRuleFenceTest {
         check(effects == listOf(first) && canceled == 1) { "An armed step executed after its gateway lease was revoked" }
         check(audited == listOf(StepOutcome.APPLIED, StepOutcome.PAUSED))
         check(result.join().map { it.outcome } == audited) { "Revocation lost the applied first step's receipt" }
+        SecureFillCommandTest.runAll(work, defaults)
         RetainedSessionSeatTest.runAll()
         println("A8_COMMAND_RULE_FENCE_PASS")
     }
@@ -172,7 +179,9 @@ object CommandRuleFenceTest {
         }
         val guarded = fence.policy(engine, inputs, classifyTarget = { ActionClass.SEND })
         val noTrustedClass = fence.policy(engine, inputs, classifyTarget = ::classifyBrowserTarget)
-        val plan = Any()
+        val details = ApprovalDetails.Send(listOf("owner@example.invalid"), emptyList(), emptyList(),
+            "Fixture subject", "Fixture body")
+        val plan = DriveApprovalMetadata(details, ApprovalRequest("POST", page, listOf(RequestField("subject", details.subject))))
         var reads = 0
         val lookup = { exact: CommandRuleFence.ApprovalTarget ->
             reads++
@@ -194,6 +203,14 @@ object CommandRuleFenceTest {
             check(guarded.approvalFrom(context.copy(target = target.copy(sensitive = true)), lookup) == null)
             check(guarded.approvalFrom(context.copy(target = target.copy(previewComplete = false)), lookup) == null)
             check(reads == 1)
+            val kitPolicy = DriveRulePolicy(guarded.engine, guarded.rules, guarded.expectedScriptWrite,
+                { guarded.approvalFrom(it, lookup) }, passkeyEnabled = true, classifyTarget = guarded.classifyTarget)
+            val boundContext = context.copy(approvalStepId = "fixture-step",
+                approvalRequestBinder = ApprovalRequestCommitment.Binder())
+            val approval = kitPolicy.evaluate(boundContext) as StepPermission.Passkey
+            check(approval.summary.details === details && approval.summary.requestCommitment != null)
+            check(approval.summary.sessionId == work.permit().session().toString() && approval.summary.element == click.target)
+            check(approval.requirement.stepSummaryDigest == approval.summary.digest)
             check(guarded.approvalFrom(context) { live.set(false); plan } == null)
             CompletableFuture.completedFuture(Unit)
         }.join()
