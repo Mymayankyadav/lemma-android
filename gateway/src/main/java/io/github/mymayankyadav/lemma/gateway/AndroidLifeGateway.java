@@ -93,10 +93,10 @@ public final class AndroidLifeGateway {
 
     /** Capture synchronously at the owner tap, before queueing or first-use enrollment. */
     public BooleanSupplier beginOwnerIntent() throws IOException {
-        var generation = ownerIntents.capture();
+        var ticket = ownerIntents.captureTicket();
         var binding = core.current();
         if (binding == null) throw new IOException("Sign in to Lemma on this phone");
-        return () -> generation.getAsBoolean() && core.current(binding.owner(), binding.sessionId()) != null;
+        return ticket.forSession(() -> core.current(binding.owner(), binding.sessionId()) != null);
     }
 
     /** Enrolls on the caller's I/O thread after the owner opens a Life feature. */
@@ -119,7 +119,8 @@ public final class AndroidLifeGateway {
         }
         var phone = new Phone(binding.owner(), keys.device(), keys.deviceKey(), binding.sessionId());
         var backend = new CoreCommandBackend(core, binding);
-        var commands = new CommandGateway(phone, backend, keys.signer()::sign, clock, refusal -> {});
+        var commands = new CommandGateway(phone, backend, keys.signer()::sign, clock, refusal -> {},
+                ownerIntents::revoke);
         var connected = new Connection(phone, commands, binding, keys, defaults);
         // Only the enrollment handle is persisted. A push cannot restore permits or start a session.
         app.getSharedPreferences(ENROLLMENT, Context.MODE_PRIVATE).edit()
@@ -149,14 +150,7 @@ public final class AndroidLifeGateway {
         var push = LifePush.parse(data, binding.owner());
         if (push == null) return;
         if (push.kind() == LifePush.Kind.STOP) {
-            ownerIntents.revoke();
-            if (connection != null) {
-                if (push.canStopLocally()) {
-                    connection.commands().stopBefore(push.epoch());
-                } else {
-                    connection.commands().checkStop();
-                }
-            }
+            receiveStop(push, connection == null ? null : connection.commands(), ownerIntents);
             clearNotices();
         } else if (push.kind() == LifePush.Kind.COMMAND_PENDING) {
             if (connection != null && connection.commands().hasWindows()) connection.commands().wake();
@@ -176,6 +170,20 @@ public final class AndroidLifeGateway {
             } catch (IOException | RuntimeException unavailable) {
                 // There is no authenticated request to present.
             }
+        }
+    }
+
+    static void receiveStop(LifePush push, CommandGateway commands, OwnerIntentFence ownerIntents) {
+        if (commands == null) {
+            ownerIntents.revoke();
+            return;
+        }
+        ownerIntents.revokePending();
+        if (push.canStopLocally()) {
+            commands.cancelPendingAuthorizations();
+            commands.stopBefore(push.epoch());
+        } else {
+            commands.checkStop();
         }
     }
 
