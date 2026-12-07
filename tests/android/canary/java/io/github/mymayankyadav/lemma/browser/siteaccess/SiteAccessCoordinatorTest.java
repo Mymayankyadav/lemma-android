@@ -54,6 +54,8 @@ public final class SiteAccessCoordinatorTest {
             rejectsInvalidReasons(new Fixture(temp.resolve("reason")));
             rejectsInstalledOnlySelections(new Fixture(temp.resolve("selection")));
             observesPhoneAndDeviceInstalledRevokes(new Fixture(temp.resolve("installed")));
+            revokesInstalledOriginAcrossDifferentPhoneDefaults(temp.resolve("two-phone-revoke"));
+            retriesOriginRevokeAfterWriteFailure(new Fixture(temp.resolve("origin-revoke-retry")));
             queuedPhoneRevokeDoesNotCreateAnotherOperation(new Fixture(temp.resolve("phone-command")));
             revokesFromIdleSettings(new Fixture(temp.resolve("idle")));
             expiresSessionGrants(new Fixture(temp.resolve("end")));
@@ -193,6 +195,95 @@ public final class SiteAccessCoordinatorTest {
                         && f.audit.stream().allMatch(row -> row.level() == Level.TRANSACTION
                                 && row.duration() == Duration.INSTALLED),
                 "audit preserves the installed group, duration and authenticated caller");
+    }
+
+    private static void revokesInstalledOriginAcrossDifferentPhoneDefaults(Path directory) throws GeneralSecurityException {
+        var installedPhone = new Fixture(directory.resolve("installed"));
+        String otherRevision = "d".repeat(64);
+        var grantPhone = new Fixture(directory.resolve("granted"), PHONE + "-other", otherRevision,
+                List.of(new InstalledSite(ORIGIN, Level.READ_ONLY)));
+        var earlierSession = new Session("earlier-drive", grantPhone.session.expires(), grantPhone.present::get);
+        var earlierGrant = grantPhone.coordinator.request(new Request("earlier-grant", INSTALLED, Level.EVERYDAY,
+                REASON, Source.CHAT), earlierSession);
+        grantPhone.ui.approve(new Selection(Level.EVERYDAY, Duration.SESSION));
+        grantPhone.worker.drain();
+        var earlierProof = grantPhone.gateway.lastMirror;
+        check(earlierGrant.join().granted(), "the second phone can grant the origin during an earlier session");
+        grantPhone.coordinator.endSession(earlierSession);
+        var currentGrant = grant(grantPhone, "current-grant", INSTALLED, READ_FOR_SESSION);
+        var currentProof = grantPhone.gateway.lastMirror;
+        String otherOrigin = INSTALLED + ":8443";
+        var otherGrant = grant(grantPhone, "other-port", otherOrigin, EVERYDAY_PERMANENT);
+        check(installedPhone.coordinator.list(null).get(0).source() == SiteSource.INSTALLED
+                        && grantPhone.coordinator.list(grantPhone.session).stream().anyMatch(entry ->
+                                currentGrant.grantId().equals(entry.grantId()) && entry.status() == SiteStatus.ACTIVE),
+                "the same exact origin is installed on one phone and has live session access on another");
+
+        var selector = new Revocation(null, INSTALLED);
+        var settings = grantPhone.settings();
+        check(!settings.revoke(selector, Source.PHONE, null).join().revoked()
+                        && !settings.revokeFromCommand(new Revocation(null, INSTALLED + "/"), Source.IPAD, null).join().revoked()
+                        && !settings.revokeFromCommand(selector, Source.CHAT, null).join().revoked(),
+                "the broader selector requires an authenticated command with a canonical origin");
+        var installedReply = installedPhone.coordinator.revokeFromCommand(selector, Source.IPAD, installedPhone.session);
+        var grantReply = settings.revokeFromCommand(selector, Source.IPAD, null);
+        var nextStep = grantPhone.coordinator.snapshot(grantPhone.session);
+        check(!installedReply.isDone() && installedPhone.coordinator.installedSiteBlocked(INSTALLED)
+                        && !grantReply.isDone() && nextStep.revokedGrantIds().contains(currentGrant.grantId())
+                        && !nextStep.revokedGrantIds().contains(otherGrant.grantId()),
+                "both phones fence the next evaluation at receipt, including the active Drive grant from idle Settings");
+        check(grantPhone.coordinator.list(grantPhone.session).stream().anyMatch(entry ->
+                        currentGrant.grantId().equals(entry.grantId()) && entry.status() == SiteStatus.REVOKING),
+                "the affected grant stays visible as revoking until its local write completes");
+        installedPhone.worker.drain();
+        grantPhone.worker.drain();
+
+        var reopened = grantPhone.openStore();
+        var durable = reopened.snapshot(null, otherRevision, NOW.getEpochSecond());
+        check(installedReply.join().equals(new RevokeResult(true, selector))
+                        && grantReply.join().equals(new RevokeResult(true, selector))
+                        && installedPhone.gateway.blocked.contains(INSTALLED) && grantPhone.gateway.blocked.isEmpty()
+                        && installedPhone.gateway.revokes.isEmpty() && grantPhone.gateway.revokes.isEmpty(),
+                "both devices acknowledge the same selector after applying their local tightening");
+        check(durable.revokedGrantIds().equals(java.util.Set.of(earlierGrant.join().grantId(), currentGrant.grantId()))
+                        && durable.grants().stream().allMatch(proof -> proof.statement().origin().equals(otherOrigin))
+                        && durable.grants().size() == 1
+                        && grantPhone.coordinator.snapshot(grantPhone.session).grants().equals(durable.grants()),
+                "only grants for the exact origin are deleted and tombstoned, including the ended session proof");
+        check(!reopened.put(currentProof, grantPhone.session.id(), otherRevision, NOW.getEpochSecond())
+                        && !reopened.put(earlierProof, earlierSession.id(), otherRevision, NOW.getEpochSecond()),
+                "the saved tombstones reject re-supplied proofs after reopening storage");
+        var rows = grantPhone.audit.stream().filter(row -> row.event() == Event.REVOCATION).toList();
+        check(rows.size() == 2 && rows.stream().allMatch(row -> row.origin().equals(INSTALLED)
+                        && row.duration() == Duration.SESSION && row.source() == Source.IPAD)
+                        && rows.stream().map(AuditRow::level).collect(java.util.stream.Collectors.toSet())
+                                .equals(java.util.Set.of(Level.EVERYDAY, Level.READ_ONLY)),
+                "audit preserves the exact origin, grant metadata, and authenticated iPad source");
+
+        var retry = settings.revokeFromCommand(selector, Source.IPAD, null);
+        var absent = settings.revokeFromCommand(new Revocation(null, "https://absent.fixture.invalid"), Source.WEB, null);
+        grantPhone.worker.drain();
+        check(retry.join().revoked() && absent.join().revoked() && grantPhone.gateway.blocked.isEmpty()
+                        && grantPhone.openStore().snapshot(null, otherRevision, NOW.getEpochSecond()).equals(durable),
+                "a repeat delivery and an origin with no local state both acknowledge without changing other access");
+    }
+
+    private static void retriesOriginRevokeAfterWriteFailure(Fixture f) {
+        var saved = grant(f, "failed-origin-write", ORIGIN, EVERYDAY_PERMANENT);
+        var selector = new Revocation(null, ORIGIN);
+        f.ring.failNextCommit = true;
+        var reply = f.settings().revokeFromCommand(selector, Source.WEB, null);
+        f.worker.drain();
+        var afterFailure = f.openStore().snapshot(null, REVISION, NOW.getEpochSecond());
+        check(reply.isCompletedExceptionally() && afterFailure.grants().size() == 1
+                        && !afterFailure.revokedGrantIds().contains(saved.grantId())
+                        && f.coordinator.snapshot(f.session).revokedGrantIds().contains(saved.grantId()),
+                "a failed sealed-store write withholds acknowledgment and keeps the next step fenced");
+        var retry = f.settings().revokeFromCommand(selector, Source.WEB, null);
+        f.worker.drain();
+        var recovered = f.openStore().snapshot(null, REVISION, NOW.getEpochSecond());
+        check(retry.join().revoked() && recovered.grants().isEmpty() && recovered.revokedGrantIds().contains(saved.grantId()),
+                "retry acknowledges after committing the tombstone");
     }
 
     private static void expiresSessionGrants(Fixture f) {
@@ -453,20 +544,24 @@ public final class SiteAccessCoordinatorTest {
         };
 
         Fixture(Path directory) throws GeneralSecurityException {
+            this(directory, PHONE, REVISION, List.of(new InstalledSite(INSTALLED, Level.TRANSACTION)));
+        }
+
+        Fixture(Path directory, String phone, String revision, List<InstalledSite> installed) throws GeneralSecurityException {
             this.directory = directory;
             var generator = KeyPairGenerator.getInstance("EC");
             generator.initialize(new ECGenParameterSpec("secp256r1"));
             KeyPair rules = generator.generateKeyPair();
             KeyPair approval = generator.generateKeyPair();
-            enrollment = new SiteGrantStore.Enrollment(OWNER, PHONE, "a20-rules", rules.getPublic().getEncoded(),
+            enrollment = new SiteGrantStore.Enrollment(OWNER, phone, "a20-rules", rules.getPublic().getEncoded(),
                     APPROVAL, approval.getPublic().getEncoded());
             policy = new Policy() {
-                public String defaultsRevision() { return REVISION; }
-                public List<InstalledSite> installedSites() { return List.of(new InstalledSite(INSTALLED, Level.TRANSACTION)); }
+                public String defaultsRevision() { return revision; }
+                public List<InstalledSite> installedSites() { return installed; }
                 public boolean requestable(String origin) { return !NEVER.equals(origin); }
             };
             gateway.onPrepare = () -> { if (failActivation) ring.failNextCommit = true; };
-            coordinator = new SiteAccessCoordinator(OWNER, PHONE, policy, openStore(), statement -> {
+            coordinator = new SiteAccessCoordinator(OWNER, phone, policy, openStore(), statement -> {
                 signatures++;
                 lastSigned = statement;
                 if (invalidProof) return CompletableFuture.completedFuture(new SignedSiteGrant(statement, "AAAAAAAAAAAA", "AAAAAAAAAAAA"));
@@ -476,10 +571,12 @@ public final class SiteAccessCoordinatorTest {
             }, ui, gateway, journal, Clock.fixed(NOW, ZoneOffset.UTC), Runnable::run, worker);
         }
 
-        SiteAccessCoordinator settings() { return SiteAccessCoordinator.forSettings(OWNER, PHONE, policy, openStore(),
+        SiteAccessCoordinator settings() { return SiteAccessCoordinator.forSettings(OWNER, enrollment.phoneId(), policy, openStore(),
                 gateway, journal, Clock.fixed(NOW, ZoneOffset.UTC), worker); }
 
-        SiteGrantStore openStore() { return new SiteGrantStore(enrollment, new SealedSiteGrantFile(directory, OWNER, PHONE, () -> ring)); }
+        SiteGrantStore openStore() {
+            return new SiteGrantStore(enrollment, new SealedSiteGrantFile(directory, OWNER, enrollment.phoneId(), () -> ring));
+        }
     }
 
     private static final class Sheet implements Approval {

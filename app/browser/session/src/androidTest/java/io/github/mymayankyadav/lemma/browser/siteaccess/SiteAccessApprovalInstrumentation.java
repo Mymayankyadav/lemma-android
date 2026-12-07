@@ -225,7 +225,7 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
         var window = new AtomicReference<Dialog>();
         onUi(() -> {
             activity.mount(false);
-            var pane = new BrowserSessionPane(activity, gateway, gateway);
+            var pane = new BrowserSessionPane(activity, gateway, gateway, () -> true);
             activity.host.addView(pane, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
             pane.setResumed(activity.resumed);

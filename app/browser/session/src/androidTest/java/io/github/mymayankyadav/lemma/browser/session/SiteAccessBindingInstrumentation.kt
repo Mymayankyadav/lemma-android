@@ -15,6 +15,8 @@ import io.github.mymayankyadav.lemma.browser.siteaccess.SignedSiteGrant
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.*
 import io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollment
+import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult
+import io.github.mymayankyadav.lemma.gateway.keys.SiteAccessA5Fixture
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveGeckoView
 import org.lemma.browser.agent.GeckoDriveBrowser
@@ -73,6 +75,16 @@ object SiteAccessBindingInstrumentation {
         try {
             ui { f.binding.attach() }
             check(f.port.receiver === f.binding) { "Installed transport did not register the production receiver" }
+            ui {
+                val request = f.queued("https://malformed.a20.fixture.invalid")
+                val claim = request.claim.command
+                for (invalid in listOf(claim.copy(protocolVersion = 1), claim.copy(sessionId = null),
+                    claim.copy(deviceId = UUID.randomUUID()), claim.copy(expiresAt = Instant.now().minusSeconds(1)))) {
+                    val malformed = request.copy(claim = request.claim.copy(command = invalid))
+                    check(runCatching { f.binding.siteAccessRequest(malformed) }.isFailure)
+                }
+                check(!f.binding.obscuresPage())
+            }
             val host = ui { HostFixture(f) }
             try {
                 ui { host.start() }
@@ -125,6 +137,12 @@ object SiteAccessBindingInstrumentation {
                 await { button("Approve with passkey")?.isEnabled == true }
                 ui { button("Approve with passkey")!!.performClick() }
                 check(nextAnswer.get(5, TimeUnit.SECONDS).granted())
+                ui {
+                    val valid = f.revoke(Revocation(nextAnswer.join().grantId(), null), Source.WEB)
+                    val malformed = valid.copy(command = valid.command.copy(sessionId = f.session))
+                    check(runCatching { f.binding.deviceSiteAccessRevoke(malformed) }.isFailure)
+                    check(f.evaluate(next) == Decision.SESSION_ONLY)
+                }
                 for (source in listOf(Source.WEB, Source.IPAD)) {
                     val selector = Revocation(nextAnswer.join().grantId(), null)
                     val command = f.revoke(selector, source)
@@ -280,8 +298,10 @@ object SiteAccessBindingInstrumentation {
         val approvalId = keyId(approvalKey)
         val pin = SiteGrantStore.Enrollment(owner.toString(), phone.toString(), keyId(rulesKey),
             rulesKey.public.encoded, approvalId, approvalKey.public.encoded)
+        val resultSigning = SiteAccessA5Fixture.create(owner, phone)
         val connection = Connection(Phone(owner, phone, UUID.randomUUID(), UUID.randomUUID()), null, null,
-            LifeDeviceEnrollment.Enrolled(phone, UUID.randomUUID(), "fixture-app-device", pin.rulesKeyId(), pin.rulesSpki(), null),
+            LifeDeviceEnrollment.Enrolled(phone, UUID.randomUUID(), resultSigning.deviceKey(), pin.rulesKeyId(), pin.rulesSpki(),
+                resultSigning.signer()),
             defaults.revision)
         val present = AtomicBoolean(true)
         val engine = RuleEngine(defaults, checkNotNull(PhoneAuthority.fromPinnedKey(owner.toString(), phone.toString(),
@@ -331,10 +351,12 @@ object SiteAccessBindingInstrumentation {
 
         fun queued(origin: String): Adapter.QueuedRequest {
             val id = UUID.randomUUID()
-            return Adapter.QueuedRequest(Adapter.RequestClaim(command(), id, session), origin, Level.READ_ONLY, "Read the synthetic fixture")
+            val claim = command(protocol = 2, sessionId = session).also { port.requestClaims[id] = it }
+            return Adapter.QueuedRequest(Adapter.RequestClaim(claim, id, session), origin, Level.READ_ONLY, "Read the synthetic fixture")
         }
-        fun command() = Adapter.QueuedCommand(UUID.randomUUID(), phone, Instant.now().minusSeconds(1),
-            Instant.now().plusSeconds(120), BooleanSupplier { present.get() })
+        fun command(protocol: Int = 1, sessionId: UUID? = null) =
+            Adapter.QueuedCommand(UUID.randomUUID(), phone, Instant.now().minusSeconds(1),
+                Instant.now().plusSeconds(120), protocol, sessionId, BooleanSupplier { present.get() })
         fun revoke(selector: Revocation, source: Source, operation: UUID = UUID.randomUUID()) =
             Adapter.QueuedRevoke(command(), operation, selector, source)
         fun evaluate(origin: String, step: Boolean = false) = InstalledRuleEvaluation.evaluate(engine,
@@ -349,32 +371,56 @@ object SiteAccessBindingInstrumentation {
         var stepRequests = 0
         var pendingPhoneRevoke: CompletableFuture<Adapter.QueuedRevoke>? = null
         val acknowledged = mutableListOf<Adapter.QueuedRevoke>()
+        val requestClaims = mutableMapOf<UUID, Adapter.QueuedCommand>()
         override fun enabled(connection: Connection) = true
         override fun attach(connection: Connection, session: UUID, receiver: Adapter.Receiver): AutoCloseable {
             this.receiver = receiver
             return AutoCloseable { this.receiver = null }
         }
         override fun attachSettings(connection: Connection, receiver: Adapter.Settings) = AutoCloseable {}
-        override fun prepareGrantResult(connection: Connection, claim: Adapter.RequestClaim, approvalKeyId: String,
-            proof: SignedSiteGrant, current: BooleanSupplier): SiteGrantStore.GrantResult {
-            check(current.asBoolean && approvalKeyId == f.approvalId && claim.sessionId == f.session)
-            return SiteGrantStore.GrantResult(claim.requestId.toString().toByteArray(), byteArrayOf(1, 2, 3))
-        }
         override fun mirrorGrant(connection: Connection, delivery: SiteGrantStore.Delivery, current: BooleanSupplier): Boolean {
             check(current.asBoolean && f.evaluate(delivery.proof().statement().origin()) == Decision.SESSION_ONLY)
+            val claim = requestClaims.getValue(UUID.fromString(delivery.requestId()))
+            val persisted = checkNotNull(delivery.result())
+            val signed = SignedDeviceResult(context(claim), persisted.resultUtf8(), persisted.signatureDer())
+            val payload = verify(claim, signed).getJSONObject("result")
+            check(payload.getString("request_id") == delivery.requestId() && payload.getString("status") == "granted")
             mirrors++
             return true
         }
-        override fun synchronizeSiteAccess(connection: Connection, defaultsRevision: String, approvalKeyId: String,
-            grants: SiteGrantStore.Snapshot, installed: List<SiteEntry>, current: BooleanSupplier) {
-            check(current.asBoolean && defaultsRevision == f.defaults.revision && approvalKeyId == f.approvalId)
+        override fun synchronizeSiteAccess(connection: Connection, current: BooleanSupplier,
+            signResult: (Adapter.QueuedCommand) -> SignedDeviceResult) {
+            check(current.asBoolean)
+            val claim = f.command()
+            check(runCatching { signResult(claim.copy(protocolVersion = 2, sessionId = f.session)) }.isFailure)
+            val wire = verify(claim, signResult(claim))
+            val payload = wire.getJSONObject("payload")
+            check(wire.getString("outcome") == "done" && payload.getString("defaults_revision") == f.defaults.revision)
+            check(payload.getJSONArray("installed").length() > 0)
+            payload.getJSONArray("grants")
         }
         override fun mirrorPhoneRevocation(connection: Connection, selector: Revocation) { phoneMutations++ }
         override fun resolvePhoneRevocation(connection: Connection, request: Adapter.PhoneRevoke) =
             pendingPhoneRevoke ?: CompletableFuture.completedFuture(f.revoke(request.selector, Source.PHONE, request.operationId))
-        override fun acknowledgeRevocation(connection: Connection, command: Adapter.QueuedRevoke): CompletableFuture<Unit> {
+        override fun acknowledgeRevocation(connection: Connection, command: Adapter.QueuedRevoke, result: SignedDeviceResult,
+            current: BooleanSupplier): CompletableFuture<Unit> {
+            check(current.asBoolean)
+            val wire = verify(command.command, result)
+            val payload = wire.getJSONObject("payload")
+            check(wire.getString("outcome") == "done" && payload.getString("operation_id") == command.operationId.toString()
+                && payload.getString("status") == "revoked")
             acknowledged.add(command)
             return CompletableFuture.completedFuture(Unit)
+        }
+
+        private fun context(claim: Adapter.QueuedCommand) =
+            SignedDeviceResult.Context(f.owner, f.phone, claim.commandId, claim.sessionId)
+
+        private fun verify(claim: Adapter.QueuedCommand, signed: SignedDeviceResult): JSONObject {
+            check(signed.verify(context(claim), f.resultSigning.deviceKey()))
+            return JSONObject(String(signed.resultUtf8(), Charsets.UTF_8)).also {
+                check(it.getInt("protocol_version") == claim.protocolVersion)
+            }
         }
         override fun installedSiteSince(connection: Connection, defaultsRevision: String) =
             listOf("reference", "general", "transaction").associate { "https://$it.fixture.invalid" to Instant.parse("2026-12-07T00:00:00Z") }

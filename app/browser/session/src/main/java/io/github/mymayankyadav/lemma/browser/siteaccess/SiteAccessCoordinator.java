@@ -228,7 +228,7 @@ public final class SiteAccessCoordinator {
                 return rememberRefusal(key, request, session, Refusal.NEVER_ASK);
             }
             if (approvalWindow == null || !current(session) || visible != null || installed.containsKey(origin)
-                    || hasGrant(origin, session)) {
+                    || revokingOrigins.contains(origin) || hasGrant(origin, session)) {
                 return rememberRefusal(key, request, session, Refusal.INVALID);
             }
             var pending = new Pending(key, request, session);
@@ -418,7 +418,7 @@ public final class SiteAccessCoordinator {
         if (!live(pending) || statement == null || !statement.equals(pending.statement) || !validSelection(selection)
                 || !selection.level.group.equals(statement.group()) || !selection.duration.wireName.equals(statement.duration())
                 || !policy.defaultsRevision().equals(statement.defaultsRevision()) || !policy.requestable(pending.origin)
-                || revokingIds.contains(statement.grantId())) return false;
+                || revokingIds.contains(statement.grantId()) || revokingOrigins.contains(statement.origin())) return false;
         var snapshot = snapshot(pending.session);
         return !snapshot.revokedGrantIds().contains(statement.grantId()) && !hasGrant(pending.origin, snapshot);
     }
@@ -459,6 +459,10 @@ public final class SiteAccessCoordinator {
                 clock.instant().getEpochSecond());
         var revoked = new HashSet<>(saved.revokedGrantIds());
         revoked.addAll(revokingIds);
+        for (var proof : saved.grants()) {
+            var grant = proof.statement();
+            if (revokingOrigins.contains(grant.origin())) revoked.add(grant.grantId());
+        }
         return new SiteGrantStore.Snapshot(saved.grants(), revoked);
     }
 
@@ -486,7 +490,7 @@ public final class SiteAccessCoordinator {
         var snapshot = snapshot(session);
         for (var proof : snapshot.grants()) {
             var grant = proof.statement();
-            boolean revoking = revokingIds.contains(grant.grantId());
+            boolean revoking = revokingIds.contains(grant.grantId()) || revokingOrigins.contains(grant.origin());
             if (revoking || !snapshot.revokedGrantIds().contains(grant.grantId())) {
                 sites.putIfAbsent(grant.origin(), entry(grant, revoking ? SiteStatus.REVOKING : SiteStatus.ACTIVE));
             }
@@ -521,15 +525,16 @@ public final class SiteAccessCoordinator {
 
     private CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session, boolean fromCommand) {
         Objects.requireNonNull(selector);
-        synchronized (this) {
         if ((source != Source.PHONE && source != Source.WEB && source != Source.IPAD)
                 || (selector.grantId == null) == (selector.installedOrigin == null)
                 || (selector.grantId != null && !SiteGrant.validId(selector.grantId))
-                || (selector.installedOrigin != null && !installed.containsKey(selector.installedOrigin))) {
+                || (selector.installedOrigin != null && (!SiteGrant.isCanonicalOrigin(selector.installedOrigin)
+                        || (!fromCommand && !installed.containsKey(selector.installedOrigin))))) {
             return CompletableFuture.completedFuture(new RevokeResult(false, selector));
         }
-        if (selector.grantId != null) revokingIds.add(selector.grantId);
-        else revokingOrigins.add(selector.installedOrigin);
+        synchronized (this) {
+            if (selector.grantId != null) revokingIds.add(selector.grantId);
+            else revokingOrigins.add(selector.installedOrigin);
         }
         var result = new CompletableFuture<RevokeResult>();
         try {
@@ -546,26 +551,20 @@ public final class SiteAccessCoordinator {
             CompletableFuture<RevokeResult> result) {
         try {
             synchronized (this) {
-                String origin = selector.installedOrigin;
-                Level level = null;
-                Duration duration = null;
+                String sessionId = session == null ? null : session.id;
                 if (selector.grantId != null) {
                     var receipt = store.revokeWithReceipt(selector.grantId);
                     if (!receipt.accepted()) throw new IllegalStateException("Cannot save site revocation");
                     var saved = receipt.statement();
                     if (saved != null) {
                         revokingGrants.put(selector.grantId, saved);
-                        var entry = entry(saved, SiteStatus.REVOKING);
-                        origin = entry.origin;
-                        level = entry.level;
-                        duration = entry.duration;
+                        recordGrantRevocation(saved, sessionId, source);
+                    } else {
+                        record(Event.REVOCATION, sessionId, null, null, null, source, null);
                     }
                 } else {
-                    level = installed.get(origin).level;
-                    duration = Duration.INSTALLED;
-                    gateway.blockInstalledSite(origin);
+                    applyOriginRevoke(selector.installedOrigin, sessionId, source, fromCommand);
                 }
-                record(Event.REVOCATION, session == null ? null : session.id, origin, level, duration, source, null);
             }
             if (!fromCommand) gateway.mirrorRevocation(selector, source);
             synchronized (this) {
@@ -580,6 +579,24 @@ public final class SiteAccessCoordinator {
         } catch (Exception unavailable) {
             result.completeExceptionally(unavailable);
         }
+    }
+
+    private void applyOriginRevoke(String origin, String sessionId, Source source, boolean fromCommand) {
+        var site = installed.get(origin);
+        if (site != null) gateway.blockInstalledSite(origin);
+        // Core sends this selector to every enrolled phone, regardless of its defaults or local grants.
+        List<SiteGrant> revoked = fromCommand ? store.revokeOrigin(origin) : Collections.emptyList();
+        if (site != null) {
+            record(Event.REVOCATION, sessionId, origin, site.level, Duration.INSTALLED, source, null);
+        } else if (revoked.isEmpty()) {
+            record(Event.REVOCATION, sessionId, origin, null, null, source, null);
+        }
+        for (var grant : revoked) recordGrantRevocation(grant, sessionId, source);
+    }
+
+    private void recordGrantRevocation(SiteGrant grant, String sessionId, Source source) {
+        var entry = entry(grant, SiteStatus.REVOKING);
+        record(Event.REVOCATION, sessionId, entry.origin, entry.level, entry.duration, source, null);
     }
 
     public synchronized void cancelPending() {

@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.UnaryOperator;
 import org.json.JSONArray;
@@ -59,6 +60,7 @@ public final class CommandGatewayTest {
         stopWhileClaimIsInFlight();
         disabledPolicyAllowsItsGenerationAfterReenable();
         ownerlessStopAfterPolicyReenabled();
+        stopPushFollowsVerifiedEpochAfterBinding();
         ownerlessStopWhenPolicyIsUnavailable();
         ownerlessStopWhilePolicyReadStalls();
         stopWakeDuringPolicyReadIsChecked();
@@ -577,6 +579,72 @@ public final class CommandGatewayTest {
         }
     }
 
+    static void stopPushFollowsVerifiedEpochAfterBinding() throws Exception {
+        var push = LifePush.parse(Map.of("kind", "stop", "epoch", "2"), OWNER);
+        var beforeEnrollment = new OwnerIntentFence();
+        var unbound = beforeEnrollment.capture();
+        AndroidLifeGateway.receiveStop(push, null, beforeEnrollment);
+        check(!unbound.getAsBoolean(), "Stop left a tap valid before enrollment");
+
+        var finishRead = new CountDownLatch(1);
+        try (var fixture = new Fixture()) {
+            var sessionCurrent = new AtomicBoolean(true);
+            var tap = fixture.ownerIntents.captureTicket().forSession(sessionCurrent::get);
+            var approved = fixture.gateway.beginAuthorization(tap).complete(DRIVE);
+            var oldEpoch = fixture.gateway.beginAuthorization(fixture.ownerIntents.capture()).complete(
+                    new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 1, DRIVE.ends()));
+            var inFlight = fixture.gateway.beginAuthorization(fixture.ownerIntents.capture());
+            // The installed lookup confirmation captures its gateway authorization directly.
+            var lookupInFlight = fixture.gateway.beginAuthorization();
+            var reading = new CountDownLatch(1);
+            fixture.core.stopPolicy = () -> {
+                reading.countDown();
+                await(finishRead);
+                return GOOD_POLICY;
+            };
+
+            try (var window = fixture.gateway.open(approved, fixture.recipient)) {
+                AndroidLifeGateway.receiveStop(push, fixture.gateway, fixture.ownerIntents);
+                check(!tap.getAsBoolean(), "Stop failed to fence unbound consent immediately");
+                check(!lookupInFlight.currentFor(fixture.gateway),
+                        "Stop left an outstanding lookup authorization current");
+                check(reading.await(2, TimeUnit.SECONDS), "ownerless Stop did not reach Core");
+                check(oldEpoch.current() && approved.current() && window.active(),
+                        "ownerless Stop invalidated a bound permit before Core verification");
+                try {
+                    inFlight.complete(DRIVE);
+                    throw new AssertionError("an approval still pending at Stop bound a later receipt");
+                } catch (IllegalStateException expected) {
+                    // The original authorization must still honor its unbound ticket.
+                }
+                try {
+                    lookupInFlight.complete(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()));
+                    throw new AssertionError("an outstanding lookup approval bound after Stop");
+                } catch (IllegalStateException expected) {
+                    // Pending gateway authorizations must be canceled even without a process ticket.
+                }
+
+                finishRead.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (oldEpoch.current() && System.nanoTime() < deadline) Thread.sleep(5);
+                check(!oldEpoch.current() && approved.current() && window.active(),
+                        "verified epoch 2 did not revoke only the older approval");
+                check(!lookupInFlight.currentFor(fixture.gateway),
+                        "verified current epoch revived the outstanding lookup approval");
+                try {
+                    lookupInFlight.complete(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()));
+                    throw new AssertionError("verified current epoch allowed the outstanding lookup receipt");
+                } catch (IllegalStateException expected) {
+                    // A new owner confirmation is required even after the delayed Stop is verified.
+                }
+                sessionCurrent.set(false);
+                check(!approved.current() && !window.active(), "binding dropped the app-session guard");
+            }
+        } finally {
+            finishRead.countDown();
+        }
+    }
+
     static void lookupAndTabRefusalsHaveTheirContractFields() throws Exception {
         for (var contract : Map.of(Kind.LOOKUP, "code", Kind.TAB, "reason").entrySet()) {
             var command = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 2,
@@ -592,26 +660,38 @@ public final class CommandGatewayTest {
     }
 
     static void ownerlessStopWhenPolicyIsUnavailable() throws Exception {
-        List<FakeCore.PolicyRead> unavailable = List.of(() -> null, () -> {
+        List<FakeCore.PolicyRead> unavailable = List.of(() -> null, () -> new Policy(true, -1), () -> {
             throw new IOException("fixture lost the Stop policy response");
         });
+        var push = LifePush.parse(Map.of("kind", "stop", "epoch", "3"), OWNER);
         for (FakeCore.PolicyRead failure : unavailable) {
+            var finishRead = new CountDownLatch(1);
             try (var fixture = new Fixture()) {
                 fixture.result = new CompletableFuture<>();
                 fixture.core.commands = List.of(GOOD);
-                var drive = fixture.open();
+                var approval = fixture.gateway.beginAuthorization(fixture.ownerIntents.capture()).complete(DRIVE);
+                var drive = fixture.gateway.open(approval, fixture.recipient);
                 var lookup = fixture.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2,
                         NOW.plusSeconds(25)), fixture.recipient);
                 Work work = fixture.work.poll(2, TimeUnit.SECONDS);
                 check(work != null && work.active().getAsBoolean(), "test did not reach the kit");
-                fixture.core.stopPolicy = failure;
-                fixture.gateway.checkStop();
+                var reading = new CountDownLatch(1);
+                fixture.core.stopPolicy = () -> {
+                    reading.countDown();
+                    await(finishRead);
+                    return failure.read();
+                };
+                AndroidLifeGateway.receiveStop(push, fixture.gateway, fixture.ownerIntents);
+                check(reading.await(2, TimeUnit.SECONDS), "ownerless Stop did not reach Core");
+                var laterTap = fixture.ownerIntents.capture();
+                check(laterTap.getAsBoolean() && approval.current(), "test did not reach pending verification");
+                finishRead.countDown();
                 check(fixture.stops.poll(2, TimeUnit.SECONDS) != null
                                 && fixture.stops.poll(2, TimeUnit.SECONDS) != null,
-                        "missing Stop policy left a kit host running");
-                check(!drive.active() && !lookup.active() && !work.active().getAsBoolean()
-                                && fixture.core.closed.get() == 1,
-                        "unverified Stop left local authority or Realtime open");
+                        "unverifiable Stop left a kit host running");
+                check(!laterTap.getAsBoolean() && !approval.current() && !drive.active() && !lookup.active()
+                                && !work.active().getAsBoolean() && fixture.core.closed.get() == 1,
+                        "unverified Stop left consent, local authority, or Realtime open");
                 fixture.result.complete(Outcome.done(put(new JSONObject(), "kind", "ack")));
                 check(fixture.core.uploads.poll(200, TimeUnit.MILLISECONDS) == null, "a result escaped Stop");
 
@@ -620,6 +700,8 @@ public final class CommandGatewayTest {
                 try (var newApproval = fixture.open()) {
                     check(newApproval.active(), "an unverified push permanently revoked the current epoch");
                 }
+            } finally {
+                finishRead.countDown();
             }
         }
     }
@@ -776,6 +858,7 @@ public final class CommandGatewayTest {
 
     static final class Fixture implements AutoCloseable {
         final FakeCore core = new FakeCore();
+        final OwnerIntentFence ownerIntents = new OwnerIntentFence();
         final AtomicInteger ran = new AtomicInteger();
         final AtomicInteger signed = new AtomicInteger();
         final LinkedBlockingQueue<Refusal> rejections = new LinkedBlockingQueue<>();
@@ -800,7 +883,7 @@ public final class CommandGatewayTest {
                 if (signingBroken) throw new java.security.SignatureException();
                 // The A5 vector suite verifies the production signing frame and verifier.
                 return changeReceipt.apply(new SignedDeviceResult(context, bytes, new byte[] {1}));
-            }, clock, rejections::add);
+            }, clock, rejections::add, ownerIntents::revoke);
         }
         CommandGateway.AuthorizedPermit approve(Permit permit) { return gateway.beginAuthorization().complete(permit); }
         CommandGateway.Window open(Permit permit, Recipient kit) { return gateway.open(approve(permit), kit); }

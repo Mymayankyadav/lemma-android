@@ -9,7 +9,7 @@ fi
 test_root=$(cd -- "$(dirname -- "$0")" && pwd)
 source_root="$test_root/../../session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess"
 kit=$(cd -- "$1" && pwd)
-head=e66e81b4f2a2fc8a33f7c56556b9437b6a409561
+head=11179d708e21b620f586e0bda40d9a87f9393c0e
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/browser" "$work/classes"

@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -56,10 +57,10 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             require(FIXTURE_PACKAGE.equals(getTargetContext().getPackageName()), "Expected the dedicated test package");
             filtersResolveToTheBrowser();
             internationalLinksPreserveTheirOrigin();
+            missingLifeContractKeepsTheMountedBrowserManual();
             linksPreservePersonalTabs();
             BrowserStateInstrumentation.run(this);
             unavailableNativeGatewayCompletesWithoutMounting();
-            missingLifeContractKeepsTheMountedBrowserManual();
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state");
             finish(Activity.RESULT_OK, result);
@@ -73,11 +74,22 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     private void unavailableNativeGatewayCompletesWithoutMounting() throws Exception {
         require(AndroidLifeGateway.instance() == null, "The dedicated browser fixture unexpectedly installed Life");
         var mounts = new AtomicInteger();
-        try (var nativeGateway = new InstalledBrowserGateway(getTargetContext(), () -> "https://example.com/",
+        var address = new AtomicReference<String>();
+        try (var nativeGateway = new InstalledBrowserGateway(getTargetContext(), address::get,
                 (binding, current) -> {
                     mounts.incrementAndGet();
                     return CompletableFuture.completedFuture(kotlin.Unit.INSTANCE);
                 }, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE)) {
+            var chat = new BrowserSessionHost.Setup(CommandGateway.Mode.DRIVE, UUID.randomUUID(), UUID.randomUUID(),
+                    "Read the selected page", "research", false);
+            for (String unavailable : new String[] {null, "about:blank", "http://example.com/", "https://owner@example.com/"}) {
+                address.set(unavailable);
+                require(!nativeGateway.hasStartPage(), "The gateway admitted an unusable start page");
+                requireFailure(nativeGateway.start(chat), IllegalStateException.class);
+            }
+            address.set("https://example.com/");
+            require(nativeGateway.hasStartPage(), "The gateway did not admit a selected HTTPS page");
+            requireFailure(nativeGateway.start(chat), BrowserSessionHost.UpdateRequired.class);
             for (var mode : new CommandGateway.Mode[] {CommandGateway.Mode.WATCH, CommandGateway.Mode.DRIVE}) {
                 var setup = new BrowserSessionHost.Setup(mode, null, null, "Read the selected page", "research", false);
                 requireFailure(nativeGateway.start(setup), BrowserSessionHost.UpdateRequired.class);
@@ -98,7 +110,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         }
     }
 
-    private void missingLifeContractKeepsTheMountedBrowserManual() {
+    private void missingLifeContractKeepsTheMountedBrowserManual() throws IOException {
+        Files.deleteIfExists(getTargetContext().getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1"));
         var launcher = new Intent(getTargetContext(), BrowserActivity.class).setAction(Intent.ACTION_MAIN)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         var activity = (BrowserActivity) startActivitySync(launcher);
@@ -118,6 +131,26 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 require(start != null && start.performClick(), "The installed browser could not submit setup");
                 return true;
             }, "The mounted Watch control did not become available");
+            runOnMainSync(() -> {
+                View content = activity.findViewById(android.R.id.content);
+                require(label(content, "Open an HTTPS page in this browser") != null
+                                && label(content, "Watch and Drive need a Lemma update") == null,
+                        "Blank-page Start reached Core or discarded the setup");
+            });
+            String selected = "https://example.invalid/session-start";
+            getTargetContext().startActivity(linkIntent(selected));
+            awaitAddress(activity, selected);
+            awaitUi(() -> {
+                View content = activity.findViewById(android.R.id.content);
+                var pane = find(content, BrowserSessionPane.class, view -> true);
+                if (pane == null || !pane.visibleAndUnlocked()) return false;
+                var continueSetup = label(pane, "Continue setup");
+                require(continueSetup != null && continueSetup.performClick(), "Page selection discarded setup");
+                require(label(pane, "Read the selected page") instanceof EditText, "Page selection discarded the task");
+                var start = label(pane, "Start");
+                require(start != null && start.performClick(), "The installed browser could not retry setup");
+                return true;
+            }, "The selected page did not return to the browser");
             awaitUi(() -> {
                 View content = activity.findViewById(android.R.id.content);
                 if (label(content, "Watch and Drive need a Lemma update") == null) return false;

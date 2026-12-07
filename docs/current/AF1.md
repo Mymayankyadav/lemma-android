@@ -84,3 +84,94 @@ Consequently these entries are independently verified published hashes, not loca
 Available checks pass: all 12 added hashes match downloaded artifacts and the pinned Kit; binary names and hashes match the published `.module` variants; an additive XML comparison confirms exactly eight new coordinates and preserves every existing component/configuration byte; the 27 gate/merge/artifact tests and `git diff --check` pass. The PR body records this repair’s pushed head and its requested `e2e-check`. The three prior wiring self-review rounds remain complete; this is the narrowly ordered checksum CI repair, not a fourth wiring review.
 
 Nothing remains in the authorized runtime-entry edit. Full release-classpath Gradle generation, strict Canary compilation and on-device verification remain unrun locally for the stated environment reasons; the Ready-triggered `pr-gate` is the remaining build validation.
+
+## Annotation-processor verification CI repair
+
+[Control’s 7 Dec 12:07 UTC note](https://github.com/Mymayankyadav/lemma-control/blob/204dba7886c8b5133ea901654f692569f2f4304e/specs/AF1.md) names Room `room-compiler:2.7.2` and its complete build-time annotation-processor classpath under A6’s dependencies. The [PR gate on `69efaeb`](https://github.com/Mymayankyadav/lemma-android/actions/runs/47815138839/job/146615339893) failed at `:browser-shell:javaPreCompileRelease` while verifying `:browser-shell:releaseAnnotationProcessorClasspath`.
+
+This repair adds exactly the **54 missing artifacts across 32 coordinates** from that failure: **22 JARs, 15 POMs and 17 Gradle module files**. They include Room compiler/processing/ANTLR/migration, Kotlin metadata and KSP, JavaPoet/KotlinPoet, Guava and its parent, AutoValue, SQLite JDBC, and the remaining resolved build-time dependencies. These pins describe the existing processor classpath; no dependency version or declaration changes. No production code or Kit pin changes.
+
+Every new hash matches the pinned Kit and the primary published bytes: nine files from Google Maven and 45 from Maven Central. The 22 JARs were streamed and hashed, and 32 cached primary POM/module files were rehashed. There were no mismatches or unavailable primary artifacts. The exact CI list is used as the allowlist: no unrelated entries from the earlier broad preview are included. All **548 existing components**, including the preceding 12 runtime hashes, and the verification configuration are byte-for-byte unchanged. Removing the 32 added component blocks reproduces the `69efaeb` file exactly.
+
+Generation now targets the whole release task so it can encounter runtime, compile and annotation-processor classpaths together:
+
+```sh
+./gradlew --no-daemon --write-verification-metadata sha256 assembleCanaryRelease
+```
+
+The command was attempted and failed at the Gradle 8.14.3 wrapper download with `java.net.SocketException: Network is unreachable`, before project configuration or classpath resolution. After the entries were added, the requested whole-release build was also attempted:
+
+```sh
+./gradlew --no-daemon assembleCanaryRelease
+```
+
+It failed at the same bootstrap step. No successful local Gradle generation, full release assembly, or assurance that every release classpath has passed is claimed. The workspace also ran out of disk during scratch evidence preparation; deleting our downloaded compiler ZIP cache freed space without deleting checkouts or unpushed work. The full SDK/build tools and KVM remain unavailable. Verification and signing gates are unchanged; no release key was used.
+
+Available verification: `AF1_PROCESSOR_VERIFICATION_PASS` confirms exactly the 54 CI tuples and single hashes from the immutable Kit pin, primary-byte matches, 32 additive coordinates, preserved previous components/configuration and an otherwise identical XML file. The 27 gate/merge/artifact tests and `git diff --check` pass. This scoped checksum repair follows the already completed three wiring self-review rounds; no fourth full review was run. The PR body records the new head and its one `e2e-check` request. Under Builder’s unavailable-suite instruction, Ready lists both blocked Gradle commands and leaves the whole strict build to CI.
+
+## Gateway compiler-input CI repair
+
+The [community-android failure on `12d742e0`](https://github.com/Mymayankyadav/lemma-android/actions/runs/47820532648/job/146633645562) reached `:gateway:compileReleaseJavaWithJavac`. Its compiler inputs included `LifeBridgePlugin` and app-bound adapters from `bridge/native`, although `gateway/build.gradle` already declared an Android source-set allowlist. Those source-set patterns did not constrain the actual compilation.
+
+This continuation chooses **option (a)**. The same allowlist now applies directly to `JavaCompile` tasks: gateway packages plus `PolicyEditStatement`, excluding `AndroidPolicyEditKeys`. That preserves gateway production sources and A5 keys, and shares only the plain-Java `PolicyEditStatement` and `PolicyEditVerifier` from `bridge/native`. The package patterns also cover the existing gateway test namespace. `LifeBridgePlugin` and its Capacitor/app-security adapters no longer enter gateway compilation. The existing `:app` bridge fixture and app-local `LifeBridgeFacade` remain their host; gateway never calls the plugin, so no interface is needed. Option (b) would require a circular dependency because `AndroidAppSecurity` lives in `:app` and Canary already depends on `:gateway`.
+
+The only build edit is in `gateway/build.gradle`. There are no new project or external dependencies, verification-metadata changes, runtime-source changes or Kit pin changes.
+
+### Validation in this continuation
+
+From `android/`, the requested build and gateway/app unit tasks were attempted together:
+
+```sh
+./gradlew --no-daemon :gateway:compileReleaseJavaWithJavac :app:assembleCanaryRelease \
+  :gateway:testReleaseUnitTest :app:testCommunityDebugUnitTest :app:testCanaryReleaseUnitTest
+```
+
+The exact Gradle tasks used by `scripts/build-community-android.sh ... --checks` were also attempted, with the gateway compile/unit tasks appended:
+
+```sh
+./gradlew --no-daemon \
+  :app:testCommunityDebugUnitTest :app:lintCommunityDebug :app:checkDistributionManifests \
+  :app:testCanaryReleaseUnitTest :app:lintCanaryRelease \
+  :health:testDebugUnitTest :health:lintDebug :usage:testDebugUnitTest :usage:lintDebug \
+  :mail:testDebugUnitTest :mail:lintDebug :app:assembleCommunityDebug \
+  :gateway:compileReleaseJavaWithJavac :gateway:testReleaseUnitTest
+```
+
+Both attempts stopped at the Gradle 8.14.3 distribution download with `java.net.SocketException: Network is unreachable`, before project configuration or compilation. `bash gateway/test/run-host-tests.sh` stopped at its explicit `ANDROID_HOME` prerequisite: this workspace has no Android SDK. The available Java runtime includes the compiler module, but not a complete JDK installation/Java 17 release metadata; disk space was about 154 MB. No installation retries or signing/verification bypass were attempted. The community CI command tests/lints Canary release and assembles Community debug without private Canary signing. No local Gradle build, APK assembly or gateway/app Gradle unit pass is claimed. Device tests are not runnable here (no KVM).
+
+Available checks:
+
+- **PASS:** `TMPDIR=<writable-temp> node --test scripts/ci/test/gate-rules.mjs scripts/ci/test/merge-rules.mjs android/buildSrc/lemma-artifacts.test.mjs app/browser/session/test/build-wiring.test.mjs` — 28 passed, 0 failed; the pinned-Kit cache/tamper fixture was skipped because its local repository is absent.
+- **PASS:** `bridge/web/port.test.mjs` — 74 tests in the combined bridge run. `android/app/src/test/js/bridge-compatibility.test.mjs` could not load because `jsdom` is not installed; its startup error is an unavailable suite, not a passing test.
+- **PASS:** compile the actual `PolicyEditStatement`, `PolicyEditVerifier`, `RulesRelaxationStatement` and `LocalKeyRegistration` plus the existing `RulesSignatureTest` using `java -m jdk.compiler/com.sun.tools.javac.Main -source 17 -target 17 -sourcepath ''`, with no Android, Capacitor or app-security classpath. Running `RulesSignatureTest gateway/keys/test/vectors/rules-v1.properties` reports `A5_RULES_HOST_PASS` for golden bytes, purpose separation, field mutations, DER, SPKI, key pinning and lifetime. This checks the shared Java boundary; it is not an Android Gradle build.
+- **PASS:** `git diff --check`; the continuation changes only the gateway build file and A6/AF1 evidence notes, within scope.
+
+Self-review: one fresh review of this CI repair, zero blocking findings; the three preceding wiring review rounds remain historical. The review independently checked the 28 selected Java sources, exclusion of all six app-bound bridge classes, clean/incremental task filtering and Gradle's empty default sourcepath. The PR body records the pushed head. Nothing remains in the compiler-input edit. Full Android build/unit/lint validation remains for the existing CI gates under `BUILDER.md`'s unavailable-suite rule.
+
+## Control's three remaining B1 repairs (7 December 2026)
+
+Agent: `chat-036534#qo48`. Pulled `task/AF1-gateway-watch-drive-lookup` before editing and built directly on reviewer commit `ce6ee54a78e692b3b0e27f6ee27690ee07d63f2d`. Its terminal-event seat disposal, paused expiry and Open Claude chooser changes remain intact. This continuation addresses the remaining findings from the 15:19 and 15:21 UTC review comments.
+
+| Finding | Repair and regression |
+| --- | --- |
+| Delayed Stop invalidated a current-epoch window | Pending consent is canceled immediately; verified epoch controls bound windows. Failed Stop verification revokes everything. `CommandGatewayTest.stopPushFollowsVerifiedEpochAfterBinding` and `ownerlessStopWhenPolicyIsUnavailable` exercise the shipping dispatch boundary. |
+| Same-phone Open Claude prevented attach approval | Local execution stays paused, while unbound Core `waiting_for_chat` remains eligible for its separate request. Verified owner return resumes the original seat without an unbound state promotion. `CoreTransportTest.samePhoneAttachSurvivesBackgroundPause` follows Core's state and signed-release transitions. |
+| Blank-page Start consumed approval before mount | Shared HTTPS-page validation runs before Core authorization. A compact page-selection state preserves the exact request and setup until a fresh Start. Parser, installed-entry and native setup fixtures cover refusal and retry. |
+
+The exact requested host suites all pass against real Android API 36, JDK 21 (`--release 17`) and the existing JSON dependency:
+
+```sh
+bash gateway/test/run-host-tests.sh
+bash app/browser/session/test/run-host-tests.sh
+bash app/lookup/test/run-host-tests.sh
+```
+
+Results: `A6_GATEWAY_PASS`, `A6_CORE_TRANSPORT_PASS`, `A6_LIFE_ENROLLMENT_PASS`, `A8_SESSION_PASS`, `A8_RULE_STORE_CONCURRENCY_PASS`, and `A11_LOOKUP_PASS`. The B1 attach regression fails with the original phone-operations class and passes with the repair; restoring the early global Stop revoke fails the new Stop assertion. The pinned-Kit staging and installed network checks also pass (10 tests).
+
+The first fresh repair-review round identified one additional pending-consent path: lookup captures the no-argument gateway authorization. The fix gives all gateway authorizations a separate pending generation, canceled before Stop verification, and atomically checks it when binding a receipt. Its regression fails before the fix and checks both sides of current-epoch verification. Bound windows continue to follow the verified epoch. The subsequent fresh review and exact-head build results are recorded in the PR body.
+
+The Kit rule-fence and retained-seat suites pass, as do all 19 gate/merge unit tests. Direct compilation against real Android/Gecko/Room APIs covers the Kit core/shell, Canary browser host, installed gateway and the native fixtures; it is not a packaged build or device run.
+
+Full PR-gate build/lint results and the independent check of this ordered repair are recorded in the PR body on the published head. New A8 instrumentation fixtures must not be confused with the narrower Community full-e2e smoke. The three prior full wiring self-review rounds remain closed; this continuation does not reopen unrelated Harden notes.
+
+Only A6/A8 production and test paths and their allowed evidence notes change. No server code, dependency declaration, verification metadata, protected path or Kit pin changed. Nothing left for the three ordered repairs.

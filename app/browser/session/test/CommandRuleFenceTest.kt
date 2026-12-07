@@ -63,11 +63,12 @@ object CommandRuleFenceTest {
 
         // Session setup and attach can succeed for an ordinary selected HTTPS page. That is not
         // authority to bypass the pinned defaults: actual AI reads and steps remain denied.
-        val selectedPage = URI("https://example.com/owner-selected")
+        val selectedPage = checkNotNull(SessionPage.selected("https://example.com/owner-selected"))
         val selectedOrigin = checkNotNull(SessionPage.origin(selectedPage))
         check(selectedOrigin.value == "https://example.com")
-        check(SessionPage.origin(URI("about:blank")) == null)
-        check(SessionPage.origin(URI("https://owner@example.com/")) == null)
+        for (address in listOf(null, "about:blank", "http://example.com/", "https://", "https://owner@example.com/")) {
+            check(SessionPage.selected(address) == null)
+        }
         val fixtureOrigin = checkNotNull(SessionPage.origin(URI("https://general.fixture.invalid/")))
         fun read(origin: org.lemma.browser.rules.Origin) = RuleRequest(owner.toString(), phone.toString(),
             session.toString(), defaults.revision, origin, ActionClass.READ, Preset.STANDARD)

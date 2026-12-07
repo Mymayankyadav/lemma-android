@@ -100,6 +100,8 @@ public final class BrowserSessionHost implements AutoCloseable {
         CompletableFuture<Outcome> execute(Work work);
 
         default void pause() {}
+
+        default void end() { pause(); }
     }
 
     @FunctionalInterface
@@ -144,6 +146,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     /** Only the Start button calls this method. Receiving a request does not approve it. */
     public void start(Setup selection) {
         if (closed || starting || resuming || running != null || !surface.visibleAndUnlocked()) return;
+        cancelExpiry();
         paused = null;
         long request = ++attempt;
         starting = true;
@@ -241,8 +244,9 @@ public final class BrowserSessionHost implements AutoCloseable {
 
                 @Override public void stopped() {
                     ui.execute(() -> {
-                        if (running == started) {
-                            detach(started, false);
+                        if (running == started && !stopping) {
+                            pendingAttachRequest = null;
+                            detach(started, false, true);
                             gateway.sessionEnded(started.permit().session());
                             surface.paused(Pause.EXPIRED);
                         }
@@ -254,6 +258,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                 return;
             }
             subscription = Objects.requireNonNull(opened);
+            cancelExpiry();
             expiry = after(permit.ends(), () -> pause(Pause.EXPIRED));
             surface.active(permit.mode());
             surface.keepScreenOn(permit.mode() == Mode.DRIVE);
@@ -316,7 +321,8 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     public void pause(Pause reason) {
         attempt++;
-        Started prior = running;
+        boolean ended = reason == Pause.EXPIRED;
+        Started prior = ended && running == null ? paused : running;
         boolean interruptedStart = starting;
         if (starting || resuming) gateway.cancelPending();
         starting = false;
@@ -326,8 +332,9 @@ public final class BrowserSessionHost implements AutoCloseable {
             return;
         }
         boolean drainActions = reason == Pause.BACKGROUND || reason == Pause.LOCKED || reason == Pause.TAKE_OVER;
-        detach(prior, drainActions);
-        paused = reason == Pause.EXPIRED ? null : prior;
+        paused = ended ? null : prior;
+        if (ended) pendingAttachRequest = null;
+        detach(prior, drainActions, ended);
         surface.paused(reason);
         notifyPause(prior.permit().session(), reason);
     }
@@ -343,6 +350,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     public void stop() {
         if (stopping) return;
         stopping = true;
+        Started previous = running == null ? paused : running;
         attempt++;
         starting = false;
         resuming = false;
@@ -355,7 +363,7 @@ public final class BrowserSessionHost implements AutoCloseable {
             // Core delivery does not control local cleanup.
         } finally {
             try {
-                if (running != null) detach(running, false);
+                if (previous != null) detach(previous, false, true);
             } finally {
                 stopping = false;
                 surface.idle();
@@ -365,8 +373,7 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
-        pause(Pause.BACKGROUND);
-        paused = null;
+        pause(Pause.EXPIRED);
     }
 
     public boolean mayShare(Attach attach) {
@@ -431,8 +438,7 @@ public final class BrowserSessionHost implements AutoCloseable {
             return;
         }
         if (!clock.instant().isBefore(previous.permit().ends())) {
-            paused = null;
-            surface.paused(Pause.EXPIRED);
+            pause(Pause.EXPIRED);
             return;
         }
         long request = ++attempt;
@@ -473,7 +479,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         return error instanceof UpdateRequired;
     }
 
-    private void detach(Started previous, boolean drainActions) {
+    private void detach(Started previous, boolean drainActions, boolean endSeat) {
         running = null;
         var pending = attachApproval;
         attachApproval = null;
@@ -491,13 +497,18 @@ public final class BrowserSessionHost implements AutoCloseable {
         } else {
             release(lease);
         }
-        release(expiry);
-        expiry = null;
+        if (endSeat) cancelExpiry();
         release(hideAttach);
         hideAttach = null;
         surface.attach(null);
         surface.keepScreenOn(false);
-        kit.pause();
+        if (endSeat) kit.end();
+        else kit.pause();
+    }
+
+    private void cancelExpiry() {
+        release(expiry);
+        expiry = null;
     }
 
     private static void release(AutoCloseable handle) {

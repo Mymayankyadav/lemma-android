@@ -230,10 +230,36 @@ public final class SiteGrantStore {
             transaction.replace(encode(current));
             return new Revocation(true, claims);
         });
+        clearLiveGrant(grantId);
+        return result;
+    }
+
+    /** Tombstones every stored proof for an exact origin, including inactive Drive proofs. */
+    synchronized List<SiteGrant> revokeOrigin(String origin) {
+        if (!SiteGrant.isCanonicalOrigin(origin)) throw new IllegalArgumentException("Invalid site-grant origin");
+        var revoked = file.access(transaction -> {
+            State current = decode(transaction.read());
+            var statements = new ArrayList<SiteGrant>();
+            var grants = current.grants.values().iterator();
+            while (grants.hasNext()) {
+                var grant = grants.next().statement();
+                if (!origin.equals(grant.origin())) continue;
+                grants.remove();
+                current.pendingSessions.remove(grant.grantId());
+                current.revoked.put(grant.grantId(), grant);
+                statements.add(grant);
+            }
+            if (!statements.isEmpty()) transaction.replace(encode(current));
+            return statements;
+        });
+        for (var grant : revoked) clearLiveGrant(grant.grantId());
+        return revoked;
+    }
+
+    private void clearLiveGrant(String grantId) {
         pendingRevocations.remove(grantId);
         livePending.remove(grantId);
         liveSessionGrants.remove(grantId);
-        return result;
     }
 
     /** Retires the session as well as any late signing result produced for it. */

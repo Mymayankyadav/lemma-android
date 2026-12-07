@@ -18,6 +18,7 @@ import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
 import io.github.mymayankyadav.lemma.gateway.keys.AndroidSiteGrantSigner
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalKeyGateway
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision as StoredDecision
+import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Origin
@@ -58,7 +59,7 @@ internal object SiteAccessDependencyAdapter {
 
     /** The verified claim stays bound to the local owner context through device-result acknowledgment. */
     data class QueuedCommand(val commandId: UUID, val deviceId: UUID, val issuedAt: Instant, val expiresAt: Instant,
-                             val current: BooleanSupplier)
+                             val protocolVersion: Int, val sessionId: UUID?, val current: BooleanSupplier)
 
     data class RequestClaim(val command: QueuedCommand, val requestId: UUID, val sessionId: UUID)
 
@@ -72,22 +73,19 @@ internal object SiteAccessDependencyAdapter {
         fun enabled(connection: Connection): Boolean
         fun attach(connection: Connection, session: UUID, receiver: Receiver): AutoCloseable
         fun attachSettings(connection: Connection, receiver: Settings): AutoCloseable
-        /** Build and A5-sign the v2 DeviceResult without uploading it; preserve its exact JSON and DER. */
-        fun prepareGrantResult(connection: Connection, claim: RequestClaim, approvalKeyId: String,
-                               proof: SignedSiteGrant, current: BooleanSupplier): SiteGrantStore.GrantResult
         /** Replay exact persisted bytes. True means HTTP 204; false means the command needs inventory reconciliation.
          * Transport ambiguity throws. Never regenerate a signature or treat HTTP 409 as acknowledgment. */
         fun mirrorGrant(connection: Connection, delivery: SiteGrantStore.Delivery, current: BooleanSupplier): Boolean
-        /** life_site_access_sync -> life_phone_command -> signed SiteAccessListDeviceResult -> device-result.
-         * Apply queued revokes first, send the COMPLETE inventory, and acknowledge only its exact accepted result.
-         * This null-session v2 result uses the authorized A5 binding; it must not bypass A5 validation. */
-        fun synchronizeSiteAccess(connection: Connection, defaultsRevision: String, approvalKeyId: String,
-                                  grants: SiteGrantStore.Snapshot, installed: List<SiteEntry>, current: BooleanSupplier)
+        /** Apply queued revokes first, then claim the sessionless protocol-1 inventory command via
+         * life_site_access_sync and life_phone_command. Send the callback's exact result and require HTTP 204. */
+        fun synchronizeSiteAccess(connection: Connection, current: BooleanSupplier,
+                                  signResult: (QueuedCommand) -> SignedDeviceResult)
         fun mirrorPhoneRevocation(connection: Connection, selector: Revocation)
         /** Resolve the already-created owner operation to its authenticated queued device command. */
         fun resolvePhoneRevocation(connection: Connection, request: PhoneRevoke): CompletableFuture<QueuedRevoke>
-        /** Upload the signed final result for this same operation; receiver futures do not upload it again. */
-        fun acknowledgeRevocation(connection: Connection, command: QueuedRevoke): CompletableFuture<Unit>
+        /** Upload the exact signed result for this claim while current and require HTTP 204. */
+        fun acknowledgeRevocation(connection: Connection, command: QueuedRevoke, result: SignedDeviceResult,
+                                  current: BooleanSupplier): CompletableFuture<Unit>
         fun installedSiteSince(connection: Connection, defaultsRevision: String): Map<String, Instant>
         fun publishWhatItSaw(connection: Connection, rowId: Long, row: AuditRow)
 
@@ -101,6 +99,7 @@ internal object SiteAccessDependencyAdapter {
     }
 
     interface Receiver : Settings {
+        /** This request uses the Drive session and protocol 2 for both granted and refused results. */
         fun siteAccessRequest(command: QueuedRequest): CompletableFuture<Result>
     }
 
@@ -124,6 +123,7 @@ internal object SiteAccessDependencyAdapter {
              worker: Executor): Binding? {
         val ports = installed ?: return null
         if (Build.VERSION.SDK_INT < 30 || !ports.gateway.enabled(connection) || !gateway.current(connection)) return null
+        check(defaults.revision == connection.defaultsRevision())
         val approvalKey = ports.approvals.approvalRegistration(connection)
         val pin = enrollment(connection, approvalKey)
         val engine = engine(defaults, pin)
@@ -224,9 +224,14 @@ internal object SiteAccessDependencyAdapter {
                                   current: BooleanSupplier): SiteGrantStore.GrantResult? {
             check(connected() && current.asBoolean)
             val claim = checkNotNull(grantClaim).invoke(requestId, sessionId) ?: return null
-            val stillCurrent = BooleanSupplier { current.asBoolean && connected() && claim.command.isCurrentFor(connection) }
-            check(stillCurrent.asBoolean)
-            return ports.gateway.prepareGrantResult(connection, claim, checkNotNull(approvalKeyId), grant, stillCurrent)
+            val command = claim.command
+            val stillCurrent = BooleanSupplier {
+                current.asBoolean && connected() && command.isCurrentFor(connection, 2, claim.sessionId)
+            }
+            val result = signResult(connection, command, stillCurrent) { completed ->
+                SiteAccessResultEnvelope.granted(command.commandId, completed, claim.requestId, grant, checkNotNull(approvalKeyId))
+            }
+            return SiteGrantStore.GrantResult(result.resultUtf8(), result.signatureDer())
         }
 
         override fun mirrorGrant(delivery: SiteGrantStore.Delivery, current: BooleanSupplier): Boolean {
@@ -240,8 +245,15 @@ internal object SiteAccessDependencyAdapter {
         override fun synchronizeGrants(grants: SiteGrantStore.Snapshot, installed: List<SiteEntry>, current: BooleanSupplier) {
             val stillCurrent = BooleanSupplier { connected() && current.asBoolean }
             check(stillCurrent.asBoolean)
-            ports.gateway.synchronizeSiteAccess(connection, connection.defaultsRevision(), checkNotNull(approvalKeyId),
-                grants, withInstalledSince(ports, connection, installed), stillCurrent)
+            ports.gateway.synchronizeSiteAccess(connection, stillCurrent) { command ->
+                val claimCurrent = BooleanSupplier { stillCurrent.asBoolean && command.isCurrentFor(connection, 1) }
+                check(claimCurrent.asBoolean)
+                val installedWithSince = withInstalledSince(ports, connection, installed)
+                signResult(connection, command, claimCurrent) { completed ->
+                    SiteAccessResultEnvelope.list(command.commandId, completed, connection.defaultsRevision(),
+                        installedWithSince, grants, checkNotNull(approvalKeyId))
+                }
+            }
         }
 
         override fun mirrorRevocation(selector: Revocation, source: Source) {
@@ -254,9 +266,21 @@ internal object SiteAccessDependencyAdapter {
         override fun installedSiteBlocked(origin: String) = local.siteBlocked(origin)
     }
 
-    private fun QueuedCommand.isCurrentFor(connection: Connection): Boolean {
+    private fun QueuedCommand.isCurrentFor(connection: Connection, protocol: Int, session: UUID? = null): Boolean {
         val now = Instant.now()
-        return deviceId == connection.phone().device() && !now.isBefore(issuedAt) && now.isBefore(expiresAt) && current.asBoolean
+        return protocolVersion == protocol && sessionId == session && deviceId == connection.phone().device()
+            && !now.isBefore(issuedAt) && now.isBefore(expiresAt) && current.asBoolean
+    }
+
+    private fun signResult(connection: Connection, command: QueuedCommand, current: BooleanSupplier,
+                           encode: (Instant) -> ByteArray): SignedDeviceResult {
+        check(current.asBoolean)
+        val context = SignedDeviceResult.Context(connection.phone().owner(), command.deviceId, command.commandId, command.sessionId)
+        val bytes = encode(Instant.now())
+        check(current.asBoolean)
+        val signed = connection.keys().signer().sign(context, bytes)
+        check(current.asBoolean)
+        return signed
     }
 
     private fun phoneRevoke(ports: Dependencies, connection: Connection, coordinator: SiteAccessCoordinator,
@@ -268,19 +292,30 @@ internal object SiteAccessDependencyAdapter {
             check(result.revoked() && connected())
             ports.gateway.resolvePhoneRevocation(connection, request)
         }.thenCompose { command ->
-            check(connected() && command.command.isCurrentFor(connection) && command.operationId == request.operationId
-                && command.selector == request.selector && command.source == Source.PHONE)
-            ports.gateway.acknowledgeRevocation(connection, command).thenApply { RevokeReceipt(command.operationId) }
+            check(command.operationId == request.operationId && command.selector == request.selector && command.source == Source.PHONE)
+            acknowledgeRevoke(ports, connection, command, connected)
         }
     }
 
     private fun revokeCommand(ports: Dependencies, connection: Connection, coordinator: SiteAccessCoordinator, command: QueuedRevoke,
                               session: Session?, connected: () -> Boolean): CompletableFuture<RevokeReceipt> {
-        check(connected() && command.command.isCurrentFor(connection)
+        check(connected() && command.command.isCurrentFor(connection, 1)
             && command.source in setOf(Source.PHONE, Source.WEB, Source.IPAD))
         return coordinator.revokeFromCommand(command.selector, command.source, session).thenCompose { result ->
-            check(result.revoked() && connected() && command.command.isCurrentFor(connection))
-            ports.gateway.acknowledgeRevocation(connection, command).thenApply { RevokeReceipt(command.operationId) }
+            check(result.revoked())
+            acknowledgeRevoke(ports, connection, command, connected)
+        }
+    }
+
+    private fun acknowledgeRevoke(ports: Dependencies, connection: Connection, revoke: QueuedRevoke,
+                                  connected: () -> Boolean): CompletableFuture<RevokeReceipt> {
+        val claim = revoke.command
+        val current = BooleanSupplier { connected() && claim.isCurrentFor(connection, 1) }
+        val result = signResult(connection, claim, current) { completed ->
+            SiteAccessResultEnvelope.revoke(claim.commandId, completed, revoke.operationId)
+        }
+        return ports.gateway.acknowledgeRevocation(connection, revoke, result, current).thenApply {
+            RevokeReceipt(revoke.operationId)
         }
     }
 
@@ -354,7 +389,8 @@ internal object SiteAccessDependencyAdapter {
 
         private fun receive(command: QueuedRequest, source: Source): CompletableFuture<Result> {
             val claim = command.claim
-            check(canRequest && claim.sessionId == sessionId && session.current().asBoolean && claim.command.isCurrentFor(connection))
+            check(canRequest && claim.sessionId == sessionId && session.current().asBoolean
+                && claim.command.isCurrentFor(connection, 2, sessionId))
             val pending = PendingClaim(claim, source)
             val prior = claims.putIfAbsent(claim.requestId, pending)
             val captured = prior ?: pending
@@ -363,7 +399,7 @@ internal object SiteAccessDependencyAdapter {
                 verified.issuedAt == claim.command.issuedAt && verified.expiresAt == claim.command.expiresAt &&
                 captured.claim.sessionId == sessionId)
             val live = Session(session.id(), session.expires()) {
-                session.current().asBoolean && verified.isCurrentFor(connection)
+                session.current().asBoolean && verified.isCurrentFor(connection, 2, sessionId)
             }
             val reply = coordinator.request(Request(claim.requestId.toString(), command.origin, command.level, command.reason,
                 captured.source), live)

@@ -101,12 +101,18 @@ object InstalledDriveRuntime {
     }
 
     /** The browser host owns visibility and its mode-aware keep-awake flag. */
-    fun bindOwnerLifecycle(seat: GeckoDriveSeat, onState: (DriveState) -> Unit, resume: () -> Unit,
-                           siteAccessAuthenticating: () -> Boolean) {
+    fun bindOwnerLifecycle(
+        seat: GeckoDriveSeat,
+        onState: (DriveState) -> Unit,
+        resume: () -> Unit,
+        stop: () -> Unit,
+        siteAccessAuthenticating: () -> Boolean,
+    ) {
         mainThread()
         seat.hostOwnsKeepScreenOn = true
         seat.hostState = onState
         seat.hostResumeRequest = resume
+        seat.hostStopRequest = stop
         seat.hostSiteAccessAuthenticating = siteAccessAuthenticating
     }
 

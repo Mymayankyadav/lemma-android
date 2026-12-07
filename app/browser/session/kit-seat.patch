@@ -1,5 +1,5 @@
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index c06ad07..43086c5 100644
+index c06ad07..d51c1f0 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -73,7 +73,7 @@ class GeckoDriveSeat(
@@ -29,13 +29,14 @@ index c06ad07..43086c5 100644
          if (reason in setOf(PauseReason.LEFT, PauseReason.LOCKED, PauseReason.PICTURE_IN_PICTURE)) payment?.revokeTouch()
          if (::runner.isInitialized) runner.pause(reason)
      }
-@@ -122,11 +124,16 @@ class GeckoDriveSeat(
+@@ -122,20 +124,30 @@ class GeckoDriveSeat(
 
      private var reading: Read? = null
      private var closed = false
 +    internal var hostOwnsKeepScreenOn = false
 +    internal var hostState: (DriveState) -> Unit = {}
 +    internal var hostResumeRequest: (() -> Unit)? = null
++    internal var hostStopRequest: (() -> Unit)? = null
 +    private var hostPaused = false
      private val hadKeepScreenOn = activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
      private val hadSecureWindow = activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
@@ -47,7 +48,24 @@ index c06ad07..43086c5 100644
              payment?.resolve(PaymentStatus.FINISHED)
              updatePaymentWindow()
              renderState(runner.state)
-@@ -158,7 +165,7 @@ class GeckoDriveSeat(
+         }
+     }, {
+-        try {
+-            payment?.resolve(PaymentStatus.CANCELLED)
+-        } finally {
+-            runner.stop()
++        val stop = hostStopRequest
++        if (stop != null) stop()
++        else {
++            try {
++                payment?.resolve(PaymentStatus.CANCELLED)
++            } finally {
++                runner.stop()
++            }
+         }
+     }, { id, choice -> runner.decide(id, choice) }, browser::crop, browser::locate, { runner.pause(it) },
+         browser::locateForDisplay, { browser.refreshApproval(runner, it) })
+@@ -158,7 +170,7 @@ class GeckoDriveSeat(
          runner = StepRunner(checked, stepPolicy, guard, stepAudit, scheduler, ::display, { view.showBlocked() })
          if (paymentHandover == null) {
              view.setBrowserView(gecko)
@@ -56,7 +74,7 @@ index c06ad07..43086c5 100644
              ready = true
          } else {
              NetworkGuard.paymentMonitor(activity, runtime).accept({ installed ->
-@@ -200,10 +207,23 @@ class GeckoDriveSeat(
+@@ -200,10 +212,23 @@ class GeckoDriveSeat(
          }
      }
 
@@ -80,7 +98,7 @@ index c06ad07..43086c5 100644
              client = request.client
              task = selection.task
              val duration = selection.minutes * 60_000L
-@@ -350,10 +370,13 @@ class GeckoDriveSeat(
+@@ -350,10 +375,13 @@ class GeckoDriveSeat(
              updatePaymentWindow()
          } else payment?.updateMode()
          if (state.mode != DriveMode.DRIVING) reading?.let { completeRead(it, null) }
