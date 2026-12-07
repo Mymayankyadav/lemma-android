@@ -64,7 +64,7 @@ index 30bbd40..00ba562 100644
          }
          val gate = secureAutofill ?: return
 diff --git a/agent/payment/DrivePaymentBoundary.kt b/agent/payment/DrivePaymentBoundary.kt
-index a2199bb..248ee47 100644
+index a2199bb..00ef04f 100644
 --- a/agent/payment/DrivePaymentBoundary.kt
 +++ b/agent/payment/DrivePaymentBoundary.kt
 @@ -24,6 +24,7 @@ import org.lemma.browser.agent.DriveStep
@@ -100,11 +100,12 @@ index a2199bb..248ee47 100644
 
      private val selected get() = tabs[view.session]
 
-@@ -215,13 +220,19 @@ internal class DrivePaymentBoundary(
+@@ -215,13 +220,20 @@ internal class DrivePaymentBoundary(
              ): GeckoResult<AllowOrDeny>? {
                  val (path, destination) = trackOwnerNavigation(tab, request)
                      ?: return paymentNavigation(tab, request, topLevel = true) ?: navigation.onLoadRequest(session, request)
 -                val approval = navigation.onLoadRequest(session, request) ?: return GeckoResult.deny()
++                if (destination.scheme != "https" || destination.host == null || destination.rawUserInfo != null) return GeckoResult.deny()
 +                val gateway = network.isPaymentGateway(request.uri)
 +                val revision = network.auditRevision
 +                val approval = if (gateway) {
@@ -123,7 +124,7 @@ index a2199bb..248ee47 100644
                          AllowOrDeny.ALLOW
                      } else AllowOrDeny.DENY
                  }
-@@ -310,7 +321,10 @@ internal class DrivePaymentBoundary(
+@@ -310,7 +322,10 @@ internal class DrivePaymentBoundary(
          current.hosted = null
          // The network guard must wait for the underlying navigation delegate's approval.
          path?.admitted = null
@@ -135,7 +136,7 @@ index a2199bb..248ee47 100644
      }
 
      private fun recentNavigation(current: Checkout): GatewayNavigation? = current.navigation?.takeIf {
-@@ -536,7 +550,7 @@ internal class DrivePaymentBoundary(
+@@ -536,7 +551,7 @@ internal class DrivePaymentBoundary(
          prompt = null
          revokeTouch()
          updateMode()
@@ -144,9 +145,10 @@ index a2199bb..248ee47 100644
      }
 
      fun stop() {
-@@ -568,7 +582,10 @@ internal class DrivePaymentBoundary(
+@@ -568,7 +583,10 @@ internal class DrivePaymentBoundary(
          } ?: return null
-         val url = webUri(rawUrl) ?: return null
+-        val url = webUri(rawUrl) ?: return null
++        val url = webUri(rawUrl)?.takeIf { it.scheme == "https" && it.host != null && it.rawUserInfo == null } ?: return null
          return if (source == null) {
 -            recentNavigation(current)?.takeIf { it.admitted == withoutFragment(url) }
 +            val path = recentNavigation(current)
@@ -156,7 +158,7 @@ index a2199bb..248ee47 100644
          } else {
              val from = paymentOrigin(webUri(source)) ?: return null
              // Gecko can request a document's styles before its location reaches Android.
-@@ -812,7 +829,7 @@ internal class DrivePaymentBoundary(
+@@ -812,7 +830,7 @@ internal class DrivePaymentBoundary(
 
      private fun publishedCheckout() = checkout?.takeIf { it.notice.published && ownsCheckout(it.tab) }
 

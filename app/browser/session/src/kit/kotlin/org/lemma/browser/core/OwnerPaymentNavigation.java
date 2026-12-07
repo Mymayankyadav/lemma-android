@@ -11,7 +11,8 @@ public final class OwnerPaymentNavigation {
 
     public <T> T during(URI destination, BooleanSupplier current, Supplier<T> navigation) {
         Ticket previous = checking.get();
-        checking.set(new Ticket(withoutFragment(destination), current));
+        if (secure(destination)) checking.set(new Ticket(withoutFragment(destination), current));
+        else checking.remove();
         try {
             return navigation.get();
         } finally {
@@ -21,8 +22,13 @@ public final class OwnerPaymentNavigation {
 
     public boolean permits(URI destination) {
         Ticket ticket = checking.get();
-        return ticket != null && ticket.destination().equals(withoutFragment(destination))
+        return ticket != null && secure(destination) && ticket.destination().equals(withoutFragment(destination))
                 && ticket.current().getAsBoolean();
+    }
+
+    private static boolean secure(URI value) {
+        return value != null && "https".equals(value.getScheme()) && value.getHost() != null
+                && value.getRawUserInfo() == null;
     }
 
     private static URI withoutFragment(URI value) {

@@ -20,6 +20,19 @@ public final class OwnerPaymentNavigationTest {
             return true;
         });
         current.set(true);
+        var insecure = URI.create("http://gateway.fixture.invalid/pay?id=fixture");
+        ticket.during(insecure, current::get, () -> {
+            check(!ticket.permits(insecure), "An owner tap must never bypass HTTPS admission");
+            return true;
+        });
+        ticket.during(checkout, current::get, () -> {
+            ticket.during(insecure, current::get, () -> {
+                check(!ticket.permits(insecure) && !ticket.permits(checkout), "An insecure nested navigation must receive no ticket");
+                return true;
+            });
+            check(ticket.permits(checkout), "The outer HTTPS admission remains scoped to its delegate");
+            return true;
+        });
         check(!ticket.permits(checkout), "The admission cannot be replayed after delegate return");
         try {
             ticket.during(checkout, current::get, () -> { throw new IllegalStateException("fixture"); });

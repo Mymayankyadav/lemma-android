@@ -220,6 +220,10 @@ test('installed network guard', async t => {
     await expectDecision(guard, { ...checkout, tabId: 2 }, false, 'payment-gateway');
     await expectDecision(guard, request(catalogue), true, 'trusted-get');
     approved = true;
+    await expectDecision(guard, request('http://secure.paypal.com/pay'), false, 'payment-gateway');
+    assert.equal(approved, true, 'HTTP must not reach or consume a verified owner proof');
+    await expectDecision(guard, request('http://secure.paypal.com/pay', { type: 'image' }), false, 'payment-gateway');
+    assert.equal(approved, true, 'HTTP checkout resources must not reach owner proof');
     await expectDecision(guard, checkout, true, 'owner-payment-gateway');
     const oldEpoch = guard.audits().at(-1).epoch;
     await expectDecision(guard, checkout, false, 'payment-gateway');
