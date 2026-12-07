@@ -39,8 +39,10 @@ public final class CommandGatewayTest {
         rejectionsBeforeClaim();
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
+        lostResponseRetriesExactSignedResult();
         duplicateNonceWithDifferentId();
         stopDrill();
+        ownerlessStopAfterPolicyReenabled();
         wrongAndStalePushes();
         System.out.println("A6_GATEWAY_PASS");
     }
@@ -172,6 +174,17 @@ public final class CommandGatewayTest {
         }
     }
 
+    static void lostResponseRetriesExactSignedResult() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.core.loseFirstResponse = true;
+            fixture.open();
+            var result = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(result != null && result == fixture.core.firstReceipt && fixture.core.attempts.get() == 2
+                    && fixture.ran.get() == 1, "upload retry changed the A5 receipt or repeated the command");
+        }
+    }
+
     static void stopDrill() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.result = new CompletableFuture<>();
@@ -218,6 +231,24 @@ public final class CommandGatewayTest {
                 == LifePush.Kind.COMMAND_PENDING, "FCM command wake lost");
     }
 
+    static void ownerlessStopAfterPolicyReenabled() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.result = new CompletableFuture<>();
+            fixture.core.commands = List.of(GOOD);
+            var previous = fixture.open();
+            Work work = fixture.work.poll(2, TimeUnit.SECONDS);
+            check(work != null && work.active().getAsBoolean(), "old epoch never entered the kit");
+            fixture.core.policy = new Policy(true, 3L);
+            fixture.core.commands = List.of();
+            fixture.gateway.checkStop();
+            check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && !previous.active()
+                    && !work.active().getAsBoolean(), "old work survived Stop after re-enable");
+            var current = fixture.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3L,
+                    NOW.plusSeconds(30)), fixture.recipient);
+            check(current.active(), "an enabled epoch was stopped along with the old one");
+        }
+    }
+
     static final class FakeCore implements Backend {
         volatile List<Queued> commands = List.of();
         volatile Policy policy = GOOD_POLICY;
@@ -228,6 +259,9 @@ public final class CommandGatewayTest {
                 command.nonce(), new JSONObject()));
         volatile Runnable event;
         final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), claims = new AtomicInteger();
+        final AtomicInteger attempts = new AtomicInteger();
+        volatile SignedDeviceResult firstReceipt;
+        volatile boolean loseFirstResponse;
         final LinkedBlockingQueue<SignedDeviceResult> uploads = new LinkedBlockingQueue<>();
         public boolean signedIn(Phone phone) { return PHONE.equals(phone); }
         public Policy policy(Phone phone) { return policy; }
@@ -237,7 +271,13 @@ public final class CommandGatewayTest {
             claims.incrementAndGet();
             return claim.apply(command);
         }
-        public void upload(Phone phone, SignedDeviceResult result) { uploads.add(result); }
+        public void upload(Phone phone, SignedDeviceResult result) throws IOException {
+            if (attempts.incrementAndGet() == 1) {
+                firstReceipt = result;
+                if (loseFirstResponse) throw new IOException("fixture lost the upload acknowledgment");
+            }
+            uploads.add(result);
+        }
         public AutoCloseable subscribe(Phone phone, Runnable wake) {
             opened.incrementAndGet();
             event = wake;

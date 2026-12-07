@@ -10,6 +10,7 @@ import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -40,11 +41,13 @@ public final class AndroidLifeGateway {
 
     public record AccessRequest(UUID id, UUID client, String label, Mode mode, String flow, UUID session,
             List<String> sources, String task, int minutes, Instant expires) {
-        public AccessRequest { sources = List.copyOf(sources); }
+        public AccessRequest { sources = Collections.unmodifiableList(new ArrayList<>(sources)); }
     }
 
     public record Connection(Phone phone, CommandGateway commands, CoreAccess.Credentials binding,
             LifeDeviceEnrollment.Enrolled keys, String defaultsRevision) {}
+
+    public record RulesSnapshot(JSONObject policy, JSONArray groups) {}
 
     private AndroidLifeGateway(Context context, Supplier<CoreAccess.AppSession> sessions,
             Supplier<String> revision, NoticeSink notices) {
@@ -148,6 +151,18 @@ public final class AndroidLifeGateway {
 
     public List<AccessRequest> requests(Connection connection) throws IOException {
         return requests(connection.binding(), connection.phone().device());
+    }
+
+    /** Read the owner-scoped policy and group membership using the installed phone's session. */
+    public RulesSnapshot rules(Connection connection) throws IOException {
+        if (!current(connection)) throw new IOException("The app session has changed");
+        String owner = connection.phone().owner().toString();
+        var policy = core.object(connection.binding(), "/rest/v1/rpc/life_site_rules_snapshot",
+                put(new JSONObject(), "p_expected_owner", owner));
+        if (policy == null) throw new IOException("Browser rules are unavailable");
+        var groups = core.array(connection.binding(), "/rest/v1/life_site_groups?select=id,sites&user_id=eq." + owner);
+        if (!current(connection)) throw new IOException("The app session has changed");
+        return new RulesSnapshot(policy, groups);
     }
 
     private List<AccessRequest> requests(CoreAccess.Credentials binding, UUID device) throws IOException {

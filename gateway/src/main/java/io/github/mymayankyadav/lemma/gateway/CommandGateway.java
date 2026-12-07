@@ -207,7 +207,9 @@ public final class CommandGateway implements AutoCloseable {
                 try {
                     if (!closed && backend.signedIn(phone)) {
                         Policy policy = backend.policy(phone);
-                        if (policy != null && !policy.enabled()) stop(policy.epoch());
+                        if (policy != null) {
+                            stop(policy.enabled() ? policy.epoch() - 1 : policy.epoch());
+                        }
                     }
                 } catch (IOException ignored) {
                     // A missed notification cannot authorize work. Each command checks Core independently.
@@ -341,9 +343,22 @@ public final class CommandGateway implements AutoCloseable {
             SignedDeviceResult.Context context = new SignedDeviceResult.Context(phone.owner(), phone.device(),
                     command.id(), command.session());
             SignedDeviceResult signed = signer.sign(context, ResultWire.encode(command, outcome, clock.instant()));
-            if (live(window, command)) backend.upload(phone, signed);
+            upload(window, command, signed);
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
             rejected.accept(Refusal.RESULT);
+        }
+    }
+
+    private void upload(Window window, Queued command, SignedDeviceResult receipt) throws IOException {
+        for (int attempt = 0; attempt < 2 && live(window, command); attempt++) {
+            try {
+                backend.upload(phone, receipt);
+                return;
+            } catch (IOException unavailable) {
+                if (attempt == 1 || unavailable instanceof CoreAccess.Unavailable response
+                        && response.status < 500 && response.status != 408) throw unavailable;
+                // Core accepts the same result and signature if the original response was lost.
+            }
         }
     }
 
