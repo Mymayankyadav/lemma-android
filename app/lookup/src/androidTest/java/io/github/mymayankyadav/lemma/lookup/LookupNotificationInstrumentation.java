@@ -2,12 +2,14 @@ package io.github.mymayankyadav.lemma.lookup;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.AlertDialog;
 import android.app.Instrumentation;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -20,6 +22,7 @@ import android.widget.Button;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /** Disposable, unlocked emulator only. Exercises the installed notification and service components. */
 public final class LookupNotificationInstrumentation extends Instrumentation {
@@ -62,11 +66,19 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         var mismatched = new FakePhone(60, false);
         mismatched.receiptId = UUID.randomUUID();
         Activity review = reviewFromNotification(app, notices, mismatched);
-        check(enabledAllow(review, true), "The owner confirmation was not submitted");
+        check(withAllow(review, Button::performClick), "The owner confirmation was not submitted");
         await(() -> mismatched.released.get() == 1, "The mismatched receipt was retained");
         check(mismatched.opened.get() == 0 && notification(notices, "lemma.lookup.window", null) == null,
                 "An approval for another request started a window");
         runOnMainSync(review::finish);
+
+        var revokedAtStart = new FakePhone(60, false);
+        verifyRejectedStart(app, notices, revokedAtStart, () -> revokedAtStart.current.set(false));
+        var expiredAtStart = new FakePhone(1, false);
+        verifyRejectedStart(app, notices, expiredAtStart, () -> {
+            long remaining = Duration.between(Instant.now(), expiredAtStart.grantEnd).toMillis();
+            SystemClock.sleep(Math.max(0, Math.min(remaining + 5, 1_000)));
+        });
 
         var stop = new FakePhone(60, true);
         openFromNotification(app, notices, stop);
@@ -104,9 +116,47 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         check(signedOut.stops.get() == 0, "Sign-out sent a Stop using a stale account");
     }
 
+    private void verifyRejectedStart(Context app, NotificationManager notices, FakePhone fake, Runnable afterDispatch)
+            throws Exception {
+        var dispatched = new AtomicBoolean();
+        var foregroundAtValidation = new AtomicBoolean();
+        fake.currentSignal = () -> {
+            if (dispatched.get()) {
+                var service = lookupService(app);
+                foregroundAtValidation.set(service != null && service.foreground);
+            }
+            return fake.current.get();
+        };
+        var review = reviewFromNotification(app, notices, fake);
+        check(withAllow(review, button -> {
+            boolean clicked = button.performClick();
+            dispatched.set(review.isFinishing());
+            // The service command runs on the same main looper after this click completes.
+            afterDispatch.run();
+            return clicked;
+        }), "The owner confirmation was not submitted");
+        check(dispatched.get(), "The approval did not dispatch a service start");
+        await(() -> fake.released.get() == 1 && lookupService(app) == null
+                        && notification(notices, "lemma.lookup.window", null) == null,
+                "The rejected startup did not release and stop the service");
+        check(foregroundAtValidation.get(), "The service checked authority before completing foreground startup");
+        check(fake.opened.get() == 0 && fake.reads.get() == 0 && fake.stops.get() == 0,
+                "The rejected startup granted access or stopped another window");
+    }
+
+    @SuppressWarnings("deprecation") // Android exposes the caller's own services to this fixture.
+    private static ActivityManager.RunningServiceInfo lookupService(Context app) {
+        var manager = app.getSystemService(ActivityManager.class);
+        var component = new ComponentName(app, LookupService.class);
+        for (var service : manager.getRunningServices(Integer.MAX_VALUE)) {
+            if (component.equals(service.service)) return service;
+        }
+        return null;
+    }
+
     private void openFromNotification(Context app, NotificationManager notices, FakePhone fake) throws Exception {
         Activity approval = reviewFromNotification(app, notices, fake);
-        check(enabledAllow(approval, true), "The owner confirmation was not submitted");
+        check(withAllow(approval, Button::performClick), "The owner confirmation was not submitted");
         await(() -> fake.opened.get() == 1 && notification(notices, "lemma.lookup.window", null) != null,
                 "Confirming the notification did not start the foreground service");
     }
@@ -142,18 +192,18 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
             runOnMainSync(() -> dialog[0].dismiss());
             await(() -> fake.requests.get() == 2, "The app did not reload the request after regaining focus");
         }
-        await(() -> enabledAllow(approval, false), "The app did not present the exact pending approval");
+        await(() -> withAllow(approval, button -> true), "The app did not present the exact pending approval");
         return approval;
     }
 
-    private boolean enabledAllow(Activity approval, boolean click) {
+    private boolean withAllow(Activity approval, Predicate<Button> action) {
         boolean[] found = new boolean[1];
         runOnMainSync(() -> {
             var matches = new ArrayList<View>();
             approval.getWindow().getDecorView().findViewsWithText(matches, "Allow 15 min", View.FIND_VIEWS_WITH_TEXT);
             for (var view : matches) {
                 if (view instanceof Button button && button.isEnabled() && approval.hasWindowFocus()) {
-                    found[0] = !click || button.performClick();
+                    found[0] = action.test(button);
                     return;
                 }
             }
@@ -200,13 +250,16 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
     private static final class FakePhone implements LookupService.Runtime {
         final AccessRequest request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.LOOKUP,
                 "lookup", null, List.of("fixtures"), "", 15, Instant.now().plusSeconds(60));
-        final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), stops = new AtomicInteger();
+        final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), stops = new AtomicInteger(),
+                reads = new AtomicInteger();
         final AtomicInteger requests = new AtomicInteger(), released = new AtomicInteger();
         final AtomicBoolean current = new AtomicBoolean(true), stopSawOpen = new AtomicBoolean();
         final CompletableFuture<AccessRequest> deferred = new CompletableFuture<>();
         final int seconds;
         final boolean deferFirstRequest;
         UUID receiptId = request.id();
+        Instant grantEnd;
+        BooleanSupplier currentSignal = current::get;
 
         FakePhone(int seconds, boolean deferFirstRequest) {
             this.seconds = seconds;
@@ -221,14 +274,18 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
 
         @Override public CompletableFuture<LookupService.Authorized> approve(AccessRequest selected) {
             check(request.equals(selected), "Confirmed the wrong request");
+            grantEnd = Instant.now().plusSeconds(seconds);
             var permit = new Permit(Mode.LOOKUP, null, request.client(), UUID.randomUUID(), 1,
-                    Instant.now().plusSeconds(seconds));
+                    grantEnd);
             var approval = new LookupWindow.Approval(permit, request.minutes(), Set.of("fixtures"));
             return CompletableFuture.completedFuture(new LookupService.Authorized(receiptId, approval, (local, recipient) -> {
                 check(permit.equals(local), "The service changed the approved scope");
                 opened.incrementAndGet();
                 return closed::incrementAndGet;
-            }, (recipe, arguments) -> CompletableFuture.completedFuture("Fixture result"), true, current::get,
+            }, (recipe, arguments) -> {
+                reads.incrementAndGet();
+                return CompletableFuture.completedFuture("Fixture result");
+            }, true, currentSignal,
                     () -> {
                         stopSawOpen.set(opened.get() == 1 && closed.get() == 0);
                         stops.incrementAndGet();

@@ -116,9 +116,13 @@ public final class LookupService extends Service {
     static boolean notificationsAvailable(Context context) {
         var manager = context.getSystemService(NotificationManager.class);
         if (manager == null || !manager.areNotificationsEnabled()) return false;
+        createWindowChannel(manager);
+        return canShowStop(context);
+    }
+
+    private static void createWindowChannel(NotificationManager manager) {
         manager.createNotificationChannel(new NotificationChannel(WINDOW_CHANNEL, "Active lookup",
                 NotificationManager.IMPORTANCE_LOW));
-        return canShowStop(context);
     }
 
     private static boolean canShowStop(Context context) {
@@ -183,41 +187,55 @@ public final class LookupService extends Service {
             }
             return START_NOT_STICKY;
         }
-        Authorized approved = START.equals(intent.getAction())
-                ? start.take(readUuid(intent.getStringExtra(TICKET)), SystemClock.elapsedRealtime()) : null;
+        if (!START.equals(intent.getAction())) {
+            if (window == null) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        Authorized approved = start.take(readUuid(intent.getStringExtra(TICKET)), SystemClock.elapsedRealtime());
         if (window != null) {
             if (approved != null) approved.discard();
             return START_NOT_STICKY;
         }
-        if (approved == null || !approved.isCurrent() || !notificationsAvailable(this)) {
-            if (approved != null) approved.discard();
-            stopSelf(startId);
-            return START_NOT_STICKY;
-        }
         try {
-            windowId = UUID.randomUUID();
-            UUID running = windowId;
-            grant = approved;
-            window = new LookupWindow(approved.approval(), approved.transport(), approved.recipes(),
-                    approved.pinnedLookupV2(), Clock.systemUTC(), SystemClock::elapsedRealtime,
-                    () -> approved.isCurrent() && canShowStop(this) && unlocked(this), () -> main.post(() -> {
-                        if (running.equals(windowId)) finishWindow();
-                    }));
-            Notification notification = notification();
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(WINDOW_NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                startForeground(WINDOW_NOTIFICATION, notification);
+            // A startForegroundService launch must be promoted even if its ticket or grant is now invalid.
+            var manager = getSystemService(NotificationManager.class);
+            if (manager != null) createWindowChannel(manager);
+            promote(windowNotificationBuilder().setContentTitle("Preparing lookup").build());
+            if (approved != null && approved.isCurrent() && canShowStop(this)) {
+                openWindow(approved);
+                return START_NOT_STICKY;
             }
-            foreground = true;
-            registerDisplay();
-            window.start();
-            expire();
         } catch (RuntimeException unavailable) {
-            finishWindow();
-            approved.discard();
+            // Use the same cleanup when Android rejects the promotion or the grant expires during startup.
         }
+        releaseWindow();
+        stopSelf(startId);
+        if (approved != null) approved.discard();
         return START_NOT_STICKY;
+    }
+
+    private void openWindow(Authorized approved) {
+        windowId = UUID.randomUUID();
+        UUID running = windowId;
+        grant = approved;
+        window = new LookupWindow(approved.approval(), approved.transport(), approved.recipes(),
+                approved.pinnedLookupV2(), Clock.systemUTC(), SystemClock::elapsedRealtime,
+                () -> approved.isCurrent() && canShowStop(this) && unlocked(this), () -> main.post(() -> {
+                    if (running.equals(windowId)) finishWindow();
+                }));
+        promote(notification());
+        registerDisplay();
+        window.start();
+        expire();
+    }
+
+    private void promote(Notification note) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(WINDOW_NOTIFICATION, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(WINDOW_NOTIFICATION, note);
+        }
+        foreground = true;
     }
 
     private void registerDisplay() {
@@ -238,20 +256,25 @@ public final class LookupService extends Service {
         var stop = new Intent(this, LookupService.class).setAction(STOP)
                 .setData(Uri.parse("lemma-lookup://stop/" + windowId)).putExtra(TICKET, windowId.toString());
         var action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE);
-        var note = new Notification.Builder(this, WINDOW_CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_menu_search)
+        return windowNotificationBuilder()
                 .setContentTitle("Claude lookup window")
                 .setContentText(unlocked(this) ? "Time left to read approved sources" : "Unlock to let Claude read")
                 .setWhen(System.currentTimeMillis() + window.remainingMillis())
                 .setUsesChronometer(true)
                 .setChronometerCountDown(true)
+                .setDeleteIntent(action)
+                .addAction(new Notification.Action.Builder(null, "Stop", action).build())
+                .build();
+    }
+
+    private Notification.Builder windowNotificationBuilder() {
+        var note = new Notification.Builder(this, WINDOW_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_search)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setDeleteIntent(action)
-                .addAction(new Notification.Action.Builder(null, "Stop", action).build());
+                .setVisibility(Notification.VISIBILITY_PUBLIC);
         if (Build.VERSION.SDK_INT >= 31) note.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
-        return note.build();
+        return note;
     }
 
     private void updateNotification() {
