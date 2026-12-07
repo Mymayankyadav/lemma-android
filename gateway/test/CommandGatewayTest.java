@@ -54,6 +54,7 @@ public final class CommandGatewayTest {
         stopDrill();
         stopFencesTheLastAuthorizedEpochAfterPause();
         stopWhileClaimIsInFlight();
+        disabledPolicyAllowsItsGenerationAfterReenable();
         ownerlessStopAfterPolicyReenabled();
         ownerlessStopWhenPolicyIsUnavailable();
         ownerlessStopWhilePolicyReadStalls();
@@ -390,7 +391,7 @@ public final class CommandGatewayTest {
                     fixture.recipient);
             Work running = fixture.work.poll(2, TimeUnit.SECONDS);
             check(running != null && running.active().getAsBoolean(), "test never reached a live kit operation");
-            fixture.gateway.stop(1);
+            fixture.gateway.stopBefore(1);
             check(drive.active() && lookup.active(), "old Stop ended a newer window");
             fixture.core.policy = new Policy(false, 3);
             fixture.gateway.checkStop();
@@ -444,13 +445,31 @@ public final class CommandGatewayTest {
             fixture.core.commands = List.of(GOOD);
             var window = fixture.open();
             check(claiming.await(2, TimeUnit.SECONDS), "test did not reach the atomic claim");
-            fixture.gateway.stop(3);
+            fixture.gateway.stopBefore(3);
             check(!window.active() && fixture.core.closed.get() == 1, "Stop left the claim window authorized");
             releaseClaim.countDown();
             fixture.refused(Refusal.STOPPED);
             check(fixture.ran.get() == 0 && fixture.core.uploads.isEmpty(), "work escaped Stop during claim");
         } finally {
             releaseClaim.countDown();
+        }
+    }
+
+    static void disabledPolicyAllowsItsGenerationAfterReenable() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.policy = new Policy(false, 3);
+            var previous = fixture.open();
+            check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && !previous.active(),
+                    "disabled Core policy did not revoke the previous generation");
+            fixture.core.policy = new Policy(true, 3);
+            fixture.core.authority = new Authority(fixture.core.policy,
+                    new Session(SESSION, DEVICE, KEY, CLIENT, Mode.DRIVE, 3, "active", DRIVE.ends()),
+                    new Grant(GRANT, CLIENT, "life.browser", 3, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
+            fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 3, 1, 1,
+                    Kind.SNAPSHOT, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+            fixture.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3, DRIVE.ends()), fixture.recipient);
+            check(fixture.core.uploads.poll(2, TimeUnit.SECONDS) != null,
+                    "Core's re-enabled generation could not run its newly granted command");
         }
     }
 

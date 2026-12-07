@@ -217,14 +217,14 @@ public final class CommandGateway implements AutoCloseable {
         }
     }
 
-    /** Core Stop increments its policy epoch before notifying phones. Delayed Stop messages are harmless. */
-    public void stop(long newEpoch) {
+    /** Core Stop reports the new generation, which can be used for fresh approvals after re-enabling. */
+    public void stopBefore(long newEpoch) {
         if (newEpoch < 0) return;
         List<Window> ending = new ArrayList<>();
         synchronized (lock) {
-            stoppedThrough = Math.max(stoppedThrough, newEpoch);
+            stoppedThrough = Math.max(stoppedThrough, newEpoch - 1);
             for (Window window : windows) {
-                if (window.permit.epoch() <= newEpoch) ending.add(window);
+                if (window.permit.epoch() < newEpoch) ending.add(window);
             }
         }
         endWindows(ending);
@@ -271,7 +271,7 @@ public final class CommandGateway implements AutoCloseable {
                 if (policy == null) {
                     closeOnUnverifiedStop();
                 } else {
-                    stop(policy.enabled() ? policy.epoch() - 1 : policy.epoch());
+                    stopBefore(policy.epoch());
                 }
             }
         } finally {
@@ -373,7 +373,7 @@ public final class CommandGateway implements AutoCloseable {
                         continue;
                     }
                     if (!policy.enabled()) {
-                        stop(policy.epoch());
+                        stopBefore(policy.epoch());
                         continue;
                     }
                     endWindows(active.stream().filter(window -> window.permit.epoch() != policy.epoch())

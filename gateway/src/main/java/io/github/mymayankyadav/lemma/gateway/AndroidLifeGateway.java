@@ -124,7 +124,7 @@ public final class AndroidLifeGateway {
         if (push.kind() == LifePush.Kind.STOP) {
             if (connection != null) {
                 if (push.canStopLocally()) {
-                    connection.commands().stop(push.epoch());
+                    connection.commands().stopBefore(push.epoch());
                 } else {
                     connection.commands().checkStop();
                 }
@@ -244,11 +244,15 @@ public final class AndroidLifeGateway {
     }
 
     public void notifyCoreOfStop(Connection connection) throws IOException {
-        var binding = connection.binding();
+        notifyCoreOfStop(core, connection.binding(), active::get);
+    }
+
+    static void notifyCoreOfStop(CoreAccess core, CoreAccess.Credentials binding, Supplier<Connection> active)
+            throws IOException {
         var receipt = core.object(binding, "/rest/v1/rpc/life_stop_all", new JSONObject());
         long generation = stoppedGeneration(receipt);
         var current = active.get();
-        if (current != null && matches(current, binding)) current.commands().stop(generation);
+        if (current != null && matches(current, binding)) current.commands().stopBefore(generation);
     }
 
     static long stoppedGeneration(JSONObject receipt) throws IOException {

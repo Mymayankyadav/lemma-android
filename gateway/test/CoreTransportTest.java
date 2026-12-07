@@ -31,6 +31,7 @@ public final class CoreTransportTest {
         refreshAndSignOutAreBoundToTheAuthSession();
         httpRefusalsAndReplyBounds();
         productionCommandWireRoundTrip();
+        stopReceiptAllowsTheNewGeneration();
         malformedRowsCannotBecomeCommands();
         System.out.println("A6_CORE_TRANSPORT_PASS");
     }
@@ -168,6 +169,36 @@ public final class CoreTransportTest {
         fails(() -> backend.claim(PHONE, GOOD), "an incomplete claim was accepted");
         f.body = "null";
         check(backend.claim(PHONE, GOOD) == null, "a lost atomic claim was treated as work");
+    }
+
+    private static void stopReceiptAllowsTheNewGeneration() throws Exception {
+        Fixture core = new Fixture();
+        try (var phone = new CommandGatewayTest.Fixture()) {
+            var binding = core.core.current();
+            var connection = new AndroidLifeGateway.Connection(PHONE, phone.gateway, binding, null, "a".repeat(64));
+            var previous = phone.open();
+            core.body = new JSONObject().put("generation", 3).put("stopped_at", NOW.toString()).toString();
+            AndroidLifeGateway.notifyCoreOfStop(core.core, binding, () -> connection);
+            check("/rest/v1/rpc/life_stop_all".equals(core.last().getURL().getPath())
+                    && "POST".equals(core.last().getRequestMethod()), "Stop did not use the first-party receipt endpoint");
+            check(!previous.active() && phone.core.closed.get() == 1, "the Stop receipt left an older lease active");
+            try {
+                phone.open();
+                throw new AssertionError("an older generation reopened after the Stop receipt");
+            } catch (IllegalStateException expected) {
+                // An older approval cannot reopen a window after Core Stop.
+            }
+
+            var fresh = new AtomicReference<CommandGateway.Window>();
+            core.onInput = () -> {
+                phone.core.policy = new Policy(true, 3);
+                fresh.set(phone.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3, DRIVE.ends()),
+                        phone.recipient));
+            };
+            AndroidLifeGateway.notifyCoreOfStop(core.core, binding, () -> connection);
+            check(fresh.get() != null && fresh.get().active() && phone.core.closed.get() == 1,
+                    "a delayed Stop receipt closed the newly enabled generation it reported");
+        }
     }
 
     private static JSONObject queued() {
