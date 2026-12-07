@@ -1,0 +1,288 @@
+package io.github.mymayankyadav.lemma.gateway;
+
+import static io.github.mymayankyadav.lemma.gateway.CommandGateway.*;
+import static io.github.mymayankyadav.lemma.gateway.WireValues.put;
+
+import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
+import org.json.JSONObject;
+
+/** Fake Core and phone kit. Assertions are against routed and uploaded work at the gateway boundary. */
+public final class CommandGatewayTest {
+    static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
+    static final UUID OWNER = id(1), DEVICE = id(2), KEY = id(3), AUTH = id(4), SESSION = id(5),
+            CLIENT = id(6), GRANT = id(7), COMMAND = id(8), OTHER = id(9);
+    static final Phone PHONE = new Phone(OWNER, DEVICE, KEY, AUTH);
+    static final Permit DRIVE = new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 2L, NOW.plusSeconds(30));
+    static final Grant GOOD_GRANT = new Grant(GRANT, CLIENT, "life.browser", 2L,
+            NOW.minusSeconds(10), NOW.plusSeconds(30), false);
+    static final Session GOOD_SESSION = new Session(SESSION, DEVICE, KEY, CLIENT, Mode.DRIVE, 2L, "active",
+            NOW.plusSeconds(30));
+    static final Policy GOOD_POLICY = new Policy(true, 2L);
+    static final Queued GOOD = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, Kind.SNAPSHOT,
+            NOW.minusSeconds(1), NOW.plusSeconds(20), "test-nonce");
+
+    public static void main(String[] args) throws Exception {
+        connectionFollowsAWindow();
+        rejectionsBeforeClaim();
+        refusesTamperedClaimAndBadSignature();
+        signsAndUploadsOnlyOnce();
+        duplicateNonceWithDifferentId();
+        stopDrill();
+        wrongAndStalePushes();
+        System.out.println("A6_GATEWAY_PASS");
+    }
+
+    static void connectionFollowsAWindow() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.gateway.wake();
+            check(fixture.core.opened.get() == 0, "FCM wake must not create a realtime connection");
+            var window = fixture.open();
+            check(fixture.core.opened.get() == 1, "window opens one connection");
+            window.close();
+            check(fixture.core.closed.get() == 1, "window closes its connection");
+        }
+    }
+
+    static void rejectionsBeforeClaim() throws Exception {
+        reject(new Queued(COMMAND, OTHER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.DEVICE);
+        reject(new Queued(COMMAND, OWNER, OTHER, KEY, SESSION, GRANT, 2, 1, 1, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.DEVICE);
+        reject(new Queued(COMMAND, OWNER, DEVICE, OTHER, SESSION, GRANT, 2, 1, 1, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.DEVICE);
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 2, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.VERSION);
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 0, 1, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.VERSION);
+        for (Instant expiry : List.of(NOW, NOW.plusSeconds(301))) {
+            reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, GOOD.kind(),
+                    GOOD.issued(), expiry, GOOD.nonce()), Refusal.EXPIRED);
+        }
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, GOOD.kind(),
+                NOW.plusSeconds(4), GOOD.expires(), GOOD.nonce()), Refusal.EXPIRED);
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), "bad nonce"), Refusal.NONCE);
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, OTHER, GRANT, 2, 1, 1, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.SESSION);
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 1, 1, 1, GOOD.kind(),
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.POLICY);
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.core.policy = null;
+            fixture.open();
+            fixture.refused(Refusal.POLICY);
+            check(fixture.core.claims.get() == 0, "policy read failure must block claim");
+        }
+        rejectAuthority(f -> new Authority(null, GOOD_SESSION, GOOD_GRANT), Refusal.POLICY);
+        rejectAuthority(f -> new Authority(new Policy(false, 3L), GOOD_SESSION, GOOD_GRANT), Refusal.POLICY);
+        rejectAuthority(f -> new Authority(GOOD_POLICY, null, GOOD_GRANT), Refusal.SESSION);
+        rejectAuthority(f -> new Authority(GOOD_POLICY, new Session(SESSION, DEVICE, KEY, CLIENT, Mode.DRIVE, 2,
+                "paused", GOOD_SESSION.ends()), GOOD_GRANT), Refusal.SESSION);
+        rejectAuthority(f -> new Authority(GOOD_POLICY, new Session(SESSION, DEVICE, KEY, CLIENT, Mode.DRIVE, 2,
+                "active", NOW), GOOD_GRANT), Refusal.SESSION);
+        rejectAuthority(f -> new Authority(GOOD_POLICY, GOOD_SESSION, null), Refusal.GRANT);
+        for (Grant invalid : List.of(
+                new Grant(OTHER, CLIENT, "life.browser", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
+                new Grant(GRANT, OTHER, "life.browser", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
+                new Grant(GRANT, CLIENT, "life.watch", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
+                new Grant(GRANT, CLIENT, "life.browser", 1, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
+                new Grant(GRANT, CLIENT, "life.browser", 2, GOOD_GRANT.begins(), NOW, false),
+                new Grant(GRANT, CLIENT, "life.browser", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), true))) {
+            rejectAuthority(f -> new Authority(GOOD_POLICY, GOOD_SESSION, invalid), Refusal.GRANT);
+        }
+    }
+
+    static void reject(Queued command, Refusal expected) throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(command);
+            fixture.open();
+            fixture.refused(expected);
+            fixture.noEffects();
+        }
+    }
+
+    static void rejectAuthority(UnaryOperator<Authority> edit, Refusal expected) throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.core.authority = edit.apply(fixture.core.authority);
+            fixture.open();
+            fixture.refused(expected);
+            fixture.noEffects();
+        }
+    }
+
+    static void refusesTamperedClaimAndBadSignature() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.core.claim = command -> new Claimed(OTHER, DEVICE, SESSION, 1, command.kind(),
+                    command.issued(), command.expires(), command.nonce(), new JSONObject());
+            fixture.open();
+            fixture.refused(Refusal.CLAIM);
+            check(fixture.ran.get() == 0, "drifted claim reached kit");
+            check(fixture.core.uploads.isEmpty(), "drifted claim got signed");
+        }
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.signingBroken = true;
+            fixture.open();
+            fixture.refused(Refusal.RESULT);
+            check(fixture.ran.get() == 1, "authorized command should reach the kit");
+            check(fixture.core.uploads.isEmpty(), "signer failure must not upload");
+        }
+    }
+
+    static void signsAndUploadsOnlyOnce() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.open();
+            var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null, "Core did not receive a result");
+            check(receipt.context().equals(new SignedDeviceResult.Context(OWNER, DEVICE, COMMAND, SESSION)),
+                    "wrong A5 frame binding");
+            var result = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
+            check(result.getString("command_id").equals(COMMAND.toString())
+                    && result.getJSONObject("payload").getString("code").equals("unsupported"),
+                    "signed bytes did not match the uploaded result");
+            fixture.core.broadcast();
+            fixture.refused(Refusal.NONCE);
+            check(fixture.ran.get() == 1 && fixture.core.claims.get() == 1, "command ran twice");
+        }
+    }
+
+    static void duplicateNonceWithDifferentId() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD, new Queued(OTHER, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1,
+                    GOOD.kind(), GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+            fixture.open();
+            fixture.refused(Refusal.NONCE);
+            check(fixture.ran.get() == 1, "nonce reused with a different id");
+        }
+    }
+
+    static void stopDrill() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.result = new CompletableFuture<>();
+            fixture.core.commands = List.of(GOOD);
+            var drive = fixture.open();
+            var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, NOW.plusSeconds(25)),
+                    fixture.recipient);
+            Work running = fixture.work.poll(2, TimeUnit.SECONDS);
+            check(running != null && running.active().getAsBoolean(), "test never reached a live kit operation");
+            fixture.gateway.stop(1);
+            check(drive.active() && lookup.active(), "old Stop ended a newer window");
+            fixture.core.policy = new Policy(false, 3);
+            fixture.gateway.checkStop();
+            check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && fixture.stops.poll(2, TimeUnit.SECONDS) != null,
+                    "remote Stop did not cancel both kit hosts within seconds");
+            check(!running.active().getAsBoolean() && !drive.active() && !lookup.active(), "Stop did not revoke authority");
+            check(fixture.core.closed.get() == 1, "Stop left Realtime open");
+            fixture.result.complete(Outcome.done(put(new JSONObject(), "kind", "ack")));
+            fixture.gateway.wake();
+            check(fixture.core.uploads.poll(200, TimeUnit.MILLISECONDS) == null, "a result escaped Stop");
+            check(fixture.ran.get() == 1, "work ran after Stop");
+            try {
+                fixture.open();
+                throw new AssertionError("stopped epoch reopened");
+            } catch (IllegalStateException expected) {
+                // Only a later server epoch can re-arm the phone.
+            }
+        }
+    }
+
+    static void wrongAndStalePushes() {
+        check(LifePush.parse(Map.of("kind", "stop", "epoch", "3", "owner_id", OTHER.toString()), OWNER) == null,
+                "other account's push accepted");
+        check(LifePush.parse(Map.of("kind", "stop", "epoch", "-1"), OWNER) == null, "invalid epoch accepted");
+        check(!LifePush.parse(Map.of("kind", "stop", "epoch", "3"), OWNER).canStopLocally(),
+                "ownerless push bypassed Core verification");
+        check(LifePush.parse(Map.of("kind", "drive_request", "request_id", "1-1-1-1-1"), OWNER) == null,
+                "malformed request accepted");
+        check(LifePush.parse(Map.of("kind", "access_request", "request_id", GRANT.toString()), OWNER).request()
+                .equals(GRANT), "access request wake lost");
+        check(LifePush.parse(Map.of("kind", "drive_request", "request_id", GRANT.toString()), OWNER).kind()
+                == LifePush.Kind.DRIVE_REQUEST, "drive request wake lost");
+        check(LifePush.parse(Map.of("kind", "command_pending", "command", "ignored"), OWNER).kind()
+                == LifePush.Kind.COMMAND_PENDING, "FCM command wake lost");
+    }
+
+    static final class FakeCore implements Backend {
+        volatile List<Queued> commands = List.of();
+        volatile Policy policy = GOOD_POLICY;
+        volatile Authority authority = new Authority(GOOD_POLICY, GOOD_SESSION, GOOD_GRANT);
+        volatile UnaryOperator<Claimed> mutate = value -> value;
+        volatile java.util.function.Function<Queued, Claimed> claim = command -> mutate.apply(new Claimed(command.id(),
+                DEVICE, command.session(), command.protocol(), command.kind(), command.issued(), command.expires(),
+                command.nonce(), new JSONObject()));
+        volatile Runnable event;
+        final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), claims = new AtomicInteger();
+        final LinkedBlockingQueue<SignedDeviceResult> uploads = new LinkedBlockingQueue<>();
+        public boolean signedIn(Phone phone) { return PHONE.equals(phone); }
+        public Policy policy(Phone phone) { return policy; }
+        public List<Queued> pending(Phone phone) { return commands; }
+        public Authority authority(Phone phone, Queued command, Permit local) { return authority; }
+        public Claimed claim(Phone phone, Queued command) {
+            claims.incrementAndGet();
+            return claim.apply(command);
+        }
+        public void upload(Phone phone, SignedDeviceResult result) { uploads.add(result); }
+        public AutoCloseable subscribe(Phone phone, Runnable wake) {
+            opened.incrementAndGet();
+            event = wake;
+            return () -> {
+                event = null;
+                closed.incrementAndGet();
+            };
+        }
+        void broadcast() { event.run(); }
+    }
+
+    static final class Fixture implements AutoCloseable {
+        final FakeCore core = new FakeCore();
+        final AtomicInteger ran = new AtomicInteger();
+        final LinkedBlockingQueue<Refusal> rejections = new LinkedBlockingQueue<>();
+        final LinkedBlockingQueue<Work> work = new LinkedBlockingQueue<>();
+        final LinkedBlockingQueue<Boolean> stops = new LinkedBlockingQueue<>();
+        volatile CompletableFuture<Outcome> result = CompletableFuture.completedFuture(Outcome.refused("unsupported"));
+        volatile boolean signingBroken;
+        final Recipient recipient = new Recipient() {
+            public CompletableFuture<Outcome> run(Work next) {
+                ran.incrementAndGet();
+                work.add(next);
+                return result;
+            }
+            public void stopped() { stops.add(Boolean.TRUE); }
+        };
+        final CommandGateway gateway = new CommandGateway(PHONE, core, (context, bytes) -> {
+            if (signingBroken) throw new java.security.SignatureException();
+            // A5's separate vector suite verifies signatures with the actual frame and verifier.
+            return new SignedDeviceResult(context, bytes, new byte[] {1});
+        }, Clock.fixed(NOW, ZoneOffset.UTC), rejections::add);
+        CommandGateway.Window open() { return gateway.open(DRIVE, recipient); }
+        void refused(Refusal expected) throws InterruptedException {
+            Refusal got = rejections.poll(2, TimeUnit.SECONDS);
+            check(got == expected, "expected " + expected + ", got " + got);
+        }
+        void noEffects() {
+            check(ran.get() == 0 && core.claims.get() == 0 && core.uploads.isEmpty(), "rejection had side effects");
+        }
+        public void close() { gateway.close(); }
+    }
+
+    static UUID id(long value) { return new UUID(0, value); }
+    static void check(boolean passed, String what) {
+        if (!passed) throw new AssertionError(what);
+    }
+}
