@@ -3,6 +3,7 @@
     <uses-feature android:name="android.software.picture_in_picture" android:required="false" />
 
     <application>
+        <meta-data android:name="io.github.mymayankyadav.lemma.browser.SECURE_FILL_ENABLED" android:value="false" />
         <!-- Keep the launching URL out of Android's on-disk task record. -->
         <activity
             android:name="io.github.mymayankyadav.lemma.browser.BrowserActivity"

@@ -35,9 +35,12 @@ internal class BrowserSessionPolicy private constructor(
     private val preset: Preset,
     private val snapshot: BrowserRuleSnapshot,
     private val journal: BrowserSessionAudit,
+    private val passkeys: BrowserSafetyPolicy,
 ) {
     val audit = DriveAudit { journal.record(session, it.kind.name, it.outcome.name) }
     val networkAudit = NetworkAudit { journal.record("guard-" + it.epoch, "network", it.phase.name) }
+
+    fun recordPayment(status: String) = journal.record(session, "payment", status)
 
     fun inputs(origin: Origin, action: ActionClass): DriveRuleInputs {
         val request = RuleRequest(owner, phone, session.toString(), snapshot.revision(), origin, action, preset)
@@ -53,6 +56,11 @@ internal class BrowserSessionPolicy private constructor(
     fun classify(target: StepTarget): ActionClass? = classifyBrowserTarget(target)
 
     private fun scoped(origin: Origin, action: ActionClass, scope: RuleScope): ScopedRule? {
+        if (action.requiresPasskey) {
+            if (scope == RuleScope.SESSION) return null
+            return ScopedRule(owner, origin, action, scope, null,
+                if (passkeys.allowsPasskey(origin.value, action.wireName)) Decision.PASSKEY else Decision.BLOCKED)
+        }
         val stored = io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action.values()
             .firstOrNull { it.wireName() == action.wireName } ?: return null
         val useSession = scope == RuleScope.SESSION
@@ -67,7 +75,7 @@ internal class BrowserSessionPolicy private constructor(
                  setup: Setup): BrowserSessionPolicy {
             val defaults = RuleDefaults.bundled()
             check(defaults.revision == connection.defaultsRevision())
-            val engine = RuleEngine(defaults)
+            val engine = RuleEngine(defaults, passkeyEnabled = BrowserSafetySettings.featureEnabled(context))
             val owner = connection.phone().owner().toString()
             val phone = connection.phone().device().toString()
             val preset = if (setup.mode() == Mode.WATCH || setup.preset() == "research") Preset.READ_ONLY else Preset.STANDARD
@@ -83,8 +91,12 @@ internal class BrowserSessionPolicy private constructor(
                     StoredDecision.values().firstOrNull { it.wireName() == baseline.wireName } ?: StoredDecision.BLOCKED
                 }
             }, { refusal -> journal.record(session, "rule", refusal.reason().name) })
+            val observation = stores.observe()
+            val response = gateway.rules(connection)
+            val safety = runCatching { BrowserSafetyPolicy.parse(response.policy(), session, defaults.revision) }
+                .getOrDefault(BrowserSafetyPolicy.denied())
             return BrowserSessionPolicy(engine, owner, phone, session, preset,
-                BrowserRuleSnapshot.load(gateway, connection, session, stores), journal)
+                BrowserRuleSnapshot.importPolicy(response, session, defaults.revision, stores, observation), journal, safety)
         }
 
         fun origin(uri: URI): Origin? = SessionPage.origin(uri)

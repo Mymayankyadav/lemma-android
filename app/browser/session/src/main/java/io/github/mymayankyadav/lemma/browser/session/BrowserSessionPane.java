@@ -52,6 +52,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private boolean topResumed = Build.VERSION.SDK_INT < 29;
     private boolean addedKeepOn;
     private boolean closed;
+    private final Runnable promptVisibilityCheck = () -> {
+        if (!closed && !visibleAndUnlocked()) leftBrowser();
+    };
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
@@ -87,7 +90,10 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         addView(share);
         LinearLayout actions = new LinearLayout(activity);
         resume = button("Give back to Claude", host::resume);
-        stop = button("Stop", host::stop);
+        stop = button("Stop", () -> {
+            OwnerPaymentSignals.stop(activity);
+            host.stop();
+        });
         actions.addView(resume);
         actions.addView(stop);
         addView(actions);
@@ -131,6 +137,13 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     private void leftBrowser() {
+        main.removeCallbacks(promptVisibilityCheck);
+        if (!closed && TrustedBrowserPrompt.ownsFocus(activity)) {
+            // This preserves the already-running step only. mayRoute, Start, Give back and
+            // attachment approval still require visibleAndUnlocked in this Activity.
+            main.postDelayed(promptVisibilityCheck, 50);
+            return;
+        }
         dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
@@ -347,6 +360,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     @Override public void close() {
         if (closed) return;
         closed = true;
+        main.removeCallbacks(promptVisibilityCheck);
         dismissSetup();
         host.close();
         activity.unregisterReceiver(screen);

@@ -170,6 +170,63 @@ test('installed network guard', async t => {
     assert.equal(guard.audits().at(-1).reason, 'scope-ended');
   });
 
+  await t.test('parking a handoff aborts held work, never rearms the owner page and permits only trusted reads', async () => {
+    let releaseOld;
+    const guard = bridge(event => new Promise(resolve => {
+      releaseOld = () => resolve({ id: event.id, epoch: event.epoch, decision: 'allow' });
+    }));
+    const save = request('/safe-save', { method: 'POST' });
+    const cartWrite = request(cart, { method: 'POST' });
+    const routes = {
+      safe: [route(catalogue), { method: save.method, url: save.url }],
+      guarded: [{ method: cartWrite.method, url: cartWrite.url, action: 'form.submit' }],
+    };
+    await drive(guard, { ...routes, ownerBootstrap: url(ownerPage) });
+    await expectDecision(guard, request(ownerPage), true, 'owner-bootstrap');
+    const oldWrite = guard.request(cartWrite);
+    try {
+      assert.equal(guard.holds.length, 1);
+      await drive(guard, { ...routes, ownerPaymentParked: true });
+      assert.deepEqual(await oldWrite, { cancel: true });
+      assert.equal(guard.audits().at(-1).reason, 'scope-ended');
+      await expectDecision(guard, request(ownerPage), false, 'owner-payment-parked');
+      await expectDecision(guard, request(catalogue), true, 'trusted-get');
+      await expectDecision(guard, save, false, 'owner-payment-parked');
+      await expectDecision(guard, cartWrite, false, 'owner-payment-parked');
+      assert.equal(guard.holds.length, 1);
+    } finally {
+      releaseOld?.();
+    }
+  });
+
+  await t.test('parked checkout uses current owner gateway proof and rejects stale ownership after Stop', async () => {
+    const gateway = 'https://secure.paypal.com/pay';
+    let approved = false;
+    const guard = bridge(unexpectedHold, {
+      audit(event) {
+        if (event.reason !== 'owner-payment-gateway') return receipt(event);
+        const currentProof = approved;
+        approved = false;
+        return { ...receipt(event), audited: currentProof };
+      },
+    });
+    await drive(guard, { ownerPaymentParked: true });
+    const checkout = request(gateway);
+    await expectDecision(guard, checkout, false, 'payment-gateway');
+    guard.paymentOwner(1);
+    await expectDecision(guard, checkout, false, 'payment-gateway');
+    await expectDecision(guard, { ...checkout, tabId: 2 }, false, 'payment-gateway');
+    approved = true;
+    await expectDecision(guard, checkout, true, 'owner-payment-gateway');
+    const oldEpoch = guard.audits().at(-1).epoch;
+    await expectDecision(guard, checkout, false, 'payment-gateway');
+    await guard.configure('stopped');
+    await expectDecision(guard, checkout, false, 'stopped');
+    await drive(guard);
+    guard.paymentOwner(1, oldEpoch);
+    await expectDecision(guard, checkout, false, 'payment-gateway');
+  });
+
   await t.test('standalone Kit keeps its default GET handling', async () => {
     const guard = bridge(unexpectedHold);
     await guard.configure('drive', { site, safe: [], guarded: [], gatewayHosts: [] });

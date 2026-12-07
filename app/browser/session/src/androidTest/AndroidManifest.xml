@@ -5,4 +5,6 @@
     </application>
     <instrumentation android:name=".BrowserSessionPresetInstrumentation"
         android:targetPackage="io.github.mymayankyadav.lemma.browser.session.fixture" />
+    <instrumentation android:name=".PasswordFillInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.browser.session.fixture" />
 </manifest>

@@ -17,8 +17,11 @@ import org.lemma.browser.guard.NetworkAuditPhase
 import org.lemma.browser.guard.NetworkGuard
 import org.lemma.browser.guard.configuration
 import org.lemma.browser.guard.endpoint
+import org.lemma.browser.rules.Decision
+import org.json.JSONObject
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController.EnableSource
 import java.net.URI
@@ -86,7 +89,7 @@ object InstalledDriveRuntime {
             network.drive(scope).then { PageMapper.install(runtime) }.map { pageMap ->
                 check(current())
                 revision.set(network.auditRevision)
-                SeatRuntime(activity, runtime, requireNotNull(pageMap), network, denied, revision, onGuardFailure).also { ready ->
+                SeatRuntime(activity, runtime, requireNotNull(pageMap), network, denied, revision, scope, onGuardFailure).also { ready ->
                     network.watchSession {
                         ready.close()
                         onGuardFailure()
@@ -108,6 +111,20 @@ object InstalledDriveRuntime {
 
     fun pauseSeat(seat: GeckoDriveSeat) = seat.pauseFromHost()
     fun resumeSeat(seat: GeckoDriveSeat): Boolean = seat.resumeFromHost()
+    fun autofillView(seat: GeckoDriveSeat): GeckoView = seat.autofillView
+    fun cancelOwnerPayment(seat: GeckoDriveSeat) = seat.cancelPaymentFromOwner()
+
+    fun bindOwnerPayment(seat: GeckoDriveSeat, runtime: GeckoRuntime, current: () -> Boolean): AutoCloseable {
+        mainThread()
+        val installed = checkNotNull(active?.takeIf { it.runtime === runtime })
+        val hasPayment = { seat.hasOwnerPayment }
+        seat.hostPaymentCurrent = current
+        installed.ownerPayment = hasPayment
+        return AutoCloseable {
+            if (installed.ownerPayment === hasPayment) installed.ownerPayment = { false }
+            seat.hostPaymentCurrent = { false }
+        }
+    }
 
     class SeatRuntime internal constructor(
         private val activity: Activity,
@@ -116,11 +133,15 @@ object InstalledDriveRuntime {
         private val network: NetworkGuard,
         private val denied: AtomicLong,
         private val revision: AtomicReference<String>,
+        private var scope: DriveScope,
         private val onGuardFailure: () -> Unit,
     ) : AutoCloseable {
         private var closed = false
         private var paused = false
         private var generation = 0L
+        private var paymentParked = false
+        private var watching = true
+        internal var ownerPayment: () -> Boolean = { false }
 
         val driveGuard = DriveGuard {
             mainThread()
@@ -144,9 +165,21 @@ object InstalledDriveRuntime {
         fun pause() {
             mainThread()
             if (closed) return
-            generation++
+            val keepCheckout = ownerPayment()
+            if (paymentParked && keepCheckout) return
+            val attempt = ++generation
             paused = true
-            network.stop().accept({}, { if (!closed) onGuardFailure() })
+            paymentParked = keepCheckout
+            val parking = if (keepCheckout) {
+                // Rotate the epoch to abort held actions. Only guarded owner checkout and trusted GETs survive.
+                val config = JSONObject(scope.configuration.toString()).put("ownerPaymentParked", true)
+                config.remove("ownerBootstrap")
+                network.drive(DriveScope(config, scope.audit) { _, _, _ -> GeckoResult.fromValue(Decision.BLOCKED) })
+            } else {
+                watching = false
+                network.stop()
+            }
+            parking.accept({}, { if (!closed && generation == attempt) onGuardFailure() })
         }
 
         fun resume(policy: DrivePolicy, audit: NetworkAudit, current: () -> Boolean): CompletableFuture<Unit> {
@@ -157,22 +190,27 @@ object InstalledDriveRuntime {
                 return result
             }
             val attempt = ++generation
+            paymentParked = false
             val sink = AuditDestination("lemma-installed-browser-drive", NetworkAudit { decision ->
                 audit.record(decision)
                 if (decision.phase == NetworkAuditPhase.DENIAL && decision.epoch == revision.get()) denied.incrementAndGet()
             })
             val channel = AuditChannel(sink.endpoint(activity))
-            val scope = DriveScope(policy.configuration().put("strictGet", true), channel) { from, to, action ->
+            val refreshed = DriveScope(policy.configuration().put("strictGet", true), channel) { from, to, action ->
                 GeckoResult.fromValue(policy.evaluate(from, to, action))
             }
-            network.drive(scope).accept({
+            network.drive(refreshed).accept({
                 if (closed || generation != attempt || !current()) {
                     if (!closed && generation == attempt) pause()
                     result.completeExceptionally(IllegalStateException("The owner request ended"))
                 } else {
+                    scope = refreshed
                     revision.set(network.auditRevision)
                     paused = false
-                    network.watchSession { close(); onGuardFailure() }
+                    if (!watching) {
+                        network.watchSession { close(); onGuardFailure() }
+                        watching = true
+                    }
                     result.complete(Unit)
                 }
             }, { result.completeExceptionally(requireNotNull(it)) })

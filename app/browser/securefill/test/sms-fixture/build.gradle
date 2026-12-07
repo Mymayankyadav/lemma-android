@@ -1,0 +1,43 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+    id 'org.jetbrains.kotlin.android' version '2.2.21'
+}
+
+def host = file('../../../session/src/main')
+def hostSources = layout.buildDirectory.dir('generated/smsHost')
+
+def stageHost = tasks.register('stageSmsHost', Sync) {
+    from(new File(host, 'java')) {
+        include '**/SmsCodeExtractor.java', '**/SmsConsentTask.java'
+    }
+    from(new File(host, 'kotlin')) {
+        include '**/SmsCodeSource.kt', '**/SmsConsentActivity.kt'
+    }
+    into(hostSources)
+}
+
+android {
+    namespace 'io.github.mymayankyadav.lemma.browser.securefill.fixture'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'io.github.mymayankyadav.lemma.browser.securefill.fixture'
+        minSdk 26
+        targetSdk 36
+    }
+    sourceSets.main.java.srcDir(hostSources)
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin {
+    jvmToolchain(21)
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+}
+
+tasks.named('preBuild').configure { dependsOn(stageHost) }
+
+dependencies {
+    implementation 'com.google.android.gms:play-services-auth-api-phone:18.2.0'
+}

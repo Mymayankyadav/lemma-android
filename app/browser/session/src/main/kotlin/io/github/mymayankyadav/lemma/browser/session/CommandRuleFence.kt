@@ -16,6 +16,8 @@ import java.util.concurrent.atomic.AtomicReference
 internal class CommandRuleFence {
     private val bound = AtomicReference<Work?>()
 
+    fun active(): Boolean = bound.get()?.let(::current) == true
+
     fun <T> run(work: Work, execute: () -> CompletableFuture<T>): CompletableFuture<T> {
         check(work.active().asBoolean && bound.compareAndSet(null, work)) { "The command cannot be bound to the Kit" }
         try {

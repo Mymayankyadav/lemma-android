@@ -2,12 +2,19 @@ diff --git a/browser-core/build.gradle b/browser-core/build.gradle
 index 66af683..96f9a06 100644
 --- a/browser-core/build.gradle
 +++ b/browser-core/build.gradle
-@@ -24,4 +24,4 @@ dependencies {
+@@ -21,7 +21,11 @@ kotlin {
+ dependencies {
+     implementation 'org.mozilla.geckoview:geckoview:145.0.20251124145406'
++    // A19's named Android host dependency; exported to browser-host's consent source.
++    // The installed host keeps strict Gradle dependency verification enabled.
++    api 'com.google.android.gms:play-services-auth-api-phone:18.2.0'
+ }
 
  apply from: 'lookup-profiles.gradle'
 
 -apply from: rootProject.file('guard-extension/guard/browser-host.gradle')
 +apply from: new File(projectDir.parentFile, 'guard-extension/guard/browser-host.gradle')
++apply from: rootProject.file('../app/browser/session/secure-fill-kit.gradle')
 diff --git a/browser-core/lookup-profiles.gradle b/browser-core/lookup-profiles.gradle
 index d30cef2..aedb850 100644
 --- a/browser-core/lookup-profiles.gradle

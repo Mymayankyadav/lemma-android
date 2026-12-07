@@ -102,17 +102,20 @@ internal class InstalledBrowserGateway(
     }
 
     override fun pause(session: UUID, reason: Pause) {
+        BrowserSecureFillBinding.clear(context)
         val current = window.get()?.takeIf { it.permit.session() == session } ?: return
         if (reason == Pause.EXPIRED) window.compareAndSet(current, null)
         pauseCore(current, reason == Pause.TAKE_OVER)
     }
 
     override fun cancelPending() {
+        BrowserSecureFillBinding.clear(context)
         attempt.incrementAndGet()
         pauseMount()
     }
 
     override fun stop() {
+        BrowserSecureFillBinding.clear(context)
         attempt.incrementAndGet()
         val gateway = AndroidLifeGateway.instance()
         val connection = lastConnection
@@ -136,6 +139,7 @@ internal class InstalledBrowserGateway(
     }, worker)
 
     override fun close() {
+        BrowserSecureFillBinding.clear(context)
         closed = true
         attempt.incrementAndGet()
         worker.shutdown()
@@ -144,14 +148,20 @@ internal class InstalledBrowserGateway(
     private fun prepare(request: Long, intent: BooleanSupplier, load: () -> BrowserBinding): CompletableFuture<Started> =
         OwnerIntentFence.submit(intent, worker) { access(load) }.thenCompose { prepared ->
             val isCurrent = { current(request) && prepared.window.approval().current() }
+            var secureFill: BrowserSecureFillBinding? = null
             try {
                 check(isCurrent())
+                secureFill = BrowserSecureFillBinding.install(context, prepared)
                 mount(prepared, isCurrent).thenApply {
                     check(isCurrent())
                     window.set(prepared)
                     prepared.started()
-                }.whenComplete { _, failure -> if (failure != null) pauseCore(prepared, false) }
+                }.whenComplete { _, failure -> if (failure != null) {
+                    BrowserSecureFillBinding.clear(context, secureFill)
+                    pauseCore(prepared, false)
+                } }
             } catch (failure: RuntimeException) {
+                secureFill?.let { BrowserSecureFillBinding.clear(context, it) }
                 pauseCore(prepared, false)
                 CompletableFuture<Started>().apply { completeExceptionally(failure) }
             }

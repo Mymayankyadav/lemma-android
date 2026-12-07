@@ -1,13 +1,15 @@
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index 504edf8..69039c4 100644
+index 504edf8..5d6dcf3 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-@@ -55,7 +55,16 @@ function normalizePolicy(message) {
+@@ -55,7 +55,18 @@ function normalizePolicy(message) {
    if (new Set(guarded.map(route => route.method + ' ' + route.url)).size !== guarded.length) {
      throw new Error('Duplicate guarded route');
    }
 -  return { ...message, safe: normalizeRoutes(message.safe), guarded };
 +  if (message.strictGet != null && typeof message.strictGet !== 'boolean') throw new Error('Invalid strict GET mode');
++  if (message.ownerPaymentParked != null && (message.ownerPaymentParked !== true ||
++      !message.strictGet || message.ownerBootstrap != null)) throw new Error('Invalid parked payment scope');
 +  let ownerBootstrap;
 +  if (message.ownerBootstrap != null) {
 +    const selected = new URL(message.ownerBootstrap);
@@ -20,7 +22,7 @@ index 504edf8..69039c4 100644
  }
 
  function decideDrive(details, url, policy) {
-@@ -67,7 +76,12 @@ function decideDrive(details, url, policy) {
+@@ -67,7 +78,12 @@ function decideDrive(details, url, policy) {
    if (matches.length > 1) return ['block', 'guarded-overlap'];
    const [guarded] = matches;
    if (guarded) return [attributed ? 'hold' : 'hold-unattributed', guarded.action];
@@ -34,7 +36,7 @@ index 504edf8..69039c4 100644
    if (attributed && policy.safe.some(route => matchesRoute(route, url, details.method))) return ['allow', 'safe-list'];
    return [attributed ? 'hold' : 'hold-unattributed', 'form.submit'];
  }
-@@ -320,6 +334,13 @@ export function installGuard(api, {
+@@ -320,7 +336,17 @@ export function installGuard(api, {
        return denyPayment();
      }
      if (scope.mode !== 'drive') return finish(false, 'stopped');
@@ -46,5 +48,9 @@ index 504edf8..69039c4 100644
 +      return finish(true, 'owner-bootstrap');
 +    }
      const [decision, value] = decideDrive(details, url, scope);
++    if (scope.ownerPaymentParked && (event.method !== 'GET' || decision !== 'allow')) {
++      return finish(false, 'owner-payment-parked');
++    }
      if (decision === 'allow' || decision === 'block') return finish(decision === 'allow', value);
      const ruleEvent = decision === 'hold' ? event : { ...event, initiator: null };
+     return hold(connection.port, scope, ruleEvent, value, started).then(([allow, reason]) =>

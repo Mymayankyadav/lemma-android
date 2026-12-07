@@ -59,7 +59,7 @@ public final class BrowserRuleSnapshot {
         return load(() -> response, session, defaultsRevision, store);
     }
 
-    private static BrowserRuleSnapshot importPolicy(AndroidLifeGateway.RulesSnapshot response, UUID session,
+    static BrowserRuleSnapshot importPolicy(AndroidLifeGateway.RulesSnapshot response, UUID session,
             String defaultsRevision, RuleStore store, RuleStore.Observation beforeFetch) throws IOException {
         try {
             var policy = response.policy();

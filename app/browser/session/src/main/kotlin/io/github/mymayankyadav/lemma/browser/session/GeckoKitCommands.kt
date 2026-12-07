@@ -5,6 +5,7 @@ import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import io.github.mymayankyadav.lemma.gateway.WireValues
+import io.github.mymayankyadav.lemma.browser.securefill.SecureFillKitAdapter
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveStep
@@ -172,6 +173,13 @@ class GeckoKitCommands(
                     require(fields == 3 && target.kind == "field" && filling.codePointCount(0, filling.length) in 1..300)
                     DriveStep.Type(element, filling)
                 }
+                "secure_fill" -> {
+                    require(step.length() == 3 && target.kind == "field")
+                    val kind = WireValues.text(step, "fill_kind")
+                    require(kind == "code" || kind == "password")
+                    SecureFillKitAdapter.parseSecureFill(element, kind)
+                        ?: return completed(Outcome.refused("unsupported"))
+                }
                 "select" -> {
                     val option = WireValues.text(step, "option_ref")
                     require(fields == 3 && target.kind == "field" && option in target.options)
@@ -202,6 +210,7 @@ class GeckoKitCommands(
                     status = "handed_over"
                     row.put("outcome", "paused").put("reason", "owner_required")
                 }
+                else -> SecureFillKitAdapter.writeStepOutcome(step, row)
             }
             rows.put(row)
         }
