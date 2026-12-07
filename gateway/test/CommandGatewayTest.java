@@ -40,10 +40,12 @@ public final class CommandGatewayTest {
         rejectionsBeforeClaim();
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
+        lookupAndTabRefusalsHaveTheirContractFields();
         lostResponseRetriesExactSignedResult();
         duplicateNonceWithDifferentId();
         stopDrill();
         ownerlessStopAfterPolicyReenabled();
+        ownerlessStopWhenPolicyIsUnavailable();
         stopWakeDuringPolicyReadIsChecked();
         wrongAndStalePushes();
         System.out.println("A6_GATEWAY_PASS");
@@ -251,6 +253,53 @@ public final class CommandGatewayTest {
         }
     }
 
+    static void lookupAndTabRefusalsHaveTheirContractFields() throws Exception {
+        for (var contract : Map.of(Kind.LOOKUP, "code", Kind.TAB, "reason").entrySet()) {
+            var command = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 2,
+                    contract.getKey(), GOOD.issued(), GOOD.expires(), GOOD.nonce());
+            byte[] bytes = ResultWire.encode(command, Outcome.refused("unsupported"), NOW);
+            var body = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+            var result = body.getJSONObject("result");
+            check(body.getInt("protocol_version") == 2 && body.getString("command_id").equals(COMMAND.toString())
+                            && body.length() == 4 && result.length() == 2 && "refused".equals(result.opt("outcome"))
+                            && "unsupported".equals(result.opt(contract.getValue())),
+                    "wrong refusal fields for the v2 " + contract.getKey() + " command");
+        }
+    }
+
+    static void ownerlessStopWhenPolicyIsUnavailable() throws Exception {
+        List<FakeCore.PolicyRead> unavailable = List.of(() -> null, () -> {
+            throw new IOException("fixture lost the Stop policy response");
+        });
+        for (FakeCore.PolicyRead failure : unavailable) {
+            try (var fixture = new Fixture()) {
+                fixture.result = new CompletableFuture<>();
+                fixture.core.commands = List.of(GOOD);
+                var drive = fixture.open();
+                var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2,
+                        NOW.plusSeconds(25)), fixture.recipient);
+                Work work = fixture.work.poll(2, TimeUnit.SECONDS);
+                check(work != null && work.active().getAsBoolean(), "test did not reach the kit");
+                fixture.core.stopPolicy = failure;
+                fixture.gateway.checkStop();
+                check(fixture.stops.poll(2, TimeUnit.SECONDS) != null
+                                && fixture.stops.poll(2, TimeUnit.SECONDS) != null,
+                        "missing Stop policy left a kit host running");
+                check(!drive.active() && !lookup.active() && !work.active().getAsBoolean()
+                                && fixture.core.closed.get() == 1,
+                        "unverified Stop left local authority or Realtime open");
+                fixture.result.complete(Outcome.done(put(new JSONObject(), "kind", "ack")));
+                check(fixture.core.uploads.poll(200, TimeUnit.MILLISECONDS) == null, "a result escaped Stop");
+
+                fixture.core.stopPolicy = null;
+                fixture.core.commands = List.of();
+                try (var newApproval = fixture.open()) {
+                    check(newApproval.active(), "an unverified push permanently revoked the current epoch");
+                }
+            }
+        }
+    }
+
     static void stopWakeDuringPolicyReadIsChecked() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.result = new CompletableFuture<>();
@@ -284,9 +333,12 @@ public final class CommandGatewayTest {
     }
 
     static final class FakeCore implements Backend {
+        @FunctionalInterface
+        interface PolicyRead { Policy read() throws IOException; }
+
         volatile List<Queued> commands = List.of();
         volatile Policy policy = GOOD_POLICY;
-        volatile java.util.function.Supplier<Policy> stopPolicy;
+        volatile PolicyRead stopPolicy;
         volatile Authority authority = new Authority(GOOD_POLICY, GOOD_SESSION, GOOD_GRANT);
         volatile UnaryOperator<Claimed> mutate = value -> value;
         volatile java.util.function.Function<Queued, Claimed> claim = command -> mutate.apply(new Claimed(command.id(),
@@ -299,9 +351,10 @@ public final class CommandGatewayTest {
         volatile boolean loseFirstResponse;
         final LinkedBlockingQueue<SignedDeviceResult> uploads = new LinkedBlockingQueue<>();
         public boolean signedIn(Phone phone) { return PHONE.equals(phone); }
-        public Policy policy(Phone phone) {
+        public Policy policy(Phone phone) throws IOException {
             var lookup = stopPolicy;
-            return lookup != null && "lemma-gateway-stop".equals(Thread.currentThread().getName()) ? lookup.get() : policy;
+            return lookup != null && "lemma-gateway-stop".equals(Thread.currentThread().getName())
+                    ? lookup.read() : policy;
         }
         public List<Queued> pending(Phone phone) { return commands; }
         public Authority authority(Phone phone, Queued command, Permit local) { return authority; }

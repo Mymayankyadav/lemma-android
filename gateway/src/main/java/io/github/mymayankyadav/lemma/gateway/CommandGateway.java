@@ -214,15 +214,16 @@ public final class CommandGateway implements AutoCloseable {
     private void verifyStops() {
         try {
             while (stopPending.getAndSet(false) && !closed) {
+                Policy policy = null;
                 try {
-                    if (backend.signedIn(phone)) {
-                        Policy policy = backend.policy(phone);
-                        if (policy != null) {
-                            stop(policy.enabled() ? policy.epoch() - 1 : policy.epoch());
-                        }
-                    }
-                } catch (IOException ignored) {
-                    // A missed notification cannot authorize work. Each command checks Core independently.
+                    if (backend.signedIn(phone)) policy = backend.policy(phone);
+                } catch (IOException | RuntimeException unavailable) {
+                    // Fall back to closing the local windows if Core cannot confirm the owner's epoch.
+                }
+                if (policy == null) {
+                    for (Window window : windowSnapshot()) window.close();
+                } else {
+                    stop(policy.enabled() ? policy.epoch() - 1 : policy.epoch());
                 }
             }
         } finally {
@@ -259,10 +260,7 @@ public final class CommandGateway implements AutoCloseable {
     private void drain() {
         try {
             while (dirty.getAndSet(false) && !closed) {
-                List<Window> active;
-                synchronized (lock) {
-                    active = new ArrayList<>(windows);
-                }
+                List<Window> active = windowSnapshot();
                 for (Window window : active) {
                     if (!window.active() || !backend.signedIn(phone)) window.close();
                 }
@@ -296,6 +294,12 @@ public final class CommandGateway implements AutoCloseable {
         } finally {
             draining.set(false);
             if (dirty.get() && !closed) wake();
+        }
+    }
+
+    private List<Window> windowSnapshot() {
+        synchronized (lock) {
+            return new ArrayList<>(windows);
         }
     }
 

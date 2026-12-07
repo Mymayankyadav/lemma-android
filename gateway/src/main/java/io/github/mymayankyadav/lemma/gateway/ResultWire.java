@@ -17,6 +17,10 @@ final class ResultWire {
         put(result, "completed_at", now.truncatedTo(ChronoUnit.SECONDS).toString());
         if (command.protocol() == 2) {
             JSONObject payload = outcome.payload();
+            if (command.kind() == CommandGateway.Kind.TAB && "refused".equals(outcome.status())) {
+                // Tab and lookup refusals use different fields in the v2 contracts.
+                payload = put(new JSONObject(), "reason", payload.opt("code"));
+            }
             put(payload, "outcome", outcome.status());
             put(result, "result", payload);
         } else {
