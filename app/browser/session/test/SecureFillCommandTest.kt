@@ -75,7 +75,7 @@ internal object SecureFillCommandTest {
         var deliveredSignature: ByteArray? = null
         val host = SecureFill(
             { requested, _ ->
-                check(requested == origin && fence.active())
+                check(requested == origin && fence.active)
                 calls += "source"
                 CompletableFuture.completedFuture(ReceivedCode(origin, "Lemma fixture", arrival, smsDigits))
             },
@@ -127,7 +127,7 @@ internal object SecureFillCommandTest {
                     override val boxes = expectedDigits.length
                     override fun isCurrent() = CompletableFuture.completedFuture(true)
                     override fun typeCode(digits: CodeDigits, input: SecureInput): CompletionStage<Boolean> {
-                        check(fence.active() && input.beginDelivery() == 60_000L)
+                        check(fence.active && input.beginDelivery() == 60_000L)
                         check(digits.size == boxes && expectedDigits.indices.all { digits.digitAt(it) == expectedDigits[it].digitToInt() })
                         calls += "native"
                         return CompletableFuture.completedFuture(true)
@@ -172,7 +172,7 @@ internal object SecureFillCommandTest {
         val receipt = result.join().single()
         check(event.action == "secure_fill" && receipt.action == event.action)
         check(receipt.outcome == expected && event.outcome == expected)
-        check(smsDigits.all { it == '\u0000' } && !fence.active())
+        check(smsDigits.all { it == '\u0000' } && !fence.active)
         val proof = ApprovalAuditProof.fromEvent(event)
         if (expected == StepOutcome.FILLED) {
             val digest = MessageDigest.getInstance("SHA-256").digest(checkNotNull(signedFrame))

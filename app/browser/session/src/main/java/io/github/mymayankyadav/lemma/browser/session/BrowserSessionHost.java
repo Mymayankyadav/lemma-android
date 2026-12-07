@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 
 /** Owns the supervised window on the activity thread. Losing visibility revokes it before any I/O. */
 public final class BrowserSessionHost implements AutoCloseable {
@@ -70,6 +71,10 @@ public final class BrowserSessionHost implements AutoCloseable {
         CompletionStage<UUID> approveAttach(UUID session, String reference, UUID request, UUID client);
         Lease connect(Permit permit, CommandGateway.Recipient kit);
         void pause(UUID session, Pause reason);
+        default void sessionEnded(UUID session) {}
+        default void bindSiteAccessOwner(BooleanSupplier present) {}
+        default boolean siteAccessAuthenticating() { return false; }
+        default boolean siteAccessObscuresPage() { return false; }
         default void cancelPending() {}
         /** Stops the account's active windows locally before issuing Core Stop. */
         void stop();
@@ -213,7 +218,10 @@ public final class BrowserSessionHost implements AutoCloseable {
                             return;
                         }
                         try {
-                            var answer = kit.execute(work);
+                            // Keep this predicate live for every later native effect of an admitted command.
+                            var guarded = new Work(work.command(), work.claim(), work.permit(), () ->
+                                    work.active().getAsBoolean() && !gateway.siteAccessObscuresPage());
+                            var answer = kit.execute(guarded);
                             result.whenComplete((ignored, failure) -> {
                                 if (result.isCancelled()) ui.execute(() -> {
                                     if (running == started) pause(Pause.COMMAND_ENDED);
@@ -239,6 +247,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                         if (running == started && !stopping) {
                             pendingAttachRequest = null;
                             detach(started, false, true);
+                            gateway.sessionEnded(started.permit().session());
                             surface.paused(Pause.EXPIRED);
                         }
                     });
@@ -267,7 +276,8 @@ public final class BrowserSessionHost implements AutoCloseable {
     }
 
     private boolean mayRoute(Started started, Work work) {
-        return running == started && surface.visibleAndUnlocked() && started.permit().equals(work.permit())
+        return running == started && surface.visibleAndUnlocked() && !gateway.siteAccessObscuresPage()
+                && started.permit().equals(work.permit())
                 && approvals.allows(started.permit()) && work.active().getAsBoolean();
     }
 

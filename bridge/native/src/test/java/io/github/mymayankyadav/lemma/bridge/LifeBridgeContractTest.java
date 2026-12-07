@@ -7,6 +7,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.getcapacitor.Bridge;
 import com.getcapacitor.JSExport;
+import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginHandle;
@@ -108,6 +109,7 @@ public final class LifeBridgeContractTest {
         String headerMarker = "\nwindow.Capacitor.PluginHeaders = ";
         Set<String> expected = new HashSet<>();
         for (LifeBridge.Method method : LifeBridge.Method.values()) expected.add(method.wireName());
+        expected.addAll(List.of("siteAccessList", "siteAccessRevoke"));
         for (var plugin : List.of(LifeBridgeFacade.class, LifeBridgePlugin.class)) {
             PluginHandle handle = indexMethods.newInstance(plugin, null);
             String script = JSExport.getPluginJS(List.of(handle));
@@ -145,6 +147,47 @@ public final class LifeBridgeContractTest {
             LifeBridgeFacade.class.getMethod(method.wireName(), PluginCall.class).invoke(facade, (PluginCall) null);
         }
         assertEquals(Arrays.asList(LifeBridge.Method.values()), forwarded);
+    }
+
+    @Test
+    public void siteAccessPromisesUseTheSameWorkspaceAndValidateTheOwnerSettingsRequest() throws Exception {
+        String owner = "63000000-0000-4000-8000-000000000001";
+        var list = new JSObject().put("expected_owner", owner);
+        var revoke = new JSObject("""
+                {"expected_owner":"63000000-0000-4000-8000-000000000001",
+                 "operation_id":"63000000-0000-4000-8000-000000000002","revoked_from":"phone",
+                 "target":{"kind":"installed","origin":"https://reading.fixture.invalid"}}
+                """);
+        for (var plugin : List.of(new LifeBridgeFacade(), new LifeBridgePlugin())) {
+            var listWithoutOwner = new SiteSettingsReply("siteAccessList", new JSObject());
+            var webRevoke = new SiteSettingsReply("siteAccessRevoke", new JSObject(revoke.toString()).put("revoked_from", "web"));
+            var validList = new SiteSettingsReply("siteAccessList", list);
+            var validRevoke = new SiteSettingsReply("siteAccessRevoke", revoke);
+            plugin.siteAccessList(listWithoutOwner);
+            plugin.siteAccessRevoke(webRevoke);
+            plugin.siteAccessList(validList);
+            plugin.siteAccessRevoke(validRevoke);
+            listWithoutOwner.check("invalid_request");
+            webRevoke.check("invalid_request");
+            validList.check("unsupported");
+            validRevoke.check("unsupported");
+        }
+    }
+
+    private static final class SiteSettingsReply extends PluginCall {
+        private final List<JSObject> results = new ArrayList<>();
+
+        SiteSettingsReply(String method, JSObject request) {
+            super(null, "LemmaLife", "site-access-contract", method, request);
+        }
+
+        @Override public void resolve(JSObject result) { results.add(result); }
+
+        void check(String error) {
+            assertEquals(1, results.size());
+            assertEquals(Boolean.FALSE, results.get(0).opt("ok"));
+            assertEquals(error, results.get(0).opt("error"));
+        }
     }
 
     @Test

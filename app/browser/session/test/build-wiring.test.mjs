@@ -72,7 +72,8 @@ test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive t
     assert.match(host, /policy = if \(supervised\) policy\.withSecureFill\(BrowserPorts\.secureFill \{ ports \}\) else policy/);
     assert.match(host, /approvalAuthority = if \(supervised\) BrowserPorts\.approvalAuthority \{ ports \} else null/);
     // Watch uses the same Gecko seat but a Watch permit cannot own Drive ports.
-    assert.match(binding, /fun current\(\): Boolean = !revoked && ownerPaymentCurrent\(\)/);
+    assert.match(binding, /fun current\(\): Boolean = !revoked && ownerPaymentCurrent\(\) && !siteAccessObscuresPage\(\)/);
+    assert.match(binding, /\{ prepared\.policy\.siteAccess\?\.obscuresPage\(\) == true \}/);
     assert.match(binding, /fun ownerPaymentCurrent\(\): Boolean = enabled\(\) && permit\.mode\(\) == Mode\.DRIVE/);
     assert.match(binding, /bindings\[context\]\?\.takeIf \{ it\.current\(\) \}/);
     assert.match(host, /private var paymentBinding = BrowserSecureFillBinding\.current\(activity\)/);
@@ -102,6 +103,26 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/RetainedSessionSeat.kt',
         'app/browser/session/kit-guard.patch',
         'app/browser/session/kit-pages.patch',
+        'app/browser/session/kit-site-access.patch',
+        'app/browser/session/kit-site-access-visibility.patch',
+        'app/browser/session/kit-site-access-navigation.patch',
+        'app/browser/session/kit-owner-open.patch',
+        'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
+        'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
+        'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessBinding.kt',
+        'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessTransport.kt',
+        'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessHistoryDialog.kt',
+        'app/browser/src/canary/AndroidManifest.xml',
+        'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser/SiteAccessSettingsProvider.java',
+        'app/browser/src/canary/res/values/site_access.xml',
+        'bridge/native/src/main/java/io/github/mymayankyadav/lemma/bridge/LifeBridgePlugin.java',
+        'android/app/src/main/java/io/github/mymayankyadav/lemma/bridge/LifeBridgeFacade.java',
+        'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess/SiteAccessCoordinator.java',
+        'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess/SiteAccessApprovalSheet.java',
+        'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess/SiteGrantStore.java',
+        'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess/AndroidSiteGrantStore.java',
+        'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess/AndroidSiteAccessAudit.java',
+        'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/gateway/keys/AndroidSiteGrantSigner.java',
         'app/lookup/src/main/java/io/github/mymayankyadav/lemma/lookup/LookupService.java',
         'app/lookup/src/main/AndroidManifest.xml',
     ]) assert.ok(entries.has(path), `shipping archive omitted ${path}`);

@@ -110,6 +110,7 @@ public final class BrowserSessionHostTest {
             fake.recipient.stopped();
             check(fake.kitEnded && !fake.connected && !fake.keepOn && fake.stopCalls == 0,
                     "gateway revocation must dispose the seat without issuing another Stop");
+            check(SID.equals(fake.endedSession), "gateway revocation must release session site access");
         }
     }
 
@@ -789,7 +790,7 @@ public final class BrowserSessionHostTest {
         int resumeCalls, startCalls, cancelPendingCalls, connectCalls, screenOnCalls, stopCalls;
         int needsUpdateCalls, attachNeedsUpdateCalls, attachApprovalCalls;
         AccessRequest reviewedAttach;
-        UUID approvedRequest, approvedClient, approvedSession;
+        UUID approvedRequest, approvedClient, approvedSession, endedSession;
         final UUID attachGrant = UUID.randomUUID();
         CompletableFuture<UUID> attachReply = CompletableFuture.completedFuture(attachGrant);
         String approvedReference;
@@ -843,6 +844,7 @@ public final class BrowserSessionHostTest {
             };
         }
         public void pause(UUID id, Pause reason) { markedPaused = id.equals(SID); }
+        public void sessionEnded(UUID id) { endedSession = id; }
         public void cancelPending() { cancelPendingCalls++; }
         public void stop() {
             stopCalls++;

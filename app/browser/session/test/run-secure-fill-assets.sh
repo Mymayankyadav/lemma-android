@@ -11,6 +11,11 @@ pin=$(< "$test_dir/../../kit.sha")
 kit=$(bash "$test_dir/../prepare-kit.sh" "$fixture/kit-cache" --offline)
 mkdir -p "$fixture"/{installed,upstream}/browser-core "$fixture/installed/guard-extension" "$fixture/tmp"
 git -C "$LEMMA_BROWSER_KIT_REPOSITORY" archive "$pin" secure-fill guard-extension/pagemap     | tar -xf - -C "$fixture/upstream"
+# A20's owner-open adapter has two page-map changes in the embedded host.
+git -C "$fixture/upstream" apply \
+    --include='guard-extension/pagemap/lemma-page-map/bridge.js' \
+    --include='guard-extension/pagemap/lemma-page-map/owned-request.js' \
+    "$test_dir/../kit-owner-open.patch"
 ln -s "$kit/secure-fill" "$fixture/installed/secure-fill"
 ln -s "$kit/guard-extension/pagemap" "$fixture/installed/guard-extension/pagemap"
 
@@ -33,4 +38,4 @@ done
 assets=browser-core/build/generated/b23/assets
 diff -r "$fixture/installed/$assets" "$fixture/upstream/$assets"
 count=$(find "$fixture/installed/$assets" -type f | wc -l)
-printf 'Installed secure-fill assets match the pinned Kit byte for byte (%s files)\n' "$count"
+printf 'Installed secure-fill assets match the pinned Kit with the owner-open adapter (%s files)\n' "$count"

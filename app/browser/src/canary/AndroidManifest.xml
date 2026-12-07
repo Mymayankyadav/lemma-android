@@ -7,5 +7,10 @@
             android:exported="false"
             android:persistableMode="persistNever"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <provider
+            android:name="io.github.mymayankyadav.lemma.browser.SiteAccessSettingsProvider"
+            android:authorities="${applicationId}.lemma.siteaccess"
+            android:enabled="@bool/lemma_site_access_enabled"
+            android:exported="false" />
     </application>
 </manifest>

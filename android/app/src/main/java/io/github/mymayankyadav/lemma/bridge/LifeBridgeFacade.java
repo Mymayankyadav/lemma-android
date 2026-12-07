@@ -1,6 +1,9 @@
 package io.github.mymayankyadav.lemma.bridge;
 
 import android.app.Activity;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Bundle;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -9,14 +12,22 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import io.github.mymayankyadav.lemma.AndroidAppSecurity;
 import io.github.mymayankyadav.lemma.AppSecurityBridge;
+import io.github.mymayankyadav.lemma.SessionStore;
 import io.github.mymayankyadav.lemma.WorkspaceBridgeAccess;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
 import io.github.mymayankyadav.lemma.lifedata.PhoneDataProvider;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Installed Life bridge surface for the Android workspace. */
@@ -27,6 +38,13 @@ public class LifeBridgeFacade extends Plugin {
     private static final String[] CAPABILITIES = {"browser", "browserWatch", "browserDrive", "lookups",
         "health", "usage", "imap", "memorySignals", "approvals", "deviceRevocation", "rulesSigning",
         "activityIntake", "moneyIntake"};
+    private static final String SITE_ACCESS_LIST = "siteAccessList";
+    private static final String SITE_ACCESS_REVOKE = "siteAccessRevoke";
+    private final ExecutorService siteSettings = Executors.newFixedThreadPool(2, task -> {
+        Thread thread = new Thread(task, "lemma-site-access-bridge");
+        thread.setDaemon(true);
+        return thread;
+    });
     private volatile boolean destroyed;
 
     protected void invoke(String method, PluginCall call) {
@@ -36,9 +54,109 @@ public class LifeBridgeFacade extends Plugin {
             case "confirmAppLock" -> AppSecurityBridge.confirmAppLock(bridge, call);
             case "lifeCapabilities" -> resolveCapabilities(bridge, call);
             case "browserOpen" -> resolveBrowserOpen(bridge, call);
+            case SITE_ACCESS_LIST, SITE_ACCESS_REVOKE -> resolveSiteAccess(bridge, method, call);
             case "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
                     "mailImapStatus", "mailImapConnect" -> resolvePhoneData(bridge, method, call);
             default -> call.resolve(failure("unsupported"));
+        }
+    }
+
+    static boolean isSiteAccessMethod(String method) {
+        return SITE_ACCESS_LIST.equals(method) || SITE_ACCESS_REVOKE.equals(method);
+    }
+
+    private void resolveSiteAccess(Bridge bridge, String method, PluginCall call) {
+        var request = call.getData();
+        if (!validSiteAccessRequest(method, request)) {
+            call.resolve(failure("invalid_request"));
+            return;
+        }
+        String owner = request.optString("expected_owner");
+        String arguments = request.toString();
+        AtomicBoolean completed = new AtomicBoolean();
+        Consumer<JSObject> reply = result -> {
+            if (completed.compareAndSet(false, true)) call.resolve(result);
+        };
+        withWorkspace(bridge, (activity, current) -> {
+            if (!AndroidAppSecurity.featureEnabled(activity)) {
+                reply.accept(failure("unsupported"));
+                return;
+            }
+            String session = siteAccessSession(SessionStore.load(activity), owner);
+            if (session == null || destroyed || !current.getAsBoolean()) {
+                reply.accept(failure("state_changed"));
+                return;
+            }
+            Context app = activity.getApplicationContext();
+            siteSettings.execute(() -> {
+                JSObject result = callSiteAccess(app, method, owner, session, arguments);
+                activity.runOnUiThread(() -> reply.accept(!destroyed && current.getAsBoolean()
+                        ? result : failure("state_changed")));
+            });
+        }, reason -> reply.accept(failure(reason)));
+    }
+
+    static boolean validSiteAccessRequest(String method, JSONObject request) {
+        if (request == null || !canonicalUuid(request.opt("expected_owner"))) return false;
+        if (SITE_ACCESS_LIST.equals(method)) return request.length() == 1;
+        if (!SITE_ACCESS_REVOKE.equals(method) || request.length() != 4
+                || !canonicalUuid(request.opt("operation_id")) || !"phone".equals(request.opt("revoked_from"))) return false;
+        var target = request.optJSONObject("target");
+        if (target == null || target.length() != 2) return false;
+        return switch (target.optString("kind")) {
+            case "grant" -> target.opt("grant_id") instanceof String id && id.matches("[a-z0-9_-]{1,64}");
+            case "installed" -> target.opt("origin") instanceof String origin && exactHttpsOrigin(origin);
+            default -> false;
+        };
+    }
+
+    private static boolean exactHttpsOrigin(String value) {
+        try {
+            var origin = URI.create(value);
+            return value.length() <= 300 && "https".equals(origin.getScheme()) && origin.getHost() != null
+                    && origin.getRawUserInfo() == null && origin.getPort() != 443 && origin.getPort() <= 65535
+                    && value.equals("https://" + origin.getRawAuthority());
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
+    private static boolean canonicalUuid(Object value) {
+        try {
+            return value instanceof String id && UUID.fromString(id).toString().equals(id);
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
+    static String siteAccessSession(SessionStore.Session session, String owner) {
+        if (session == null || !owner.equals(session.ownerId)) return null;
+        try {
+            String[] parts = session.accessToken.split("\\.", -1);
+            if (parts.length != 3) return null;
+            var claims = new JSONObject(new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8));
+            var auth = claims.opt("session_id");
+            return owner.equals(claims.opt("sub")) && canonicalUuid(auth) ? (String) auth : null;
+        } catch (JSONException | IllegalArgumentException malformed) {
+            return null;
+        }
+    }
+
+    private static JSObject callSiteAccess(Context app, String method, String owner, String authSession, String arguments) {
+        try {
+            var uri = Uri.parse("content://" + app.getPackageName() + ".lemma.siteaccess");
+            var input = new Bundle();
+            input.putString("request", arguments);
+            var response = app.getContentResolver().call(uri, method, authSession, input);
+            String body = response == null ? null : response.getString("reply");
+            if (body == null) return failure("unavailable");
+            var result = new JSObject(body);
+            return Boolean.TRUE.equals(result.opt("ok")) && owner.equals(result.opt("owner_id"))
+                    ? result : failure("unavailable");
+        } catch (IllegalArgumentException absent) {
+            return failure("unsupported");
+        } catch (JSONException | RuntimeException unavailable) {
+            return failure("unavailable");
         }
     }
 
@@ -196,6 +314,7 @@ public class LifeBridgeFacade extends Plugin {
     @Override
     protected void handleOnDestroy() {
         destroyed = true;
+        siteSettings.shutdownNow();
         Bridge bridge = getBridge();
         if (bridge != null) AndroidAppSecurity.cancelAppLock(bridge.getActivity());
         super.handleOnDestroy();
@@ -209,6 +328,16 @@ public class LifeBridgeFacade extends Plugin {
     @PluginMethod
     public void browserOpen(PluginCall call) {
         invoke("browserOpen", call);
+    }
+
+    @PluginMethod
+    public void siteAccessList(PluginCall call) {
+        invoke(SITE_ACCESS_LIST, call);
+    }
+
+    @PluginMethod
+    public void siteAccessRevoke(PluginCall call) {
+        invoke(SITE_ACCESS_REVOKE, call);
     }
 
     @PluginMethod

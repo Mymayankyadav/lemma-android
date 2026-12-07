@@ -13,6 +13,7 @@ import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decis
 import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.guard.NetworkAudit
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Decision
@@ -37,6 +38,7 @@ internal class BrowserSessionPolicy private constructor(
     private val snapshot: BrowserRuleSnapshot,
     private val journal: BrowserSessionAudit,
     private val passkeys: BrowserSafetyPolicy,
+    val siteAccess: SiteAccessBinding.Binding?,
 ) {
     val audit = DriveAudit { event ->
         journal.record(session.toString(), event.kind.name, event.outcome.name, ApprovalAuditProof.fromEvent(event))
@@ -53,12 +55,16 @@ internal class BrowserSessionPolicy private constructor(
 
     fun permitsRead(origin: Origin): Boolean {
         val rules = inputs(origin, ActionClass.READ)
-        return engine.evaluate(rules.request, rules.site, rules.session) in setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+        return InstalledRuleEvaluation.evaluate(engine, rules.request, rules.site, rules.session, rules.relaxation) in
+            setOf(Decision.ALLOW, Decision.SESSION_ONLY)
     }
 
     fun classify(target: StepTarget): ActionClass? = classifyBrowserTarget(target)
 
     private fun scoped(origin: Origin, action: ActionClass, scope: RuleScope): ScopedRule? {
+        if (scope == RuleScope.SITE && siteAccess?.installedSiteBlocked(origin.value) == true) {
+            return ScopedRule(owner, origin, action, scope, null, Decision.BLOCKED)
+        }
         if (action.requiresPasskey) {
             if (scope == RuleScope.SESSION) return null
             return ScopedRule(owner, origin, action, scope, null,
@@ -75,7 +81,7 @@ internal class BrowserSessionPolicy private constructor(
 
     companion object {
         fun load(context: Context, gateway: AndroidLifeGateway, connection: Connection, session: UUID,
-                 setup: Setup): BrowserSessionPolicy {
+                 setup: Setup, openSiteAccess: (RuleDefaults, RuleStore) -> SiteAccessBinding.Binding?): BrowserSessionPolicy {
             val defaults = RuleDefaults.bundled()
             check(defaults.revision == connection.defaultsRevision())
             val engine = RuleEngine(defaults, passkeyEnabled = BrowserSafetySettings.featureEnabled(context))
@@ -98,8 +104,10 @@ internal class BrowserSessionPolicy private constructor(
             val response = gateway.rules(connection)
             val safety = runCatching { BrowserSafetyPolicy.parse(response.policy(), session, defaults.revision) }
                 .getOrDefault(BrowserSafetyPolicy.denied())
-            return BrowserSessionPolicy(engine, owner, phone, session, preset,
-                BrowserRuleSnapshot.importPolicy(response, session, defaults.revision, stores, observation), journal, safety)
+            val snapshot = BrowserRuleSnapshot.importPolicy(response, session, defaults.revision, stores, observation)
+            val siteAccess = openSiteAccess(defaults, stores)
+            return BrowserSessionPolicy(siteAccess?.engine ?: engine, owner, phone, session, preset, snapshot, journal, safety, siteAccess)
+                .also { if (siteAccess != null) InstalledRuleEvaluation.bindOriginInputs(it.engine, it::inputs) }
         }
 
         fun origin(uri: URI): Origin? = SessionPage.origin(uri)

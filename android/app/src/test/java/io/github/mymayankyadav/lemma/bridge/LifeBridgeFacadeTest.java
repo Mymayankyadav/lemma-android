@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.bridge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
@@ -12,8 +13,10 @@ import com.getcapacitor.Bridge;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import io.github.mymayankyadav.lemma.R;
+import io.github.mymayankyadav.lemma.SessionStore;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -99,6 +102,29 @@ public class LifeBridgeFacadeTest {
         assertEquals(2, browser.body.length());
         assertEquals(Boolean.FALSE, browser.body.get("ok"));
         assertEquals("unsupported", browser.body.getString("error"));
+    }
+
+    @Test public void siteAccessSettingsIsOffWhenOnlyTheBrowserIsEnabled() {
+        String owner = "63000000-0000-4000-8000-000000000001";
+        var facade = new FixtureFacade(new RecordingActivity(false, true, "ready"), "current");
+        var response = new Reply("siteAccessList", new JSObject().put("expected_owner", owner));
+        facade.siteAccessList(response);
+        assertEquals(1, response.count);
+        assertEquals(Boolean.FALSE, response.body.opt("ok"));
+        assertEquals("unsupported", response.body.opt("error"));
+    }
+
+    @Test public void siteAccessSettingsBindsTheExpectedOwnerToTheCapturedAppSession() throws Exception {
+        String owner = "63000000-0000-4000-8000-000000000001";
+        String otherOwner = "63000000-0000-4000-8000-000000000002";
+        String id = "63000000-0000-4000-8000-000000000003";
+        var claims = new JSONObject().put("sub", owner).put("session_id", id);
+        var captured = new SessionStore.Session("https://example.invalid", "key", "e30."
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(claims.toString().getBytes(StandardCharsets.UTF_8))
+                + ".signature", Long.MAX_VALUE, owner, "fixture");
+        assertEquals(id, LifeBridgeFacade.siteAccessSession(captured, owner));
+        assertNull(LifeBridgeFacade.siteAccessSession(captured, otherOwner));
+        assertNull(LifeBridgeFacade.siteAccessSession(null, owner));
     }
 
     private static final class FixtureFacade extends LifeBridgeFacade {

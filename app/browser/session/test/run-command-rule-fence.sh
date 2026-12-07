@@ -39,6 +39,7 @@ kotlinc -jvm-target 17 -cp "$classes/java:$LEMMA_JSON_JAR" -d "$classes/kotlin" 
     "$kit/agent/DriveStep.kt" "$kit/agent/DriveRulePolicy.kt" "$kit/agent/StepRunner.kt" "$kit/agent/RequestApprovalLease.kt" \
     "$kit/agent/approval/"*.kt "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \
     "$kit/agent/payment/PaymentHandover.kt" "$classes/PaymentBandStop.kt" \
+    "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$session_sources/CommandRuleFence.kt" "$session_sources/SessionPage.kt" \
     "$session_sources/BrowserSessionTarget.kt" "$session_sources/RetainedSessionSeat.kt" \
     "$secure_fill_sources/"{SecureFillFrame,ApprovalAuditProof}.kt \

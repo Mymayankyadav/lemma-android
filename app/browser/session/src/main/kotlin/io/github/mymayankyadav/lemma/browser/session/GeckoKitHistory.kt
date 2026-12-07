@@ -7,6 +7,7 @@ import org.lemma.browser.agent.DriveAuditEvent
 import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.StepKind
 import org.lemma.browser.agent.StepOutcome
+import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Origin
@@ -37,7 +38,7 @@ class GeckoKitHistory(
             request.ownerId != work.command().owner().toString() ||
             request.phoneId != work.command().device().toString() ||
             request.sessionId != work.permit().session().toString()
-        ) false else when (engine.evaluate(request, rules.site, rules.session, rules.relaxation)) {
+        ) false else when (InstalledRuleEvaluation.evaluate(engine, request, rules.site, rules.session, rules.relaxation)) {
             Decision.ALLOW -> true
             Decision.SESSION_ONLY -> rules.approvedInSetup
             else -> false

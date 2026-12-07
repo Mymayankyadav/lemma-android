@@ -31,6 +31,7 @@ import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.agent.TargetRect
 import org.lemma.browser.agent.approval.ApprovalDetails
 import org.lemma.browser.agent.approval.ApprovalRequestCommitment
+import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Preset
@@ -60,6 +61,7 @@ object CommandRuleFenceTest {
         val claim = Claimed(id, phone, session, 1, Kind.ACT, now, expires, "nonce", JSONObject())
         val work = Work(command, claim, Permit(Mode.DRIVE, session, client, grant, 7, expires)) { live.get() }
         val fence = CommandRuleFence()
+        check(fence.idle)
         val defaults = RuleDefaults.bundled()
         val engine = RuleEngine(defaults, passkeyEnabled = true)
         val rules = fence.policy(engine, { origin, action ->
@@ -68,6 +70,7 @@ object CommandRuleFenceTest {
         }, classifyTarget = ::classifyBrowserTarget)
         val policy = DriveRulePolicy(rules.engine, rules.rules, rules.expectedScriptWrite, rules.classifyTarget)
         trustedMetadataOnlyForBoundClick(work, engine, defaults.revision)
+        siteAccessOnlyForBoundCommand(work, engine, defaults.revision)
 
         // Session setup and attach can succeed for an ordinary selected HTTPS page. That is not
         // authority to bypass the pinned defaults: actual AI reads and steps remain denied.
@@ -83,6 +86,7 @@ object CommandRuleFenceTest {
         check(engine.evaluate(read(selectedOrigin)) == Decision.BLOCKED)
         check(engine.evaluate(read(fixtureOrigin)) == Decision.SESSION_ONLY)
         fence.run(work) {
+            check(fence.active && !fence.idle)
             check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1", selectedPage)) == StepPermission.Block)
             check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1",
                 URI("https://general.fixture.invalid/"))) == StepPermission.Allow)
@@ -100,6 +104,7 @@ object CommandRuleFenceTest {
                     is StepPermission.YourTurn) { "A sensitive editor lost its owner handover" }
             CompletableFuture.completedFuture(Unit)
         }.join()
+        check(fence.idle && !fence.active)
 
         val first = DriveStep.Scroll(ScrollDirection.DOWN)
         val second = DriveStep.Scroll(ScrollDirection.UP)
@@ -161,6 +166,39 @@ object CommandRuleFenceTest {
         SecureFillCommandTest.runAll(work, defaults)
         RetainedSessionSeatTest.runAll()
         println("A8_COMMAND_RULE_FENCE_PASS")
+    }
+
+    private fun siteAccessOnlyForBoundCommand(work: Work, engine: RuleEngine, revision: String) {
+        val fence = CommandRuleFence()
+        val live = AtomicBoolean(true)
+        val bound = Work(work.command(), work.claim(), work.permit()) { live.get() }
+        val origin = checkNotNull(SessionPage.origin(URI("https://general.fixture.invalid/")))
+        val request = RuleRequest(work.command().owner().toString(), work.command().device().toString(),
+            work.permit().session().toString(), revision, origin, ActionClass.NAVIGATE, Preset.STANDARD)
+        val inputs = { _: org.lemma.browser.rules.Origin, _: ActionClass -> DriveRuleInputs(request) }
+        var asks = 0
+        InstalledRuleEvaluation.bind(engine, { _, evaluated, _, _, _, forStep ->
+            check(evaluated == request && forStep)
+            asks++
+            Decision.BLOCKED
+        }, { false }, { true })
+        InstalledRuleEvaluation.bindOriginInputs(engine, inputs)
+        try {
+            fence.requestSiteAccess(engine, origin, inputs)
+            fence.run(bound) {
+                fence.requestSiteAccess(engine, origin, inputs)
+                fence.requestSiteAccess(engine, origin) { _, _ -> DriveRuleInputs(request.copy(phoneId = "wrong-phone")) }
+                fence.requestSiteAccess(engine, origin) { _, _ ->
+                    live.set(false)
+                    DriveRuleInputs(request)
+                }
+                CompletableFuture.completedFuture(Unit)
+            }.join()
+            fence.requestSiteAccess(engine, origin, inputs)
+            check(asks == 1) { "Only the current command can ask for access to its exact destination" }
+        } finally {
+            InstalledRuleEvaluation.unbind(engine)
+        }
     }
 
     private fun trustedMetadataOnlyForBoundClick(work: Work, engine: RuleEngine, revision: String) {

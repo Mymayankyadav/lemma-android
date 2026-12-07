@@ -9,6 +9,7 @@ import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.rules.RuleEngine
@@ -21,6 +22,8 @@ import java.util.concurrent.atomic.AtomicReference
 internal class CommandRuleFence {
     private class Bound(val work: Work, val steps: List<DriveStep>)
     private val bound = AtomicReference<Bound?>()
+    val idle: Boolean get() = bound.get() == null
+    val active: Boolean get() = bound.get()?.let(::current) == true
 
     /** Identifiers needed to look up an owner-trusted plan. No page text or form fields cross this boundary. */
     internal data class ApprovalTarget(val command: UUID, val rule: RuleRequest, val element: ElementRef, val tabId: String)
@@ -38,8 +41,6 @@ internal class CommandRuleFence {
             return plan.takeIf { approvalTarget(context) == target }
         }
     }
-
-    fun active(): Boolean = bound.get()?.let(::current) == true
 
     fun <T> run(work: Work, steps: List<DriveStep> = emptyList(), execute: () -> CompletableFuture<T>): CompletableFuture<T> {
         val call = Bound(work, steps.toList())
@@ -100,4 +101,12 @@ internal class CommandRuleFence {
     }
 
     private fun current(call: Bound): Boolean = bound.get() === call && call.work.active().asBoolean
+
+    /** Preparation may discover a destination before DriveRulePolicy runs. Only a live command may ask. */
+    fun requestSiteAccess(engine: RuleEngine, origin: Origin, inputs: (Origin, ActionClass) -> DriveRuleInputs?) {
+        if (!InstalledRuleEvaluation.siteAccessEnabled(engine)) return
+        val call = bound.get() ?: return
+        val rule = boundInputs(call, origin, ActionClass.NAVIGATE, inputs) ?: return
+        InstalledRuleEvaluation.evaluate(engine, rule.request, rule.site, rule.session, rule.relaxation, forStep = true)
+    }
 }

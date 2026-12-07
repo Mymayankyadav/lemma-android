@@ -29,6 +29,7 @@ class GeckoKitCommands(
     override fun execute(work: Work): CompletableFuture<Outcome> {
         if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
         val seat = guardedSeat() ?: return completed(Outcome.refused("offline"))
+        if (seat.ownerOpening) return completed(Outcome.refused("owner_required"))
         val args = work.claim().args()
         return try {
             when (work.command().kind()) {

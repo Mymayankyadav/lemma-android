@@ -9,6 +9,7 @@ sources="$here/../src/main/kotlin/io/github/mymayankyadav/lemma/browser/securefi
 mapfile -d '' -t rules < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
 kotlinc -jvm-target 17 -cp "$LEMMA_JSON_JAR" -d "$classes" \
     "${rules[@]}" "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease}.kt \
+    "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$kit/agent/approval/"*.kt "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \
     "$sources/"{SecureFillFrame,ApprovalEnrollmentTime,ApprovalAuditProof}.kt "$here/SecureFillFrameTest.kt"
 kotlin -cp "$classes:$LEMMA_JSON_JAR" io.github.mymayankyadav.lemma.browser.securefill.SecureFillFrameTest

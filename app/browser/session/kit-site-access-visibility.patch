@@ -1,0 +1,41 @@
+diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
+index f70ed27af55db6066bb64d589e3fccdaed44f800..5e69ac1a2158988f6d1aa0c106ebf10e65ce561e 100644
+--- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
++++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
+@@ -47,4 +47,5 @@ internal class DriveScope(
+     val configuration: JSONObject,
+     val audit: AuditChannel,
++    val ownerWatching: () -> Boolean = { true },
+     val evaluate: (String?, String?, String?) -> GeckoResult<Decision>,
+ )
+@@ -337,4 +338,11 @@ internal class NetworkGuard private constructor(
+                 if (mode != "drive" && mode != "read-document") return null
+             }
++            if (phase == NetworkAuditPhase.PRE_RELEASE && mode == "drive") {
++                val captured = driveScope ?: return null
++                return record(raw, revision, id, phase, audit) {
++                    acknowledged == epoch && revision == epoch.toString() && route == audit.route &&
++                        driveScope === captured && captured.ownerWatching()
++                }
++            }
+             return record(raw, revision, id, phase, auditChannels[route] ?: return null)
+         }
+@@ -349,5 +357,6 @@ internal class NetworkGuard private constructor(
+                 putString("id", id)
+                 putString("epoch", revision)
+-                putString("decision", (value ?: Decision.BLOCKED).wireName)
++                putString("decision", (if (acknowledged == epoch && revision == epoch.toString() &&
++                    driveScope?.ownerWatching?.invoke() == true) value ?: Decision.BLOCKED else Decision.BLOCKED).wireName)
+             }
+         }
+diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
+index 48a3771a155c3dc5a7bd270d906ce085ccfdf93f..8cfeeddf455b97d597d7883e7f3cf0c0e362209f 100644
+--- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
++++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
+@@ -46,4 +46,6 @@ class DrivePolicy(
+     }
+
++    internal fun ownerWatching(): Boolean = InstalledRuleEvaluation.ownerWatching(rules)
++
+     internal fun evaluate(initiator: String?, destination: String?, wireAction: String?): Decision {
+         if (initiator != site || destination != site) return Decision.BLOCKED

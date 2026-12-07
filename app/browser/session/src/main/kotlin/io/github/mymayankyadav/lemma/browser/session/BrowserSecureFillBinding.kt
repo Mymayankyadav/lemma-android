@@ -15,12 +15,13 @@ class BrowserSecureFillBinding private constructor(
     private val window: BrowserWindow,
     val task: String,
     private val enabled: () -> Boolean,
+    private val siteAccessObscuresPage: () -> Boolean,
     private val paymentAudit: (String) -> Unit,
 ) {
     val permit get() = window.approval().permit()
     @Volatile private var revoked = false
 
-    fun current(): Boolean = !revoked && ownerPaymentCurrent()
+    fun current(): Boolean = !revoked && ownerPaymentCurrent() && !siteAccessObscuresPage()
 
     // Parking withdraws AI ports, but owner handover keeps this original authorization.
     // AuthorizedPermit.current still observes account Stop epochs, local Stop and sign-out.
@@ -43,7 +44,8 @@ class BrowserSecureFillBinding private constructor(
         internal fun install(context: Context, prepared: InstalledBrowserGateway.BrowserBinding): BrowserSecureFillBinding {
             bindings.remove(context)?.revoked = true
             return BrowserSecureFillBinding(prepared.gateway, prepared.connection, prepared.window, prepared.setup.task(),
-                { BrowserSafetySettings.featureEnabled(context) }, prepared.policy::recordPayment).also { bindings[context] = it }
+                { BrowserSafetySettings.featureEnabled(context) }, { prepared.policy.siteAccess?.obscuresPage() == true },
+                prepared.policy::recordPayment).also { bindings[context] = it }
         }
 
         @Synchronized
