@@ -197,25 +197,30 @@ public final class LookupWindowTest {
             var approval = new LookupWindow.Approval(permit, 15, Set.of(RECIPE));
             var reads = new AtomicInteger();
             try (var gateway = new CommandGateway(core.phone, core,
-                    (context, json) -> new SignedDeviceResult(context, json, new byte[] {1}), clock, refusal -> {});
-                    var window = new LookupWindow(approval, gateway::open, (id, values) -> {
+                    (context, json) -> new SignedDeviceResult(context, json, new byte[] {1}), clock, refusal -> {})) {
+                var authorized = gateway.beginAuthorization().complete(permit);
+                try (var window = new LookupWindow(approval, (local, recipient) -> {
+                    check(authorized.permit().equals(local), "lookup used another approval receipt");
+                    return gateway.open(authorized, recipient);
+                }, (id, values) -> {
                         reads.incrementAndGet();
                         return CompletableFuture.completedFuture("<Fixture>\u0000 read");
-                    }, pinned, clock, () -> 400L, () -> true, () -> {})) {
-                window.start();
-                var sent = core.uploads.poll(2, TimeUnit.SECONDS);
-                check(sent != null && sent.context().commandId().equals(core.command.id())
-                        && sent.context().sessionId().equals(core.command.session()), "lookup bypassed the A6 result context");
-                var wire = new JSONObject(new String(sent.resultUtf8(), StandardCharsets.UTF_8));
-                var result = wire.getJSONObject("result");
-                check(wire.getInt("protocol_version") == 2 && wire.length() == 4 && result.length() == 2,
-                        "the gateway did not emit the v2 lookup envelope");
-                if (pinned) {
-                    check(reads.get() == 1 && result.getString("outcome").equals("done")
-                            && result.getString("summary").equals("Fixture   read"), "v2 summary was not projected");
-                } else {
-                    check(reads.get() == 0 && result.getString("outcome").equals("refused")
-                            && result.getString("code").equals("unsupported"), "unpinned v2 lookup was not refused");
+                    }, pinned, clock, () -> 400L, authorized::current, () -> {})) {
+                    window.start();
+                    var sent = core.uploads.poll(2, TimeUnit.SECONDS);
+                    check(sent != null && sent.context().commandId().equals(core.command.id())
+                            && sent.context().sessionId().equals(core.command.session()), "lookup bypassed the A6 result context");
+                    var wire = new JSONObject(new String(sent.resultUtf8(), StandardCharsets.UTF_8));
+                    var result = wire.getJSONObject("result");
+                    check(wire.getInt("protocol_version") == 2 && wire.length() == 4 && result.length() == 2,
+                            "the gateway did not emit the v2 lookup envelope");
+                    if (pinned) {
+                        check(reads.get() == 1 && result.getString("outcome").equals("done")
+                                && result.getString("summary").equals("Fixture   read"), "v2 summary was not projected");
+                    } else {
+                        check(reads.get() == 0 && result.getString("outcome").equals("refused")
+                                && result.getString("code").equals("unsupported"), "unpinned v2 lookup was not refused");
+                    }
                 }
             }
         }
