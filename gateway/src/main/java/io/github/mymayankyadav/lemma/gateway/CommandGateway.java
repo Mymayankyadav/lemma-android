@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,17 +17,21 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** First-party phone command boundary. Neither message transport confers authority to do work. */
@@ -39,7 +44,12 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     public enum Kind {
-        ATTACH, NEXT, SNAPSHOT, TABS, HISTORY, ACT, TAB, LOOKUP
+        ATTACH, NEXT, SNAPSHOT, TABS, HISTORY, ACT, TAB, LOOKUP,
+        SITE_ACCESS_LIST, SITE_ACCESS_REVOKE, SITE_ACCESS_REQUEST;
+
+        public boolean siteAccess() {
+            return this == SITE_ACCESS_LIST || this == SITE_ACCESS_REVOKE || this == SITE_ACCESS_REQUEST;
+        }
     }
 
     public enum Refusal {
@@ -125,6 +135,7 @@ public final class CommandGateway implements AutoCloseable {
             Instant expires, String nonce, JSONObject args) {}
     public record Authority(Policy policy, Session session, Grant grant) {}
     public record Work(Queued command, Claimed claim, Permit permit, BooleanSupplier active) {}
+    public record SiteAccessWork(Queued command, Claimed claim, BooleanSupplier current) {}
     public record Outcome(String status, JSONObject payload) {
         public static Outcome refused(String code) {
             return new Outcome("refused", json("code", code));
@@ -139,6 +150,13 @@ public final class CommandGateway implements AutoCloseable {
         boolean signedIn(Phone phone);
         Policy policy(Phone phone) throws IOException;
         List<Queued> pending(Phone phone) throws IOException;
+        default List<Queued> pendingSiteAccess(Phone phone) throws IOException { return pending(phone); }
+        default Queued pendingSiteAccess(Phone phone, UUID id) throws IOException {
+            for (Queued command : pendingSiteAccess(phone)) {
+                if (id.equals(command.id())) return command;
+            }
+            return null;
+        }
         Authority authority(Phone phone, Queued command, Permit local) throws IOException;
         Claimed claim(Phone phone, Queued command) throws IOException;
         void upload(Phone phone, SignedDeviceResult result) throws IOException;
@@ -154,6 +172,39 @@ public final class CommandGateway implements AutoCloseable {
         CompletableFuture<Outcome> run(Work work);
         /** Called immediately on the thread that revoked the window. Must never wait for network I/O. */
         void stopped();
+    }
+
+    @FunctionalInterface
+    public interface SiteAccessRecipient {
+        CompletableFuture<Void> run(SiteAccessWork work);
+    }
+
+    record SiteInventoryReceipt(UUID id, long version) {}
+
+    @FunctionalInterface
+    interface SiteInventoryQueue { SiteInventoryReceipt queue() throws IOException; }
+
+    final class SiteAccessReceiver implements AutoCloseable {
+        private final UUID session;
+        private final SiteAccessRecipient recipient;
+
+        private SiteAccessReceiver(UUID session, SiteAccessRecipient recipient) {
+            this.session = session;
+            this.recipient = recipient;
+        }
+
+        private boolean registered() {
+            return session == null ? this == siteAccess : this == siteAccessRequests;
+        }
+
+        @Override
+        public void close() {
+            synchronized (lock) {
+                if (this == siteAccess) siteAccess = null;
+                if (this == siteAccessRequests) siteAccessRequests = null;
+                closeSubscriptionIfIdle();
+            }
+        }
     }
 
     public interface Lease extends AutoCloseable {
@@ -209,6 +260,8 @@ public final class CommandGateway implements AutoCloseable {
     private final Runnable revokeOwnerIntents;
     private final List<Window> windows = new ArrayList<>();
     private final Map<String, Instant> used = new HashMap<>();
+    private final Object siteClaims = new Object();
+    private final Map<String, Instant> usedSiteAccess = new HashMap<>();
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(2), new ThreadPoolExecutor.DiscardPolicy());
     private final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, task -> {
@@ -220,6 +273,17 @@ public final class CommandGateway implements AutoCloseable {
     private final AtomicBoolean draining = new AtomicBoolean();
     private final AtomicBoolean stopPending = new AtomicBoolean();
     private final AtomicBoolean checkingStop = new AtomicBoolean();
+    private final ExecutorService siteWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "lemma-gateway-site-access");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicBoolean siteDirty = new AtomicBoolean();
+    private final AtomicBoolean siteDraining = new AtomicBoolean();
+    private final AtomicInteger siteRevocations = new AtomicInteger();
+    private final AtomicBoolean siteRequestInFlight = new AtomicBoolean();
+    private volatile SiteAccessReceiver siteAccess;
+    private volatile SiteAccessReceiver siteAccessRequests;
     private AutoCloseable subscription;
     private ScheduledFuture<?> authCheck;
     private Window inFlightAct;
@@ -274,7 +338,7 @@ public final class CommandGateway implements AutoCloseable {
             }
             windows.add(window);
             try {
-                if (subscription == null) subscription = Objects.requireNonNull(backend.subscribe(phone, this::wake));
+                subscribe();
             } catch (RuntimeException unavailable) {
                 windows.remove(window);
                 throw unavailable;
@@ -290,10 +354,69 @@ public final class CommandGateway implements AutoCloseable {
         return window;
     }
 
+    /** Enable the sessionless inventory and revoke receiver for this enrolled owner. */
+    public AutoCloseable installSiteAccess(SiteAccessRecipient recipient) {
+        return registerSiteAccess(null, recipient);
+    }
+
+    /** Only the current Drive window can claim a protocol-2 request for this session. */
+    public AutoCloseable openSiteAccessRequest(UUID session, SiteAccessRecipient recipient) {
+        return registerSiteAccess(Objects.requireNonNull(session), recipient);
+    }
+
+    private SiteAccessReceiver registerSiteAccess(UUID session, SiteAccessRecipient recipient) {
+        var receiver = new SiteAccessReceiver(session, Objects.requireNonNull(recipient));
+        synchronized (lock) {
+            if (closed || !backend.signedIn(phone) || (session != null && siteAccess == null)) {
+                throw new IllegalStateException("Phone access is unavailable");
+            }
+            if (session == null ? siteAccess != null : siteAccessRequests != null) {
+                throw new IllegalStateException("Site access receiver already installed");
+            }
+            subscribe();
+            if (session == null) siteAccess = receiver;
+            else siteAccessRequests = receiver;
+        }
+        wakeSiteAccess();
+        return receiver;
+    }
+
+    private void subscribe() {
+        if (subscription == null) subscription = Objects.requireNonNull(backend.subscribe(phone, this::wake));
+    }
+
+    private void closeSubscriptionIfIdle() {
+        if (!windows.isEmpty() || siteAccess != null || siteAccessRequests != null || subscription == null) return;
+        try {
+            subscription.close();
+        } catch (Exception ignore) {
+            // The receivers have already been detached.
+        }
+        subscription = null;
+    }
+
     /** Realtime and FCM both call this. A wake-up never supplies work or keeps the socket alive. */
     public void wake() {
+        wakeSiteAccess();
+        wakeWindows();
+    }
+
+    private void wakeWindows() {
+        if (!hasWindows()) return;
         dirty.set(true);
         if (!closed && draining.compareAndSet(false, true)) worker.execute(this::drain);
+    }
+
+    void wakeSiteAccess() {
+        if (closed || (siteAccess == null && siteAccessRequests == null)) return;
+        siteDirty.set(true);
+        if (siteDraining.compareAndSet(false, true)) {
+            try {
+                siteWorker.execute(this::drainSiteAccess);
+            } catch (java.util.concurrent.RejectedExecutionException stopped) {
+                siteDraining.set(false);
+            }
+        }
     }
 
     public boolean hasWindows() {
@@ -371,9 +494,12 @@ public final class CommandGateway implements AutoCloseable {
         synchronized (lock) {
             if (closed) return;
             closed = true;
+            siteAccess = null;
+            siteAccessRequests = null;
         }
         stopLocal();
         worker.shutdownNow();
+        siteWorker.shutdownNow();
         timers.shutdownNow();
     }
 
@@ -399,15 +525,8 @@ public final class CommandGateway implements AutoCloseable {
                     authCheck.cancel(false);
                     authCheck = null;
                 }
-                if (subscription != null) {
-                    try {
-                        subscription.close();
-                    } catch (Exception ignore) {
-                        // All local permits were already revoked.
-                    }
-                    subscription = null;
-                }
             }
+            closeSubscriptionIfIdle();
         }
         for (var window : ended) {
             try {
@@ -468,6 +587,7 @@ public final class CommandGateway implements AutoCloseable {
                             .collect(Collectors.toList()));
                     if (active.stream().noneMatch(Window::active)) continue;
                     for (Queued command : backend.pending(phone)) {
+                        if (command.kind() != null && command.kind().siteAccess()) continue;
                         Window window = choose(command, active);
                         if (window == null) {
                             rejected.accept(Refusal.SESSION);
@@ -482,6 +602,145 @@ public final class CommandGateway implements AutoCloseable {
         } finally {
             draining.set(false);
             if (dirty.get() && !closed) wake();
+        }
+    }
+
+    private void drainSiteAccess() {
+        try {
+            while (siteDirty.getAndSet(false) && !closed) {
+                try {
+                    if (!backend.signedIn(phone)) return;
+                    Policy policy = backend.policy(phone);
+                    if (policy == null || !policy.enabled()) continue;
+                    var pending = new ArrayList<>(backend.pendingSiteAccess(phone));
+                    pending.sort(Comparator.comparing(command -> command.kind() != Kind.SITE_ACCESS_REVOKE));
+                    for (Queued command : pending) deliverSiteAccess(command, policy);
+                } catch (IOException | RuntimeException unavailable) {
+                    rejected.accept(Refusal.UNAVAILABLE);
+                }
+            }
+        } finally {
+            siteDraining.set(false);
+            if (siteDirty.get()) wakeSiteAccess();
+        }
+    }
+
+    private void deliverSiteAccess(Queued command, Policy policy) throws IOException {
+        Kind kind = command.kind();
+        if (kind == null || !kind.siteAccess()) return;
+        boolean request = kind == Kind.SITE_ACCESS_REQUEST;
+        boolean revoke = kind == Kind.SITE_ACCESS_REVOKE;
+        var receiver = request ? siteAccessRequests : siteAccess;
+        if (receiver == null || !Objects.equals(receiver.session, command.session())) return;
+        if ((!revoke && siteRevocations.get() > 0) || (request && siteRequestInFlight.get())) return;
+
+        SiteAccessWork work;
+        synchronized (siteClaims) {
+            work = claimSiteAccess(receiver, command, policy);
+            if (work == null) return;
+            if (revoke) siteRevocations.incrementAndGet();
+            if (request) siteRequestInFlight.set(true);
+        }
+
+        try {
+            if (!work.current().getAsBoolean()) {
+                siteAccessFinished(request, revoke);
+                return;
+            }
+            receiver.recipient.run(work).whenComplete((unused, failure) -> {
+                siteAccessFinished(request, revoke);
+                if (failure != null) rejected.accept(Refusal.RESULT);
+            });
+        } catch (RuntimeException unavailable) {
+            siteAccessFinished(request, revoke);
+            rejected.accept(Refusal.UNAVAILABLE);
+        }
+    }
+
+    private void siteAccessFinished(boolean request, boolean revoke) {
+        if (request) siteRequestInFlight.set(false);
+        if (revoke) {
+            siteRevocations.decrementAndGet();
+            wakeWindows();
+        }
+        if (request || revoke) wakeSiteAccess();
+    }
+
+    /** Queue and claim an exact snapshot for the caller that already holds its local store lock. */
+    SiteAccessWork claimSiteAccessInventory(SiteInventoryQueue queue) throws IOException {
+        synchronized (siteClaims) {
+            var receiver = siteAccess;
+            if (receiver == null || closed || !backend.signedIn(phone)) throw new IOException("Site access is unavailable");
+            Policy policy = backend.policy(phone);
+            if (policy == null || !policy.enabled()) throw new IOException("Site access is unavailable");
+            if (siteRevocations.get() != 0 || backend.pendingSiteAccess(phone).stream().anyMatch(command ->
+                    command.kind() == Kind.SITE_ACCESS_REVOKE && command.epoch() == policy.epoch()
+                    && command.expires().isAfter(clock.instant()))) {
+                wakeSiteAccess();
+                throw new IOException("A site revocation is pending");
+            }
+            var receipt = queue.queue();
+            Queued command = backend.pendingSiteAccess(phone, receipt.id());
+            var work = command == null || command.version() != receipt.version() || command.kind() != Kind.SITE_ACCESS_LIST ? null
+                    : claimSiteAccess(receiver, command, policy);
+            if (work == null) throw new IOException("The site inventory claim is unavailable");
+            return work;
+        }
+    }
+
+    private SiteAccessWork claimSiteAccess(SiteAccessReceiver receiver, Queued command, Policy policy) throws IOException {
+        boolean request = command.kind() == Kind.SITE_ACCESS_REQUEST;
+        if (!policy.enabled() || policy.epoch() != command.epoch()
+                || request != (command.session() != null) || request != (command.grant() != null)) return null;
+        Refusal refusal = checkQueued(command, request ? 2 : 1, usedSiteAccess);
+        if (refusal != null) {
+            rejected.accept(refusal);
+            return null;
+        }
+
+        var window = request ? siteRequestWindow(command) : null;
+        if (request && (window == null || checkAuthority(window, command,
+                backend.authority(phone, command, window.permit)) != null)) return null;
+        BooleanSupplier current = () -> receiver.registered() && !closed && backend.signedIn(phone)
+                && command.epoch() > stoppedThrough && command.expires().isAfter(clock.instant())
+                && (!request || (window.active() && window.permit.epoch() == command.epoch()));
+        if (!current.getAsBoolean()) return null;
+        Claimed claim = backend.claim(phone, command);
+        if (!matching(command, claim) || !matchesSiteAccessArgs(claim)) {
+            rejected.accept(Refusal.CLAIM);
+            return null;
+        }
+        remember(command, usedSiteAccess);
+        return new SiteAccessWork(command, claim, current);
+    }
+
+    private Window siteRequestWindow(Queued command) {
+        synchronized (lock) {
+            for (Window window : windows) {
+                if (window.permit.mode() == Mode.DRIVE && command.session().equals(window.permit.session())
+                        && window.permit.epoch() == command.epoch() && window.active()) return window;
+            }
+            return null;
+        }
+    }
+
+    private static boolean matchesSiteAccessArgs(Claimed claim) {
+        try {
+            return switch (claim.kind()) {
+                case SITE_ACCESS_LIST -> claim.args().length() == 0;
+                case SITE_ACCESS_REVOKE -> {
+                    WireValues.uuid(claim.args(), "operation_id");
+                    yield claim.args().length() == 3 && claim.args().optJSONObject("target") != null
+                            && claim.args().opt("revoked_from") instanceof String;
+                }
+                case SITE_ACCESS_REQUEST -> {
+                    WireValues.uuid(claim.args(), "request_id");
+                    yield true;
+                }
+                default -> false;
+            };
+        } catch (JSONException | IllegalArgumentException malformed) {
+            return false;
         }
     }
 
@@ -520,8 +779,7 @@ public final class CommandGateway implements AutoCloseable {
             rejected.accept(Refusal.CLAIM);
             return;
         }
-        used.put("id/" + command.id(), command.expires());
-        used.put("nonce/" + command.nonce(), command.expires());
+        remember(command, used);
         boolean act = command.kind() == Kind.ACT;
         if (!startResult(window, command, act)) {
             rejected.accept(Refusal.STOPPED);
@@ -605,23 +863,9 @@ public final class CommandGateway implements AutoCloseable {
         if (!window.active() || window.permit.epoch() <= stoppedThrough || !backend.signedIn(phone)) {
             return Refusal.STOPPED;
         }
-        if (!phone.owner().equals(command.owner()) || !phone.device().equals(command.device())
-                || !phone.key().equals(command.key())) return Refusal.DEVICE;
         boolean v2 = command.kind() == Kind.LOOKUP || command.kind() == Kind.TAB;
-        if (command.kind() == null || command.version() < 1 || command.protocol() != (v2 ? 2 : 1)) {
-            return Refusal.VERSION;
-        }
-        Instant now = clock.instant();
-        if (command.issued() == null || command.expires() == null || command.issued().isAfter(now)
-                || !command.expires().isAfter(now) || !command.expires().isAfter(command.issued())
-                || Duration.between(command.issued(), command.expires()).compareTo(Duration.ofMinutes(5)) > 0) {
-            return Refusal.EXPIRED;
-        }
-        used.values().removeIf(expiry -> !expiry.isAfter(now));
-        if (command.id() == null || !WireValues.opaque(command.nonce()) || used.size() >= 2 * MAX_NONCES
-                || used.containsKey("id/" + command.id()) || used.containsKey("nonce/" + command.nonce())) {
-            return Refusal.NONCE;
-        }
+        Refusal refusal = checkQueued(command, v2 ? 2 : 1, used);
+        if (refusal != null) return refusal;
         if (command.epoch() != window.permit.epoch()) return Refusal.POLICY;
         if (command.kind() == Kind.ATTACH ? command.session() != null : command.session() == null) {
             return Refusal.SESSION;
@@ -630,6 +874,36 @@ public final class CommandGateway implements AutoCloseable {
             return Refusal.SESSION;
         }
         return null;
+    }
+
+    private Refusal checkQueued(Queued command, int protocol, Map<String, Instant> nonces) {
+        if (!phone.owner().equals(command.owner()) || !phone.device().equals(command.device())
+                || !phone.key().equals(command.key())) return Refusal.DEVICE;
+        if (command.kind() == null || command.version() < 1 || command.protocol() != protocol) {
+            return Refusal.VERSION;
+        }
+        Instant now = clock.instant();
+        if (command.issued() == null || command.expires() == null || command.issued().isAfter(now)
+                || !command.expires().isAfter(now) || !command.expires().isAfter(command.issued())
+                || Duration.between(command.issued(), command.expires()).compareTo(Duration.ofMinutes(5)) > 0) {
+            return Refusal.EXPIRED;
+        }
+        nonces.values().removeIf(expiry -> !expiry.isAfter(now));
+        if (command.id() == null || !WireValues.opaque(command.nonce()) || nonces.size() >= 2 * MAX_NONCES
+                || nonces.containsKey("id/" + command.id()) || nonces.containsKey(nonceKey(command))) {
+            return Refusal.NONCE;
+        }
+        return null;
+    }
+
+    private static void remember(Queued command, Map<String, Instant> nonces) {
+        nonces.put("id/" + command.id(), command.expires());
+        nonces.put(nonceKey(command), command.expires());
+    }
+
+    private static String nonceKey(Queued command) {
+        // Core can redeliver an unconfirmed operation under the new epoch after Stop.
+        return command.kind().siteAccess() ? "nonce/" + command.epoch() + "/" + command.nonce() : "nonce/" + command.nonce();
     }
 
     private Refusal checkAuthority(Window window, Queued command, Authority authority) {

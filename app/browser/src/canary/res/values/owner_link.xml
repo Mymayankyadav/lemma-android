@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lemma_browser_open_owner_link">Open this page</string>
+    <string name="lemma_browser_owner_link_unavailable">This page could not open</string>
+    <string name="lemma_browser_what_it_saw">What it saw</string>
+</resources>

@@ -17,14 +17,23 @@ public final class LifeDeviceEnrollment {
     }
 
     public record Enrolled(UUID device, UUID deviceKey, String appDeviceKey, String rulesKey, byte[] rulesSpki,
-            CommandSigner signer) {
+            CommandSigner signer, ApprovalRegistration approval) {
         public Enrolled { rulesSpki = rulesSpki.clone(); }
+        public Enrolled(UUID device, UUID deviceKey, String appDeviceKey, String rulesKey, byte[] rulesSpki,
+                CommandSigner signer) {
+            this(device, deviceKey, appDeviceKey, rulesKey, rulesSpki, signer, null);
+        }
         @Override public byte[] rulesSpki() { return rulesSpki.clone(); }
     }
 
     @FunctionalInterface
     public interface CommandSigner {
         SignedDeviceResult sign(SignedDeviceResult.Context context, byte[] json) throws GeneralSecurityException;
+    }
+
+    @FunctionalInterface
+    public interface ApprovalRegistration {
+        ApprovalKeyGateway.Registration enroll(Context context, String token) throws GeneralSecurityException, IOException;
     }
 
     private LifeDeviceEnrollment() {}
@@ -53,7 +62,8 @@ public final class LifeDeviceEnrollment {
         UUID rulesKey = register(rpc, id, "rules", rules, defaultsRevision);
         if (deviceKey.equals(rulesKey)) throw new IOException("Life enrollment returned the same key for both purposes");
         return new Enrolled(id, deviceKey, registration.deviceKey(), rulesId, rules.spki(),
-                (binding, bytes) -> gateway.signResult(registration, binding, bytes));
+                (binding, bytes) -> gateway.signResult(registration, binding, bytes),
+                (context, accessToken) -> new ApprovalKeyGateway(context, gateway, true).enroll(registration, accessToken));
     }
 
     static UUID register(RegisterKey rpc, UUID deviceId, String purpose, AndroidDeviceKeys.PublicKeyInfo key,

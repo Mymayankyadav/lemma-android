@@ -10,6 +10,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -17,6 +18,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPolicy
@@ -27,11 +29,15 @@ import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway.BrowserBinding
 import io.github.mymayankyadav.lemma.browser.session.SessionPage
+import io.github.mymayankyadav.lemma.browser.session.SiteAccessBinding
 import io.github.mymayankyadav.lemma.browser.session.NotificationRequestDelivery
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.lemma.browser.agent.DriveMode
+import org.lemma.browser.agent.GeckoDriveBrowser
 import org.lemma.browser.agent.PauseReason
 import org.lemma.browser.approvals.DriveSetupPreset
 import org.lemma.browser.approvals.DriveSetupRequest
@@ -66,6 +72,8 @@ class BrowserActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var page: FrameLayout
+    private lateinit var ownerLink: OwnerLinkPrompt
+    private lateinit var whatItSaw: Button
     private lateinit var pane: BrowserSessionPane
     private lateinit var gateway: InstalledBrowserGateway
     private var browser: ManualTabView? = null
@@ -88,11 +96,14 @@ class BrowserActivity : Activity() {
         }
 
         page = FrameLayout(this)
+        ownerLink = OwnerLinkPrompt(this)
         gateway = InstalledBrowserGateway(this, { browser?.selectedPersonalTab()?.address },
             ::mountGuarded, ::cancelGuarded, ::pauseGuarded)
         pane = BrowserSessionPane(this, gateway, object : BrowserSessionHost.Kit {
-            override fun execute(work: Work): CompletableFuture<Outcome> =
-                guarded?.commands?.execute(work) ?: CompletableFuture.completedFuture(Outcome.refused("offline"))
+            override fun execute(work: Work): CompletableFuture<Outcome> {
+                if (work.command().kind() == Kind.ACT) dismissOwnerLink()
+                return guarded?.commands?.execute(work) ?: CompletableFuture.completedFuture(Outcome.refused("offline"))
+            }
 
             override fun pause() = pauseGuarded()
 
@@ -103,9 +114,18 @@ class BrowserActivity : Activity() {
                 if (request != null && request.current()) pane.request(request.access)
                 else pane.requestUnavailable(failure)
             }, main::post)
+        whatItSaw = Button(this).apply {
+            setText(R.string.lemma_browser_what_it_saw)
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener {
+                if (pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage()) SiteAccessBinding.openAudit(this@BrowserActivity)
+            }
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(page, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(whatItSaw, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(pane, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         pane.setNotificationsAvailable(AndroidLifeGateway.instance()?.notificationsConfigured() == true)
@@ -167,6 +187,10 @@ class BrowserActivity : Activity() {
 
     @Deprecated("Use Android's back dispatcher where available")
     override fun onBackPressed() {
+        if (::ownerLink.isInitialized && ownerLink.visibility == View.VISIBLE) {
+            dismissOwnerLink()
+            return
+        }
         if (guarded?.seat?.view?.dismissSheet() == true) {
             if (mounting != null) pane.ownerTookOver()
             return
@@ -192,6 +216,10 @@ class BrowserActivity : Activity() {
 
     private fun deliverAccessRequest() {
         if (::accessDelivery.isInitialized) accessDelivery.visibilityChanged()
+        if (::whatItSaw.isInitialized) {
+            whatItSaw.visibility = if (SiteAccessBinding.auditAvailable()) View.VISIBLE else View.GONE
+            whatItSaw.isEnabled = pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage()
+        }
     }
 
     private fun restoreBrowser() {
@@ -345,7 +373,9 @@ class BrowserActivity : Activity() {
                     pane.sessionEnded()
                     if (guarded?.runtime === runtime) cancelGuarded()
                 }
-            })
+            }, onOwnerOpen = if (setup.mode() == Mode.DRIVE && policy.siteAccess != null) {
+                { offer -> showOwnerLink(runtime, offer) }
+            } else null)
         val retained = RetainedSessionSeat(seat, { currentSeat ->
             policies.set(null)
             currentSeat.pauseRetainingPage()
@@ -359,12 +389,14 @@ class BrowserActivity : Activity() {
         seat.observeState({ state ->
             if (guarded?.seat !== seat) return@observeState
             guardMode = state.mode
+            if (state.mode != DriveMode.DRIVING) dismissOwnerLink()
             if (state.mode == DriveMode.YOU_ARE_DRIVING &&
                 state.pauseReason in setOf(PauseReason.TOUCH, PauseReason.KEY, PauseReason.KEYBOARD, PauseReason.TAKE_OVER)) {
                 pane.ownerTookOver()
             }
         }, pane::resumeSession, pane::stopSession)
         page.addView(seat.view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        page.addView(ownerLink, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
         pane.guardReady()
         val preset = DriveSetupPreset(setup.preset(), setup.preset().replaceFirstChar(Char::uppercase), emptyList())
         seat.showSetup(DriveSetupRequest("Claude", origin.value, setup.task(), listOf(preset), preset.id, 15, setup.history())) { choice ->
@@ -383,7 +415,27 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun showOwnerLink(runtime: SeatRuntime, offer: GeckoDriveBrowser.OwnerOpen) {
+        val session = guarded?.takeIf { it.runtime === runtime } ?: return
+        fun current() = guarded === session && session.activated && guardMode == DriveMode.DRIVING &&
+            !destroyed && pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage() &&
+            Instant.now().isBefore(session.binding.permit.ends())
+        if (!current()) return
+        ownerLink.show(offer.address) {
+            session.seat.openOwnerLink(runtime, offer, ::current).whenComplete { opened, _ ->
+                if (opened != true && current()) {
+                    Toast.makeText(this, R.string.lemma_browser_owner_link_unavailable, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun dismissOwnerLink() {
+        if (::ownerLink.isInitialized) ownerLink.dismiss()
+    }
+
     private fun pauseGuarded() {
+        dismissOwnerLink()
         val old = guarded
         if (old == null || !old.activated || !Instant.now().isBefore(old.binding.permit.ends())) {
             cancelGuarded()
@@ -396,6 +448,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun cancelGuarded() {
+        dismissOwnerLink()
         val pending = mounting
         mounting = null
         val old = guarded

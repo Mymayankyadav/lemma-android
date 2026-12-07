@@ -1,0 +1,13 @@
+// Run with :browser-host:connectedCanaryDebugAndroidTest on an unlocked device.
+gradle.beforeProject { project ->
+    if (project.path == ':browser-host') {
+        project.plugins.withId('com.android.library') {
+            project.androidComponents.finalizeDsl { android ->
+                android.defaultConfig.testInstrumentationRunner =
+                        'io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalInstrumentation'
+                android.sourceSets.getByName('androidTestCanary').manifest.srcFile(
+                        project.file('siteaccess/test/AndroidManifest.xml'))
+            }
+        }
+    }
+}

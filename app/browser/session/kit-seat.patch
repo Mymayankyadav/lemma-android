@@ -1,5 +1,5 @@
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index c06ad07..31c34b7 100644
+index c06ad07..d51c1f0 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -73,7 +73,7 @@ class GeckoDriveSeat(
@@ -19,7 +19,17 @@ index c06ad07..31c34b7 100644
  ) : AutoCloseable {
      constructor(
          activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
-@@ -122,20 +123,30 @@ class GeckoDriveSeat(
+@@ -94,7 +95,8 @@ class GeckoDriveSeat(
+     private val scheduler = AndroidDriveScheduler()
+     private val gecko = DriveGeckoView(activity)
++    internal var hostSiteAccessAuthenticating: () -> Boolean = { false }
+     private lateinit var runner: StepRunner
+-    private val lifecycle = DriveLifecycle(activity, gecko) { reason ->
++    private val lifecycle = DriveLifecycle(activity, gecko, { hostSiteAccessAuthenticating() }) { reason ->
+         if (reason in setOf(PauseReason.LEFT, PauseReason.LOCKED, PauseReason.PICTURE_IN_PICTURE)) payment?.revokeTouch()
+         if (::runner.isInitialized) runner.pause(reason)
+     }
+@@ -122,20 +124,30 @@ class GeckoDriveSeat(
 
      private var reading: Read? = null
      private var closed = false
@@ -55,7 +65,7 @@ index c06ad07..31c34b7 100644
          }
      }, { id, choice -> runner.decide(id, choice) }, browser::crop, browser::locate, { runner.pause(it) },
          browser::locateForDisplay, { browser.refreshApproval(runner, it) })
-@@ -158,7 +169,7 @@ class GeckoDriveSeat(
+@@ -158,7 +170,7 @@ class GeckoDriveSeat(
          runner = StepRunner(checked, stepPolicy, guard, stepAudit, scheduler, ::display, { view.showBlocked() })
          if (paymentHandover == null) {
              view.setBrowserView(gecko)
@@ -64,7 +74,7 @@ index c06ad07..31c34b7 100644
              ready = true
          } else {
              NetworkGuard.paymentMonitor(activity, runtime).accept({ installed ->
-@@ -200,10 +211,23 @@ class GeckoDriveSeat(
+@@ -200,10 +212,23 @@ class GeckoDriveSeat(
          }
      }
 
@@ -88,7 +98,7 @@ index c06ad07..31c34b7 100644
              client = request.client
              task = selection.task
              val duration = selection.minutes * 60_000L
-@@ -350,10 +374,13 @@ class GeckoDriveSeat(
+@@ -350,10 +375,13 @@ class GeckoDriveSeat(
              updatePaymentWindow()
          } else payment?.updateMode()
          if (state.mode != DriveMode.DRIVING) reading?.let { completeRead(it, null) }

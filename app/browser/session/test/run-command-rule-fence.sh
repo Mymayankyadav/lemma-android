@@ -16,6 +16,7 @@ mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt'
 "$JAVA_HOME/bin/javac" --release 17 -cp "$android:$LEMMA_JSON_JAR" -d "$classes/java" "${java_sources[@]}"
 kotlinc -jvm-target 17 -cp "$classes/java:$LEMMA_JSON_JAR" -d "$classes/kotlin" "${rule_sources[@]}" \
     "$kit/agent/DriveStep.kt" "$kit/agent/DriveRulePolicy.kt" "$kit/agent/StepRunner.kt" "$kit/agent/RequestApprovalLease.kt" \
+    "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$session_sources/CommandRuleFence.kt" "$session_sources/SessionPage.kt" \
     "$session_sources/BrowserSessionTarget.kt" "$session_sources/RetainedSessionSeat.kt" \
     "$here/CommandRuleFenceTest.kt" "$here/RetainedSessionSeatTest.kt"

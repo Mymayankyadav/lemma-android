@@ -46,7 +46,8 @@ public class HostVersionTest {
             .collect(Collectors.toSet());
         assertEquals(Set.of(
             "lifeCapabilities", "browserOpen", "browserDrive", "browserWatch", "browserSessions", "browserStop",
-            "siteConnect", "siteForget", "siteStatus", "rulesGet", "rulesSet", "lookupWindowStart", "lookupStop",
+            "siteConnect", "siteForget", "siteStatus", "siteAccessList", "siteAccessRevoke",
+            "rulesGet", "rulesSet", "lookupWindowStart", "lookupStop",
             "lookupStatus", "approvalsPending", "approvalDecide", "intakeSettings", "intakeSet", "openNotificationAccess",
             "openRestrictedSettingsHelp", "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
             "memorySignals", "mailImapStatus", "mailImapConnect", "deviceRevokeSelf", "setSecureWindow", "confirmAppLock"

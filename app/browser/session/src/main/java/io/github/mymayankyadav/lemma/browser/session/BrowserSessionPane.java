@@ -39,12 +39,15 @@ import static io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.*
 /** Native setup and attachment controls for the Activity that owns the Kit surface. */
 public final class BrowserSessionPane extends LinearLayout implements Surface, AutoCloseable {
     private static final String NEEDS_UPDATE = "Watch and Drive need a Lemma update";
+    private static final long PROMPT_FOCUS_RECHECK_MS = 50;
     private static final String[] PRESET_LABELS = {"Research", "Shopping", "Errands", "Custom"};
     private static final String[] PRESETS = {"research", "shopping", "errands", "custom"};
     private final Activity activity;
     private final BrowserSessionHost host;
+    private final Gateway gateway;
     private final BooleanSupplier hasStartPage;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable promptFocusRecheck = this::recheckPromptFocus;
     private final TextView status;
     private final TextView notifications;
     private final LinearLayout controls;
@@ -60,6 +63,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                main.removeCallbacks(promptFocusRecheck);
                 dismissSetup();
                 host.pause(Pause.LOCKED);
             }
@@ -69,7 +73,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     public BrowserSessionPane(Activity activity, Gateway gateway, Kit kit, BooleanSupplier hasStartPage) {
         super(activity);
         this.activity = activity;
+        this.gateway = gateway;
         this.hasStartPage = hasStartPage;
+        gateway.bindSiteAccessOwner(this::visibleAndUnlocked);
         setOrientation(VERTICAL);
         Clock clock = Clock.systemUTC();
         host = new BrowserSessionHost(gateway, this, kit, new ApprovalStore(clock), clock, main::post,
@@ -119,7 +125,19 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (!focused && host != null) leftBrowser();
+        if (host == null) return;
+        if (focused) main.removeCallbacks(promptFocusRecheck);
+        else recheckPromptFocus();
+    }
+
+    private void recheckPromptFocus() {
+        main.removeCallbacks(promptFocusRecheck);
+        if (closed || hasWindowFocus()) return;
+        if (gateway.siteAccessAuthenticating()) {
+            main.postDelayed(promptFocusRecheck, PROMPT_FOCUS_RECHECK_MS);
+        } else {
+            leftBrowser();
+        }
     }
 
     public void enteredPictureInPicture() {
@@ -137,11 +155,13 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     private void leftBrowser() {
+        main.removeCallbacks(promptFocusRecheck);
         if (pageSelection == null) dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
 
     public void ownerTookOver() {
+        main.removeCallbacks(promptFocusRecheck);
         if (pageSelection == null) dismissSetup();
         host.pause(Pause.TAKE_OVER);
     }
@@ -149,11 +169,13 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     public void resumeSession() { host.resume(); }
 
     public void stopSession() {
+        main.removeCallbacks(promptFocusRecheck);
         dismissSetup();
         host.stop();
     }
 
     public void sessionEnded() {
+        main.removeCallbacks(promptFocusRecheck);
         dismissSetup();
         host.pause(Pause.EXPIRED);
     }
@@ -400,6 +422,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     @Override public void close() {
         if (closed) return;
         closed = true;
+        main.removeCallbacks(promptFocusRecheck);
         dismissSetup();
         host.close();
         activity.unregisterReceiver(screen);
