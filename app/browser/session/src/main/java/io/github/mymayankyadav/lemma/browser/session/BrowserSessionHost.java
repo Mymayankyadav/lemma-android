@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 
@@ -59,12 +60,17 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     public record Started(Permit permit, Attach attach) {}
 
+    public static final class UpdateRequired extends RuntimeException {
+        public UpdateRequired(Throwable cause) { super(cause); }
+    }
+
     public interface Gateway {
         CompletionStage<Started> start(Setup setup);
         CompletionStage<Started> resume(Started paused);
         CompletionStage<UUID> approveAttach(UUID session, String reference, UUID request, UUID client);
         Lease connect(Permit permit, CommandGateway.Recipient kit);
         void pause(UUID session, Pause reason);
+        default void cancelPending() {}
         /** Stops the account's active windows locally before issuing Core Stop. */
         void stop();
     }
@@ -79,6 +85,8 @@ public final class BrowserSessionHost implements AutoCloseable {
         void paused(Pause reason);
         void idle();
         void unavailable(boolean canResume);
+        default void needsUpdate(boolean canResume) { unavailable(canResume); }
+        default void attachNeedsUpdate() { attachApproval(false); }
     }
 
     @FunctionalInterface
@@ -150,7 +158,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                     if (started != null && started.permit() != null) {
                         notifyPause(started.permit().session(), Pause.BACKGROUND);
                     }
-                    surface.unavailable(false);
+                    showFailure(error, false);
                     return;
                 }
                 attachConsumed = false;
@@ -160,7 +168,7 @@ public final class BrowserSessionHost implements AutoCloseable {
             }));
         } catch (RuntimeException unavailable) {
             starting = false;
-            surface.unavailable(false);
+            showFailure(unavailable, false);
         }
     }
 
@@ -295,6 +303,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         attempt++;
         Started prior = running;
         boolean interruptedStart = starting;
+        if (starting || resuming) gateway.cancelPending();
         starting = false;
         resuming = false;
         if (prior == null) {
@@ -370,18 +379,19 @@ public final class BrowserSessionHost implements AutoCloseable {
             gateway.approveAttach(current.permit().session(), current.attach().reference(), request.id(), request.client())
                     .whenComplete((grant, failure) -> ui.execute(() -> {
                         if (running != current || attachApproval != pending) return;
-                        finishAttachApproval(pending, failure == null && mayShare(current.attach()) ? grant : null);
+                        finishAttachApproval(pending, failure == null && mayShare(current.attach()) ? grant : null, failure);
                     }));
         } catch (RuntimeException unavailable) {
-            finishAttachApproval(pending, null);
+            finishAttachApproval(pending, null, unavailable);
         }
     }
 
-    private void finishAttachApproval(CompletableFuture<UUID> pending, UUID grant) {
+    private void finishAttachApproval(CompletableFuture<UUID> pending, UUID grant, Throwable failure) {
         attachApproval = null;
         approvedAttachGrant = grant;
         pending.complete(grant);
-        surface.attachApproval(grant != null);
+        if (updateRequired(failure)) surface.attachNeedsUpdate();
+        else surface.attachApproval(grant != null);
     }
 
     public void resume() {
@@ -410,7 +420,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                         || !Objects.equals(previous.attach(), started.attach())
                         || !clock.instant().isBefore(started.permit().ends())) {
                     if (started != null) notifyPause(previous.permit().session(), Pause.BACKGROUND);
-                    surface.unavailable(clock.instant().isBefore(previous.permit().ends()));
+                    showFailure(error, clock.instant().isBefore(previous.permit().ends()));
                     return;
                 }
                 paused = null;
@@ -418,8 +428,18 @@ public final class BrowserSessionHost implements AutoCloseable {
             }));
         } catch (RuntimeException unavailable) {
             resuming = false;
-            surface.unavailable(clock.instant().isBefore(previous.permit().ends()));
+            showFailure(unavailable, clock.instant().isBefore(previous.permit().ends()));
         }
+    }
+
+    private void showFailure(Throwable error, boolean canResume) {
+        if (updateRequired(error)) surface.needsUpdate(canResume);
+        else surface.unavailable(canResume);
+    }
+
+    static boolean updateRequired(Throwable error) {
+        while (error instanceof CompletionException && error.getCause() != null) error = error.getCause();
+        return error instanceof UpdateRequired;
     }
 
     private void detach(Started previous, boolean drainActions) {

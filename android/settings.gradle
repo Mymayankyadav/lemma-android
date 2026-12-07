@@ -16,7 +16,7 @@ pluginManagement {
 def browserHost = file('../app/browser')
 def browserKitCache = file('.gradle/browser-kit')
 def browserKit = providers.exec {
-    commandLine('bash', new File(browserHost, 'prepare-kit.sh'), browserKitCache,
+    commandLine('bash', new File(browserHost, 'session/prepare-kit.sh'), browserKitCache,
         gradle.startParameter.offline ? '--offline' : '--online')
     ['ANDROID_KEYSTORE_FILE', 'ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD'].each {
         environment.remove(it)
@@ -27,6 +27,33 @@ include ':browser-host', ':browser-core', ':browser-shell'
 project(':browser-host').projectDir = browserHost
 project(':browser-core').projectDir = new File(browserKit, 'browser-core')
 project(':browser-shell').projectDir = new File(browserKit, 'browser-shell')
+// Read by the app's enrollment adapter; exactly the defaults shipped in the pinned Kit.
+gradle.ext.lemmaBrowserKit = browserKit
+
+gradle.beforeProject { project ->
+    if (project.path == ':browser-core') {
+        project.plugins.withId('com.android.library') {
+            // The standalone Kit wires these in testing/build.gradle. The installed host needs
+            // the same production sources, with its internal-API adapter in the same Kotlin module.
+            project.android.sourceSets.main {
+                java.srcDirs new File(browserKit, 'rules/src/main/kotlin'),
+                    new File(browserKit, 'agent'), new File(browserKit, 'sanitiser'),
+                    new File(browserKit, 'approvals-ui'), new File(browserHost, 'session/src/kit/kotlin')
+                resources.srcDir new File(browserKit, 'rules/src/main/resources')
+                res.srcDir new File(browserKit, 'approvals-ui/res')
+                assets.srcDirs new File(browserKit, 'approvals-ui/assets'),
+                    new File(browserKit, 'guard-extension/pagemap')
+            }
+            // Export the Kit's existing engine coordinate to the native host's typed adapters.
+            // This adds no engine or version; the pinned Kit owns the dependency.
+            project.configurations.implementation.dependencies.whenObjectAdded { dependency ->
+                if (dependency.group == 'org.mozilla.geckoview') {
+                    project.configurations.api.dependencies.add(dependency.copy())
+                }
+            }
+        }
+    }
+}
 
 gradle.beforeProject { project ->
     project.repositories.exclusiveContent {
@@ -40,7 +67,9 @@ gradle.beforeProject { project ->
 }
 
 include ':app'
-include ':health', ':usage', ':mail'
+include ':health', ':usage', ':mail', ':gateway', ':lookup'
+project(':gateway').projectDir = new File('../gateway')
+project(':lookup').projectDir = new File('../app/lookup')
 project(':health').projectDir = new File('../health')
 project(':usage').projectDir = new File('../usage')
 project(':mail').projectDir = new File('../mail')

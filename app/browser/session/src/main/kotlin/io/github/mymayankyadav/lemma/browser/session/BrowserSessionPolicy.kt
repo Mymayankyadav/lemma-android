@@ -1,0 +1,126 @@
+package io.github.mymayankyadav.lemma.browser.session
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
+import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision as StoredDecision
+import org.lemma.browser.agent.DriveAudit
+import org.lemma.browser.agent.DriveRuleInputs
+import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.guard.NetworkAudit
+import org.lemma.browser.rules.ActionClass
+import org.lemma.browser.rules.Decision
+import org.lemma.browser.rules.Origin
+import org.lemma.browser.rules.Preset
+import org.lemma.browser.rules.RuleDefaults
+import org.lemma.browser.rules.RuleEngine
+import org.lemma.browser.rules.RuleRequest
+import org.lemma.browser.rules.RuleScope
+import org.lemma.browser.rules.ScopedRule
+import java.net.URI
+import java.time.Clock
+import java.util.Locale
+import java.util.UUID
+
+/** Binds A8's verified rule snapshot to the Kit's exact owner, phone, session and preset. */
+internal class BrowserSessionPolicy private constructor(
+    val engine: RuleEngine,
+    private val owner: String,
+    private val phone: String,
+    private val session: UUID,
+    private val preset: Preset,
+    private val snapshot: BrowserRuleSnapshot,
+    private val journal: BrowserSessionAudit,
+) {
+    val audit = DriveAudit { journal.record(session, it.kind.name, it.outcome.name) }
+    val networkAudit = NetworkAudit { journal.record("guard-" + it.epoch, "network", it.phase.name) }
+
+    fun inputs(origin: Origin, action: ActionClass): DriveRuleInputs {
+        val request = RuleRequest(owner, phone, session.toString(), snapshot.revision(), origin, action, preset)
+        return DriveRuleInputs(request, scoped(origin, action, RuleScope.SITE), scoped(origin, action, RuleScope.SESSION),
+            approvedInSetup = action == ActionClass.READ)
+    }
+
+    fun permitsRead(origin: Origin): Boolean {
+        val rules = inputs(origin, ActionClass.READ)
+        return engine.evaluate(rules.request, rules.site, rules.session) in setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+    }
+
+    fun classify(target: StepTarget): ActionClass? {
+        if (target.sensitive) return ActionClass.SENSITIVE_INPUT
+        return ActionClass.READ.takeIf {
+            target.role == "link" && target.destination?.let(::origin)?.let(::permitsRead) == true &&
+                target.formMethod == null && !target.downloadTarget && target.previewComplete &&
+                target.requestMethod in setOf(null, "GET")
+        }
+    }
+
+    private fun scoped(origin: Origin, action: ActionClass, scope: RuleScope): ScopedRule? {
+        val stored = io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action.values()
+            .firstOrNull { it.wireName() == action.wireName } ?: return null
+        val useSession = scope == RuleScope.SESSION
+        val decision = snapshot.scoped(origin.value, stored, useSession)?.let { row ->
+            Decision.entries.first { it.wireName == row.wireName() }
+        } ?: return null
+        return ScopedRule(owner, origin, action, scope, session.toString().takeIf { useSession }, decision)
+    }
+
+    companion object {
+        fun load(context: Context, gateway: AndroidLifeGateway, connection: Connection, session: UUID,
+                 setup: Setup): BrowserSessionPolicy {
+            val defaults = RuleDefaults.bundled()
+            check(defaults.revision == connection.defaultsRevision())
+            val engine = RuleEngine(defaults)
+            val owner = connection.phone().owner().toString()
+            val phone = connection.phone().device().toString()
+            val preset = if (setup.mode() == Mode.WATCH || setup.preset() == "research") Preset.READ_ONLY else Preset.STANDARD
+            val journal = BrowserSessionAudit(context.applicationContext)
+            val keys = connection.keys()
+            val enrollment = RuleStore.Enrollment(owner, phone, keys.rulesKey(), defaults.revision, keys.rulesSpki())
+            val stores = RuleStore(enrollment, AndroidRuleStore(context), Clock.systemUTC(), { key ->
+                val origin = Origin.parse(key.target())
+                val action = ActionClass.entries.firstOrNull { it.wireName == key.action().wireName() }
+                if (origin == null || action == null) StoredDecision.BLOCKED else {
+                    val baseline = engine.evaluate(RuleRequest(owner, phone, session.toString(), defaults.revision,
+                        origin, action, if (key.session() == null) Preset.STANDARD else preset))
+                    StoredDecision.values().firstOrNull { it.wireName() == baseline.wireName } ?: StoredDecision.BLOCKED
+                }
+            }, { refusal -> journal.record(session, "rule", refusal.reason().name) })
+            return BrowserSessionPolicy(engine, owner, phone, session, preset,
+                BrowserRuleSnapshot.load(gateway, connection, session, stores), journal)
+        }
+
+        fun origin(uri: URI): Origin? {
+            if (uri.scheme != "https" || uri.rawUserInfo != null) return null
+            val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+            val port = if (uri.port == -1 || uri.port == 443) "" else ":${uri.port}"
+            return Origin.parse("https://$host$port")
+        }
+    }
+}
+
+/** Commits the redacted phone audit before a step, history item, or network approval is published. */
+private class BrowserSessionAudit(context: Context) : SQLiteOpenHelper(context, "lemma-browser-session-audit", null, 1) {
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE audit (timestamp INTEGER NOT NULL, session TEXT NOT NULL, kind TEXT NOT NULL, outcome TEXT NOT NULL)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    fun record(session: UUID, kind: String, outcome: String) = record(session.toString(), kind, outcome)
+
+    @Synchronized
+    fun record(session: String, kind: String, outcome: String) {
+        writableDatabase.insertOrThrow("audit", null, ContentValues().apply {
+            put("timestamp", System.currentTimeMillis())
+            put("session", session)
+            put("kind", kind)
+            put("outcome", outcome)
+        })
+    }
+}

@@ -1,0 +1,76 @@
+diff --git a/browser-core/build.gradle b/browser-core/build.gradle
+--- a/browser-core/build.gradle
++++ b/browser-core/build.gradle
+@@ -24,4 +24,4 @@
+ 
+ apply from: 'lookup-profiles.gradle'
+ 
+-apply from: rootProject.file('guard-extension/guard/browser-host.gradle')
++apply from: new File(projectDir.parentFile, 'guard-extension/guard/browser-host.gradle')
+diff --git a/browser-core/lookup-profiles.gradle b/browser-core/lookup-profiles.gradle
+--- a/browser-core/lookup-profiles.gradle
++++ b/browser-core/lookup-profiles.gradle
+@@ -108,9 +108,9 @@
+     group = 'verification'
+     description = 'Enforce the lookup-only browser profile boundary in production sources.'
+     dependsOn testLookupProfileLint
+-    inputs.files(sourceFiles(rootProject.projectDir))
++    inputs.files(sourceFiles(projectDir.parentFile))
+     doLast {
+-        def results = scan(rootProject.projectDir)
++        def results = scan(projectDir.parentFile)
+         def missingAdapters = lookupAdapters - results.keySet()
+         if (missingAdapters) {
+             throw new GradleException("Lookup adapters missing from production scan: ${missingAdapters.join(', ')}")
+diff --git a/browser-shell/build.gradle b/browser-shell/build.gradle
+--- a/browser-shell/build.gradle
++++ b/browser-shell/build.gradle
+@@ -21,8 +21,8 @@
+                 java.srcDir "${feature}/src/main/java"
+                 res.srcDir "${feature}/src/main/res"
+             }
+-            java.srcDir rootProject.file('memory-signals/src/main/java')
+-            res.srcDir rootProject.file('memory-signals/src/main/res')
++            java.srcDir new File(projectDir.parentFile, 'memory-signals/src/main/java')
++            res.srcDir new File(projectDir.parentFile, 'memory-signals/src/main/res')
+         }
+     }
+     compileOptions {
+diff --git a/guard-extension/guard/browser-host.gradle b/guard-extension/guard/browser-host.gradle
+--- a/guard-extension/guard/browser-host.gradle
++++ b/guard-extension/guard/browser-host.gradle
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MPL-2.0
+ 
+-def guard = rootProject.file('guard-extension/guard/src')
+-def lookups = rootProject.file('lookups/src')
++def guard = new File(projectDir.parentFile, 'guard-extension/guard/src')
++def lookups = new File(projectDir.parentFile, 'lookups/src')
+ 
+ android {
+     sourceSets {
+@@ -27,16 +27,18 @@
+ }
+ 
+ dependencies {
+-    api project(':rules')
++    // The embedding Android host compiles the unchanged rules sources in browser-core.
+     androidTestCompileOnly files(androidComponents.sdkComponents.sdkDirectory.map { sdk ->
+         fileTree(sdk.dir('platforms/android-36/optional')) { include 'android.test.*.jar' }
+     })
+ }
+ 
+ // The sample's existing CI entry points also build and run the isolated BF3 test APK.
+-project(':sample').tasks.matching { it.name == 'assembleDebugAndroidTest' }.configureEach {
+-    dependsOn ':browser-core:assembleDebugAndroidTest'
++if (findProject(':sample') != null) {
++    project(':sample').tasks.matching { it.name == 'assembleDebugAndroidTest' }.configureEach {
++        dependsOn ':browser-core:assembleDebugAndroidTest'
++    }
++    project(':sample').tasks.matching { it.name == 'connectedDebugAndroidTest' }.configureEach {
++        dependsOn ':browser-core:connectedDebugAndroidTest'
++    }
+ }
+-project(':sample').tasks.matching { it.name == 'connectedDebugAndroidTest' }.configureEach {
+-    dependsOn ':browser-core:connectedDebugAndroidTest'
+-}

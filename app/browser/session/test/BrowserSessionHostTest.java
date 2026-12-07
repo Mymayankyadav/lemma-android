@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import org.json.JSONObject;
 import org.json.JSONArray;
 
@@ -40,6 +41,7 @@ public final class BrowserSessionHostTest {
         backgroundPausesAndRequiresOwnerResume();
         repeatedResumeDoesNotDuplicateTheRequest();
         failedResumeCanBeRetried();
+        startRequiringCoreUpdateDoesNotActivate();
         receiptExpiringDuringActivationIsRefused();
         stopDuringConnectionDoesNotActivate();
         ownerStopRevokesAQueuedLookupReceipt();
@@ -47,7 +49,8 @@ public final class BrowserSessionHostTest {
         phoneStartRefusesUnexpectedChatBinding();
         unfamiliarChatApprovalUsesTheExistingAttachSession();
         commandWaitsForAttachApprovalReceipt();
-        lateStartDoesNotConnect();
+        attachRequiringCoreUpdateRefusesPendingCommand();
+        focusLossCancelsPendingStart();
         commandExpiryStopsTheKit();
         hiddenBrowserWithholdsPendingRead();
         coveringTheBrowserRevokesHistoryAndAttach();
@@ -107,6 +110,17 @@ public final class BrowserSessionHostTest {
             fake.resumeReply = CompletableFuture.completedFuture(STARTED);
             fake.host.resume();
             check(fake.connected && fake.keepOn, "the owner could not retry a failed resume");
+        }
+    }
+
+    private static void startRequiringCoreUpdateDoesNotActivate() {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.completeExceptionally(coreUpdate());
+            check(fake.needsUpdateCalls == 1 && !fake.updateCanResume && !fake.sawUnavailable,
+                    "a visible start must show the Core update state");
+            check(fake.connectCalls == 0 && !fake.connected && fake.screenOnCalls == 0 && fake.line == null,
+                    "an unavailable Core start activated browser authority");
         }
     }
 
@@ -288,14 +302,41 @@ public final class BrowserSessionHostTest {
         }
     }
 
-    private static void lateStartDoesNotConnect() {
+    private static void attachRequiringCoreUpdateRefusesPendingCommand() throws Exception {
+        try (var fake = new Fixture()) {
+            fake.attachReply = new CompletableFuture<>();
+            var request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.DRIVE,
+                    "attach", SID, List.of(), "", 15, NOW.plusSeconds(120));
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            fake.host.approveAttach(request);
+            var pending = fake.recipient.run(attachment(LINE.reference(), fake.attachGrant));
+            check(request.id().equals(fake.approvedRequest) && !pending.isDone(),
+                    "the command must wait for the requested attach approval");
+            fake.attachReply.completeExceptionally(coreUpdate());
+            check(fake.attachNeedsUpdateCalls == 1 && fake.attachApprovalCalls == 0,
+                    "attach refusal did not show its specific Core update state");
+            check("refused".equals(pending.join().status()) && fake.line == LINE && fake.connectCalls == 1,
+                    "the unavailable approval consumed the attach code or opened another window");
+        }
+    }
+
+    private static CompletionException coreUpdate() {
+        return new CompletionException(new UpdateRequired(new AndroidLifeGateway.UpdateRequired(null)));
+    }
+
+    private static void focusLossCancelsPendingStart() {
         try (var fake = new Fixture()) {
             fake.host.start(SELECTION);
+            check(fake.startCalls == 1 && !fake.started.isDone(), "test did not reach a pending start");
             fake.visible = false;
             fake.host.pause(Pause.BACKGROUND);
+            check(fake.cancelPendingCalls == 1 && fake.idle, "focus loss did not cancel the pending Core start");
+            fake.visible = true;
             fake.started.complete(STARTED);
-            check(!fake.connected && fake.line == null && fake.markedPaused && !fake.keepOn && fake.idle,
-                    "a late start opened an unobserved seat");
+            check(fake.connectCalls == 0 && !fake.connected && fake.line == null && fake.markedPaused
+                    && fake.screenOnCalls == 0 && fake.idle,
+                    "a canceled start activated after focus returned");
         }
     }
 
@@ -645,7 +686,9 @@ public final class BrowserSessionHostTest {
         CommandGateway.AuthorizedPermit nativeApproval;
         boolean stopThrowsAfterRevocation;
         boolean visible = true;
-        int resumeCalls, startCalls;
+        boolean updateCanResume;
+        int resumeCalls, startCalls, cancelPendingCalls, connectCalls, screenOnCalls;
+        int needsUpdateCalls, attachNeedsUpdateCalls, attachApprovalCalls;
         UUID approvedRequest, approvedClient, approvedSession;
         final UUID attachGrant = UUID.randomUUID();
         CompletableFuture<UUID> attachReply = CompletableFuture.completedFuture(attachGrant);
@@ -678,6 +721,7 @@ public final class BrowserSessionHostTest {
             return attachReply;
         }
         public Lease connect(Permit permit, Recipient recipient) {
+            connectCalls++;
             this.recipient = recipient;
             connected = true;
             if (nativeGateway != null) {
@@ -699,6 +743,7 @@ public final class BrowserSessionHostTest {
             };
         }
         public void pause(UUID id, Pause reason) { markedPaused = id.equals(SID); }
+        public void cancelPending() { cancelPendingCalls++; }
         public void stop() {
             if (nativeGateway != null) nativeGateway.stopLocal();
             connected = false;
@@ -707,15 +752,26 @@ public final class BrowserSessionHostTest {
         public boolean visibleAndUnlocked() { return visible; }
         public void prepare(Setup selection) {}
         public void active(Mode mode) {}
-        public void keepScreenOn(boolean on) { keepOn = on; }
+        public void keepScreenOn(boolean on) {
+            if (on) screenOnCalls++;
+            keepOn = on;
+        }
         public void attach(Attach line) { this.line = line; }
-        public void attachApproval(boolean approved) { attachApprovalSucceeded = approved; }
+        public void attachApproval(boolean approved) {
+            attachApprovalCalls++;
+            attachApprovalSucceeded = approved;
+        }
+        public void attachNeedsUpdate() { attachNeedsUpdateCalls++; }
         public void paused(Pause reason) { paused = reason; }
         public void idle() { idle = true; }
         public void unavailable(boolean canResume) {
             check(expectsUnavailable, "unexpected host error");
             sawUnavailable = true;
             canRetry = canResume;
+        }
+        public void needsUpdate(boolean canResume) {
+            needsUpdateCalls++;
+            updateCanResume = canResume;
         }
         public void close() { host.close(); }
     }

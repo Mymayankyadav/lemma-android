@@ -5,6 +5,7 @@ import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRuleInputs
+import org.lemma.browser.agent.DriveState
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
@@ -13,6 +14,7 @@ import org.lemma.browser.approvals.DriveSetupRequest
 import org.lemma.browser.approvals.DriveSetupSelection
 import org.lemma.browser.approvals.GeckoDriveSeat
 import org.lemma.browser.approvals.LemmaColors
+import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.rules.RuleEngine
@@ -51,6 +53,8 @@ class GeckoKitSeat(
         seat.showSetup(request, configure)
 
     fun onPictureInPictureModeChanged(active: Boolean) = seat.onPictureInPictureModeChanged(active)
+
+    internal fun observeState(listener: (DriveState) -> Unit) = InstalledDriveRuntime.bindOwnerLifecycle(seat, listener)
 
     internal fun read(work: Work) = fence.run(work) { seat.read() }
 

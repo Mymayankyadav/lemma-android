@@ -35,12 +35,14 @@ import static io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.*
 
 /** Native setup and attachment controls for the Activity that owns the Kit surface. */
 public final class BrowserSessionPane extends LinearLayout implements Surface, AutoCloseable {
+    private static final String NEEDS_UPDATE = "Watch and Drive need a Lemma update";
     private static final String[] PRESET_LABELS = {"Research", "Shopping", "Errands", "Custom"};
     private static final String[] PRESETS = {"research", "shopping", "errands", "custom"};
     private final Activity activity;
     private final BrowserSessionHost host;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final TextView status;
+    private final TextView notifications;
     private final LinearLayout controls;
     private final LinearLayout share;
     private final Button resume;
@@ -76,6 +78,10 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         status = new TextView(activity);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         addView(status);
+        notifications = new TextView(activity);
+        notifications.setText("Notifications are unavailable in this build. You can still start here.");
+        notifications.setVisibility(GONE);
+        addView(notifications);
         share = new LinearLayout(activity);
         share.setOrientation(VERTICAL);
         addView(share);
@@ -134,6 +140,24 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         host.pause(Pause.TAKE_OVER);
     }
 
+    public void stopSession() {
+        dismissSetup();
+        host.stop();
+    }
+
+    public void setNotificationsAvailable(boolean available) {
+        notifications.setVisibility(available ? GONE : VISIBLE);
+    }
+
+    public void guardReady() {
+        setState("Confirm the session on this phone", false, false, true);
+    }
+
+    public void requestUnavailable(Throwable error) {
+        Toast.makeText(activity, BrowserSessionHost.updateRequired(error) ? NEEDS_UPDATE : "This request is unavailable",
+                Toast.LENGTH_SHORT).show();
+    }
+
     public void request(AccessRequest request) {
         if (request.mode() == Mode.LOOKUP || !visibleAndUnlocked()) return;
         if ("chat_start".equals(request.flow())) {
@@ -166,7 +190,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     private void setup(Mode mode, AccessRequest request) {
-        if (!visibleAndUnlocked() || setup != null) return;
+        if (!visibleAndUnlocked() || setup != null || controls.getVisibility() != VISIBLE) return;
         var form = setupForm(mode == Mode.DRIVE ? "Let Claude drive" : "Watch with Claude");
         var client = new TextView(activity);
         client.setText(request == null ? "Attach a chat after starting" : request.label());
@@ -299,6 +323,14 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
 
     @Override public void unavailable(boolean canResume) {
         setState("This session is unavailable", !canResume, canResume, canResume);
+    }
+
+    @Override public void needsUpdate(boolean canResume) {
+        setState(NEEDS_UPDATE, !canResume, canResume, canResume);
+    }
+
+    @Override public void attachNeedsUpdate() {
+        Toast.makeText(activity, NEEDS_UPDATE, Toast.LENGTH_SHORT).show();
     }
 
     @Override public void idle() { setState("", true, false, false); }
