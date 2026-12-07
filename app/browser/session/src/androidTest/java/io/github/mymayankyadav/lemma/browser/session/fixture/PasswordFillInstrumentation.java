@@ -101,7 +101,7 @@ public final class PasswordFillInstrumentation extends Instrumentation {
             int id = waitForPassword(gecko[0], session);
 
             runOnMainSync(() -> {
-                var fill = new AndroidPasswordFill(activity, () -> gecko[0], id -> "t1".equals(id) ? session : null);
+                var fill = new AndroidPasswordFill(activity, () -> gecko[0], tab -> "t1".equals(tab) ? session : null);
                 try {
                     int before = lookups.get();
                     var pending = new CompletableFuture<Unit>();

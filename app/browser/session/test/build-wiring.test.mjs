@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,53 @@ const source = readFileSync(join(root, 'scripts/build-community-android.sh'), 'u
 const session = 'app/browser/session';
 const browserKotlin = `${session}/src/main/kotlin/io/github/mymayankyadav/lemma/browser`;
 const read = (path) => readFileSync(join(root, path), 'utf8');
+
+test('the Android 11/12 picker harness restores the previous platform Autofill service', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'a19-picker-'));
+    const adb = join(directory, 'adb');
+    const calls = join(directory, 'calls');
+    const runner = join(root, session, 'test/run-password-fill-emulator.sh');
+    const packageName = 'io.github.mymayankyadav.lemma.browser.test';
+    try {
+        writeFileSync(adb, String.raw`#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$A19_PICKER_CALLS"
+case "$*" in
+    get-serialno) echo emulator-5554 ;;
+    'install -r -t fixture.apk'|'shell wm dismiss-keyguard') ;;
+    'shell pm list instrumentation '*)
+        echo 'instrumentation:${packageName}/io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation (target=${packageName})'
+        echo 'instrumentation:${packageName}/io.github.mymayankyadav.lemma.browser.session.fixture.PasswordFillInstrumentation (target=${packageName})' ;;
+    'shell am get-current-user') echo 10 ;;
+    'shell settings --user 10 get secure autofill_service') echo "$A19_PICKER_EXISTING" ;;
+    'shell settings --user 10 put secure autofill_service '*|'shell settings --user 10 delete secure autofill_service') ;;
+    'shell am instrument -w -r -e mode picker '*)
+        if [[ $A19_PICKER_STATUS != 0 ]]; then exit "$A19_PICKER_STATUS"; fi
+        printf 'A19_PASSWORD_PICKER_PASS\nINSTRUMENTATION_CODE: -1\n' ;;
+    'shell am instrument -w -r '*)
+        printf 'A19_PASSWORD_MANAGER_UNAVAILABLE_AND_STALE_TARGET_PASS\nINSTRUMENTATION_CODE: -1\n' ;;
+    *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+        for (const [original, status, restoration] of [
+            ['other/.Vault', 0, "put secure autofill_service 'other/.Vault'"],
+            ['null', 1, 'delete secure autofill_service'],
+        ]) {
+            writeFileSync(calls, '');
+            const result = spawnSync('bash', [runner, 'fixture.apk', '--picker'], { encoding: 'utf8', env: {
+                ...process.env, ADB: adb, A19_PICKER_CALLS: calls, A19_PICKER_EXISTING: original,
+                A19_PICKER_STATUS: String(status),
+            } });
+            assert.equal(result.status, status, result.stderr);
+            const commands = readFileSync(calls, 'utf8').trimEnd().split('\n');
+            const selected = commands.findIndex(command => command.endsWith('/io.github.mymayankyadav.lemma.browser.session.fixture.FixturePasswordVault'));
+            const instrumented = commands.findIndex(command => command.includes('-e mode picker'));
+            assert.ok(selected >= 0 && instrumented > selected);
+            assert.equal(commands.at(-1), `shell settings --user 10 ${restoration}`);
+        }
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
 
 test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive takeover', () => {
     const host = read(`${browserKotlin}/session/GeckoKitSeat.kt`);

@@ -24,6 +24,9 @@ if ! grep -Fxq "instrumentation:$package/$default_runner (target=$package)" <<< 
     echo "Expected both browser instrumentation runners to target the Canary test APK" >&2
     exit 1
 fi
+if [[ ${2:-} == --picker ]]; then
+    "$adb" shell wm dismiss-keyguard
+fi
 
 result=$("$adb" shell am instrument -w -r "$component" | tr -d '\r')
 printf '%s\n' "$result"
@@ -31,12 +34,20 @@ grep -Fq 'A19_PASSWORD_MANAGER_UNAVAILABLE_AND_STALE_TARGET_PASS' <<< "$result"
 grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result"
 
 if [[ ${2:-} == --picker ]]; then
-    user=$("$adb" shell am get-current-user | tr -d '\r')
-    [[ $user =~ ^[0-9]+$ ]]
+    android_user=$("$adb" shell am get-current-user | tr -d '\r')
+    [[ $android_user =~ ^[0-9]+$ ]]
     service=$package/io.github.mymayankyadav.lemma.browser.session.fixture.FixturePasswordVault
-    trap '"$adb" shell cmd autofill set temporary-service "$user"' EXIT
-    "$adb" shell wm dismiss-keyguard
-    "$adb" shell cmd autofill set temporary-service "$user" "$service" 60000
+    previous=$("$adb" shell settings --user "$android_user" get secure autofill_service | tr -d '\r')
+    restore_autofill() {
+        if [[ $previous == null ]]; then
+            "$adb" shell settings --user "$android_user" delete secure autofill_service
+        else
+            escaped=${previous//\'/\'\\\'\'}
+            "$adb" shell "settings --user $android_user put secure autofill_service '$escaped'"
+        fi
+    }
+    trap restore_autofill EXIT
+    "$adb" shell settings --user "$android_user" put secure autofill_service "$service"
     result=$("$adb" shell am instrument -w -r -e mode picker "$component" | tr -d '\r')
     printf '%s\n' "$result"
     grep -Fq 'A19_PASSWORD_PICKER_PASS' <<< "$result"
