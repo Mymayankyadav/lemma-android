@@ -18,7 +18,8 @@ xml = ET.parse(sys.argv[1])
 def android(name):
     return "{http://schemas.android.com/apk/res/android}" + name
 permissions = {item.attrib[android("name")] for item in xml.findall("./uses-permission")}
-assert permissions >= {"android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"}
+assert permissions >= {"android.permission.FOREGROUND_SERVICE", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+                       "android.permission.POST_NOTIFICATIONS"}
 for element in xml.findall("./application/*"):
     assert element.attrib[android("exported")] == "false"
 service = xml.find("./application/service")

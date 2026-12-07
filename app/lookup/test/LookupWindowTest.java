@@ -1,7 +1,11 @@
 package io.github.mymayankyadav.lemma.lookup;
 
 import static io.github.mymayankyadav.lemma.gateway.CommandGateway.*;
+import static io.github.mymayankyadav.lemma.gateway.WireValues.put;
 
+import io.github.mymayankyadav.lemma.gateway.CommandGateway;
+import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -11,6 +15,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -25,7 +32,11 @@ public final class LookupWindowTest {
         startFromNotificationReview();
         stopCancelsReadAndTransport();
         windowExpiresEvenIfWallClockMovesBack();
+        serverDeadlineEndsTheWindow();
         lookupValidatesContractsAndLock();
+        busyWindowDoesNotStartAnotherRecipe();
+        lockDuringRecipeStartupDiscardsTheRead();
+        gatewayUsesTheLookupResultContract();
         System.out.println("A11_LOOKUP_PASS");
     }
 
@@ -96,20 +107,140 @@ public final class LookupWindowTest {
                     .equals("denied"), "a recipe outside the local grant reached the Kit");
             var typed = new JSONObject().put("name", "count")
                     .put("value", new JSONObject().put("type", "integer").put("value", 3));
+            var booleanInput = new JSONObject().put("name", "available")
+                    .put("value", new JSONObject().put("type", "boolean").put("value", false));
+            var textInput = new JSONObject().put("name", "search")
+                    .put("value", new JSONObject().put("type", "text").put("value", "paper"));
             check(fixture.window.run(fixture.command(RECIPE, new JSONArray().put(typed).put(typed))).get()
                     .payload().getString("code").equals("invalid_request"), "duplicate inputs reached the Kit");
+            var arbitraryUrl = fixture.command(RECIPE, new JSONArray());
+            arbitraryUrl.claim().args().put("url", "https://example.invalid");
+            check(fixture.window.run(arbitraryUrl).get().payload().getString("code").equals("invalid_request"),
+                    "an unrecognized command field reached the Kit");
             fixture.unlocked = false;
             check(fixture.window.run(fixture.command(RECIPE, new JSONArray())).get().payload().getString("code")
                     .equals("owner_required") && fixture.reads.get() == 0, "a locked device started a recipe");
             fixture.unlocked = true;
             fixture.read = new CompletableFuture<>();
-            var running = fixture.window.run(fixture.command(RECIPE, new JSONArray().put(typed)));
-            check(fixture.arguments.equals(Map.of("count", "3")), "typed recipe argument was not preserved");
+            var work = fixture.command(RECIPE, new JSONArray().put(typed).put(booleanInput).put(textInput));
+            work.claim().args().put("task_ref", "read-task");
+            var running = fixture.window.run(work);
+            check(fixture.arguments.equals(Map.of("count", "3", "available", "false", "search", "paper")),
+                    "typed recipe arguments were not preserved");
             fixture.unlocked = false;
             fixture.window.locked();
             check(fixture.read.isCancelled() && running.get().payload().getString("code").equals("owner_required"),
                     "locking the phone released a result");
         }
+    }
+
+    private static void serverDeadlineEndsTheWindow() throws Exception {
+        try (var fixture = new Fixture(15, true)) {
+            fixture.window.start();
+            fixture.clock.now = NOW.plusSeconds(900);
+            fixture.window.expire();
+            fixture.clock.now = NOW;
+            check(fixture.closed.get() == 1 && fixture.window.remainingMillis() == 0
+                    && fixture.window.run(fixture.command(RECIPE, new JSONArray())).get()
+                    .payload().getString("code").equals("expired"), "a clock rollback reopened a closed window");
+        }
+    }
+
+    private static void busyWindowDoesNotStartAnotherRecipe() throws Exception {
+        try (var fixture = new Fixture(15, true)) {
+            fixture.window.start();
+            fixture.read = new CompletableFuture<>();
+            var first = fixture.window.run(fixture.command(RECIPE, new JSONArray()));
+            var second = fixture.window.run(fixture.command(RECIPE, new JSONArray())).get();
+            check(second.payload().getString("code").equals("offline") && fixture.reads.get() == 1 && !first.isDone(),
+                    "a second command started or cancelled the active read");
+            fixture.read.complete("One page");
+            check(first.get().status().equals("done"), "the active read did not finish");
+        }
+    }
+
+    private static void lockDuringRecipeStartupDiscardsTheRead() throws Exception {
+        var entering = new CountDownLatch(1);
+        var ready = new CountDownLatch(1);
+        try (var fixture = new Fixture(15, true)) {
+            fixture.window.start();
+            fixture.read = new CompletableFuture<>();
+            fixture.prepareRead = () -> {
+                entering.countDown();
+                try {
+                    check(ready.await(2, TimeUnit.SECONDS), "test did not release recipe startup");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+            };
+            var work = fixture.command(RECIPE, new JSONArray());
+            var result = CompletableFuture.supplyAsync(() -> fixture.window.run(work)).thenCompose(read -> read);
+            try {
+                check(entering.await(2, TimeUnit.SECONDS), "test did not enter recipe startup");
+                fixture.unlocked = false;
+                fixture.window.locked();
+                fixture.unlocked = true;
+            } finally {
+                ready.countDown();
+            }
+            check(result.get(2, TimeUnit.SECONDS).payload().getString("code").equals("owner_required")
+                    && fixture.read.isCancelled(), "unlocking revived a read interrupted by the lock");
+        }
+    }
+
+    private static void gatewayUsesTheLookupResultContract() throws Exception {
+        var clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        for (boolean pinned : List.of(false, true)) {
+            var core = new LookupGatewayFixture();
+            var permit = new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 7, NOW.plusSeconds(900));
+            var approval = new LookupWindow.Approval(permit, 15, Set.of(RECIPE));
+            var reads = new AtomicInteger();
+            try (var gateway = new CommandGateway(core.phone, core,
+                    (context, json) -> new SignedDeviceResult(context, json, new byte[] {1}), clock, refusal -> {});
+                    var window = new LookupWindow(approval, gateway::open, (id, values) -> {
+                        reads.incrementAndGet();
+                        return CompletableFuture.completedFuture("<Fixture>\u0000 read");
+                    }, pinned, clock, () -> 400L, () -> true, () -> {})) {
+                window.start();
+                var sent = core.uploads.poll(2, TimeUnit.SECONDS);
+                check(sent != null && sent.context().commandId().equals(core.command.id())
+                        && sent.context().sessionId().equals(core.command.session()), "lookup bypassed the A6 result context");
+                var wire = new JSONObject(new String(sent.resultUtf8(), StandardCharsets.UTF_8));
+                var result = wire.getJSONObject("result");
+                check(wire.getInt("protocol_version") == 2 && wire.length() == 4 && result.length() == 2,
+                        "the gateway did not emit the v2 lookup envelope");
+                if (pinned) {
+                    check(reads.get() == 1 && result.getString("outcome").equals("done")
+                            && result.getString("summary").equals("Fixture   read"), "v2 summary was not projected");
+                } else {
+                    check(reads.get() == 0 && result.getString("outcome").equals("refused")
+                            && result.getString("code").equals("unsupported"), "unpinned v2 lookup was not refused");
+                }
+            }
+        }
+    }
+
+    private static final class LookupGatewayFixture implements Backend {
+        final Phone phone = new Phone(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+        final UUID task = UUID.randomUUID();
+        final Queued command = new Queued(task, phone.owner(), phone.device(), phone.key(), task, GRANT, 7, 1, 2,
+                Kind.LOOKUP, NOW, NOW.plusSeconds(20), task.toString());
+        final LinkedBlockingQueue<SignedDeviceResult> uploads = new LinkedBlockingQueue<>();
+
+        @Override public boolean signedIn(Phone expected) { return phone.equals(expected); }
+        @Override public Policy policy(Phone expected) { return new Policy(true, 7); }
+        @Override public List<Queued> pending(Phone expected) { return List.of(command); }
+        @Override public Authority authority(Phone expected, Queued selected, Permit window) {
+            return new Authority(policy(expected), new Session(task, phone.device(), phone.key(), CLIENT, Mode.LOOKUP, 7,
+                    "active", command.expires()), new Grant(GRANT, CLIENT, Mode.LOOKUP.scope, 7, NOW, window.ends(), false));
+        }
+        @Override public Claimed claim(Phone expected, Queued selected) {
+            var args = put(put(new JSONObject(), "recipe_id", RECIPE), "inputs", new JSONArray());
+            return new Claimed(task, phone.device(), task, 2, Kind.LOOKUP, NOW, command.expires(), command.nonce(), args);
+        }
+        @Override public void upload(Phone expected, SignedDeviceResult signed) { uploads.add(signed); }
+        @Override public AutoCloseable subscribe(Phone expected, Runnable wake) { return () -> {}; }
     }
 
     private static final class Fixture implements AutoCloseable {
@@ -118,8 +249,9 @@ public final class LookupWindowTest {
         final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), ended = new AtomicInteger(),
                 reads = new AtomicInteger();
         long elapsed = 420L;
-        boolean unlocked = true;
+        volatile boolean unlocked = true;
         CompletableFuture<String> read = CompletableFuture.completedFuture("Fixture summary");
+        Runnable prepareRead = () -> {};
         Map<String, String> arguments = Map.of();
         final LookupWindow window;
 
@@ -134,6 +266,7 @@ public final class LookupWindowTest {
                 check(id.equals(RECIPE), "wrong recipe");
                 arguments = values;
                 reads.incrementAndGet();
+                prepareRead.run();
                 return read;
             }, pinned, clock, () -> elapsed, () -> unlocked, ended::incrementAndGet);
         }

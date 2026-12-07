@@ -20,6 +20,9 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
@@ -36,16 +39,44 @@ public final class LookupService extends Service {
     private static final int WINDOW_NOTIFICATION = 40901;
     private static final int REQUEST_NOTIFICATION = 40902;
     private static final String TICKET = "lookup-ticket";
+    private static final long VALIDATE_WINDOW_MS = 2_000L;
     private static final LookupStartTicket<Authorized> start = new LookupStartTicket<>();
     private static volatile Runtime runtime;
 
-    public record Authorized(LookupWindow.Approval approval, LookupWindow.Transport transport,
+    public record Authorized(UUID requestId, LookupWindow.Approval approval, LookupWindow.Transport transport,
             LookupWindow.Recipes recipes, boolean pinnedLookupV2, BooleanSupplier current,
-            Runnable stopAll, Runnable releaseUnused) {}
+            Runnable stopAll, Runnable releaseUnused) {
+        public Authorized {
+            Objects.requireNonNull(requestId);
+            Objects.requireNonNull(approval);
+            Objects.requireNonNull(transport);
+            Objects.requireNonNull(recipes);
+            Objects.requireNonNull(current);
+            Objects.requireNonNull(stopAll);
+            Objects.requireNonNull(releaseUnused);
+        }
+
+        boolean isCurrent() {
+            try {
+                return current.getAsBoolean();
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+        }
+
+        void discard() {
+            try {
+                releaseUnused.run();
+            } catch (RuntimeException unavailable) {
+                // The approval no longer has a local start ticket.
+            }
+        }
+    }
 
     /** The signed-in phone host checks all approval receipts and binds them to its Core session. */
     public interface Runtime {
         CompletionStage<AccessRequest> pending(UUID requestId);
+        /** Stop and unused-grant callbacks must close local access before scheduling any network work. */
         CompletionStage<Authorized> approve(AccessRequest request);
     }
 
@@ -56,6 +87,8 @@ public final class LookupService extends Service {
     /** Shows no site or client data on the lock screen. The tap opens the owner's confirmation UI. */
     public static void notifyRequest(Context context, AccessRequest request) {
         if (request.mode() != Mode.LOOKUP) return;
+        long remaining = Duration.between(Instant.now(), request.expires()).toMillis();
+        if (remaining <= 0) return;
         var manager = context.getSystemService(NotificationManager.class);
         if (manager == null || !manager.areNotificationsEnabled()) return;
         manager.createNotificationChannel(new NotificationChannel(REQUEST_CHANNEL, "Lookup requests",
@@ -70,7 +103,7 @@ public final class LookupService extends Service {
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(open)
                 .addAction(new Notification.Action.Builder(null, "Review", open).build())
-                .setTimeoutAfter(Math.max(1, java.time.Duration.between(java.time.Instant.now(), request.expires()).toMillis()))
+                .setTimeoutAfter(remaining)
                 .setAutoCancel(true)
                 .build();
         try {
@@ -104,7 +137,7 @@ public final class LookupService extends Service {
 
     static synchronized boolean startFromReview(Activity activity, Authorized grant) {
         if (!activity.hasWindowFocus() || !unlocked(activity) || !notificationsAvailable(activity)
-                || !grant.current().getAsBoolean()) return false;
+                || !grant.isCurrent()) return false;
         UUID ticket = start.issue(grant, SystemClock.elapsedRealtime());
         if (ticket == null) return false;
         var intent = new Intent(activity, LookupService.class).setAction(START).putExtra(TICKET, ticket.toString());
@@ -112,8 +145,8 @@ public final class LookupService extends Service {
             activity.startForegroundService(intent);
             new Handler(Looper.getMainLooper()).postDelayed(() -> {
                 Authorized unused = start.remove(ticket);
-                if (unused != null) unused.releaseUnused().run();
-            }, 10_000L);
+                if (unused != null) unused.discard();
+            }, LookupStartTicket.VALID_MS);
             return true;
         } catch (RuntimeException unavailable) {
             start.remove(ticket);
@@ -144,9 +177,7 @@ public final class LookupService extends Service {
         }
         if (STOP.equals(intent.getAction())) {
             if (window != null && windowId.equals(readUuid(intent.getStringExtra(TICKET)))) {
-                Authorized prior = grant;
-                finishWindow();
-                if (prior != null && prior.current().getAsBoolean()) prior.stopAll().run();
+                stopAll();
             } else if (window == null) {
                 stopSelf(startId);
             }
@@ -155,11 +186,11 @@ public final class LookupService extends Service {
         Authorized approved = START.equals(intent.getAction())
                 ? start.take(readUuid(intent.getStringExtra(TICKET)), SystemClock.elapsedRealtime()) : null;
         if (window != null) {
-            if (approved != null) approved.releaseUnused().run();
+            if (approved != null) approved.discard();
             return START_NOT_STICKY;
         }
-        if (approved == null || !approved.current().getAsBoolean() || !notificationsAvailable(this)) {
-            if (approved != null) approved.releaseUnused().run();
+        if (approved == null || !approved.isCurrent() || !notificationsAvailable(this)) {
+            if (approved != null) approved.discard();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -169,7 +200,7 @@ public final class LookupService extends Service {
             grant = approved;
             window = new LookupWindow(approved.approval(), approved.transport(), approved.recipes(),
                     approved.pinnedLookupV2(), Clock.systemUTC(), SystemClock::elapsedRealtime,
-                    () -> approved.current().getAsBoolean() && canShowStop(this) && unlocked(this), () -> main.post(() -> {
+                    () -> approved.isCurrent() && canShowStop(this) && unlocked(this), () -> main.post(() -> {
                         if (running.equals(windowId)) finishWindow();
                     }));
             Notification notification = notification();
@@ -184,7 +215,7 @@ public final class LookupService extends Service {
             expire();
         } catch (RuntimeException unavailable) {
             finishWindow();
-            approved.releaseUnused().run();
+            approved.discard();
         }
         return START_NOT_STICKY;
     }
@@ -207,10 +238,7 @@ public final class LookupService extends Service {
         var stop = new Intent(this, LookupService.class).setAction(STOP)
                 .setData(Uri.parse("lemma-lookup://stop/" + windowId)).putExtra(TICKET, windowId.toString());
         var action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE);
-        var publicNote = new Notification.Builder(this, WINDOW_CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_menu_search).setContentTitle("Lemma lookup")
-                .addAction(new Notification.Action.Builder(null, "Stop", action).build()).build();
-        return new Notification.Builder(this, WINDOW_CHANNEL)
+        var note = new Notification.Builder(this, WINDOW_CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_search)
                 .setContentTitle("Claude lookup window")
                 .setContentText(unlocked(this) ? "Time left to read approved sources" : "Unlock to let Claude read")
@@ -219,11 +247,11 @@ public final class LookupService extends Service {
                 .setChronometerCountDown(true)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
-                .setPublicVersion(publicNote)
-                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setDeleteIntent(action)
-                .addAction(new Notification.Action.Builder(null, "Stop", action).build())
-                .build();
+                .addAction(new Notification.Action.Builder(null, "Stop", action).build());
+        if (Build.VERSION.SDK_INT >= 31) note.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        return note.build();
     }
 
     private void updateNotification() {
@@ -241,10 +269,23 @@ public final class LookupService extends Service {
     private void expire() {
         main.removeCallbacks(timer);
         if (window == null) return;
-        if (grant == null || !grant.current().getAsBoolean() || !canShowStop(this) || window.remainingMillis() == 0) {
+        long remaining = window.remainingMillis();
+        if (grant == null || !grant.isCurrent() || !canShowStop(this) || remaining == 0) {
             finishWindow();
         } else {
-            main.postDelayed(timer, window.remainingMillis());
+            if (!unlocked(this)) window.locked();
+            main.postDelayed(timer, Math.min(remaining, VALIDATE_WINDOW_MS));
+        }
+    }
+
+    private void stopAll() {
+        try {
+            // Keep this permit registered until A6 has revoked its epoch along with the other active windows.
+            if (grant != null && grant.isCurrent()) grant.stopAll().run();
+        } catch (RuntimeException unavailable) {
+            // The local lookup still stops if the owner-wide notification cannot be scheduled.
+        } finally {
+            finishWindow();
         }
     }
 

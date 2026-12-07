@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -57,6 +58,16 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         if (!LookupService.unlocked(app)) throw new AssertionError("The fixture needs an unlocked emulator");
         var notices = app.getSystemService(NotificationManager.class);
         check(notices != null, "Notification service is missing");
+
+        var mismatched = new FakePhone(60, false);
+        mismatched.receiptId = UUID.randomUUID();
+        Activity review = reviewFromNotification(app, notices, mismatched);
+        check(enabledAllow(review, true), "The owner confirmation was not submitted");
+        await(() -> mismatched.released.get() == 1, "The mismatched receipt was retained");
+        check(mismatched.opened.get() == 0 && notification(notices, "lemma.lookup.window", null) == null,
+                "An approval for another request started a window");
+        runOnMainSync(review::finish);
+
         var stop = new FakePhone(60, true);
         openFromNotification(app, notices, stop);
         var active = notification(notices, "lemma.lookup.window", null);
@@ -67,6 +78,7 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         action.send();
         await(() -> stop.stops.get() == 1 && stop.closed.get() == 1
                 && notification(notices, "lemma.lookup.window", null) == null, "Stop did not close the service window");
+        check(stop.stopSawOpen.get(), "The lookup lease was removed before Stop could revoke its epoch");
 
         var dismissed = new FakePhone(60, false);
         openFromNotification(app, notices, dismissed);
@@ -83,9 +95,23 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         await(() -> expires.closed.get() == 1 && notification(notices, "lemma.lookup.window", null) == null,
                 "Expiry did not close the service window");
         check(expires.stops.get() == 0, "Expiry unexpectedly stopped other windows");
+
+        var signedOut = new FakePhone(60, false);
+        openFromNotification(app, notices, signedOut);
+        signedOut.current.set(false);
+        await(() -> signedOut.closed.get() == 1 && notification(notices, "lemma.lookup.window", null) == null,
+                "An idle lookup window survived sign-out");
+        check(signedOut.stops.get() == 0, "Sign-out sent a Stop using a stale account");
     }
 
     private void openFromNotification(Context app, NotificationManager notices, FakePhone fake) throws Exception {
+        Activity approval = reviewFromNotification(app, notices, fake);
+        check(enabledAllow(approval, true), "The owner confirmation was not submitted");
+        await(() -> fake.opened.get() == 1 && notification(notices, "lemma.lookup.window", null) != null,
+                "Confirming the notification did not start the foreground service");
+    }
+
+    private Activity reviewFromNotification(Context app, NotificationManager notices, FakePhone fake) throws Exception {
         runOnMainSync(() -> LookupService.install(fake));
         ActivityMonitor monitor = addMonitor(LookupApprovalActivity.class.getName(), null, false);
         runOnMainSync(() -> LookupService.notifyRequest(app, fake.request));
@@ -97,7 +123,9 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         check(review != null && fake.opened.get() == 0, "A request auto-started a window");
         if (Build.VERSION.SDK_INT >= 34) {
             var options = ActivityOptions.makeBasic();
-            options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+            options.setPendingIntentBackgroundActivityStartMode(Build.VERSION.SDK_INT >= 36
+                    ? ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+                    : ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
             review.send(app, 0, new Intent(), null, null, null, options.toBundle());
         } else {
             review.send();
@@ -115,9 +143,7 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
             await(() -> fake.requests.get() == 2, "The app did not reload the request after regaining focus");
         }
         await(() -> enabledAllow(approval, false), "The app did not present the exact pending approval");
-        check(enabledAllow(approval, true), "The owner confirmation was not submitted");
-        await(() -> fake.opened.get() == 1 && notification(notices, "lemma.lookup.window", null) != null,
-                "Confirming the notification did not start the foreground service");
+        return approval;
     }
 
     private boolean enabledAllow(Activity approval, boolean click) {
@@ -175,10 +201,12 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         final AccessRequest request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.LOOKUP,
                 "lookup", null, List.of("fixtures"), "", 15, Instant.now().plusSeconds(60));
         final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), stops = new AtomicInteger();
-        final AtomicInteger requests = new AtomicInteger();
+        final AtomicInteger requests = new AtomicInteger(), released = new AtomicInteger();
+        final AtomicBoolean current = new AtomicBoolean(true), stopSawOpen = new AtomicBoolean();
         final CompletableFuture<AccessRequest> deferred = new CompletableFuture<>();
         final int seconds;
         final boolean deferFirstRequest;
+        UUID receiptId = request.id();
 
         FakePhone(int seconds, boolean deferFirstRequest) {
             this.seconds = seconds;
@@ -196,12 +224,15 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
             var permit = new Permit(Mode.LOOKUP, null, request.client(), UUID.randomUUID(), 1,
                     Instant.now().plusSeconds(seconds));
             var approval = new LookupWindow.Approval(permit, request.minutes(), Set.of("fixtures"));
-            return CompletableFuture.completedFuture(new LookupService.Authorized(approval, (local, recipient) -> {
+            return CompletableFuture.completedFuture(new LookupService.Authorized(receiptId, approval, (local, recipient) -> {
                 check(permit.equals(local), "The service changed the approved scope");
                 opened.incrementAndGet();
                 return closed::incrementAndGet;
-            }, (recipe, arguments) -> CompletableFuture.completedFuture("Fixture result"), true, () -> true,
-                    stops::incrementAndGet, () -> {}));
+            }, (recipe, arguments) -> CompletableFuture.completedFuture("Fixture result"), true, current::get,
+                    () -> {
+                        stopSawOpen.set(opened.get() == 1 && closed.get() == 0);
+                        stops.incrementAndGet();
+                    }, released::incrementAndGet));
         }
     }
 }

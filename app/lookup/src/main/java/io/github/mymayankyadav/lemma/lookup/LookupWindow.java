@@ -56,7 +56,7 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
     private final Runnable ended;
     private final AtomicBoolean stopped = new AtomicBoolean();
     private final AtomicBoolean started = new AtomicBoolean();
-    private final AtomicReference<CompletableFuture<String>> reading = new AtomicReference<>();
+    private final AtomicReference<CompletableFuture<Void>> reading = new AtomicReference<>();
     private final AtomicReference<AutoCloseable> subscription = new AtomicReference<>();
 
     public LookupWindow(Approval approval, Transport transport, Recipes recipes, boolean lookupV2, Clock clock,
@@ -69,23 +69,24 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
         this.elapsed = Objects.requireNonNull(elapsed);
         this.displayAvailable = Objects.requireNonNull(displayAvailable);
         this.ended = Objects.requireNonNull(ended);
-        long remaining = Duration.between(clock.instant(), approval.permit().ends()).toMillis();
-        if (remaining <= 0 || remaining > approval.minutes() * 60_000L) {
+        Duration remaining = Duration.between(clock.instant(), approval.permit().ends());
+        if (remaining.toMillis() <= 0 || remaining.compareTo(Duration.ofMinutes(approval.minutes())) > 0) {
             throw new IllegalArgumentException("Lookup grant exceeded the approved window");
         }
-        deadline = elapsed.getAsLong() + remaining;
+        deadline = elapsed.getAsLong() + remaining.toMillis();
     }
 
     public void start() {
         if (!started.compareAndSet(false, true) || stopped.get() || remainingMillis() <= 0) {
             throw new IllegalStateException("Lookup window is unavailable");
         }
-        AutoCloseable opened = transport.open(approval.permit(), this);
+        AutoCloseable opened = Objects.requireNonNull(transport.open(approval.permit(), this));
         subscription.set(opened);
         if (stopped.get()) closeSubscription();
     }
 
     public long remainingMillis() {
+        if (stopped.get()) return 0;
         return Math.max(0L, Math.min(deadline - elapsed.getAsLong(),
                 Duration.between(clock.instant(), approval.permit().ends()).toMillis()));
     }
@@ -117,30 +118,49 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
                 }
                 values.put(name, value(argument.getJSONObject("value")));
             }
-            if (!live(work) || !displayAvailable.getAsBoolean()) return refused("owner_required");
-            CompletableFuture<String> read = recipes.read(recipe, Collections.unmodifiableMap(values));
-            if (!reading.compareAndSet(null, read)) {
-                read.cancel(false);
-                return refused("offline");
-            }
-            if (!live(work) || !displayAvailable.getAsBoolean()) read.cancel(false);
-            var result = read.handle((text, error) -> {
-                reading.compareAndSet(read, null);
-                if (!live(work)) return Outcome.refused("expired");
-                if (!displayAvailable.getAsBoolean()) return Outcome.refused("owner_required");
-                if (error != null || text == null) return Outcome.refused("offline");
-                String summary = summary(text);
-                if (summary.isEmpty()) return Outcome.refused("unsupported");
-                return Outcome.done(WireValues.put(new JSONObject(), "summary", summary));
-            });
-            result.whenComplete((ignored, failure) -> {
-                if (result.isCancelled()) read.cancel(false);
-            });
-            return result;
+            return read(work, recipe, Collections.unmodifiableMap(values));
         } catch (JSONException | IllegalArgumentException invalid) {
             return refused("invalid_request");
         } catch (RuntimeException unavailable) {
             return refused("offline");
+        }
+    }
+
+    private CompletableFuture<Outcome> read(Work work, String recipe, Map<String, String> values) {
+        // Reserve the slot before entering the Kit. Lock and Stop also reach a read that's preparing its future.
+        var cancellation = new CompletableFuture<Void>();
+        if (!reading.compareAndSet(null, cancellation)) return refused("offline");
+        boolean observing = false;
+        try {
+            if (!live(work)) return refused("expired");
+            if (!displayAvailable.getAsBoolean() || cancellation.isCancelled()) return refused("owner_required");
+            var rendering = recipes.read(recipe, values);
+            cancellation.whenComplete((ignored, failure) -> rendering.cancel(false));
+            if (!live(work) || !displayAvailable.getAsBoolean()) cancellation.cancel(false);
+            var result = rendering.handle((text, error) -> {
+                try {
+                    if (!live(work)) return Outcome.refused("expired");
+                    if (cancellation.isCancelled() || !displayAvailable.getAsBoolean()) {
+                        return Outcome.refused("owner_required");
+                    }
+                    if (error != null || text == null) return Outcome.refused("offline");
+                    String summary = summary(text);
+                    if (summary.isEmpty()) return Outcome.refused("unsupported");
+                    return Outcome.done(WireValues.put(new JSONObject(), "summary", summary));
+                } finally {
+                    reading.compareAndSet(cancellation, null);
+                }
+            });
+            result.whenComplete((ignored, failure) -> {
+                if (result.isCancelled()) cancellation.cancel(false);
+            });
+            observing = true;
+            return result;
+        } finally {
+            if (!observing) {
+                cancellation.cancel(false);
+                reading.compareAndSet(cancellation, null);
+            }
         }
     }
 
@@ -170,7 +190,7 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
     }
 
     private static String summary(String text) {
-        String cleaned = text.replaceAll("[<>\\p{Cc}\\p{Cf}]", " ").trim();
+        String cleaned = text.replaceAll("[<>\\p{Cc}\\p{Cf}\\p{Cs}]", " ").trim();
         return cleaned.substring(0, cleaned.offsetByCodePoints(0, Math.min(600, cleaned.codePointCount(0, cleaned.length()))));
     }
 

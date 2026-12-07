@@ -4,6 +4,8 @@ import java.util.UUID;
 
 /** Single-use handoff from the app's unlocked confirmation screen to its private service. */
 final class LookupStartTicket<T> {
+    static final long VALID_MS = 10_000L;
+
     private UUID id;
     private long expiresAt;
     private T approval;
@@ -11,7 +13,7 @@ final class LookupStartTicket<T> {
     synchronized UUID issue(T next, long now) {
         if (id != null) return null;
         id = UUID.randomUUID();
-        expiresAt = now + 10_000L;
+        expiresAt = now + VALID_MS;
         approval = next;
         return id;
     }

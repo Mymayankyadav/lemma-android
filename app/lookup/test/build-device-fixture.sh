@@ -30,7 +30,6 @@ tree = ET.parse(sys.argv[1])
 root = tree.getroot()
 target = "io.github.mymayankyadav.lemma.lookup.fixture"
 root.set("package", target)
-root.insert(0, ET.Element("uses-permission", {f"{{{android}}}name": "android.permission.POST_NOTIFICATIONS"}))
 ET.SubElement(root, "instrumentation", {
     f"{{{android}}}name": "io.github.mymayankyadav.lemma.lookup.LookupNotificationInstrumentation",
     f"{{{android}}}targetPackage": target,

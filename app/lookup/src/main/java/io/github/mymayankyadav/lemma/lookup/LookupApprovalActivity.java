@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.time.Instant;
 import java.util.UUID;
@@ -32,7 +33,9 @@ public final class LookupApprovalActivity extends Activity {
         heading.setTextSize(22);
         sheet.addView(heading);
         details = new TextView(this);
-        sheet.addView(details);
+        var scroll = new ScrollView(this);
+        scroll.addView(details);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         allow = new Button(this);
         allow.setText("Allow");
         allow.setEnabled(false);
@@ -76,7 +79,8 @@ public final class LookupApprovalActivity extends Activity {
             return;
         }
         var data = getIntent().getData();
-        UUID id = data == null || !"lemma-lookup".equals(data.getScheme()) || !"approval".equals(data.getHost())
+        UUID id = data == null || !"lemma-lookup".equals(data.getScheme()) || !"approval".equals(data.getAuthority())
+                || data.getPathSegments().size() != 1 || data.getQuery() != null || data.getFragment() != null
                 ? null : LookupService.readUuid(data.getLastPathSegment());
         var gateway = LookupService.runtime();
         if (id == null || gateway == null) {
@@ -88,14 +92,18 @@ public final class LookupApprovalActivity extends Activity {
         details.setText("Loading request…");
         try {
             gateway.pending(id).whenComplete((request, error) -> runOnUiThread(() -> {
-                if (!current(requestVersion)) return;
+                if (!current(gateway, requestVersion)) return;
                 if (error != null || request == null || !id.equals(request.id()) || request.mode() != Mode.LOOKUP
                         || !Instant.now().isBefore(request.expires())) {
                     unavailable();
                     return;
                 }
-                details.setText(request.label() + "\n" + String.join(", ", request.sources()) + "\n"
-                        + request.minutes() + " minutes");
+                String label = request.label().replaceAll("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]", " ").trim();
+                if (label.isEmpty()) {
+                    unavailable();
+                    return;
+                }
+                details.setText(label + "\n\n" + String.join("\n", request.sources()));
                 allow.setText("Allow " + request.minutes() + " min");
                 allow.setEnabled(true);
                 allow.setOnClickListener(ignored -> approve(gateway, request, requestVersion));
@@ -106,7 +114,11 @@ public final class LookupApprovalActivity extends Activity {
     }
 
     private void approve(LookupService.Runtime gateway, AccessRequest request, long requestVersion) {
-        if (!current(requestVersion) || !Instant.now().isBefore(request.expires())) return;
+        if (!allow.isEnabled() || !current(gateway, requestVersion)) return;
+        if (!Instant.now().isBefore(request.expires())) {
+            unavailable();
+            return;
+        }
         allow.setEnabled(false);
         if (!LookupService.notificationsAvailable(this)) {
             details.setText("Allow Lemma notifications before starting a lookup window.");
@@ -114,14 +126,15 @@ public final class LookupApprovalActivity extends Activity {
         }
         try {
             gateway.approve(request).whenComplete((approved, error) -> runOnUiThread(() -> {
-                if (!current(requestVersion)) {
-                    if (approved != null) approved.releaseUnused().run();
+                if (!current(gateway, requestVersion)) {
+                    if (approved != null) approved.discard();
                     return;
                 }
-                if (error != null || approved == null || approved.approval().minutes() != request.minutes()
+                if (error != null || approved == null || !request.id().equals(approved.requestId())
+                        || approved.approval().minutes() != request.minutes()
                         || !request.client().equals(approved.approval().permit().client())
                         || !LookupService.startFromReview(this, approved)) {
-                    if (approved != null) approved.releaseUnused().run();
+                    if (approved != null) approved.discard();
                     unavailable();
                     return;
                 }
@@ -132,8 +145,8 @@ public final class LookupApprovalActivity extends Activity {
         }
     }
 
-    private boolean current(long requestVersion) {
-        return requestVersion == attempt && resumed && !isFinishing() && hasWindowFocus()
+    private boolean current(LookupService.Runtime gateway, long requestVersion) {
+        return gateway == LookupService.runtime() && requestVersion == attempt && resumed && !isFinishing() && hasWindowFocus()
                 && LookupService.unlocked(this);
     }
 
