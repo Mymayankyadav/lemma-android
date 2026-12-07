@@ -8,6 +8,7 @@ import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.Scope;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.TargetKind;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import java.security.KeyPairGenerator;
@@ -41,6 +42,7 @@ public final class BrowserSessionHostTest {
         failedResumeCanBeRetried();
         receiptExpiringDuringActivationIsRefused();
         stopDuringConnectionDoesNotActivate();
+        ownerStopRevokesAQueuedLookupReceipt();
         attachFlowAgainstFakeGateway();
         phoneStartRefusesUnexpectedChatBinding();
         unfamiliarChatApprovalUsesTheExistingAttachSession();
@@ -48,10 +50,14 @@ public final class BrowserSessionHostTest {
         lateStartDoesNotConnect();
         commandExpiryStopsTheKit();
         hiddenBrowserWithholdsPendingRead();
+        coveringTheBrowserRevokesHistoryAndAttach();
+        pausedBrowserKeepsOnlyTheRoutedActionReceipt();
         historyRequiresTheOwnersSetupChoice();
+        historyProjectionUsesRulesAndAuditWithoutRawTitles();
         importedLooseningRequiresThePhonesProof();
         coreGroupProofDoesNotAuthorizeAnUnrelatedSite();
         ruleSnapshotKeepsItsExactChoicesAndMembership();
+        maskedSiteProofKeepsPriorDecisionUntilAnExactProofIsAvailable();
         System.out.println("A8_SESSION_PASS");
     }
 
@@ -123,6 +129,63 @@ public final class BrowserSessionHostTest {
             fake.started.complete(STARTED);
             check(!fake.connected && !fake.keepOn && fake.line == null && fake.kitStopped,
                     "a window revoked during connection still activated the pane");
+        }
+    }
+
+    private static void ownerStopRevokesAQueuedLookupReceipt() {
+        for (boolean coreOffline : List.of(false, true)) {
+            checkOwnerStopRevokesAQueuedLookupReceipt(coreOffline, false);
+            checkOwnerStopRevokesAQueuedLookupReceipt(coreOffline, true);
+        }
+    }
+
+    private static void checkOwnerStopRevokesAQueuedLookupReceipt(boolean coreOffline, boolean paused) {
+        try (var fake = new Fixture(); var commands = new CommandGateway(
+                new Phone(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID()),
+                new Backend() {
+                    public boolean signedIn(Phone phone) { return true; }
+                    public Policy policy(Phone phone) { return new Policy(true, 7); }
+                    public List<Queued> pending(Phone phone) { return List.of(); }
+                    public Authority authority(Phone phone, Queued command, Permit permit) {
+                        throw new AssertionError("The Stop fixture queues no command");
+                    }
+                    public Claimed claim(Phone phone, Queued command) {
+                        throw new AssertionError("The Stop fixture queues no command");
+                    }
+                    public void upload(Phone phone,
+                            io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult result) {
+                        throw new AssertionError("The Stop fixture queues no command");
+                    }
+                    public AutoCloseable subscribe(Phone phone, Runnable wake) { return () -> {}; }
+                }, (context, bytes) -> {
+                    throw new AssertionError("The Stop fixture queues no command");
+                }, fake.clock, refusal -> {})) {
+            fake.nativeGateway = commands;
+            fake.stopThrowsAfterRevocation = coreOffline;
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            check(commands.hasWindows() && fake.keepOn, "the Drive permit was not registered");
+            if (paused) {
+                fake.host.pause(Pause.TAKE_OVER);
+                check(!commands.hasWindows() && !fake.keepOn, "a paused permit kept the browser window active");
+            }
+            // This receipt was approved before Stop, but Android has not started its service yet.
+            var queuedLookup = new Permit(Mode.LOOKUP, null, UUID.randomUUID(), UUID.randomUUID(), 7,
+                    NOW.plusSeconds(900));
+            fake.host.stop();
+            check(!commands.hasWindows() && !fake.connected && !fake.keepOn && fake.idle && fake.kitStopped,
+                    "owner Stop left the supervised seat active");
+            try {
+                commands.open(queuedLookup, new Recipient() {
+                    public CompletableFuture<Outcome> run(Work work) {
+                        throw new AssertionError("A stopped approval must never reach the Kit");
+                    }
+                    public void stopped() {}
+                });
+                throw new AssertionError("a queued same-epoch lookup receipt reopened after owner Stop");
+            } catch (IllegalStateException expected) {
+                // Stop must remember the epoch even when this was the only active window and Core is offline.
+            }
         }
     }
 
@@ -259,6 +322,46 @@ public final class BrowserSessionHostTest {
         }
     }
 
+    private static void coveringTheBrowserRevokesHistoryAndAttach() throws Exception {
+        try (var fake = new Fixture()) {
+            fake.host.start(new Setup(Mode.DRIVE, null, null, "Read public history", "research", true));
+            fake.started.complete(STARTED);
+            fake.attachReply = new CompletableFuture<>();
+            var request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.DRIVE,
+                    "attach", SID, List.of(), "", 15, NOW.plusSeconds(120));
+            fake.host.approveAttach(request);
+            var attach = fake.recipient.run(attachment(LINE.reference(), fake.attachGrant));
+            var history = fake.recipient.run(browserCommand(Kind.HISTORY, new JSONObject().put("limit", 1)));
+            check(!attach.isDone() && !history.isDone(), "expected pending history and attach");
+            fake.visible = false;
+            check(!fake.host.mayShare(LINE) && !fake.host.mayApproveAttach(request), "cover did not withdraw consent");
+            fake.host.pause(Pause.BACKGROUND);
+            fake.attachReply.complete(fake.attachGrant);
+            fake.kitWork.complete(Outcome.done(new JSONObject().put("kind", "history").put("items", new JSONArray())));
+            check(!fake.connected && fake.leasePaused && !fake.keepOn && fake.line == null
+                    && history.join().status().equals("refused") && attach.join().status().equals("refused"),
+                    "covered browser retained Realtime or released pending history or attach");
+        }
+    }
+
+    private static void pausedBrowserKeepsOnlyTheRoutedActionReceipt() throws Exception {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            var work = browserCommand(Kind.ACT, new JSONObject());
+            var routed = fake.recipient.run(work);
+            check(!routed.isDone() && fake.kitStarted, "fixture did not route an action");
+            fake.host.pause(Pause.TAKE_OVER);
+            check(fake.leasePaused && fake.kitStopped && !fake.connected && !routed.isDone(),
+                    "owner takeover lost the action receipt or kept the command window open");
+            var rows = new JSONArray().put(new JSONObject().put("step_index", 0).put("outcome", "applied"));
+            var partial = new Outcome("paused", new JSONObject().put("reason", "owner_required").put("results", rows));
+            fake.kitWork.complete(partial);
+            check(routed.join() == partial && fake.recipient.run(work).join().status().equals("refused"),
+                    "pause lost the applied prefix or let another action reach the Kit");
+        }
+    }
+
     private static void historyRequiresTheOwnersSetupChoice() throws Exception {
         var history = browserCommand(Kind.HISTORY, new JSONObject().put("limit", 1));
         try (var fake = new Fixture()) {
@@ -284,6 +387,33 @@ public final class BrowserSessionHostTest {
         var claim = new Claimed(id, command.device(), SID, 1, command.kind(), command.issued(),
                 command.expires(), command.nonce(), args);
         return new Work(command, claim, STARTED.permit(), () -> true);
+    }
+
+    private static void historyProjectionUsesRulesAndAuditWithoutRawTitles() throws Exception {
+        var events = new ArrayList<String>();
+        var work = browserCommand(Kind.HISTORY, new JSONObject().put("limit", 3));
+        var source = List.of(
+                new GuardedHistory.Entry("permitted", "https://Public.Fixture.invalid:443/login?secret=fixture-token",
+                        "Your verification code is 801234"),
+                new GuardedHistory.Entry("blocked", "https://blocked.fixture.invalid/path", "Blocked title"),
+                new GuardedHistory.Entry("unsafe", "https://user:fixture-password@public.fixture.invalid/path", "Sign in"));
+        var history = new GuardedHistory(count -> CompletableFuture.completedFuture(source), (requested, origin) -> {
+            check(work == requested, "history rule check lost its command authority");
+            events.add("policy " + origin);
+            return origin.equals("https://public.fixture.invalid");
+        }, (origin, allowed) -> events.add("audit " + origin + " " + allowed));
+        var outcome = history.read(work, 3).join();
+        check(events.equals(List.of("policy https://public.fixture.invalid", "audit https://public.fixture.invalid true",
+                    "policy https://blocked.fixture.invalid", "audit https://blocked.fixture.invalid false", "audit null false")),
+                "history did not record each origin policy decision before returning");
+        var items = outcome.payload().getJSONArray("items");
+        check(outcome.status().equals("done") && items.length() == 1
+                    && items.getJSONObject(0).getString("tab_ref").equals("permitted")
+                    && items.getJSONObject(0).getString("title").equals("https://public.fixture.invalid"),
+                "history exposed a blocked origin, a raw label, or URL credentials");
+        var unavailableAudit = new GuardedHistory(count -> CompletableFuture.completedFuture(source),
+                (command, origin) -> true, (origin, allowed) -> { throw new IllegalStateException("no audit"); });
+        check(unavailableAudit.read(work, 1).isCompletedExceptionally(), "history left the guard when audit was unavailable");
     }
 
     private static void importedLooseningRequiresThePhonesProof() throws Exception {
@@ -428,6 +558,73 @@ public final class BrowserSessionHostTest {
                 "an inherited group proof escaped its scope or a permanent proof expired after acceptance");
     }
 
+    private static void maskedSiteProofKeepsPriorDecisionUntilAnExactProofIsAvailable() throws Exception {
+        var generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        var pair = generator.generateKeyPair();
+        byte[] spki = pair.getPublic().getEncoded();
+        var keyId = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(spki));
+        var pin = new RuleStore.Enrollment("owner", "phone", keyId, "a".repeat(64), spki);
+        String origin = "https://masked.fixture.invalid";
+        var siteKey = new RuleStore.Key(TargetKind.SITE, origin, Action.READ, null);
+        var group = UUID.randomUUID();
+        var groupKey = new RuleStore.Key(TargetKind.GROUP, "_" + group, Action.READ, null);
+        var signer = Signature.getInstance("SHA256withECDSA");
+        var rejected = new ArrayList<RuleStore.Rejected>();
+        var store = new RuleStore(pin, new RuleStore.PermanentRules() {
+            public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment current) {
+                return Map.of(siteKey, new RuleStore.Row(Decision.BLOCKED, java.util.Set.of()));
+            }
+            public void replace(RuleStore.Enrollment current, Map<RuleStore.Key, RuleStore.Row> rows) {}
+        }, Clock.fixed(NOW.plusSeconds(10), ZoneOffset.UTC), ignored -> Decision.BLOCKED, rejected::add);
+
+        var groupEdit = new PolicyEditStatement(keyId, pin.ownerId(), pin.phoneId(), "b".repeat(64),
+                pin.defaultsRevision(), groupKey.kind(), groupKey.target(), Action.READ, Scope.PERMANENT,
+                Decision.BLOCKED, Decision.ASK_EVERY_TIME, NOW.getEpochSecond(), NOW.plusSeconds(60).getEpochSecond());
+        var siteEdit = new PolicyEditStatement(keyId, pin.ownerId(), pin.phoneId(), "c".repeat(64),
+                pin.defaultsRevision(), siteKey.kind(), siteKey.target(), Action.READ, Scope.PERMANENT,
+                Decision.BLOCKED, Decision.ALLOW, NOW.getEpochSecond(), NOW.plusSeconds(60).getEpochSecond());
+        var groupProof = signedChoice(signer, pair, groupEdit, "ask-every-time");
+        var maskedSite = new JSONObject(groupProof.toString()).put("scopedDecision", "allow");
+        var groupRow = new JSONObject().put("kind", "group").put("target", groupKey.target())
+                .put("permanent", new JSONArray().put(groupProof));
+        var siteRow = new JSONObject().put("kind", "site").put("target", origin)
+                .put("permanent", new JSONArray().put(maskedSite));
+        var policy = new JSONObject().put("revision", "d".repeat(64)).put("defaultsRevision", pin.defaultsRevision())
+                .put("targets", new JSONArray().put(groupRow).put(siteRow));
+        var membership = new JSONArray().put(new JSONObject().put("id", group.toString())
+                .put("sites", new JSONArray().put(origin)));
+
+        var masked = BrowserRuleSnapshot.importPolicy(new AndroidLifeGateway.RulesSnapshot(policy, membership),
+                null, pin.defaultsRevision(), store);
+        check(masked.scoped(origin, Action.READ, false) == Decision.BLOCKED
+                    && rejected.equals(List.of(new RuleStore.Rejected(siteKey, RuleStore.Refusal.MISSING_PROOF))),
+                "an inherited group receipt opened a locally blocked site");
+
+        siteRow.put("permanent", new JSONArray().put(signedChoice(signer, pair, siteEdit, "allow")));
+        policy.put("revision", "e".repeat(64));
+        var exact = BrowserRuleSnapshot.importPolicy(new AndroidLifeGateway.RulesSnapshot(policy, new JSONArray()),
+                null, pin.defaultsRevision(), store);
+        check(exact.scoped(origin, Action.READ, false) == Decision.ALLOW, "a valid exact received proof did not open the site");
+        siteRow.put("permanent", new JSONArray().put(maskedSite));
+        policy.put("revision", "f".repeat(64));
+        var withAcceptedSite = BrowserRuleSnapshot.importPolicy(new AndroidLifeGateway.RulesSnapshot(policy, membership),
+                null, pin.defaultsRevision(), store);
+        check(withAcceptedSite.scoped(origin, Action.READ, false) == Decision.ASK_EVERY_TIME,
+                "the inherited group decision did not tighten the locally verified site preference");
+    }
+
+    private static JSONObject signedChoice(Signature signer, java.security.KeyPair keys,
+            PolicyEditStatement statement, String decision) throws Exception {
+        var bytes = statement.signingBytes();
+        signer.initSign(keys.getPrivate());
+        signer.update(bytes);
+        var proof = new JSONObject().put("statement", new String(bytes, java.nio.charset.StandardCharsets.US_ASCII))
+                .put("signatureBase64", Base64.getEncoder().encodeToString(signer.sign()));
+        return new JSONObject().put("action", "read").put("decision", decision).put("scopedDecision", decision)
+                .put("unsigned", false).put("policyEdit", proof).put("acceptedAt", NOW.plusSeconds(5).toString());
+    }
+
     private static final class Fixture implements Gateway, Surface, AutoCloseable {
         final CompletableFuture<Started> started = new CompletableFuture<>();
         CompletableFuture<Started> resumeReply = CompletableFuture.completedFuture(STARTED);
@@ -441,7 +638,9 @@ public final class BrowserSessionHostTest {
             @Override public void pause() { kitStopped = true; }
         }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
         boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped, expectsUnavailable, sawUnavailable;
-        boolean canRetry, stopOnConnect;
+        boolean canRetry, stopOnConnect, leasePaused;
+        CommandGateway nativeGateway;
+        boolean stopThrowsAfterRevocation;
         boolean visible = true;
         int resumeCalls, startCalls;
         UUID approvedRequest, approvedClient, approvedSession;
@@ -468,14 +667,29 @@ public final class BrowserSessionHostTest {
             approvedClient = client;
             return attachReply;
         }
-        public AutoCloseable connect(Permit permit, Recipient recipient) {
+        public Lease connect(Permit permit, Recipient recipient) {
             this.recipient = recipient;
             connected = true;
+            var window = nativeGateway == null ? null : nativeGateway.open(permit, recipient);
             if (stopOnConnect) recipient.stopped();
-            return () -> connected = false;
+            return new Lease() {
+                public void pause() {
+                    if (window != null) window.pause();
+                    leasePaused = true;
+                    connected = false;
+                }
+                public void close() {
+                    if (window != null) window.close();
+                    connected = false;
+                }
+            };
         }
         public void pause(UUID id, Pause reason) { markedPaused = id.equals(SID); }
-        public void stop() { connected = false; }
+        public void stop() {
+            if (nativeGateway != null) nativeGateway.stopLocal();
+            connected = false;
+            if (stopThrowsAfterRevocation) throw new IllegalStateException("Core is offline");
+        }
         public boolean visibleAndUnlocked() { return visible; }
         public void prepare(Setup selection) {}
         public void active(Mode mode) {}

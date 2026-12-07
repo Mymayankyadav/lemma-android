@@ -19,8 +19,8 @@ import java.util.concurrent.CompletableFuture
 /** Adapts the fixed Core command vocabulary to the Kit's guarded seat. */
 class GeckoKitCommands(
     private val guardedSeat: () -> GeckoDriveSeat?,
-    private val stopSeat: () -> Unit,
-    private val history: (Int) -> CompletableFuture<List<Pair<String, String>>>,
+    private val pauseSeat: () -> Unit,
+    private val history: GeckoKitHistory?,
     private val allowHistory: () -> Boolean,
 ) : BrowserSessionHost.Kit {
     private data class Target(val kind: String, val options: Set<String>)
@@ -50,7 +50,7 @@ class GeckoKitCommands(
                     val count = WireValues.integer(args, "limit")
                     require(count in 1L..20)
                     if (!allowHistory()) completed(Outcome.refused("denied"))
-                    else history(count.toInt()).thenApply { items -> list("history", "items", items.take(count.toInt())) }
+                    else history?.read(work, count.toInt()) ?: completed(Outcome.refused("unsupported"))
                 }
                 Kind.ACT -> run(work, seat, args)
                 else -> completed(Outcome.refused("unsupported"))
@@ -221,7 +221,7 @@ class GeckoKitCommands(
 
     override fun pause() {
         snapshot = null
-        stopSeat()
+        pauseSeat()
     }
 
     private fun completed(result: Outcome) = CompletableFuture.completedFuture(result)

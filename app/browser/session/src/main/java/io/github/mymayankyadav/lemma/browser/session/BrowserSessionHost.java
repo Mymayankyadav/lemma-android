@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.session;
 
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Lease;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
@@ -62,7 +63,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         CompletionStage<Started> start(Setup setup);
         CompletionStage<Started> resume(Started paused);
         CompletionStage<UUID> approveAttach(UUID session, String reference, UUID request, UUID client);
-        AutoCloseable connect(Permit permit, CommandGateway.Recipient kit);
+        Lease connect(Permit permit, CommandGateway.Recipient kit);
         void pause(UUID session, Pause reason);
         /** Stops the account's active windows locally before issuing Core Stop. */
         void stop();
@@ -102,7 +103,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private long attempt;
     private Started running;
     private Started paused;
-    private AutoCloseable subscription;
+    private Lease subscription;
     private AutoCloseable expiry;
     private AutoCloseable hideAttach;
     private boolean closed;
@@ -111,6 +112,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private UUID approvedAttachGrant;
     private boolean starting;
     private boolean resuming;
+    private boolean stopping;
     private boolean historyAllowed;
 
     public BrowserSessionHost(Gateway gateway, Surface surface, Kit kit, ApprovalStore approvals,
@@ -181,7 +183,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         Permit permit = started.permit();
         try {
             approvals.save(permit);
-            AutoCloseable opened = gateway.connect(permit, new CommandGateway.Recipient() {
+            Lease opened = gateway.connect(permit, new CommandGateway.Recipient() {
                 @Override public CompletableFuture<Outcome> run(Work work) {
                     var result = new CompletableFuture<Outcome>();
                     ui.execute(() -> {
@@ -222,7 +224,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                 @Override public void stopped() {
                     ui.execute(() -> {
                         if (running == started) {
-                            detach(started);
+                            detach(started, false);
                             surface.paused(Pause.EXPIRED);
                         }
                     });
@@ -299,7 +301,8 @@ public final class BrowserSessionHost implements AutoCloseable {
             if (interruptedStart) surface.idle();
             return;
         }
-        detach(prior);
+        boolean drainActions = reason == Pause.BACKGROUND || reason == Pause.LOCKED || reason == Pause.TAKE_OVER;
+        detach(prior, drainActions);
         paused = reason == Pause.EXPIRED ? null : prior;
         surface.paused(reason);
         notifyPause(prior.permit().session(), reason);
@@ -314,14 +317,25 @@ public final class BrowserSessionHost implements AutoCloseable {
     }
 
     public void stop() {
+        if (stopping) return;
+        stopping = true;
         attempt++;
         starting = false;
         resuming = false;
         paused = null;
-        Started prior = running;
-        if (prior != null) detach(prior);
-        surface.idle();
-        gateway.stop();
+        try {
+            // The account-wide revocation must see the browser lease before it is released.
+            gateway.stop();
+        } catch (RuntimeException unavailable) {
+            // Core delivery does not control local cleanup.
+        } finally {
+            try {
+                if (running != null) detach(running, false);
+            } finally {
+                stopping = false;
+                surface.idle();
+            }
+        }
     }
 
     @Override public void close() {
@@ -408,14 +422,24 @@ public final class BrowserSessionHost implements AutoCloseable {
         }
     }
 
-    private void detach(Started previous) {
+    private void detach(Started previous, boolean drainActions) {
         running = null;
         var pending = attachApproval;
         attachApproval = null;
         if (pending != null) pending.complete(null);
         approvals.revoke(previous.permit().session());
-        release(subscription);
+        Lease lease = subscription;
         subscription = null;
+        if (lease != null && drainActions) {
+            try {
+                // Revoke command authority before the Kit reports the already applied steps.
+                lease.pause();
+            } catch (RuntimeException unavailable) {
+                release(lease);
+            }
+        } else {
+            release(lease);
+        }
         release(expiry);
         expiry = null;
         release(hideAttach);

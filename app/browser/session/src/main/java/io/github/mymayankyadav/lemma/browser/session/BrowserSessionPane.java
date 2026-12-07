@@ -1,7 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.session;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.KeyguardManager;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
@@ -46,8 +45,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private final LinearLayout share;
     private final Button resume;
     private final Button stop;
-    private AlertDialog setup;
+    private LinearLayout setup;
     private boolean resumed;
+    private boolean topResumed = Build.VERSION.SDK_INT < 29;
     private boolean addedKeepOn;
     private boolean closed;
     private final BroadcastReceiver screen = new BroadcastReceiver() {
@@ -99,6 +99,17 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         if (!resumed) leftBrowser();
     }
 
+    /** The Activity forwards onTopResumedActivityChanged on Android 10 and later. */
+    public void setTopResumed(boolean value) {
+        topResumed = value;
+        if (!value) leftBrowser();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused && host != null) leftBrowser();
+    }
+
     public void enteredPictureInPicture() {
         leftBrowser();
     }
@@ -119,6 +130,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     public void ownerTookOver() {
+        dismissSetup();
         host.pause(Pause.TAKE_OVER);
     }
 
@@ -134,31 +146,28 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             return;
         }
         if (setup != null) return;
-        setup = new AlertDialog.Builder(activity)
-                .setTitle("Allow this chat to attach?")
-                .setMessage(request.label())
-                .setNegativeButton("Not now", null)
-                .setPositiveButton("Allow", (dialog, button) -> host.approveAttach(request))
-                .create();
-        setup.setOnDismissListener(ignored -> setup = null);
-        setup.show();
+        var form = setupForm("Allow this chat to attach?");
+        var client = new TextView(activity);
+        client.setText(request.label());
+        form.addView(client);
+        showSetup(form, "Not now", "Allow", () -> {
+            dismissSetup();
+            host.approveAttach(request);
+        });
     }
 
     @Override public boolean visibleAndUnlocked() {
         var keyguard = activity.getSystemService(KeyguardManager.class);
         var power = activity.getSystemService(PowerManager.class);
-        return !closed && resumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
-                && isShown() && getWindowVisibility() == View.VISIBLE
+        return !closed && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
+                && hasWindowFocus() && isShown() && getWindowVisibility() == View.VISIBLE
                 && keyguard != null && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
                 && power != null && power.isInteractive();
     }
 
     private void setup(Mode mode, AccessRequest request) {
         if (!visibleAndUnlocked() || setup != null) return;
-        var form = new LinearLayout(activity);
-        form.setOrientation(VERTICAL);
-        int padding = Math.round(24 * getResources().getDisplayMetrics().density);
-        form.setPadding(padding, 0, padding, 0);
+        var form = setupForm(mode == Mode.DRIVE ? "Let Claude drive" : "Watch with Claude");
         var client = new TextView(activity);
         client.setText(request == null ? "Attach a chat after starting" : request.label());
         form.addView(client);
@@ -179,11 +188,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         var history = new CheckBox(activity);
         history.setText("Allow history search");
         form.addView(history);
-        setup = new AlertDialog.Builder(activity)
-                .setTitle(mode == Mode.DRIVE ? "Let Claude drive" : "Watch with Claude")
-                .setView(form).setNegativeButton("Cancel", null).setPositiveButton("Start", null).create();
-        setup.setOnDismissListener(ignored -> setup = null);
-        setup.setOnShowListener(ignored -> setup.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+        showSetup(form, "Cancel", "Start", () -> {
             if (task.getText().toString().trim().isEmpty()) {
                 task.setError("Enter a task");
                 return;
@@ -194,12 +199,37 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
                     PRESETS[preset.getSelectedItemPosition()], history.isChecked());
             dismissSetup();
             host.start(selection);
+        });
+    }
+
+    private LinearLayout setupForm(String title) {
+        var form = new LinearLayout(activity);
+        form.setOrientation(VERTICAL);
+        int padding = Math.round(16 * getResources().getDisplayMetrics().density);
+        form.setPadding(padding, padding, padding, padding);
+        var heading = new TextView(activity);
+        heading.setText(title);
+        heading.setTextSize(18);
+        form.addView(heading);
+        return form;
+    }
+
+    private void showSetup(LinearLayout form, String cancel, String confirm, Runnable onConfirm) {
+        var actions = new LinearLayout(activity);
+        actions.addView(button(cancel, this::dismissSetup));
+        actions.addView(button(confirm, () -> {
+            if (setup == form && visibleAndUnlocked()) onConfirm.run();
         }));
-        setup.show();
+        form.addView(actions);
+        // The owner confirms in the browser's window, so losing its focus always withdraws consent.
+        setup = form;
+        addView(form);
     }
 
     private void dismissSetup() {
-        if (setup != null) setup.dismiss();
+        var form = setup;
+        setup = null;
+        if (form != null) removeView(form);
     }
 
     @Override public void prepare(Setup selection) { setState("Starting session…", false, false, true); }
