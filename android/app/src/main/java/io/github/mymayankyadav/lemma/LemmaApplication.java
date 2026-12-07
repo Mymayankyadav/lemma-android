@@ -8,8 +8,12 @@ public class LemmaApplication extends Application {
     public void onCreate() {
         super.onCreate();
         PushToken.init(this);
+        initializeLifeGateway();
         initializeLifeData();
     }
+
+    /** The Canary host installs Life before Firebase can deliver data messages in this process. */
+    protected void initializeLifeGateway() {}
 
     /** Canary restores its opted-in jobs whenever Android recreates the application process. */
     protected void initializeLifeData() {}

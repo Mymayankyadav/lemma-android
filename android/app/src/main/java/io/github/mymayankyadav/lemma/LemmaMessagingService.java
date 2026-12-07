@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma;
 import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Predicate;
 
 /**
@@ -10,16 +11,17 @@ import java.util.function.Predicate;
  * notification with the same code the web layer's `timerUpdate` and `timerClear` use. The decision is `PushMessage`.
  */
 public class LemmaMessagingService extends FirebaseMessagingService {
-    private static volatile Predicate<Map<String, String>> lifeMessages = data -> false;
+    private record LifeDelivery(Predicate<Map<String, String>> messages, Runnable tokenChanged) {}
+    private static volatile LifeDelivery life = new LifeDelivery(data -> false, () -> {});
 
     /** The native Life host supplies its receiver at application startup. */
-    public static void installLifeReceiver(Predicate<Map<String, String>> receiver) {
-        lifeMessages = java.util.Objects.requireNonNull(receiver);
+    public static void installLifeReceiver(Predicate<Map<String, String>> receiver, Runnable tokenChanged) {
+        life = new LifeDelivery(Objects.requireNonNull(receiver), Objects.requireNonNull(tokenChanged));
     }
 
     @Override
     public void onMessageReceived(RemoteMessage message) {
-        if (lifeMessages.test(message.getData())) return;
+        if (life.messages().test(message.getData())) return;
         SessionStore.Session session=SessionStore.load(this);
         // A queued token may outlive sign-out. Never display another owner's data, even while offline.
         if(session==null||!PushMessage.isForOwner(message.getData(),session.ownerId))return;
@@ -42,5 +44,6 @@ public class LemmaMessagingService extends FirebaseMessagingService {
     @Override
     public void onNewToken(String token) {
         PushToken.save(this, token);
+        life.tokenChanged().run();
     }
 }

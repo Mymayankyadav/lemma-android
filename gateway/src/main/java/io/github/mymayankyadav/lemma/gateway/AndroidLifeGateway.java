@@ -30,9 +30,12 @@ public final class AndroidLifeGateway {
     private static volatile AndroidLifeGateway installed;
     private final Context app;
     private final CoreAccess core;
+    private final CorePhoneOperations phoneOperations;
     private final Clock clock;
     private final Supplier<String> revision;
     private final NoticeSink notices;
+    private final Runnable onEnrollment;
+    private final boolean notificationsConfigured;
     private final AtomicReference<Connection> active = new AtomicReference<>();
 
     public interface NoticeSink {
@@ -49,6 +52,13 @@ public final class AndroidLifeGateway {
     public record Connection(Phone phone, CommandGateway commands, CoreAccess.Credentials binding,
             LifeDeviceEnrollment.Enrolled keys, String defaultsRevision) {}
 
+    public record BrowserAttachment(String code, String reference, Instant expires) {}
+    public record BrowserWindow(CommandGateway.AuthorizedPermit approval, BrowserAttachment attachment) {}
+
+    public static final class UpdateRequired extends IOException {
+        public UpdateRequired(Throwable cause) { super("This feature needs a Lemma update.", cause); }
+    }
+
     public record RulesSnapshot(JSONObject policy, JSONArray groups) {}
 
     @FunctionalInterface
@@ -57,22 +67,27 @@ public final class AndroidLifeGateway {
     }
 
     private AndroidLifeGateway(Context context, Supplier<CoreAccess.AppSession> sessions,
-            Supplier<String> revision, NoticeSink notices) {
+            Supplier<String> revision, NoticeSink notices, boolean notificationsConfigured, Runnable onEnrollment) {
         app = context.getApplicationContext();
         clock = Clock.systemUTC();
         core = new CoreAccess(sessions, clock);
+        phoneOperations = new CorePhoneOperations(core, clock);
         this.revision = revision;
         this.notices = notices;
+        this.notificationsConfigured = notificationsConfigured;
+        this.onEnrollment = onEnrollment;
     }
 
     public static void install(Context context, Supplier<CoreAccess.AppSession> sessions,
-            Supplier<String> revision, NoticeSink notices) {
+            Supplier<String> revision, NoticeSink notices, boolean notificationsConfigured, Runnable onEnrollment) {
         if (Build.VERSION.SDK_INT >= 30) {
-            installed = new AndroidLifeGateway(context, sessions, revision, notices);
+            installed = new AndroidLifeGateway(context, sessions, revision, notices, notificationsConfigured, onEnrollment);
         }
     }
 
     public static AndroidLifeGateway instance() { return installed; }
+
+    public boolean notificationsConfigured() { return notificationsConfigured; }
 
     /** Enrolls on the caller's I/O thread after the owner opens a Life feature. */
     @TargetApi(30)
@@ -88,7 +103,7 @@ public final class AndroidLifeGateway {
         }
         var device = DeviceKeyGateway.create(app, CoreAccess.ORIGIN, binding.key(), true);
         var keys = LifeDeviceEnrollment.enroll(app, device, binding.owner(), binding.token(), defaults,
-                fields -> core.object(binding, "/rest/v1/rpc/life_register_device_key", fields));
+                fields -> available(() -> core.object(binding, "/rest/v1/rpc/life_register_device_key", fields)));
         if (core.current(binding.owner(), binding.sessionId()) == null) {
             throw new IOException("The app session changed during enrollment");
         }
@@ -98,8 +113,10 @@ public final class AndroidLifeGateway {
         var connected = new Connection(phone, commands, binding, keys, defaults);
         // Only the enrollment handle is persisted. A push cannot restore permits or start a session.
         app.getSharedPreferences(ENROLLMENT, Context.MODE_PRIVATE).edit()
-                .putString("owner", phone.owner().toString()).putString("device", phone.device().toString()).apply();
+                .putString("owner", phone.owner().toString()).putString("device", phone.device().toString())
+                .putString("appDeviceKey", keys.appDeviceKey()).apply();
         active.set(connected);
+        onEnrollment.run();
         return connected;
     }
 
@@ -129,7 +146,7 @@ public final class AndroidLifeGateway {
                     connection.commands().checkStop();
                 }
             }
-            notices.clear();
+            clearNotices();
         } else if (push.kind() == LifePush.Kind.COMMAND_PENDING) {
             if (connection != null && connection.commands().hasWindows()) connection.commands().wake();
             else if (savedDevice(binding.owner()) != null) notices.openLemma();
@@ -155,14 +172,81 @@ public final class AndroidLifeGateway {
         return connection != null && connection == active.get() && matches(connection, core.current());
     }
 
+    /** Called when the native copy of the first-party session changes. */
+    public void sessionChanged() {
+        var previous = active.get();
+        if (previous != null && !matches(previous, core.current()) && active.compareAndSet(previous, null)) {
+            previous.commands().close();
+            clearNotices();
+        }
+    }
+
     private static boolean matches(Connection connection, CoreAccess.Credentials binding) {
         return binding != null && connection.phone().owner().equals(binding.owner())
                 && connection.phone().authSession().equals(binding.sessionId());
     }
 
     public List<AccessRequest> requests(Connection connection) throws IOException {
+        requireCurrent(connection);
+        return available(() -> requests(connection.binding(), connection.phone().device()));
+    }
+
+    public CommandGateway.AuthorizedPermit approveLookup(Connection connection, CommandGateway.Authorization authorization,
+            AccessRequest request) throws IOException {
+        var pending = request(connection, request.id());
+        if (!request.equals(pending)) throw new IOException("This lookup request has changed.");
+        return available(() -> phoneOperations.approveLookup(connection, authorization, pending));
+    }
+
+    public BrowserWindow startBrowser(Connection connection, CommandGateway.Authorization authorization, Mode mode,
+            UUID requestId, UUID client, String task, String preset, boolean allowHistory) throws IOException {
+        requireCurrent(connection);
+        var pending = requestId == null ? null : request(connection, requestId);
+        if ((pending == null) != (client == null) || (pending != null && !pending.client().equals(client))) {
+            throw new IOException("This browser request has changed.");
+        }
+        return available(() -> phoneOperations.startBrowser(connection, authorization, mode, pending, task, preset, allowHistory));
+    }
+
+    public BrowserWindow resumeBrowser(Connection connection, CommandGateway.Authorization authorization, BrowserWindow paused)
+            throws IOException {
+        requireCurrent(connection);
+        return available(() -> phoneOperations.resumeBrowser(connection, authorization, paused));
+    }
+
+    public UUID approveBrowserAttach(Connection connection, BrowserWindow window, UUID requestId, UUID client)
+            throws IOException {
+        var pending = request(connection, requestId);
+        if (!pending.client().equals(client)) throw new IOException("This attach request has changed.");
+        return available(() -> phoneOperations.approveAttach(connection, window, pending));
+    }
+
+    public void pauseBrowser(Connection connection, UUID session, boolean handedOver) throws IOException {
+        requireCurrent(connection);
+        available(() -> {
+            phoneOperations.pauseBrowser(connection, session, handedOver);
+            return null;
+        });
+    }
+
+    private AccessRequest request(Connection connection, UUID id) throws IOException {
+        for (var pending : requests(connection)) if (pending.id().equals(id)) return pending;
+        throw new IOException("This Life request is no longer available.");
+    }
+
+    private void requireCurrent(Connection connection) throws IOException {
         if (!current(connection)) throw new IOException("The app session has changed");
-        return requests(connection.binding(), connection.phone().device());
+    }
+
+    static <T> T available(RulesRead<T> operation) throws IOException {
+        try {
+            return operation.read();
+        } catch (CoreAccess.Unavailable failure) {
+            if (failure.status == 401 || failure.status == 403 || failure.status == 404 || failure.status == 405) {
+                throw new UpdateRequired(failure);
+            }
+            throw failure;
+        }
     }
 
     /** Read the owner-scoped policy and group membership using the installed phone's session. */
@@ -170,9 +254,9 @@ public final class AndroidLifeGateway {
         if (!current(connection)) throw new IOException("The app session has changed");
         String owner = connection.phone().owner().toString();
         var fields = put(new JSONObject(), "p_expected_owner", owner);
-        var snapshot = readRules(
+        var snapshot = available(() -> readRules(
                 () -> core.object(connection.binding(), "/rest/v1/rpc/life_site_rules_snapshot", fields),
-                () -> core.array(connection.binding(), "/rest/v1/life_site_groups?select=id,sites&user_id=eq." + owner));
+                () -> core.array(connection.binding(), "/rest/v1/life_site_groups?select=id,sites&user_id=eq." + owner)));
         if (!current(connection)) throw new IOException("The app session has changed");
         return snapshot;
     }
@@ -240,7 +324,43 @@ public final class AndroidLifeGateway {
     public void stopLocal() {
         var connection = active.get();
         if (connection != null) connection.commands().stopLocal();
-        notices.clear();
+        clearNotices();
+    }
+
+    public boolean stopLocal(Connection expected) {
+        if (!current(expected)) return false;
+        expected.commands().stopLocal();
+        clearNotices();
+        return true;
+    }
+
+    private void clearNotices() {
+        try {
+            notices.clear();
+        } catch (RuntimeException unavailable) {
+            // A notification service failure cannot prevent the Core Stop.
+        }
+    }
+
+    public boolean hasNotificationEnrollment() {
+        var binding = core.current();
+        return binding != null && savedAppDeviceKey(binding.owner()) != null;
+    }
+
+    /** The Life registration uses a dedicated Firebase installation to leave the timer token intact. */
+    public boolean registerNotificationToken(String lifeToken, String timerToken, String appVersion) throws IOException {
+        var binding = core.current();
+        String key = binding == null ? null : savedAppDeviceKey(binding.owner());
+        return key != null && registerNotificationToken(core, binding, key, lifeToken, timerToken, appVersion);
+    }
+
+    static boolean registerNotificationToken(CoreAccess core, CoreAccess.Credentials binding, String deviceKey,
+            String lifeToken, String timerToken, String appVersion) throws IOException {
+        if (timerToken == null || lifeToken == null || lifeToken.equals(timerToken)
+                || lifeToken.length() < 20 || lifeToken.length() > 4096) return false;
+        var body = put(put(put(new JSONObject(), "p_key", deviceKey), "p_token", lifeToken), "p_app_version", appVersion);
+        var receipt = core.object(binding, "/rest/v1/rpc/register_push_token", body);
+        return receipt != null && Boolean.TRUE.equals(receipt.opt("registered"));
     }
 
     public void notifyCoreOfStop(Connection connection) throws IOException {
@@ -276,5 +396,12 @@ public final class AndroidLifeGateway {
         } catch (IllegalArgumentException malformed) {
             return null;
         }
+    }
+
+    private String savedAppDeviceKey(UUID owner) {
+        var enrollment = app.getSharedPreferences(ENROLLMENT, Context.MODE_PRIVATE).getAll();
+        Object key = enrollment.get("appDeviceKey");
+        return owner.toString().equals(enrollment.get("owner")) && key instanceof String encoded
+                && encoded.matches("p256v1:[A-Za-z0-9_-]{44}") ? encoded : null;
     }
 }

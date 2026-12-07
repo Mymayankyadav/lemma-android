@@ -67,6 +67,11 @@ public final class CommandGateway implements AutoCloseable {
             this.generation = generation;
         }
 
+        boolean currentFor(CommandGateway gateway) {
+            return gateway == CommandGateway.this && backend.signedIn(phone) && !closed
+                    && generation == authorizationGeneration;
+        }
+
         /** Called with the verified Core receipt for that same request. */
         public AuthorizedPermit complete(Permit permit) {
             var approved = new AuthorizedPermit(generation, Objects.requireNonNull(permit));
@@ -88,6 +93,10 @@ public final class CommandGateway implements AutoCloseable {
 
         public boolean current() {
             return backend.signedIn(phone) && permitCurrent(generation, permit);
+        }
+
+        boolean currentFor(CommandGateway gateway) {
+            return gateway == CommandGateway.this && current();
         }
     }
 

@@ -1,0 +1,22 @@
+plugins {
+    id 'com.android.library'
+}
+
+android {
+    namespace 'io.github.mymayankyadav.lemma.gateway'
+    compileSdk 36
+    defaultConfig { minSdk 26 }
+    sourceSets {
+        main.java {
+            srcDirs 'src/main/java', 'keys/src/main/java', '../bridge/native/src/main/java'
+            // A9's published verifier is shared with A8; the WebView plugin stays in its host.
+            include 'io/github/mymayankyadav/lemma/gateway/**'
+            include 'io/github/mymayankyadav/lemma/bridge/PolicyEditStatement.java'
+            exclude '**/AndroidPolicyEditKeys.java'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

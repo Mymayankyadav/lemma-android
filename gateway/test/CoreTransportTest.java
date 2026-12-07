@@ -18,6 +18,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import javax.net.ssl.HttpsURLConnection;
@@ -31,6 +32,9 @@ public final class CoreTransportTest {
         refreshAndSignOutAreBoundToTheAuthSession();
         httpRefusalsAndReplyBounds();
         productionCommandWireRoundTrip();
+        ownerPhoneWritesRequireTheRealCoreContract();
+        lookupApprovalBindsTheReturnedGrantAndLocalStop();
+        lifePushRegistrationKeepsTheTimerTokenSeparate();
         stopReceiptAllowsTheNewGeneration();
         malformedRowsCannotBecomeCommands();
         System.out.println("A6_CORE_TRANSPORT_PASS");
@@ -199,6 +203,105 @@ public final class CoreTransportTest {
             check(fresh.get() != null && fresh.get().active() && phone.core.closed.get() == 1,
                     "a delayed Stop receipt closed the newly enabled generation it reported");
         }
+    }
+
+    private static void ownerPhoneWritesRequireTheRealCoreContract() throws Exception {
+        for (boolean lookup : List.of(true, false)) {
+            Fixture f = new Fixture();
+            try (var phone = new CommandGatewayTest.Fixture()) {
+                var binding = f.core.current();
+                var connection = new AndroidLifeGateway.Connection(PHONE, phone.gateway, binding, null, "a".repeat(64));
+                var operations = new CorePhoneOperations(f.core, Clock.fixed(NOW, ZoneOffset.UTC));
+                f.body = new JSONArray().put(json("enabled", true, "generation", 2)).toString();
+                f.onInput = () -> f.status = 403;
+                var authorization = phone.gateway.beginAuthorization();
+                try {
+                    if (lookup) AndroidLifeGateway.available(() -> operations.approveLookup(connection, authorization, lookupRequest()));
+                    else AndroidLifeGateway.available(() -> operations.startBrowser(connection, authorization, Mode.DRIVE,
+                            null, "Read the sample", "research", false));
+                    throw new AssertionError("A service-only Core operation created a local permit");
+                } catch (AndroidLifeGateway.UpdateRequired expected) {
+                    check(expected.getMessage().contains("needs a Lemma update"), "missing update state");
+                }
+                check(f.opened.size() == 2 && !phone.gateway.hasWindows() && phone.core.opened.get() == 0,
+                        "Core refusal opened a window or tried another operation");
+                var write = f.last();
+                check("POST".equals(write.getRequestMethod())
+                        && ("Bearer " + f.session.get().token()).equals(write.getRequestProperty("Authorization")),
+                        "The phone operation did not use the app's own token");
+                var body = new JSONObject(write.sent.toString(StandardCharsets.UTF_8));
+                if (lookup) {
+                    check("/rest/v1/rpc/life_phone_decide_access".equals(write.getURL().getPath())
+                            && DEVICE.toString().equals(body.getString("p_device"))
+                            && OWNER.toString().equals(body.getString("p_owner")) && body.isNull("p_session")
+                            && OTHER.toString().equals(body.getString("p_request")) && body.getBoolean("p_allow"),
+                            "The phone sent a different access approval than OS-F3 defines");
+                } else {
+                    check("/rest/v1/life_browser_sessions".equals(write.getURL().getPath())
+                            && "return=representation".equals(write.getRequestProperty("Prefer"))
+                            && DEVICE.toString().equals(body.getString("device_id"))
+                            && OWNER.toString().equals(body.getString("user_id")) && body.getInt("generation") == 2
+                            && "drive".equals(body.getString("mode")) && "research".equals(body.getString("preset")),
+                            "Browser start did not use the owner, selected preset and enrolled phone scope");
+                }
+            }
+        }
+    }
+
+    private static void lookupApprovalBindsTheReturnedGrantAndLocalStop() throws Exception {
+        for (boolean stopped : List.of(false, true)) {
+            Fixture f = new Fixture();
+            try (var phone = new CommandGatewayTest.Fixture()) {
+                var binding = f.core.current();
+                var connection = new AndroidLifeGateway.Connection(PHONE, phone.gateway, binding, null, "a".repeat(64));
+                var operations = new CorePhoneOperations(f.core, Clock.fixed(NOW, ZoneOffset.UTC));
+                var openAt = NOW.plusSeconds(600);
+                String row = new JSONArray().put(json("id", GRANT, "user_id", OWNER, "request_id", OTHER,
+                        "client_id", CLIENT, "scope", "life.lookup", "generation", 2,
+                        "issued_at", NOW.minusSeconds(1).toString(), "expires_at", openAt.toString(), "revoked_at", null)).toString();
+                var replies = new AtomicInteger();
+                f.body = new JSONArray().put(json("enabled", true, "generation", 2)).toString();
+                f.onInput = () -> {
+                    switch (replies.incrementAndGet()) {
+                        case 1 -> f.body = "true";
+                        case 2 -> f.body = row;
+                        case 3 -> { if (stopped) phone.gateway.stopLocal(); }
+                        default -> throw new AssertionError("Unexpected approval request");
+                    }
+                };
+                try {
+                    var authorized = operations.approveLookup(connection, phone.gateway.beginAuthorization(), lookupRequest());
+                    check(!stopped && authorized.current() && authorized.permit().equals(
+                            new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, openAt)), "invalid lookup grant admitted");
+                } catch (IllegalStateException refused) {
+                    check(stopped, "a live approved lookup was rejected");
+                }
+                check(f.opened.size() == 3 && f.last().getURL().getQuery().contains("request_id=eq." + OTHER)
+                        && phone.core.opened.get() == 0, "lookup authorization replaced or opened the pending grant");
+            }
+        }
+    }
+
+    private static void lifePushRegistrationKeepsTheTimerTokenSeparate() throws Exception {
+        Fixture f = new Fixture();
+        var binding = f.core.current();
+        String key = "p256v1:" + "A".repeat(44);
+        String timer = "fixture-timer-registration-token";
+        String life = "fixture-life-registration-token";
+        f.body = "{\"registered\":true}";
+        check(!AndroidLifeGateway.registerNotificationToken(f.core, binding, key, timer, timer, "2.0.0")
+                && f.opened.isEmpty(), "A duplicate Firebase token could displace timer registration");
+        check(AndroidLifeGateway.registerNotificationToken(f.core, binding, key, life, timer, "2.0.0"),
+                "The dedicated Life token did not register");
+        var request = new JSONObject(f.last().sent.toString(StandardCharsets.UTF_8));
+        check(f.last().getURL().getPath().equals("/rest/v1/rpc/register_push_token") && request.length() == 3
+                && key.equals(request.getString("p_key")) && life.equals(request.getString("p_token"))
+                && "2.0.0".equals(request.getString("p_app_version")), "Life token registration lost the A5 app-device binding");
+    }
+
+    private static AndroidLifeGateway.AccessRequest lookupRequest() {
+        return new AndroidLifeGateway.AccessRequest(OTHER, CLIENT, "Fixture chat", Mode.LOOKUP,
+                "lookup", null, List.of("fixtures"), "Read a connected source", 15, NOW.plusSeconds(30));
     }
 
     private static JSONObject queued() {

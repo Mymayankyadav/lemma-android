@@ -16,7 +16,7 @@ public final class LifeDeviceEnrollment {
         JSONObject register(JSONObject fields) throws IOException;
     }
 
-    public record Enrolled(UUID device, UUID deviceKey, String rulesKey, byte[] rulesSpki,
+    public record Enrolled(UUID device, UUID deviceKey, String appDeviceKey, String rulesKey, byte[] rulesSpki,
             CommandSigner signer) {
         public Enrolled { rulesSpki = rulesSpki.clone(); }
         @Override public byte[] rulesSpki() { return rulesSpki.clone(); }
@@ -52,7 +52,7 @@ public final class LifeDeviceEnrollment {
         UUID deviceKey = register(rpc, id, "device", device, null);
         UUID rulesKey = register(rpc, id, "rules", rules, defaultsRevision);
         if (deviceKey.equals(rulesKey)) throw new IOException("Life enrollment returned the same key for both purposes");
-        return new Enrolled(id, deviceKey, rulesId, rules.spki(),
+        return new Enrolled(id, deviceKey, registration.deviceKey(), rulesId, rules.spki(),
                 (binding, bytes) -> gateway.signResult(registration, binding, bytes));
     }
 

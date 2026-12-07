@@ -109,7 +109,20 @@ public final class CoreAccess {
         }
     }
 
+    JSONArray writeRows(Credentials binding, String path, String method, JSONObject data) throws IOException {
+        try {
+            return new JSONArray(request(binding, path, method, data, true));
+        } catch (JSONException malformed) {
+            throw new IOException("Invalid Core rows", malformed);
+        }
+    }
+
     String request(Credentials binding, String path, JSONObject data) throws IOException {
+        return request(binding, path, data == null ? "GET" : "POST", data, false);
+    }
+
+    private String request(Credentials binding, String path, String method, JSONObject data, boolean rows)
+            throws IOException {
         Credentials credentials = current(binding.owner(), binding.sessionId());
         if (credentials == null || Thread.currentThread().isInterrupted()) {
             throw new IOException("The app session has changed");
@@ -128,9 +141,10 @@ public final class CoreAccess {
             connection.setRequestProperty("Accept", "application/json");
             if (data != null) {
                 byte[] bytes = data.toString().getBytes(StandardCharsets.UTF_8);
-                connection.setRequestMethod("POST");
+                connection.setRequestMethod(method);
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
+                if (rows) connection.setRequestProperty("Prefer", "return=representation");
                 connection.setFixedLengthStreamingMode(bytes.length);
                 try (OutputStream output = connection.getOutputStream()) {
                     output.write(bytes);

@@ -20,6 +20,20 @@ def firebaseFile = file('firebase.properties')
 if (firebaseFile.exists()) firebaseFile.withInputStream { firebase.load(it) }
 def firebaseValue = { String key -> (firebase.getProperty(key, '') ?: '').trim().replaceAll('[^A-Za-z0-9:._-]', '') }
 
+// Canary uses its own Firebase Android client, never the production app's client ID.
+// Public client values may be supplied by the private build job or a local properties file.
+def canaryFirebase = new Properties()
+def canaryFirebaseFile = file('canary-firebase.properties')
+if (canaryFirebaseFile.exists()) canaryFirebaseFile.withInputStream { canaryFirebase.load(it) }
+def canaryFirebaseValue = { String key, String environment ->
+    (providers.environmentVariable(environment).orElse(canaryFirebase.getProperty(key, '')).get() ?: '')
+        .trim().replaceAll('[^A-Za-z0-9:._-]', '')
+}
+def lifeDefaults = new File(gradle.ext.lemmaBrowserKit, 'rules/src/main/resources/site-rules.defaults.yaml')
+def lifeDefaultsRevision = java.security.MessageDigest.getInstance('SHA-256').digest(lifeDefaults.bytes)
+    .collect { String.format('%02x', it & 0xff) }.join()
+
+
 android {
     namespace = "io.github.mymayankyadav.lemma"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -50,10 +64,11 @@ android {
             dimension "distribution"
             applicationIdSuffix ".canary"
             minSdkVersion 26
-            buildConfigField 'String', 'FCM_APPLICATION_ID', '""'
-            buildConfigField 'String', 'FCM_API_KEY', '""'
-            buildConfigField 'String', 'FCM_PROJECT_ID', '""'
-            buildConfigField 'String', 'FCM_SENDER_ID', '""'
+            buildConfigField 'String', 'FCM_APPLICATION_ID', "\"${canaryFirebaseValue('applicationId', 'CANARY_FCM_APPLICATION_ID')}\""
+            buildConfigField 'String', 'FCM_API_KEY', "\"${canaryFirebaseValue('apiKey', 'CANARY_FCM_API_KEY')}\""
+            buildConfigField 'String', 'FCM_PROJECT_ID', "\"${canaryFirebaseValue('projectId', 'CANARY_FCM_PROJECT_ID')}\""
+            buildConfigField 'String', 'FCM_SENDER_ID', "\"${canaryFirebaseValue('senderId', 'CANARY_FCM_SENDER_ID')}\""
+            buildConfigField 'String', 'LIFE_DEFAULTS_REVISION', "\"${lifeDefaultsRevision}\""
         }
     }
     sourceSets {
@@ -203,6 +218,23 @@ androidComponents {
                 assert application.'@android:name'.text() == (canary
                     ? 'io.github.mymayankyadav.lemma.lifedata.CanaryLemmaApplication'
                     : 'io.github.mymayankyadav.lemma.LemmaApplication')
+                // The installed Canary, including a cold FCM process, must own the real Life components.
+                def lookupActivity = application.activity.find {
+                    it.'@android:name'.text() == 'io.github.mymayankyadav.lemma.lookup.LookupApprovalActivity'
+                }
+                def lookupService = application.service.find {
+                    it.'@android:name'.text() == 'io.github.mymayankyadav.lemma.lookup.LookupService'
+                }
+                assert !lookupActivity.isEmpty() == canary && !lookupService.isEmpty() == canary
+                if (canary) {
+                    assert lookupActivity.'@android:exported'.text() == 'false'
+                    assert lookupService.'@android:exported'.text() == 'false'
+                    assert lookupService.'@android:foregroundServiceType'.text() == 'specialUse'
+                    assert permissions.contains('android.permission.FOREGROUND_SERVICE_SPECIAL_USE')
+                    assert !lookupService.property.find {
+                        it.'@android:name'.text() == 'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE'
+                    }.isEmpty()
+                }
                 def phoneDataActivity = 'io.github.mymayankyadav.lemma.lifedata.CanaryPhoneDataActivity'
                 def phoneDataEntry = application.activity.find { it.'@android:name'.text() == phoneDataActivity }
                 assert !phoneDataEntry.isEmpty() == canary
@@ -277,6 +309,8 @@ repositories {
 }
 
 dependencies {
+    canaryImplementation project(':gateway')
+    canaryImplementation project(':lookup')
     canaryImplementation project(':health')
     canaryImplementation project(':usage')
     canaryImplementation project(':mail')

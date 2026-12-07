@@ -89,11 +89,14 @@ git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma
 test "$(git -C "$stage" rev-parse FETCH_HEAD)" = "$upstream"
 git -C "$stage" checkout --detach --quiet "$upstream"
 git -C "$stage" rm -r --quiet android
-git -C "$repo" archive "$android_source" android app/browser health usage mail bridge beta/host/src/main beta/web \
+git -C "$repo" archive "$android_source" android app/browser app/lookup gateway health usage mail bridge beta/host/src/main beta/web \
   capacitor.config.json package.json package-lock.json tests \
   scripts/android-icons.mjs scripts/android-web.mjs scripts/build-community-android.sh scripts/generate-icons.mjs \
   scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
-bash "$stage/app/browser/prepare-kit.sh" "$stage/android/.gradle/browser-kit" --online > /dev/null
+# The session host embeds current Kit; retain compatibility with archived pre-AF1 sources.
+kit_preparer="$stage/app/browser/session/prepare-kit.sh"
+[[ -f $kit_preparer ]] || kit_preparer="$stage/app/browser/prepare-kit.sh"
+bash "$kit_preparer" "$stage/android/.gradle/browser-kit" --online > /dev/null
 
 # The upstream public Firebase client config is for the community app.
 if [[ $canary == false ]]; then
