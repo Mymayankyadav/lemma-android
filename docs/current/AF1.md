@@ -56,6 +56,31 @@ The first full `e2e-check` on `1c9f886` stopped before native compilation at the
 
 The third and final wiring self-review found three blockers. The live-page loss and unclassified-GET findings are fixed with the retained-seat, real Kit policy/guard and installed-shell checkpoint regressions above. No fourth self-review was run.
 
-## Notes for Control
+## Runtime verification CI repair
 
-One final-review H4 finding remains outside the explicit scope: `android/gradle/verification-metadata.xml` lacks Room 2.7.2, SQLite 2.5.1 and required compiler/runtime transitive entries from the mandated current Kit pin. D5 approves Room, but Control’s path expansion omits this checksum file and `AGENTS.md` treats it specially. Its proposed additions were prepared from the pinned Kit’s approved metadata, and scope authorization was requested. The file and strict verification remain unchanged. A clean Canary Gradle build is expected to refuse these missing checksums; Community `e2e-check` does not compile that graph. This is an unresolved build finding, separate from the unavailable local SDK/Gradle suites and the non-blocking Core rollout. Per the explicit three-round limit, Ready lists this exact gap for Control.
+[Control’s 7 Dec 11:46 UTC note](https://github.com/Mymayankyadav/lemma-control/blob/960fe692a6a662723d85c709da2e24906818bae8/specs/AF1.md) adds `android/gradle/verification-metadata.xml` to scope and names exactly eight runtime components. The `pr-gate` run on `7654466` failed at `:app:processCanaryReleaseMainManifest`, resolving `:app:canaryReleaseRuntimeClasspath`: eight module files and three AARs lacked verification entries. This repair adds those 11 SHA-256 pins and the `room-common-jvm` runtime JAR pin needed by the release compile.
+
+| Group | Version | Components |
+| --- | --- | --- |
+| `androidx.room` | `2.7.2` | `room-common`, `room-common-jvm`, `room-runtime`, `room-runtime-android` |
+| `androidx.sqlite` | `2.5.1` | `sqlite`, `sqlite-android`, `sqlite-framework`, `sqlite-framework-android` |
+
+The diff adds only these eight coordinates and 12 artifact hashes. The 540 existing components, all prior hashes and verification settings are unchanged. The entry names for the three AARs follow their published Gradle module variants (`room-runtime-release.aar`, `sqlite-release.aar`, `sqlite-framework-release.aar`); their Maven download names contain the Android module and version. Each new hash was checked against a fresh Google Maven download and the already pinned Kit metadata. The four fallback multiplatform metadata JARs, Room compiler and other transitive coordinates from the earlier broad proposal are not included. No dependency declaration or version changed.
+
+The required generation command was attempted from `android/`:
+
+```sh
+./gradlew --no-daemon --write-verification-metadata sha256 :app:dependencies --configuration canaryReleaseRuntimeClasspath
+```
+
+It failed before project configuration because the Gradle 8.14.3 wrapper download returned `java.net.SocketException: Network is unreachable`. The subsequent strict Canary release manifest/compile attempt below failed at the same bootstrap step:
+
+```sh
+./gradlew --no-daemon :app:processCanaryReleaseMainManifest :app:compileCanaryReleaseJavaWithJavac
+```
+
+Consequently these entries are independently verified published hashes, not locally generated Gradle output. No successful local Canary build is claimed. The environment also lacks the complete Android SDK/build-tools, a usable full JDK installation and KVM. Per Builder’s unavailable-suite instruction, these limitations are recorded for CI instead of holding Ready or changing verification/signing requirements.
+
+Available checks pass: all 12 added hashes match downloaded artifacts and the pinned Kit; binary names and hashes match the published `.module` variants; an additive XML comparison confirms exactly eight new coordinates and preserves every existing component/configuration byte; the 27 gate/merge/artifact tests and `git diff --check` pass. The PR body records this repair’s pushed head and its requested `e2e-check`. The three prior wiring self-review rounds remain complete; this is the narrowly ordered checksum CI repair, not a fourth wiring review.
+
+Nothing remains in the authorized runtime-entry edit. Full release-classpath Gradle generation, strict Canary compilation and on-device verification remain unrun locally for the stated environment reasons; the Ready-triggered `pr-gate` is the remaining build validation.
