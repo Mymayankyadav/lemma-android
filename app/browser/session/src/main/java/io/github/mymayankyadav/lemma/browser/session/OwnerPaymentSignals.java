@@ -19,7 +19,7 @@ final class OwnerPaymentSignals {
         return new BooleanSupplier() {
             private boolean expired;
 
-            @Override public boolean getAsBoolean() {
+            @Override public synchronized boolean getAsBoolean() {
                 expired = expired || !authority.getAsBoolean()
                         || elapsedMillis.getAsLong() >= elapsedEnd || !now.get().isBefore(ends);
                 return !expired;

@@ -15,15 +15,26 @@ session_sources="$here/../src/main/kotlin/io/github/mymayankyadav/lemma/browser/
 secure_fill_sources="$session_sources/../securefill"
 mapfile -d '' -t java_sources < <(find "$root/gateway/keys/src/main/java" "$root/gateway/src/main/java" -name '*.java' -print0 | sort -z)
 mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
-# Compile the owner's actual seat callback independently of the Android UI around it.
+# Compile the actual payment callbacks independently of the Android UI around them.
 {
-    printf 'package io.github.mymayankyadav.lemma.browser.session\n\n'
-    sed -n '/^    private fun stopFromOwner() {$/,/^    }$/ {
-        s/^    private fun stopFromOwner()/internal fun PaymentBandStopFixture.stopFromOwner()/
+    printf 'package io.github.mymayankyadav.lemma.browser.session\n\nimport org.lemma.browser.agent.payment.PaymentStatus\n'
+    sed -En '/^    (internal|private) fun (resumeFromHost|cancelPaymentFromOwner|stopFromOwner|resumeToDrive)\(/,/^    }$/ {
+        s/^    (internal|private) fun /internal fun PaymentBandStopFixture./
         p
     }' "$kit/approvals-ui/GeckoDriveSeat.kt"
+    sed -n '/^    fun resolve(choice: PaymentStatus) {$/,/^    }$/ {
+        s/^    fun resolve/internal fun PaymentBandCheckoutFixture.resolve/
+        p
+    }' "$kit/agent/payment/DrivePaymentBoundary.kt"
+    sed -n '/^    internal fun resumeRetainedPage(): Boolean {$/,/^    }$/ {
+        s/^    internal fun resumeRetainedPage/internal fun PaymentBandHostFixture.resumeRetainedPage/
+        s/BrowserSecureFillBinding.current(activity)/currentBinding()/
+        s/InstalledDriveRuntime.resumeSeat(seat)/seat.resumeFromHost()/
+        p
+    }' "$session_sources/GeckoKitSeat.kt"
 } > "$classes/PaymentBandStop.kt"
-"$JAVA_HOME/bin/javac" --release 17 -cp "$android:$LEMMA_JSON_JAR" -d "$classes/java" "${java_sources[@]}"
+"$JAVA_HOME/bin/javac" --release 17 -cp "$android:$LEMMA_JSON_JAR" -d "$classes/java" "${java_sources[@]}" \
+    "$here/../src/main/java/io/github/mymayankyadav/lemma/browser/session/OwnerPaymentStopMonitor.java"
 kotlinc -jvm-target 17 -cp "$classes/java:$LEMMA_JSON_JAR" -d "$classes/kotlin" "${rule_sources[@]}" \
     "$kit/agent/DriveStep.kt" "$kit/agent/DriveRulePolicy.kt" "$kit/agent/StepRunner.kt" "$kit/agent/RequestApprovalLease.kt" \
     "$kit/agent/approval/"*.kt "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \

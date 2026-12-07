@@ -28,7 +28,8 @@ test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive t
     assert.match(binding, /fun current\(\): Boolean = !revoked && ownerPaymentCurrent\(\)/);
     assert.match(binding, /fun ownerPaymentCurrent\(\): Boolean = enabled\(\) && permit\.mode\(\) == Mode\.DRIVE/);
     assert.match(binding, /bindings\[context\]\?\.takeIf \{ it\.current\(\) \}/);
-    assert.match(host, /val originalBinding = BrowserSecureFillBinding\.current\(activity\)\s+private var ports = originalBinding\?\.let\(::openPorts\)/);
+    assert.match(host, /private var paymentBinding = BrowserSecureFillBinding\.current\(activity\)/);
+    assert.match(host, /private var ports = paymentBinding\?\.let\(::openPorts\)/);
     assert.match(ports, /fun ownsDriveAutofill\(\): Boolean = !closed && binding\.current\(\)/);
     assert.equal(existsSync(join(root, `${browserKotlin}/securefill/SecureFillKitAdapter.kt`)), false);
 

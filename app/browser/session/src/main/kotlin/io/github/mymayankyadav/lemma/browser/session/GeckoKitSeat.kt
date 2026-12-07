@@ -29,6 +29,7 @@ import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebResponse
 import java.net.URI
 import java.time.Instant
+import java.util.function.BooleanSupplier
 
 /** Configures the real Kit seat so command authority reaches its rule and input checks. */
 class GeckoKitSeat(
@@ -51,8 +52,11 @@ class GeckoKitSeat(
     private val fence = CommandRuleFence()
     private val tabs = mutableMapOf<String, GeckoSession>()
     private var closed = false
-    private val originalBinding = BrowserSecureFillBinding.current(activity)
-    private var ports = originalBinding?.let(::openPorts)
+    private var paymentBinding = BrowserSecureFillBinding.current(activity)
+    private val paymentDeadline = paymentBinding?.let { binding ->
+        OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now, SystemClock::elapsedRealtime) { true }
+    }
+    private var ports = paymentBinding?.let(::openPorts)
     private val seat = run {
         val supervised = ports?.ownsDriveAutofill() == true
         val guarded = fence.policy(engine, { origin, action ->
@@ -75,29 +79,23 @@ class GeckoKitSeat(
             },
             approvalAuthority = if (supervised) BrowserPorts.approvalAuthority { ports } else null,
             onStop = onStop,
-            paymentHandover = originalBinding?.let { binding -> PaymentHandover { binding.recordPayment(it.wireValue) } },
+            paymentHandover = paymentBinding?.let {
+                PaymentHandover { status -> paymentBinding?.recordPayment(status.wireValue) }
+            },
             deferOwnerPage = true, supervisedAutofill = supervised)
     }
-    private val paymentWatch = originalBinding?.let { binding ->
-        val current = OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now,
-            SystemClock::elapsedRealtime, binding::ownerPaymentCurrent)
-        OwnerPaymentStopMonitor({
-            binding.ownerPaymentCurrent() &&
-                binding.gateway.rules(binding.connection).policy().opt("sessionId") == binding.permit.session().toString() &&
-                binding.ownerPaymentCurrent()
-        }, current, SystemClock::elapsedRealtime)
-    }
-    private val paymentOwnership = paymentWatch?.let { watch ->
+    private var paymentWatch = paymentBinding?.let(::watchPayments)
+    private val paymentOwnership = paymentBinding?.let {
         try {
-            InstalledDriveRuntime.bindOwnerPayment(seat, runtime) { !closed && watch.asBoolean }
+            InstalledDriveRuntime.bindOwnerPayment(seat, runtime) { !closed && paymentWatch?.asBoolean == true }
         } catch (failure: RuntimeException) {
-            watch.close()
+            paymentWatch?.close()
             throw failure
         }
     }
-    private val paymentStop = paymentWatch?.let { watch ->
+    private val paymentStop = paymentBinding?.let {
         OwnerPaymentSignals.register(activity) {
-            try { InstalledDriveRuntime.cancelOwnerPayment(seat) } finally { watch.close() }
+            try { InstalledDriveRuntime.cancelOwnerPayment(seat) } finally { paymentWatch?.close() }
         }
     }
 
@@ -118,10 +116,40 @@ class GeckoKitSeat(
 
     internal fun resumeRetainedPage(): Boolean {
         closePorts()
-        ports = BrowserSecureFillBinding.current(activity)?.let(::openPorts)
-        val resumed = InstalledDriveRuntime.resumeSeat(seat)
-        if (!resumed) closePorts()
-        return resumed
+        val binding = paymentBinding?.let { previous ->
+            val fresh = BrowserSecureFillBinding.current(activity)
+            if (fresh == null || fresh === previous || fresh.connection !== previous.connection || fresh.permit != previous.permit) {
+                return false
+            }
+            fresh
+        }
+        try {
+            ports = binding?.let(::openPorts)
+            if (!InstalledDriveRuntime.resumeSeat(seat) || closed || binding?.current() == false) {
+                closePorts()
+                return false
+            }
+            if (binding != null) {
+                // Give back retires the old checkout before a new proof can authorize payment.
+                paymentWatch?.close()
+                paymentWatch = watchPayments(binding)
+                paymentBinding = binding
+            }
+            return true
+        } catch (failure: RuntimeException) {
+            closePorts()
+            throw failure
+        }
+    }
+
+    private fun watchPayments(binding: BrowserSecureFillBinding): OwnerPaymentStopMonitor {
+        val deadline = checkNotNull(paymentDeadline)
+        val current = BooleanSupplier { deadline.asBoolean && binding.ownerPaymentCurrent() }
+        return OwnerPaymentStopMonitor({
+            current.asBoolean &&
+                binding.gateway.rules(binding.connection).policy().opt("sessionId") == binding.permit.session().toString() &&
+                current.asBoolean
+        }, current, SystemClock::elapsedRealtime)
     }
 
     private fun openPorts(binding: BrowserSecureFillBinding): BrowserPorts {
