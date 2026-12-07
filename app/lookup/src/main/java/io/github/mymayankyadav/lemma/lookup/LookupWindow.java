@@ -10,6 +10,8 @@ import io.github.mymayankyadav.lemma.gateway.WireValues;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -25,7 +27,7 @@ import org.json.JSONObject;
 public final class LookupWindow implements CommandGateway.Recipient, AutoCloseable {
     public record Approval(Permit permit, int minutes, Set<String> recipes) {
         public Approval {
-            recipes = Set.copyOf(recipes);
+            recipes = Collections.unmodifiableSet(new HashSet<>(recipes));
             if (permit.mode() != Mode.LOOKUP || !(minutes == 15 || minutes == 30 || minutes == 60)
                     || recipes.isEmpty() || recipes.stream().anyMatch(id -> !WireValues.opaque(id))) {
                 throw new IllegalArgumentException("Invalid lookup approval");
@@ -116,7 +118,7 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
                 values.put(name, value(argument.getJSONObject("value")));
             }
             if (!live(work) || !displayAvailable.getAsBoolean()) return refused("owner_required");
-            CompletableFuture<String> read = recipes.read(recipe, Map.copyOf(values));
+            CompletableFuture<String> read = recipes.read(recipe, Collections.unmodifiableMap(values));
             if (!reading.compareAndSet(null, read)) {
                 read.cancel(false);
                 return refused("offline");

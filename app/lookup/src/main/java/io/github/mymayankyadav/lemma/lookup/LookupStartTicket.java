@@ -9,6 +9,7 @@ final class LookupStartTicket<T> {
     private T approval;
 
     synchronized UUID issue(T next, long now) {
+        if (id != null) return null;
         id = UUID.randomUUID();
         expiresAt = now + 10_000L;
         approval = next;
@@ -16,14 +17,14 @@ final class LookupStartTicket<T> {
     }
 
     synchronized T take(UUID token, long now) {
-        if (token == null || !token.equals(id)) return null;
-        T result = now < expiresAt ? approval : null;
-        clear();
-        return result;
+        return now < expiresAt ? remove(token) : null;
     }
 
-    synchronized void clear() {
+    synchronized T remove(UUID token) {
+        if (token == null || !token.equals(id)) return null;
+        T result = approval;
         id = null;
         approval = null;
+        return result;
     }
 }

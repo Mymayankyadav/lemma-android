@@ -62,6 +62,11 @@ public final class LookupApprovalActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (focus) loadOnFocus();
+        else {
+            attempt++;
+            requested = false;
+            if (allow != null) allow.setEnabled(false);
+        }
     }
 
     private void loadOnFocus() {
@@ -109,10 +114,14 @@ public final class LookupApprovalActivity extends Activity {
         }
         try {
             gateway.approve(request).whenComplete((approved, error) -> runOnUiThread(() -> {
-                if (!current(requestVersion)) return;
+                if (!current(requestVersion)) {
+                    if (approved != null) approved.releaseUnused().run();
+                    return;
+                }
                 if (error != null || approved == null || approved.approval().minutes() != request.minutes()
                         || !request.client().equals(approved.approval().permit().client())
                         || !LookupService.startFromReview(this, approved)) {
+                    if (approved != null) approved.releaseUnused().run();
                     unavailable();
                     return;
                 }

@@ -41,7 +41,7 @@ public final class LookupService extends Service {
 
     public record Authorized(LookupWindow.Approval approval, LookupWindow.Transport transport,
             LookupWindow.Recipes recipes, boolean pinnedLookupV2, BooleanSupplier current,
-            Runnable stopAll) {}
+            Runnable stopAll, Runnable releaseUnused) {}
 
     /** The signed-in phone host checks all approval receipts and binds them to its Core session. */
     public interface Runtime {
@@ -100,12 +100,17 @@ public final class LookupService extends Service {
         if (!activity.hasWindowFocus() || !unlocked(activity) || !notificationsAvailable(activity)
                 || !grant.current().getAsBoolean()) return false;
         UUID ticket = start.issue(grant, SystemClock.elapsedRealtime());
+        if (ticket == null) return false;
         var intent = new Intent(activity, LookupService.class).setAction(START).putExtra(TICKET, ticket.toString());
         try {
             activity.startForegroundService(intent);
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                Authorized unused = start.remove(ticket);
+                if (unused != null) unused.releaseUnused().run();
+            }, 10_000L);
             return true;
         } catch (RuntimeException unavailable) {
-            start.clear();
+            start.remove(ticket);
             return false;
         }
     }
@@ -143,8 +148,12 @@ public final class LookupService extends Service {
         }
         Authorized approved = START.equals(intent.getAction())
                 ? start.take(readUuid(intent.getStringExtra(TICKET)), SystemClock.elapsedRealtime()) : null;
-        if (window != null) return START_NOT_STICKY;
+        if (window != null) {
+            if (approved != null) approved.releaseUnused().run();
+            return START_NOT_STICKY;
+        }
         if (approved == null || !approved.current().getAsBoolean() || !notificationsAvailable(this)) {
+            if (approved != null) approved.releaseUnused().run();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -169,6 +178,7 @@ public final class LookupService extends Service {
             expire();
         } catch (RuntimeException unavailable) {
             finishWindow();
+            approved.releaseUnused().run();
         }
         return START_NOT_STICKY;
     }

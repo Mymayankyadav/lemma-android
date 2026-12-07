@@ -1,0 +1,195 @@
+package io.github.mymayankyadav.lemma.lookup;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.ActivityOptions;
+import android.app.AlertDialog;
+import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.service.notification.StatusBarNotification;
+import android.view.View;
+import android.widget.Button;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+
+/** Disposable, unlocked emulator only. Exercises the installed notification and service components. */
+public final class LookupNotificationInstrumentation extends Instrumentation {
+    @Override public void onCreate(Bundle options) {
+        super.onCreate(options);
+        start();
+    }
+
+    @Override public void onStart() {
+        var result = new Bundle();
+        try {
+            verifyLaunchStopAndExpiry();
+            result.putString("stream", "A11_LOOKUP_NOTIFICATION_PASS");
+            finish(Activity.RESULT_OK, result);
+        } catch (Exception | AssertionError failed) {
+            result.putString("stream", failed.toString());
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void verifyLaunchStopAndExpiry() throws Exception {
+        Context app = getTargetContext();
+        if (Build.VERSION.SDK_INT >= 33
+                && app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            getUiAutomation().grantRuntimePermission(app.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!LookupService.unlocked(app)) throw new AssertionError("The fixture needs an unlocked emulator");
+        var notices = app.getSystemService(NotificationManager.class);
+        check(notices != null, "Notification service is missing");
+        var stop = new FakePhone(60, true);
+        openFromNotification(app, notices, stop);
+        var active = notification(notices, "lemma.lookup.window", null);
+        check(active != null && (active.getNotification().flags & Notification.FLAG_ONGOING_EVENT) != 0,
+                "The service did not post an ongoing notification");
+        var action = stopAction(active.getNotification());
+        check(action != null, "The ongoing notification has no Stop action");
+        action.send();
+        await(() -> stop.stops.get() == 1 && stop.closed.get() == 1
+                && notification(notices, "lemma.lookup.window", null) == null, "Stop did not close the service window");
+
+        var expires = new FakePhone(8, false);
+        openFromNotification(app, notices, expires);
+        await(() -> expires.closed.get() == 1 && notification(notices, "lemma.lookup.window", null) == null,
+                "Expiry did not close the service window");
+        check(expires.stops.get() == 0, "Expiry unexpectedly stopped other windows");
+    }
+
+    private void openFromNotification(Context app, NotificationManager notices, FakePhone fake) throws Exception {
+        runOnMainSync(() -> LookupService.install(fake));
+        ActivityMonitor monitor = addMonitor(LookupApprovalActivity.class.getName(), null, false);
+        runOnMainSync(() -> LookupService.notifyRequest(app, fake.request));
+        var requested = notification(notices, "lemma.lookup.requests", fake.request.id().toString());
+        check(requested != null, "The lookup request notification was not posted");
+        PendingIntent review = requested.getNotification().contentIntent;
+        check(review != null && fake.opened.get() == 0, "A request auto-started a window");
+        if (Build.VERSION.SDK_INT >= 34) {
+            var options = ActivityOptions.makeBasic();
+            options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+            review.send(app, 0, new Intent(), null, null, null, options.toBundle());
+        } else {
+            review.send();
+        }
+        var approval = waitForMonitorWithTimeout(monitor, 5_000);
+        check(approval != null, "Tapping the notification did not open the approval Activity");
+        check(fake.opened.get() == 0, "Tapping the notification alone granted access");
+        if (fake.deferFirstRequest) {
+            await(() -> fake.requests.get() == 1, "The app did not load the request");
+            var dialog = new AlertDialog[1];
+            runOnMainSync(() -> dialog[0] = new AlertDialog.Builder(approval).setTitle("Fixture focus change").show());
+            await(() -> !hasFocus(approval), "The approval Activity retained focus over the fixture dialog");
+            fake.deferred.complete(fake.request);
+            runOnMainSync(() -> dialog[0].dismiss());
+            await(() -> fake.requests.get() == 2, "The app did not reload the request after regaining focus");
+        }
+        await(() -> enabledAllow(approval, false), "The app did not present the exact pending approval");
+        check(enabledAllow(approval, true), "The owner confirmation was not submitted");
+        await(() -> fake.opened.get() == 1 && notification(notices, "lemma.lookup.window", null) != null,
+                "Confirming the notification did not start the foreground service");
+    }
+
+    private boolean enabledAllow(Activity approval, boolean click) {
+        boolean[] found = new boolean[1];
+        runOnMainSync(() -> {
+            var matches = new ArrayList<View>();
+            approval.getWindow().getDecorView().findViewsWithText(matches, "Allow 15 min", View.FIND_VIEWS_WITH_TEXT);
+            for (var view : matches) {
+                if (view instanceof Button button && button.isEnabled() && approval.hasWindowFocus()) {
+                    found[0] = !click || button.performClick();
+                    return;
+                }
+            }
+        });
+        return found[0];
+    }
+
+    private boolean hasFocus(Activity approval) {
+        boolean[] hasFocus = new boolean[1];
+        runOnMainSync(() -> hasFocus[0] = approval.hasWindowFocus());
+        return hasFocus[0];
+    }
+
+    private static StatusBarNotification notification(NotificationManager manager, String channel, String tag) {
+        for (var active : manager.getActiveNotifications()) {
+            if (channel.equals(active.getNotification().getChannelId()) && java.util.Objects.equals(tag, active.getTag())) {
+                return active;
+            }
+        }
+        return null;
+    }
+
+    private static PendingIntent stopAction(Notification notification) {
+        if (notification.actions == null) return null;
+        for (var action : notification.actions) {
+            if ("Stop".contentEquals(action.title)) return action.actionIntent;
+        }
+        return null;
+    }
+
+    private static void await(BooleanSupplier condition, String failure) {
+        long deadline = SystemClock.elapsedRealtime() + 15_000;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (condition.getAsBoolean()) return;
+            SystemClock.sleep(50);
+        }
+        throw new AssertionError(failure);
+    }
+
+    private static void check(boolean condition, String failure) {
+        if (!condition) throw new AssertionError(failure);
+    }
+
+    private static final class FakePhone implements LookupService.Runtime {
+        final AccessRequest request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.LOOKUP,
+                "lookup", null, List.of("fixtures"), "", 15, Instant.now().plusSeconds(60));
+        final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), stops = new AtomicInteger();
+        final AtomicInteger requests = new AtomicInteger();
+        final CompletableFuture<AccessRequest> deferred = new CompletableFuture<>();
+        final int seconds;
+        final boolean deferFirstRequest;
+
+        FakePhone(int seconds, boolean deferFirstRequest) {
+            this.seconds = seconds;
+            this.deferFirstRequest = deferFirstRequest;
+        }
+
+        @Override public CompletableFuture<AccessRequest> pending(UUID id) {
+            check(request.id().equals(id), "Opened the wrong request");
+            return requests.incrementAndGet() == 1 && deferFirstRequest
+                    ? deferred : CompletableFuture.completedFuture(request);
+        }
+
+        @Override public CompletableFuture<LookupService.Authorized> approve(AccessRequest selected) {
+            check(request.equals(selected), "Confirmed the wrong request");
+            var permit = new Permit(Mode.LOOKUP, null, request.client(), UUID.randomUUID(), 1,
+                    Instant.now().plusSeconds(seconds));
+            var approval = new LookupWindow.Approval(permit, request.minutes(), Set.of("fixtures"));
+            return CompletableFuture.completedFuture(new LookupService.Authorized(approval, (local, recipient) -> {
+                check(permit.equals(local), "The service changed the approved scope");
+                opened.incrementAndGet();
+                return closed::incrementAndGet;
+            }, (recipe, arguments) -> CompletableFuture.completedFuture("Fixture result"), true, () -> true,
+                    stops::incrementAndGet, () -> {}));
+        }
+    }
+}
