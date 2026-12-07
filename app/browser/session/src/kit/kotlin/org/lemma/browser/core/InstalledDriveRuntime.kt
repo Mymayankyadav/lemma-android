@@ -21,6 +21,7 @@ import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController.EnableSource
+import java.net.URI
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -53,6 +54,7 @@ object InstalledDriveRuntime {
         audit: NetworkAudit,
         current: () -> Boolean,
         onGuardFailure: () -> Unit,
+        ownerPage: URI,
     ): CompletableFuture<SeatRuntime> = transition {
         check(active == null && current())
         val reply = CompletableFuture<SeatRuntime>()
@@ -65,7 +67,9 @@ object InstalledDriveRuntime {
             if (decision.phase == NetworkAuditPhase.DENIAL && decision.epoch == revision.get()) denied.incrementAndGet()
         })
         val channel = AuditChannel(sink.endpoint(activity))
-        val scope = DriveScope(policy.configuration(), channel) { from, to, action ->
+        val configuration = policy.configuration().put("strictGet", true)
+            .put("ownerBootstrap", ownerPage.toASCIIString())
+        val scope = DriveScope(configuration, channel) { from, to, action ->
             GeckoResult.fromValue(policy.evaluate(from, to, action))
         }
 
@@ -82,7 +86,7 @@ object InstalledDriveRuntime {
             network.drive(scope).then { PageMapper.install(runtime) }.map { pageMap ->
                 check(current())
                 revision.set(network.auditRevision)
-                SeatRuntime(runtime, requireNotNull(pageMap), network, denied).also { ready ->
+                SeatRuntime(activity, runtime, requireNotNull(pageMap), network, denied, revision, onGuardFailure).also { ready ->
                     network.watchSession {
                         ready.close()
                         onGuardFailure()
@@ -95,23 +99,32 @@ object InstalledDriveRuntime {
     }
 
     /** The browser host owns visibility and its mode-aware keep-awake flag. */
-    fun bindOwnerLifecycle(seat: GeckoDriveSeat, onState: (DriveState) -> Unit) {
+    fun bindOwnerLifecycle(seat: GeckoDriveSeat, onState: (DriveState) -> Unit, resume: () -> Unit) {
         mainThread()
         seat.hostOwnsKeepScreenOn = true
         seat.hostState = onState
+        seat.hostResumeRequest = resume
     }
 
+    fun pauseSeat(seat: GeckoDriveSeat) = seat.pauseFromHost()
+    fun resumeSeat(seat: GeckoDriveSeat): Boolean = seat.resumeFromHost()
+
     class SeatRuntime internal constructor(
+        private val activity: Activity,
         val runtime: GeckoRuntime,
         val pageMap: WebExtension,
         private val network: NetworkGuard,
         private val denied: AtomicLong,
+        private val revision: AtomicReference<String>,
+        private val onGuardFailure: () -> Unit,
     ) : AutoCloseable {
         private var closed = false
+        private var paused = false
+        private var generation = 0L
 
         val driveGuard = DriveGuard {
             mainThread()
-            if (closed) CompletableFuture.completedFuture(null)
+            if (closed || paused) CompletableFuture.completedFuture(null)
             else {
                 val revision = network.auditRevision
                 val rejected = denied.get()
@@ -119,7 +132,7 @@ object InstalledDriveRuntime {
                     private var canceled = false
 
                     override fun finish() = CompletableFuture.completedFuture(
-                        !canceled && !closed && revision == network.auditRevision && rejected == denied.get(),
+                        !canceled && !closed && !paused && revision == network.auditRevision && rejected == denied.get(),
                     )
 
                     override fun cancel() { canceled = true }
@@ -127,10 +140,51 @@ object InstalledDriveRuntime {
             }
         }
 
+        /** Park authority and network holds while preserving the owner's live Gecko document. */
+        fun pause() {
+            mainThread()
+            if (closed) return
+            generation++
+            paused = true
+            network.stop().accept({}, { if (!closed) onGuardFailure() })
+        }
+
+        fun resume(policy: DrivePolicy, audit: NetworkAudit, current: () -> Boolean): CompletableFuture<Unit> {
+            mainThread()
+            val result = CompletableFuture<Unit>()
+            if (closed || !paused || !current()) {
+                result.completeExceptionally(IllegalStateException("The retained seat is unavailable"))
+                return result
+            }
+            val attempt = ++generation
+            val sink = AuditDestination("lemma-installed-browser-drive", NetworkAudit { decision ->
+                audit.record(decision)
+                if (decision.phase == NetworkAuditPhase.DENIAL && decision.epoch == revision.get()) denied.incrementAndGet()
+            })
+            val channel = AuditChannel(sink.endpoint(activity))
+            val scope = DriveScope(policy.configuration().put("strictGet", true), channel) { from, to, action ->
+                GeckoResult.fromValue(policy.evaluate(from, to, action))
+            }
+            network.drive(scope).accept({
+                if (closed || generation != attempt || !current()) {
+                    if (!closed && generation == attempt) pause()
+                    result.completeExceptionally(IllegalStateException("The owner request ended"))
+                } else {
+                    revision.set(network.auditRevision)
+                    paused = false
+                    network.watchSession { close(); onGuardFailure() }
+                    result.complete(Unit)
+                }
+            }, { result.completeExceptionally(requireNotNull(it)) })
+            return result
+        }
+
         override fun close() {
             mainThread()
             if (closed) return
             closed = true
+            paused = true
+            generation++
             network.stop().accept({}, {})
             if (active === this) active = null
         }

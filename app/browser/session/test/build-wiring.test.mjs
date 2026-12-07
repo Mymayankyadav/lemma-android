@@ -19,6 +19,9 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'gateway/src/main/java/io/github/mymayankyadav/lemma/gateway/AndroidLifeGateway.java',
         'gateway/keys/src/main/java/io/github/mymayankyadav/lemma/gateway/keys/DeviceKeyGateway.java',
         'app/browser/session/src/main/java/io/github/mymayankyadav/lemma/browser/session/BrowserSessionPane.java',
+        'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/RetainedSessionSeat.kt',
+        'app/browser/session/kit-guard.patch',
+        'app/browser/session/kit-pages.patch',
         'app/lookup/src/main/java/io/github/mymayankyadav/lemma/lookup/LookupService.java',
         'app/lookup/src/main/AndroidManifest.xml',
     ]) assert.ok(entries.has(path), `shipping archive omitted ${path}`);

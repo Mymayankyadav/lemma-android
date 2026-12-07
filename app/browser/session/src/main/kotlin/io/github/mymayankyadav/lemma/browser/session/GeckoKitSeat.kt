@@ -45,7 +45,7 @@ class GeckoKitSeat(
     private val fence = CommandRuleFence()
     private val seat = GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
         fence.policy(engine, inputs, expectedScriptWrite, classifyTarget), guard, audit,
-        allowsUri, receiveDownload, onTabSession, onStop)
+        allowsUri, receiveDownload, onTabSession, onStop, null, true)
 
     val view get() = seat.view
 
@@ -54,7 +54,11 @@ class GeckoKitSeat(
 
     fun onPictureInPictureModeChanged(active: Boolean) = seat.onPictureInPictureModeChanged(active)
 
-    internal fun observeState(listener: (DriveState) -> Unit) = InstalledDriveRuntime.bindOwnerLifecycle(seat, listener)
+    internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit) =
+        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume)
+
+    internal fun pauseRetainingPage() = InstalledDriveRuntime.pauseSeat(seat)
+    internal fun resumeRetainedPage(): Boolean = InstalledDriveRuntime.resumeSeat(seat)
 
     internal fun read(work: Work) = fence.run(work) { seat.read() }
 

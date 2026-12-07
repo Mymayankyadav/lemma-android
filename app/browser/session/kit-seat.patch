@@ -1,16 +1,76 @@
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
+index c06ad07..43086c5 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -116,6 +116,8 @@ class GeckoDriveSeat(
+@@ -73,7 +73,7 @@ class GeckoDriveSeat(
+     private val activity: Activity,
+     runtime: GeckoRuntime,
+     extension: WebExtension,
+-    initialPage: URI,
++    private val initialPage: URI,
+     theme: LemmaColors,
+     policy: DriveRulePolicy,
+     private val guard: DriveGuard,
+@@ -83,6 +83,7 @@ class GeckoDriveSeat(
+     onTabSession: (String, GeckoSession) -> Unit,
+     private val onStop: () -> Unit,
+     paymentHandover: PaymentHandover?,
++    private val deferOwnerPage: Boolean = false,
+ ) : AutoCloseable {
+     constructor(
+         activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
+@@ -122,11 +123,16 @@ class GeckoDriveSeat(
 
      private var reading: Read? = null
      private var closed = false
 +    internal var hostOwnsKeepScreenOn = false
 +    internal var hostState: (DriveState) -> Unit = {}
++    internal var hostResumeRequest: (() -> Unit)? = null
++    private var hostPaused = false
      private val hadKeepScreenOn = activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
      private val hadSecureWindow = activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
 
-@@ -350,10 +352,13 @@ class GeckoDriveSeat(
+     val view = DriveChrome(activity, theme, scheduler, { runner.pause(PauseReason.TAKE_OVER) }, {
+-        if (runner.giveBack()) {
++        if (hostPaused && hostResumeRequest != null) hostResumeRequest?.invoke()
++        else if (runner.giveBack()) {
+             payment?.resolve(PaymentStatus.FINISHED)
+             updatePaymentWindow()
+             renderState(runner.state)
+@@ -158,7 +164,7 @@ class GeckoDriveSeat(
+         runner = StepRunner(checked, stepPolicy, guard, stepAudit, scheduler, ::display, { view.showBlocked() })
+         if (paymentHandover == null) {
+             view.setBrowserView(gecko)
+-            browser.openOwnerPage(initialPage)
++            if (!deferOwnerPage) browser.openOwnerPage(initialPage)
+             ready = true
+         } else {
+             NetworkGuard.paymentMonitor(activity, runtime).accept({ installed ->
+@@ -200,10 +206,23 @@ class GeckoDriveSeat(
+         }
+     }
+
++    internal fun pauseFromHost() {
++        hostPaused = true
++        runner.pause(PauseReason.LEFT)
++    }
++
++    internal fun resumeFromHost(): Boolean {
++        if (closed || !started || !hostPaused || scheduler.nowMillis() >= endAt) return false
++        if (!runner.giveBack()) return false
++        hostPaused = false
++        return true
++    }
++
+     fun showSetup(request: DriveSetupRequest, configure: (DriveSetupSelection) -> Boolean) {
+         if (closed || started) return
+         view.showSetup(request) start@{ selection ->
+             if (!ready || !lifecycle.isAvailable() || !configure(selection)) return@start false
++            if (deferOwnerPage) browser.openOwnerPage(initialPage)
+             client = request.client
+             task = selection.task
+             val duration = selection.minutes * 60_000L
+@@ -350,10 +369,13 @@ class GeckoDriveSeat(
              updatePaymentWindow()
          } else payment?.updateMode()
          if (state.mode != DriveMode.DRIVING) reading?.let { completeRead(it, null) }

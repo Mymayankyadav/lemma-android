@@ -29,6 +29,7 @@ internal class InstalledBrowserGateway(
     private val selectedAddress: () -> String?,
     private val mount: (BrowserBinding, () -> Boolean) -> CompletableFuture<Unit>,
     private val cancelMount: () -> Unit,
+    private val pauseMount: () -> Unit,
 ) : Gateway, AutoCloseable {
     internal data class BrowserBinding(
         val gateway: AndroidLifeGateway,
@@ -81,7 +82,7 @@ internal class InstalledBrowserGateway(
             val authorization = previous.connection.commands().beginAuthorization(intent)
             check(current(request))
             val window = previous.gateway.resumeBrowser(previous.connection, authorization, previous.window)
-            bind(previous.gateway, previous.connection, window, previous.setup, previous.address)
+            bind(previous.gateway, previous.connection, window, previous.setup, null)
         }
     }
 
@@ -108,7 +109,7 @@ internal class InstalledBrowserGateway(
 
     override fun cancelPending() {
         attempt.incrementAndGet()
-        cancelMount()
+        pauseMount()
     }
 
     override fun stop() {

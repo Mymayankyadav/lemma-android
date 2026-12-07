@@ -8,7 +8,7 @@ fi
 
 browser=$(cd -- "$(dirname -- "$0")" && pwd)
 revision=$(< "$browser/../kit.sha")
-patches=("$browser/kit-host.patch" "$browser/kit-shell.patch" "$browser/kit-seat.patch")
+patches=("$browser/kit-host.patch" "$browser/kit-shell.patch" "$browser/kit-seat.patch" "$browser/kit-pages.patch" "$browser/kit-guard.patch")
 if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
   echo 'Invalid browser Kit revision in app/browser/kit.sha' >&2
   exit 1

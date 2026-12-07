@@ -19,6 +19,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPolicy
+import io.github.mymayankyadav.lemma.browser.session.RetainedSessionSeat
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitCommands
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitHistory
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
@@ -46,21 +48,28 @@ import java.net.URI
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicReference
 
 /** Owns the Kit's personal browser and the phone's supervised session surface. */
 class BrowserActivity : Activity() {
     private class Guarded(
         val ticket: CompletableFuture<Unit>,
-        val seat: GeckoKitSeat,
+        var binding: BrowserBinding,
+        val policy: AtomicReference<BrowserSessionPolicy?>,
+        val retained: RetainedSessionSeat<GeckoKitSeat>,
         val runtime: SeatRuntime,
-        val commands: GeckoKitCommands,
-    )
+        var commands: GeckoKitCommands,
+        var activated: Boolean = false,
+    ) {
+        val seat get() = retained.value
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var page: FrameLayout
     private lateinit var pane: BrowserSessionPane
     private lateinit var gateway: InstalledBrowserGateway
     private var browser: ManualTabView? = null
+    private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
     private var guardMode = DriveMode.STOPPED
     private var mounting: CompletableFuture<Unit>? = null
@@ -80,12 +89,12 @@ class BrowserActivity : Activity() {
 
         page = FrameLayout(this)
         gateway = InstalledBrowserGateway(this, { browser?.selectedPersonalTab()?.address },
-            ::mountGuarded, ::cancelGuarded)
+            ::mountGuarded, ::cancelGuarded, ::pauseGuarded)
         pane = BrowserSessionPane(this, gateway, object : BrowserSessionHost.Kit {
             override fun execute(work: Work): CompletableFuture<Outcome> =
                 guarded?.commands?.execute(work) ?: CompletableFuture.completedFuture(Outcome.refused("offline"))
 
-            override fun pause() = cancelGuarded()
+            override fun pause() = pauseGuarded()
         })
         accessDelivery = NotificationRequestDelivery(gateway::pendingRequest, { !destroyed && pane.visibleAndUnlocked() },
             { request, failure ->
@@ -170,6 +179,8 @@ class BrowserActivity : Activity() {
             if (::pane.isInitialized) pane.close()
             cancelGuarded()
             browser?.close()
+            parkedBrowser?.close()
+            parkedBrowser = null
             browser = null
         } finally {
             if (::gateway.isInitialized) gateway.close()
@@ -199,7 +210,10 @@ class BrowserActivity : Activity() {
                         setOnClickListener { enterBrowserPictureInPicture() }
                     })
                 } else emptyList()
-                val shell = ManualTabView.personal(this, START_PAGE, { PrivateTabsActivity.open(this, START_PAGE) }, controls)
+                val shell = parkedBrowser?.also {
+                    it.resumeAfterSession()
+                    parkedBrowser = null
+                } ?: ManualTabView.personal(this, START_PAGE, { PrivateTabsActivity.open(this, START_PAGE) }, controls)
                 browser = shell
                 page.removeAllViews()
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -210,66 +224,103 @@ class BrowserActivity : Activity() {
     }
 
     private fun openIncomingAddress() {
+        if (openingGuard || mounting != null || parkedBrowser != null) return
         val address = incomingAddress ?: return
         val shell = browser ?: return
         incomingAddress = null
         shell.openExternalAddress(address)
     }
 
+    private fun networkPolicy(policy: BrowserSessionPolicy, origin: Origin): DrivePolicy {
+        val selected = policy.inputs(origin, ActionClass.READ)
+        return DrivePolicy(policy.engine, selected.request,
+            siteRule = { policy.inputs(origin, it).site }, sessionRule = { policy.inputs(origin, it).session },
+            relaxation = { policy.inputs(origin, it).relaxation })
+    }
+
+    private fun commands(seat: GeckoKitSeat, policy: BrowserSessionPolicy, setup: BrowserSessionHost.Setup): GeckoKitCommands {
+        val history = if (setup.history()) GeckoKitHistory(HistoryStore.personal(this), policy.engine, policy::inputs, policy.audit) else null
+        return GeckoKitCommands({ seat }, ::pauseGuarded, history) { guardMode == DriveMode.DRIVING }
+    }
+
     private fun mountGuarded(binding: BrowserBinding, current: () -> Boolean): CompletableFuture<Unit> {
         val reply = CompletableFuture<Unit>()
         main.post {
-            val policy = binding.policy
+            val retained = guarded
+            if (retained != null) {
+                if (!mayMount(current) || !retained.activated || retained.binding.connection !== binding.connection ||
+                    retained.binding.permit != binding.permit) {
+                    reply.completeExceptionally(IllegalStateException("The retained session changed"))
+                    return@post
+                }
+                mounting = reply
+                val stillCurrent = { mounting === reply && guarded === retained && mayMount(current) }
+                val origin = checkNotNull(retained.binding.address?.let { SessionPage.origin(URI(it)) })
+                retained.retained.resume(stillCurrent, {
+                    retained.runtime.resume(networkPolicy(binding.policy, origin), binding.policy.networkAudit, stillCurrent)
+                }, { seat ->
+                    retained.policy.set(binding.policy)
+                    retained.commands = commands(seat, binding.policy, binding.setup)
+                    seat.resumeRetainedPage()
+                }).whenComplete { _, failure ->
+                    if (mounting === reply) mounting = null
+                    if (failure == null) reply.complete(Unit) else reply.completeExceptionally(failure)
+                }
+                return@post
+            }
             val address = binding.address?.let { runCatching { URI(it) }.getOrNull() }
             val origin = address?.let(SessionPage::origin)
             val manual = browser
-            if (!mayMount(current) || manual == null || openingGuard || guarded != null || address == null ||
-                origin == null
-            ) {
-                reply.completeExceptionally(IllegalStateException("This page is unavailable for a session"))
+            if (!mayMount(current) || manual == null || openingGuard || address == null || origin == null) {
+                reply.completeExceptionally(IllegalStateException("Open an HTTPS page before starting a session"))
                 return@post
             }
-            val selected = policy.inputs(origin, ActionClass.READ)
-            val network = DrivePolicy(policy.engine, selected.request,
-                siteRule = { policy.inputs(origin, it).site },
-                sessionRule = { policy.inputs(origin, it).session },
-                relaxation = { policy.inputs(origin, it).relaxation })
-            browser = null
-            manual.close()
-            page.removeAllViews()
             mounting = reply
             openingGuard = true
-            val expire = Runnable { if (mounting === reply) cancelGuarded() }
-            val remaining = Duration.between(Instant.now(), binding.permit.ends()).toMillis().coerceAtLeast(0)
-            main.postDelayed(expire, remaining)
+            val expire = Runnable { if (mounting === reply) pauseGuarded() }
+            main.postDelayed(expire, Duration.between(Instant.now(), binding.permit.ends()).toMillis().coerceAtLeast(0))
             reply.whenComplete { _, _ -> main.removeCallbacks(expire) }
             val stillMounting = { mounting === reply && !reply.isDone && mayMount(current) }
             try {
-                InstalledDriveRuntime.open(this, network, policy.networkAudit, stillMounting) {
-                    if (guarded?.ticket === reply || mounting === reply) pane.ownerTookOver()
-                }.whenComplete { runtime, failure ->
-                    main.post {
+                manual.suspendForSession().whenComplete { _, captureFailure -> main.post {
+                    if (captureFailure != null) {
                         openingGuard = false
-                        if (failure != null || runtime == null || !stillMounting()) {
-                            runtime?.close()
-                            reply.completeExceptionally(failure ?: IllegalStateException("Session canceled"))
-                            if (mounting === reply) mounting = null
+                        if (mounting === reply) mounting = null
+                        reply.completeExceptionally(captureFailure)
+                        openIncomingAddress()
+                    } else {
+                        browser = null
+                        parkedBrowser = manual
+                        page.removeAllViews()
+                        if (!stillMounting()) {
+                            openingGuard = false
+                            reply.completeExceptionally(IllegalStateException("Session canceled"))
                             restoreBrowser()
-                        } else {
-                            try {
+                        } else InstalledDriveRuntime.open(this, networkPolicy(binding.policy, origin),
+                            binding.policy.networkAudit, stillMounting, {
+                                if (guarded?.ticket === reply || mounting === reply) pane.stopSession()
+                            }, address).whenComplete { runtime, failure -> main.post {
+                            openingGuard = false
+                            if (failure != null || runtime == null || !stillMounting()) {
+                                runtime?.close()
+                                reply.completeExceptionally(failure ?: IllegalStateException("Session canceled"))
+                                if (mounting === reply) mounting = null
+                                restoreBrowser()
+                            } else try {
                                 showGuarded(binding, runtime, address, origin, reply, stillMounting)
                             } catch (failure: RuntimeException) {
                                 runtime.close()
                                 reply.completeExceptionally(failure)
                                 cancelGuarded()
                             }
-                        }
+                        } }
                     }
-                }
+                } }
             } catch (failure: RuntimeException) {
                 openingGuard = false
+                if (mounting === reply) mounting = null
                 reply.completeExceptionally(failure)
-                cancelGuarded()
+                restoreBrowser()
             }
         }
         return reply
@@ -280,25 +331,32 @@ class BrowserActivity : Activity() {
     private fun showGuarded(binding: BrowserBinding, runtime: SeatRuntime, address: URI, origin: Origin,
                             reply: CompletableFuture<Unit>, current: () -> Boolean) {
         val policy = binding.policy
+        val policies = AtomicReference<BrowserSessionPolicy?>(policy)
         val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         val colors = if (night) LemmaTokens.warmGraphite else LemmaTokens.warmPaper
         val setup = binding.setup
-        val history = if (setup.history()) {
-            GeckoKitHistory(HistoryStore.personal(this), policy.engine, policy::inputs, policy.audit)
-        } else null
         val seat = GeckoKitSeat(this, runtime.runtime, runtime.pageMap, address, colors, policy.engine,
-            policy::inputs, policy::classify, runtime.driveGuard, policy.audit,
-            { SessionPage.origin(it) == origin },
-            { false }, { _, _ -> }, { if (guarded?.runtime === runtime) pane.stopSession() })
-        val commands = GeckoKitCommands({ seat }, ::cancelGuarded, history) { guardMode == DriveMode.DRIVING }
-        guarded = Guarded(reply, seat, runtime, commands)
-        seat.observeState { state ->
+            { site, action -> policies.get()?.inputs(site, action) }, { target -> policies.get()?.classify(target) },
+            runtime.driveGuard, policy.audit, { SessionPage.origin(it) == origin }, { false }, { _, _ -> },
+            { if (guarded?.runtime === runtime) pane.stopSession() })
+        val retained = RetainedSessionSeat(seat, { currentSeat ->
+            policies.set(null)
+            currentSeat.pauseRetainingPage()
+            runtime.pause()
+        }, { currentSeat ->
+            policies.set(null)
+            try { currentSeat.close() } finally { runtime.close() }
+        })
+        val owned = Guarded(reply, binding, policies, retained, runtime, commands(seat, policy, setup))
+        guarded = owned
+        seat.observeState({ state ->
             if (guarded?.seat !== seat) return@observeState
             guardMode = state.mode
             if (state.mode == DriveMode.YOU_ARE_DRIVING &&
-                state.pauseReason in setOf(PauseReason.TOUCH, PauseReason.KEY, PauseReason.KEYBOARD, PauseReason.TAKE_OVER)
-            ) pane.ownerTookOver()
-        }
+                state.pauseReason in setOf(PauseReason.TOUCH, PauseReason.KEY, PauseReason.KEYBOARD, PauseReason.TAKE_OVER)) {
+                pane.ownerTookOver()
+            }
+        }, pane::resumeSession)
         page.addView(seat.view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         pane.guardReady()
         val preset = DriveSetupPreset(setup.preset(), setup.preset().replaceFirstChar(Char::uppercase), emptyList())
@@ -308,6 +366,7 @@ class BrowserActivity : Activity() {
             if (!matches || !current()) false else {
                 main.post {
                     if (current() && guardMode == DriveMode.DRIVING) {
+                        owned.activated = true
                         mounting = null
                         reply.complete(Unit)
                     }
@@ -315,6 +374,18 @@ class BrowserActivity : Activity() {
                 true
             }
         }
+    }
+
+    private fun pauseGuarded() {
+        val old = guarded
+        if (old == null || !old.activated || !Instant.now().isBefore(old.binding.permit.ends())) {
+            cancelGuarded()
+            return
+        }
+        val pending = mounting
+        mounting = null
+        pending?.completeExceptionally(IllegalStateException("Session paused"))
+        old.retained.pause()
     }
 
     private fun cancelGuarded() {
@@ -325,14 +396,9 @@ class BrowserActivity : Activity() {
         guardMode = DriveMode.STOPPED
         pending?.completeExceptionally(IllegalStateException("Session canceled"))
         if (old != null) {
-            try {
-                old.seat.close()
-            } finally {
-                old.runtime.close()
-                page.removeAllViews()
-            }
+            try { old.retained.close() } finally { page.removeAllViews() }
         }
-        if ((pending != null || old != null) && !destroyed) restoreBrowser()
+        if ((pending != null || old != null || parkedBrowser != null) && !destroyed) restoreBrowser()
     }
 
     private fun enterBrowserPictureInPicture() {

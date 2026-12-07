@@ -14,6 +14,7 @@ import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.DriveScheduler
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.DriveTab
+import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.GuardLease
 import org.lemma.browser.agent.PauseReason
 import org.lemma.browser.agent.PreparedBrowserStep
@@ -22,6 +23,8 @@ import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.agent.StepRunner
 import org.lemma.browser.agent.StepPermission
+import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.agent.TargetRect
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Preset
@@ -56,7 +59,7 @@ object CommandRuleFenceTest {
         val policy = fence.policy(engine, { origin, action ->
             DriveRuleInputs(RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision,
                 origin, action, Preset.STANDARD), approvedInSetup = true)
-        }) { null }
+        }, classifyTarget = ::classifyBrowserTarget)
 
         // Session setup and attach can succeed for an ordinary selected HTTPS page. That is not
         // authority to bypass the pinned defaults: actual AI reads and steps remain denied.
@@ -74,6 +77,18 @@ object CommandRuleFenceTest {
             check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1", selectedPage)) == StepPermission.Block)
             check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1",
                 URI("https://general.fixture.invalid/"))) == StepPermission.Allow)
+            val page = URI("https://general.fixture.invalid/")
+            val link = StepTarget(ElementRef("12345:1", "e1"), "link", "Next page", "a", false,
+                page.resolve("next"), null, emptyList(), true, TargetRect(0f, 0f, 20f, 20f), requestMethod = "GET")
+            for (target in listOf(link, link.copy(requestMethod = null), link.copy(destination = page.resolve("confirm")))) {
+                check(classifyBrowserTarget(target) == null) { "Page markup granted authority to follow a link" }
+                check(policy.evaluate(StepContext(DriveStep.Click(target.ref), "t1", page, target.destination, target))
+                        == StepPermission.Block) { "An unclassified link passed the Kit's click policy" }
+            }
+            val sensitive = link.copy(role = "textbox", type = "password", sensitive = true, destination = null)
+            check(classifyBrowserTarget(sensitive) == ActionClass.SENSITIVE_INPUT)
+            check(policy.evaluate(StepContext(DriveStep.Click(sensitive.ref), "t1", page, target = sensitive))
+                    is StepPermission.YourTurn) { "A sensitive editor lost its owner handover" }
             CompletableFuture.completedFuture(Unit)
         }.join()
 
@@ -134,6 +149,7 @@ object CommandRuleFenceTest {
         check(effects == listOf(first) && canceled == 1) { "An armed step executed after its gateway lease was revoked" }
         check(audited == listOf(StepOutcome.APPLIED, StepOutcome.PAUSED))
         check(result.join().map { it.outcome } == audited) { "Revocation lost the applied first step's receipt" }
+        RetainedSessionSeatTest.runAll()
         println("A8_COMMAND_RULE_FENCE_PASS")
     }
 }

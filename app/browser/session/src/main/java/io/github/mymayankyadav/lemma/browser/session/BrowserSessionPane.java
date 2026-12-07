@@ -140,6 +140,8 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         host.pause(Pause.TAKE_OVER);
     }
 
+    public void resumeSession() { host.resume(); }
+
     public void stopSession() {
         dismissSetup();
         host.stop();
@@ -199,6 +201,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         var client = new TextView(activity);
         client.setText(request == null ? "Attach a chat after starting" : request.label());
         form.addView(client);
+        var pageNotice = new TextView(activity);
+        pageNotice.setText("Start opens the selected page again in a session tab. Your personal tabs return when you stop.");
+        form.addView(pageNotice);
         var task = new EditText(activity);
         task.setHint("Task");
         task.setFilters(new InputFilter[] { new InputFilter.LengthFilter(200) });

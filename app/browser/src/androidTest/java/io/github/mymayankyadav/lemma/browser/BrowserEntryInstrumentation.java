@@ -57,10 +57,11 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             filtersResolveToTheBrowser();
             internationalLinksPreserveTheirOrigin();
             linksPreservePersonalTabs();
+            BrowserStateInstrumentation.run(this);
             unavailableNativeGatewayCompletesWithoutMounting();
             missingLifeContractKeepsTheMountedBrowserManual();
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
-                    + "A8_INSTALLED_PASS session setup and closed Core update state");
+                    + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
@@ -76,7 +77,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 (binding, current) -> {
                     mounts.incrementAndGet();
                     return CompletableFuture.completedFuture(kotlin.Unit.INSTANCE);
-                }, () -> kotlin.Unit.INSTANCE)) {
+                }, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE)) {
             for (var mode : new CommandGateway.Mode[] {CommandGateway.Mode.WATCH, CommandGateway.Mode.DRIVE}) {
                 var setup = new BrowserSessionHost.Setup(mode, null, null, "Read the selected page", "research", false);
                 requireFailure(nativeGateway.start(setup), BrowserSessionHost.UpdateRequired.class);

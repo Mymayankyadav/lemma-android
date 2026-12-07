@@ -50,14 +50,7 @@ internal class BrowserSessionPolicy private constructor(
         return engine.evaluate(rules.request, rules.site, rules.session) in setOf(Decision.ALLOW, Decision.SESSION_ONLY)
     }
 
-    fun classify(target: StepTarget): ActionClass? {
-        if (target.sensitive) return ActionClass.SENSITIVE_INPUT
-        return ActionClass.READ.takeIf {
-            target.role == "link" && target.destination?.let(::origin)?.let(::permitsRead) == true &&
-                target.formMethod == null && !target.downloadTarget && target.previewComplete &&
-                target.requestMethod in setOf(null, "GET")
-        }
-    }
+    fun classify(target: StepTarget): ActionClass? = classifyBrowserTarget(target)
 
     private fun scoped(origin: Origin, action: ActionClass, scope: RuleScope): ScopedRule? {
         val stored = io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action.values()

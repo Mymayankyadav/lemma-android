@@ -1,0 +1,75 @@
+diff --git a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
+index e39ea5f..9ee4d86 100644
+--- a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
++++ b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
+@@ -7,6 +7,7 @@ import android.content.Context
+ import android.os.Handler
+ import android.os.Looper
+ import android.view.View
++import java.util.concurrent.CompletableFuture
+ import org.mozilla.geckoview.AllowOrDeny
+ import org.mozilla.geckoview.GeckoResult
+ import org.mozilla.geckoview.GeckoSession
+@@ -66,6 +67,7 @@ class BrowserPage private constructor(
+     }
+     val view: View get() = geckoView
+     private var closed = false
++    private val stateRequests = mutableListOf<CompletableFuture<GeckoSession.SessionState>>()
+     private var popupHandoffs = 0
+     val desktopSite: Boolean
+         get() = session.settings.userAgentMode == GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+@@ -93,6 +95,12 @@ class BrowserPage private constructor(
+                 }
+             }
+             session.progressDelegate = object : GeckoSession.ProgressDelegate {
++                override fun onSessionStateChange(session: GeckoSession, state: GeckoSession.SessionState) {
++                    val requests = stateRequests.toList()
++                    stateRequests.clear()
++                    if (!closed) requests.forEach { it.complete(state) }
++                }
++
+                 override fun onPageStart(session: GeckoSession, url: String) {
+                     if (!closed) events.onPageStart(url)
+                 }
+@@ -136,10 +144,41 @@ class BrowserPage private constructor(
+         }
+     }
+
++    /** Opaque, in-memory Gecko history/form state. Never serialize this checkpoint. */
++    fun captureState(): CompletableFuture<GeckoSession.SessionState> {
++        BrowserRuntime.requireUiThread()
++        val result = CompletableFuture<GeckoSession.SessionState>()
++        if (closed || !session.isOpen) {
++            result.completeExceptionally(IllegalStateException("Page is closed"))
++            return result
++        }
++        stateRequests += result
++        val timeout = Runnable {
++            if (stateRequests.remove(result)) result.completeExceptionally(IllegalStateException("Page state was not flushed"))
++        }
++        ui.postDelayed(timeout, 2_000)
++        result.whenComplete { _, _ -> ui.removeCallbacks(timeout) }
++        try {
++            session.flushSessionState()
++        } catch (failure: RuntimeException) {
++            stateRequests.remove(result)
++            result.completeExceptionally(failure)
++        }
++        return result
++    }
++
++    fun restoreState(state: GeckoSession.SessionState) {
++        BrowserRuntime.requireUiThread()
++        check(!closed && session.isOpen)
++        session.restoreState(state)
++    }
++
+     override fun close() {
+         BrowserRuntime.requireUiThread()
+         if (closed) return
+         closed = true
++        stateRequests.toList().forEach { it.completeExceptionally(IllegalStateException("Page is closed")) }
++        stateRequests.clear()
+         try {
+             geckoView.releaseSession()
+         } finally {
