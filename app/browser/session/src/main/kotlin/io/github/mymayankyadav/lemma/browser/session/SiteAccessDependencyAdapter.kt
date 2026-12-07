@@ -1,0 +1,469 @@
+package io.github.mymayankyadav.lemma.browser.session
+
+import android.app.Activity
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.FrameLayout
+import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteAccessAudit
+import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteGrantStore
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessCoordinator.*
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteGrantStore
+import io.github.mymayankyadav.lemma.browser.siteaccess.SignedSiteGrant
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
+import io.github.mymayankyadav.lemma.gateway.keys.AndroidSiteGrantSigner
+import io.github.mymayankyadav.lemma.gateway.keys.ApprovalKeyGateway
+import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision as StoredDecision
+import org.lemma.browser.core.InstalledRuleEvaluation
+import org.lemma.browser.rules.Decision
+import org.lemma.browser.rules.Origin
+import org.lemma.browser.rules.Preset
+import org.lemma.browser.rules.ActionClass
+import org.lemma.browser.rules.PhoneAuthority
+import org.lemma.browser.rules.RuleDefaults
+import org.lemma.browser.rules.RuleEngine
+import org.lemma.browser.rules.RuleRequest
+import org.lemma.browser.rules.ScopedRule
+import org.lemma.browser.rules.SignedRelaxation
+import java.time.Clock
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.BooleanSupplier
+import java.util.function.Function
+
+/** Pending B27, A19 and OS-L38 bindings. A Kit without these capabilities keeps A8's installed policy. */
+internal object SiteAccessDependencyAdapter {
+    interface B27 {
+        fun requestable(engine: RuleEngine, origin: Origin): Boolean
+        fun evaluateStep(engine: RuleEngine, request: RuleRequest, canonicalStepSummary: ByteArray?,
+                         site: ScopedRule?, session: ScopedRule?, relaxation: SignedRelaxation?,
+                         grants: List<SignedSiteGrant>, revokedGrantIds: Set<String>): Evaluation
+    }
+
+    enum class UnlistedOriginBlockReason { NOT_LISTED, NEVER_ASK, GRANT_INVALID }
+    data class Evaluation(val decision: Decision, val blockedReason: UnlistedOriginBlockReason?)
+
+    fun interface A19 {
+        /** The A18 registration pinned to this verified connection. */
+        fun approvalRegistration(connection: Connection): ApprovalKeyGateway.Registration
+    }
+
+    /** The verified claim stays bound to the local owner context through device-result acknowledgment. */
+    data class QueuedCommand(val commandId: UUID, val deviceId: UUID, val issuedAt: Instant, val expiresAt: Instant,
+                             val current: BooleanSupplier)
+
+    data class RequestClaim(val command: QueuedCommand, val requestId: UUID, val sessionId: UUID)
+
+    data class QueuedRequest(val claim: RequestClaim, val origin: String, val level: Level, val reason: String)
+
+    data class QueuedRevoke(val command: QueuedCommand, val operationId: UUID, val selector: Revocation, val source: Source)
+
+    interface OsL38 {
+        fun enabled(connection: Connection): Boolean
+        fun attach(connection: Connection, session: UUID, receiver: Receiver): AutoCloseable
+        fun attachSettings(connection: Connection, receiver: Settings): AutoCloseable
+        /** Acknowledge the exact signed v2 grant DeviceResult. The receiver's future does not publish it again. */
+        fun mirrorGrant(connection: Connection, claim: RequestClaim, approvalKeyId: String, proof: SignedSiteGrant,
+                        current: BooleanSupplier)
+        fun mirrorPhoneRevocation(connection: Connection, selector: Revocation)
+        fun installedSiteSince(connection: Connection, defaultsRevision: String): Map<String, Instant>
+        fun publishWhatItSaw(connection: Connection, rowId: Long, row: AuditRow)
+
+        /** The published MCP path queues requests for Claude. A local step also needs a verified queued command. */
+        fun resolveStepRequest(connection: Connection, session: UUID, origin: String, reason: String,
+                               receiver: (QueuedRequest) -> CompletableFuture<Result>)
+    }
+
+    /** OS-L38 binds these to authenticated device commands and the same-account native settings bridge. */
+    interface Settings {
+        fun siteAccessList(): List<SiteEntry>
+        fun siteAccessRevoke(selector: Revocation): CompletableFuture<RevokeResult>
+        fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeResult>
+    }
+
+    interface Receiver : Settings {
+        fun siteAccessRequest(command: QueuedRequest): CompletableFuture<Result>
+    }
+
+    data class Dependencies(val rules: B27, val approvals: A19, val gateway: OsL38)
+
+    @Volatile private var installed: Dependencies? = null
+    private val windows = ConcurrentHashMap<Connection, Binding>()
+
+    // The continuation supplies the real B27/A19/OS-L38 calls here. Site access defaults off.
+    fun install(dependencies: Dependencies, siteAccessEnabled: Boolean = false) {
+        installed = dependencies.takeIf { siteAccessEnabled }
+    }
+
+    interface InstalledRules {
+        fun blockSite(origin: String)
+        fun siteBlocked(origin: String): Boolean
+    }
+
+    fun open(activity: Activity, gateway: AndroidLifeGateway, connection: Connection, sessionId: UUID,
+             ends: Instant, defaults: RuleDefaults, localRules: InstalledRules, task: String, canRequest: Boolean, current: () -> Boolean,
+             worker: Executor): Binding? {
+        val ports = installed ?: return null
+        if (!ports.gateway.enabled(connection) || !gateway.current(connection)) return null
+        val approvalKey = ports.approvals.approvalRegistration(connection)
+        val pin = enrollment(connection, approvalKey)
+        val engine = engine(defaults, pin)
+        val approval = NativeApproval(activity)
+        val signer = AndroidSiteGrantSigner(activity, pin, approvalKey, worker)
+        val store = AndroidSiteGrantStore.open(activity, pin)
+        val isConnectionCurrent = { installed === ports && gateway.current(connection) && ports.gateway.enabled(connection) }
+        return Binding(ports, connection, sessionId, ends, defaults, engine, localRules, task, canRequest, current,
+            isConnectionCurrent, Signer(signer::sign), signer::ownsPromptFocus, approvalKey.keyId(), approval, store,
+            Journal(activity, ports, connection, isConnectionCurrent, worker), worker)
+    }
+
+    /** The first-party owner bridge and device listener can tighten access with no Drive window. */
+    fun attachSettings(context: Context, gateway: AndroidLifeGateway, connection: Connection,
+                       worker: Executor): AutoCloseable? {
+        val ports = installed ?: return null
+        if (!ports.gateway.enabled(connection) || !gateway.current(connection)) return null
+        val defaults = RuleDefaults.bundled()
+        check(defaults.revision == connection.defaultsRevision())
+        val pin = enrollment(connection, ports.approvals.approvalRegistration(connection))
+        val engine = engine(defaults, pin)
+        val connected = { installed === ports && gateway.current(connection) && ports.gateway.enabled(connection) }
+        val store = AndroidSiteGrantStore.open(context, pin)
+        val journal = Journal(context, ports, connection, connected, worker)
+        val ruleEnrollment = RuleStore.Enrollment(pin.ownerId(), pin.phoneId(), pin.rulesKeyId(), defaults.revision, pin.rulesSpki())
+        val localRules = RuleStore(ruleEnrollment, AndroidRuleStore(context), Clock.systemUTC(), { key ->
+            val origin = Origin.parse(key.target())
+            val action = ActionClass.entries.firstOrNull { it.wireName == key.action().wireName() }
+            if (origin == null || action == null) StoredDecision.BLOCKED else {
+                val decision = engine.evaluate(RuleRequest(pin.ownerId(), pin.phoneId(), "site-access-settings",
+                    defaults.revision, origin, action, Preset.STANDARD))
+                StoredDecision.values().first { it.wireName() == decision.wireName }
+            }
+        }, {})
+        val installedRules = object : InstalledRules {
+            override fun blockSite(origin: String) = localRules.blockSite(origin)
+            override fun siteBlocked(origin: String) = localRules.siteBlocked(origin)
+        }
+        val coordinator = SiteAccessCoordinator.forSettings(pin.ownerId(), pin.phoneId(), policy(ports, defaults, engine), store,
+            mutations(ports, connection, installedRules, connected), journal, Clock.systemUTC(), worker)
+        val receiver = object : Settings {
+            override fun siteAccessList(): List<SiteEntry> {
+                check(connected())
+                journal.flush()
+                return windows[connection]?.siteAccessList() ?: withInstalledSince(ports, connection, coordinator.list(null))
+            }
+
+            override fun siteAccessRevoke(selector: Revocation): CompletableFuture<RevokeResult> {
+                check(connected())
+                return windows[connection]?.siteAccessRevoke(selector) ?: coordinator.revoke(selector, Source.PHONE, null)
+            }
+
+            override fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeResult> {
+                check(connected())
+                return windows[connection]?.deviceSiteAccessRevoke(command)
+                    ?: revokeCommand(connection, coordinator, command, null)
+            }
+        }
+        return try {
+            val settings = ports.gateway.attachSettings(connection, receiver)
+            journal.flush()
+            AutoCloseable { try { settings.close() } finally { journal.close() } }
+        } catch (failure: RuntimeException) {
+            journal.close()
+            throw failure
+        }
+    }
+
+    private fun enrollment(connection: Connection, approval: ApprovalKeyGateway.Registration): SiteGrantStore.Enrollment {
+        val phone = connection.phone()
+        check(approval.accountId() == phone.owner() && approval.deviceId() == phone.device())
+        val keys = connection.keys()
+        return SiteGrantStore.Enrollment(phone.owner().toString(), phone.device().toString(), keys.rulesKey(),
+            keys.rulesSpki(), approval.keyId(), approval.publicKeySpki())
+    }
+
+    private fun engine(defaults: RuleDefaults, pin: SiteGrantStore.Enrollment): RuleEngine {
+        val authority = checkNotNull(PhoneAuthority.fromPinnedKey(pin.ownerId(), pin.phoneId(), pin.rulesKeyId(),
+            pin.rulesSpki())?.withPinnedPasskey(pin.approvalKeyId(), pin.approvalSpki()))
+        return RuleEngine(defaults, authority)
+    }
+
+    private fun policy(ports: Dependencies, defaults: RuleDefaults, engine: RuleEngine) = object : Policy {
+        override fun defaultsRevision() = defaults.revision
+        override fun installedSites() = SiteAccessDependencyAdapter.installedSites(defaults)
+        override fun requestable(origin: String) = Origin.parse(origin)?.let { ports.rules.requestable(engine, it) } == true
+    }
+
+    private fun mutations(ports: Dependencies, connection: Connection, local: InstalledRules, connected: () -> Boolean,
+                          grantClaim: ((String, String) -> RequestClaim)? = null, approvalKeyId: String? = null) = object : Gateway {
+        override fun mirrorGrant(requestId: String, sessionId: String, grant: SignedSiteGrant, current: BooleanSupplier) {
+            val claim = checkNotNull(grantClaim).invoke(requestId, sessionId)
+            val stillCurrent = BooleanSupplier { current.asBoolean && connected() && claim.command.isCurrentFor(connection) }
+            check(stillCurrent.asBoolean)
+            ports.gateway.mirrorGrant(connection, claim, checkNotNull(approvalKeyId), grant, stillCurrent)
+        }
+
+        override fun mirrorRevocation(selector: Revocation, source: Source) {
+            check(connected())
+            // Core has already tightened a queued web or iPad revoke. Its receiver answers that command.
+            if (source == Source.PHONE) ports.gateway.mirrorPhoneRevocation(connection, selector)
+        }
+
+        override fun blockInstalledSite(origin: String) = local.blockSite(origin)
+        override fun installedSiteBlocked(origin: String) = local.siteBlocked(origin)
+    }
+
+    private fun QueuedCommand.isCurrentFor(connection: Connection): Boolean {
+        val now = Instant.now()
+        return deviceId == connection.phone().device() && !now.isBefore(issuedAt) && now.isBefore(expiresAt) && current.asBoolean
+    }
+
+    private fun revokeCommand(connection: Connection, coordinator: SiteAccessCoordinator, command: QueuedRevoke,
+                              session: Session?): CompletableFuture<RevokeResult> {
+        check(command.command.isCurrentFor(connection) && (command.source == Source.WEB || command.source == Source.IPAD))
+        return coordinator.revoke(command.selector, command.source, session).thenApply { result ->
+            check(result.revoked() && command.command.isCurrentFor(connection))
+            result
+        }
+    }
+
+    private fun withInstalledSince(ports: Dependencies, connection: Connection, entries: List<SiteEntry>): List<SiteEntry> {
+        if (entries.none { it.source() == SiteSource.INSTALLED }) return entries
+        val installed = ports.gateway.installedSiteSince(connection, connection.defaultsRevision())
+        return entries.map { entry ->
+            if (entry.source() != SiteSource.INSTALLED) entry else {
+                val since = checkNotNull(installed[entry.origin()]) { "Missing installed site timestamp" }
+                check(since.nano == 0)
+                SiteEntry(entry.origin(), entry.source(), entry.level(), entry.duration(), since, entry.grantId(), entry.status())
+            }
+        }
+    }
+
+    class Binding internal constructor(
+        private val ports: Dependencies,
+        private val connection: Connection,
+        private val sessionId: UUID,
+        ends: Instant,
+        defaults: RuleDefaults,
+        val engine: RuleEngine,
+        localRules: InstalledRules,
+        private val task: String,
+        private val canRequest: Boolean,
+        current: () -> Boolean,
+        private val connected: () -> Boolean,
+        signer: Signer,
+        private val ownsPromptFocus: () -> Boolean,
+        approvalKeyId: String,
+        approval: NativeApproval,
+        store: SiteGrantStore,
+        private val audit: Journal,
+        private val worker: Executor,
+    ) : Receiver, AutoCloseable {
+        private data class PendingClaim(val claim: RequestClaim, val source: Source)
+
+        private val ended = AtomicBoolean(false)
+        private val closed = AtomicBoolean(false)
+        private val requested = mutableSetOf<String>()
+        private val claims = ConcurrentHashMap<UUID, PendingClaim>()
+        private val session = Session(sessionId.toString(), ends) { !ended.get() && connected() && current() }
+        private val main = Handler(Looper.getMainLooper())
+        private var transport: AutoCloseable? = null
+        private val coordinator = SiteAccessCoordinator(connection.phone().owner().toString(),
+            connection.phone().device().toString(), policy(ports, defaults, engine), store, signer, approval,
+            mutations(ports, connection, localRules, connected, ::grantClaim, approvalKeyId),
+            audit, Clock.systemUTC(), Executor { main.post(it) }, worker)
+
+        init { InstalledRuleEvaluation.bind(engine, ::evaluate, ::authenticating) }
+
+        fun attach() {
+            if (transport == null && !ended.get() && connected()) {
+                transport = ports.gateway.attach(connection, sessionId, this)
+                windows[connection] = this
+            }
+            audit.flush()
+        }
+
+        fun cancelPending() = coordinator.cancelPending()
+
+        fun authenticating() = ownsPromptFocus()
+
+        fun installedSiteBlocked(origin: String) = coordinator.installedSiteBlocked(origin)
+
+        override fun siteAccessRequest(command: QueuedRequest): CompletableFuture<Result> = receive(command, Source.CHAT)
+
+        private fun receive(command: QueuedRequest, source: Source): CompletableFuture<Result> {
+            val claim = command.claim
+            check(canRequest && claim.sessionId == sessionId && session.current().asBoolean && claim.command.isCurrentFor(connection))
+            val pending = PendingClaim(claim, source)
+            val prior = claims.putIfAbsent(claim.requestId, pending)
+            val captured = prior ?: pending
+            val verified = captured.claim.command
+            check(verified.commandId == claim.command.commandId && verified.deviceId == claim.command.deviceId &&
+                verified.issuedAt == claim.command.issuedAt && verified.expiresAt == claim.command.expiresAt &&
+                captured.claim.sessionId == sessionId)
+            val live = Session(session.id(), session.expires()) {
+                session.current().asBoolean && verified.isCurrentFor(connection)
+            }
+            val reply = coordinator.request(Request(claim.requestId.toString(), command.origin, command.level, command.reason,
+                captured.source), live)
+            if (prior == null) reply.whenComplete { _, _ -> claims.remove(claim.requestId, pending) }
+            return reply
+        }
+
+        private fun grantClaim(requestId: String, sessionId: String): RequestClaim {
+            val claim = checkNotNull(claims[UUID.fromString(requestId)]).claim
+            check(claim.sessionId.toString() == sessionId)
+            return claim
+        }
+
+        override fun siteAccessList(): List<SiteEntry> {
+            check(connected())
+            audit.flush()
+            return withInstalledSince(ports, connection, coordinator.list(session.takeUnless { ended.get() }))
+        }
+
+        override fun siteAccessRevoke(selector: Revocation): CompletableFuture<RevokeResult> {
+            check(connected())
+            return coordinator.revoke(selector, Source.PHONE, session.takeUnless { ended.get() })
+        }
+
+        override fun deviceSiteAccessRevoke(command: QueuedRevoke): CompletableFuture<RevokeResult> {
+            check(connected())
+            return revokeCommand(connection, coordinator, command, session.takeUnless { ended.get() })
+        }
+
+        private fun evaluate(engine: RuleEngine, request: RuleRequest, site: ScopedRule?, sessionRule: ScopedRule?,
+                             relaxation: SignedRelaxation?, forStep: Boolean): Decision {
+            if (!runCatching { session.current().asBoolean }.getOrDefault(false)) return Decision.BLOCKED
+            val snapshot = try { coordinator.snapshot(session) } catch (_: IllegalStateException) { return Decision.BLOCKED }
+            val evaluation = ports.rules.evaluateStep(engine, request, null, site, sessionRule, relaxation,
+                snapshot.grants(), snapshot.revokedGrantIds())
+            if (canRequest && forStep && evaluation.blockedReason == UnlistedOriginBlockReason.NOT_LISTED
+                && session.current().asBoolean) {
+                val origin = request.origin.value
+                if (synchronized(requested) { requested.add(origin) }) {
+                    worker.execute {
+                        if (session.current().asBoolean) runCatching {
+                            ports.gateway.resolveStepRequest(connection, sessionId, origin, task) { queued ->
+                                check(queued.origin == origin)
+                                receive(queued, Source.STEP)
+                            }
+                        }
+                    }
+                }
+            }
+            return evaluation.decision
+        }
+
+        fun end() {
+            if (ended.compareAndSet(false, true)) {
+                try { coordinator.endSession(session) } finally { claims.clear() }
+            }
+        }
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            windows.remove(connection, this)
+            try { end() } finally {
+                InstalledRuleEvaluation.unbind(engine)
+                try { transport?.close() } finally {
+                    transport = null
+                    audit.close()
+                }
+            }
+        }
+    }
+
+    internal class Journal(context: Context, private val ports: Dependencies, private val connection: Connection,
+                           private val connected: () -> Boolean, private val worker: Executor) : Audit, AutoCloseable {
+        private val audit = AndroidSiteAccessAudit(context, connection.phone().owner().toString(), connection.phone().device().toString())
+        private val closed = AtomicBoolean(false)
+        private val flushing = AtomicBoolean(false)
+
+        override fun record(row: AuditRow) {
+            audit.record(row)
+            flush()
+        }
+
+        fun flush() {
+            if (closed.get() || !flushing.compareAndSet(false, true)) return
+            try {
+                worker.execute {
+                    var delivered = false
+                    try {
+                        while (connected() && !closed.get()) {
+                            val rows = audit.pendingRows(32)
+                            if (rows.isEmpty()) {
+                                delivered = true
+                                break
+                            }
+                            for (row in rows) {
+                                if (!connected() || closed.get()) break
+                                ports.gateway.publishWhatItSaw(connection, row.id(), row.row())
+                                audit.acknowledge(row.id())
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Keep undelivered rows for the next authenticated operation.
+                    } finally {
+                        flushing.set(false)
+                    }
+                    if (delivered && !closed.get() && runCatching { audit.pendingRows(1).isNotEmpty() }.getOrDefault(false)) {
+                        flush()
+                    }
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                flushing.set(false)
+            }
+        }
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) audit.close()
+        }
+    }
+
+    internal class NativeApproval(private val activity: Activity) : Approval {
+        private var sheet: SiteAccessApprovalSheet? = null
+
+        override fun show(origin: String, reason: String, current: BooleanSupplier,
+                          sign: Function<Selection, CompletableFuture<SignedSiteGrant>>): CompletableFuture<ApprovalResult> {
+            val content = checkNotNull(activity.findViewById<FrameLayout>(android.R.id.content))
+            val ui = sheet ?: SiteAccessApprovalSheet(content).also { sheet = it }
+            return ui.show(origin, reason, current) { sign.apply(it.selection()) }.thenApply { result ->
+                ApprovalResult(result.selection()?.selection(), result.approval(), result.refusal()?.let { Refusal.valueOf(it.name) })
+            }
+        }
+
+        override fun dismiss() { sheet?.dismiss() }
+
+        private fun SiteAccessApprovalSheet.Selection.selection() = Selection(
+            Level.values().single { it.wireName == level() }, Duration.values().single { it.wireName == duration() })
+    }
+
+    // RuleDefaults exposes no installed-site enumeration. Read the same already validated bundled table.
+    private fun installedSites(defaults: RuleDefaults): List<InstalledSite> {
+        val bytes = checkNotNull(RuleDefaults::class.java.getResourceAsStream("/site-rules.defaults.yaml"))
+            .use { it.readBytes() }
+        val revision = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        check(defaults.revision == revision)
+        return bytes.toString(Charsets.US_ASCII).lineSequence().dropWhile { it != "sites:" }.drop(1)
+            .takeWhile { it.isEmpty() || it.startsWith("  ") || it.startsWith("# ") }
+            .filter { it.startsWith("  ") }.map { row ->
+                val origin = row.trimStart().substringBeforeLast(": ")
+                val level = when (row.substringAfterLast(": ")) {
+                    "reference" -> Level.READ_ONLY
+                    "general" -> Level.EVERYDAY
+                    "transaction" -> Level.TRANSACTION
+                    else -> error("Unknown installed site group")
+                }
+                InstalledSite(checkNotNull(Origin.parse(origin)).value, level)
+            }.toList()
+    }
+}

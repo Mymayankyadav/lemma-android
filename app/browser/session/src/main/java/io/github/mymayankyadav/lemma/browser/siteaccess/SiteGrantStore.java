@@ -1,0 +1,318 @@
+package io.github.mymayankyadav.lemma.browser.siteaccess;
+
+import io.github.mymayankyadav.lemma.gateway.keys.SiteGrantSignatures;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/** Current grants and durable revocations for one verified owner and phone. */
+public final class SiteGrantStore {
+    private static final int STATE_FORMAT = 2;
+    private static final int MAX_ENTRIES = 16_384;
+
+    public record Enrollment(String ownerId, String phoneId, String rulesKeyId, byte[] rulesSpki,
+            String approvalKeyId, byte[] approvalSpki) {
+        public Enrollment {
+            if (!SiteGrant.validId(ownerId) || !SiteGrant.validId(phoneId) || !SiteGrant.validId(rulesKeyId)
+                    || !SiteGrant.validId(approvalKeyId) || rulesKeyId.equals(approvalKeyId)) {
+                throw new IllegalArgumentException("Invalid site-grant enrollment");
+            }
+            rulesSpki = rulesSpki.clone();
+            approvalSpki = approvalSpki.clone();
+        }
+
+        @Override public byte[] rulesSpki() { return rulesSpki.clone(); }
+        @Override public byte[] approvalSpki() { return approvalSpki.clone(); }
+    }
+
+    public record Snapshot(List<SignedSiteGrant> grants, Set<String> revokedGrantIds) {
+        public Snapshot {
+            grants = Collections.unmodifiableList(new ArrayList<>(grants));
+            revokedGrantIds = Collections.unmodifiableSet(new HashSet<>(revokedGrantIds));
+        }
+    }
+
+    public record Revocation(boolean accepted, SiteGrant statement) {}
+
+    private record State(Map<String, SignedSiteGrant> grants, Map<String, SiteGrant> revoked,
+            Map<String, String> pendingSessions) {}
+
+    private final Enrollment enrollment;
+    private final SealedSiteGrantFile file;
+    private final SiteGrantSignatures signatures;
+    // A new store instance cannot reactivate a session proof from disk. The proof is retained for revoke metadata.
+    private final Map<String, String> liveSessionGrants = new HashMap<>();
+    private final Map<String, String> livePending = new HashMap<>();
+    private final Set<String> endedSessions = new HashSet<>();
+    private final Set<String> pendingRevocations = new HashSet<>();
+
+    SiteGrantStore(Enrollment enrollment, SealedSiteGrantFile file) {
+        this.enrollment = enrollment;
+        this.file = file;
+        try {
+            signatures = new SiteGrantSignatures(enrollment.rulesSpki(), enrollment.approvalSpki(),
+                    enrollment.approvalKeyId());
+        } catch (GeneralSecurityException e) {
+            throw new IllegalArgumentException("Invalid site-grant enrollment", e);
+        }
+    }
+
+    /** A missing, copied or corrupted committed file throws and the caller must withhold site grants. */
+    public synchronized Snapshot snapshot(String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        if ((sessionId != null && !SiteGrant.validId(sessionId)) || !SiteGrant.validRevision(defaultsRevision)) {
+            throw new IllegalArgumentException("Invalid site-grant evaluation context");
+        }
+        return file.access(transaction -> {
+            State state = decode(transaction.read());
+            var revoked = new HashSet<>(state.revoked.keySet());
+            revoked.addAll(pendingRevocations);
+            var active = new ArrayList<SignedSiteGrant>();
+            for (SignedSiteGrant proof : state.grants.values()) {
+                String id = proof.statement().grantId();
+                if (!revoked.contains(id) && !state.pendingSessions.containsKey(id)
+                        && isActive(proof, sessionId, defaultsRevision, nowEpochSeconds)) {
+                    active.add(proof);
+                }
+            }
+            return new Snapshot(active, revoked);
+        });
+    }
+
+    /** Saves a newly approved proof for the live Drive session. */
+    boolean put(SignedSiteGrant proof, String sessionId, String defaultsRevision,
+            long nowEpochSeconds) {
+        return put(proof, sessionId, defaultsRevision, nowEpochSeconds, () -> {});
+    }
+
+    /** Run the durable audit write after validation and before a proof can become active. */
+    synchronized boolean put(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds,
+            Runnable beforeCommit) {
+        return persist(proof, sessionId, defaultsRevision, nowEpochSeconds, false, beforeCommit);
+    }
+
+    /** Retains the signed proof on disk while the authenticated gateway acknowledges it. */
+    synchronized boolean putPending(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        return persist(proof, sessionId, defaultsRevision, nowEpochSeconds, true, () -> {});
+    }
+
+    private boolean persist(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds,
+            boolean pending, Runnable beforeCommit) {
+        Objects.requireNonNull(proof, "proof");
+        Objects.requireNonNull(beforeCommit, "beforeCommit");
+        SiteGrant claims = proof.statement();
+        if (!admissible(proof, sessionId, defaultsRevision, nowEpochSeconds)) return false;
+        return file.access(transaction -> {
+            State current = decode(transaction.read());
+            String id = claims.grantId();
+            if (current.revoked.containsKey(id)) return false;
+            SignedSiteGrant existing = current.grants.get(id);
+            if (existing != null) {
+                if (!existing.equals(proof)) return false;
+                String stagedSession = current.pendingSessions.get(id);
+                return pending ? sessionId.equals(stagedSession) && sessionId.equals(livePending.get(id))
+                        : stagedSession == null && isActive(existing, sessionId, defaultsRevision, nowEpochSeconds);
+            }
+            if (hasActiveOrigin(current, claims.origin(), sessionId, defaultsRevision, nowEpochSeconds)) return false;
+            current.grants.put(id, proof);
+            if (pending) current.pendingSessions.put(id, sessionId);
+            byte[] next = encode(current);
+            beforeCommit.run();
+            transaction.replace(next);
+            if (pending) livePending.put(id, sessionId);
+            else if (claims.sessionId() != null) liveSessionGrants.put(id, sessionId);
+            return true;
+        });
+    }
+
+    /** Activates the exact staged proof only in the window that submitted it. */
+    synchronized boolean activate(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        if (!admissible(proof, sessionId, defaultsRevision, nowEpochSeconds)) return false;
+        SiteGrant claims = proof.statement();
+        String id = claims.grantId();
+        if (!sessionId.equals(livePending.get(id))) return false;
+        return file.access(transaction -> {
+            State current = decode(transaction.read());
+            if (current.revoked.containsKey(id) || !proof.equals(current.grants.get(id))
+                    || !sessionId.equals(current.pendingSessions.get(id))
+                    || hasActiveOrigin(current, claims.origin(), sessionId, defaultsRevision, nowEpochSeconds)) return false;
+            current.pendingSessions.remove(id);
+            transaction.replace(encode(current));
+            livePending.remove(id);
+            if (claims.sessionId() != null) liveSessionGrants.put(id, sessionId);
+            return true;
+        });
+    }
+
+    /** Tombstones valid IDs even when the grant has already disappeared from the active list. */
+    public synchronized boolean revoke(String grantId) {
+        return revokeWithReceipt(grantId).accepted();
+    }
+
+    /** The receipt carries encrypted-store metadata for audit even after expiry or key rotation. */
+    public synchronized Revocation revokeWithReceipt(String grantId) {
+        if (!SiteGrant.validId(grantId)) return new Revocation(false, null);
+        pendingRevocations.add(grantId);
+        Revocation result = file.access(transaction -> {
+            State current = decode(transaction.read());
+            if (current.revoked.containsKey(grantId)) return new Revocation(true, current.revoked.get(grantId));
+            SignedSiteGrant removed = current.grants.remove(grantId);
+            current.pendingSessions.remove(grantId);
+            SiteGrant claims = removed == null ? null : removed.statement();
+            current.revoked.put(grantId, claims);
+            transaction.replace(encode(current));
+            return new Revocation(true, claims);
+        });
+        pendingRevocations.remove(grantId);
+        livePending.remove(grantId);
+        liveSessionGrants.remove(grantId);
+        return result;
+    }
+
+    /** Retires the session as well as any late signing result produced for it. */
+    public synchronized void endSession(String sessionId) {
+        if (!SiteGrant.validId(sessionId)) throw new IllegalArgumentException("Invalid Drive session ID");
+        endedSessions.add(sessionId);
+        liveSessionGrants.values().removeIf(sessionId::equals);
+        livePending.values().removeIf(sessionId::equals);
+    }
+
+    private boolean admissible(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        if (proof == null || !SiteGrant.validId(sessionId) || endedSessions.contains(sessionId)) return false;
+        SiteGrant claims = proof.statement();
+        return binds(claims) && claims.defaultsRevision().equals(defaultsRevision) && claims.isCurrent(nowEpochSeconds)
+                && (claims.sessionId() == null || claims.sessionId().equals(sessionId))
+                && !pendingRevocations.contains(claims.grantId()) && signatures.verifies(proof);
+    }
+
+    private boolean hasActiveOrigin(State state, String origin, String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        for (SignedSiteGrant proof : state.grants.values()) {
+            SiteGrant grant = proof.statement();
+            if (origin.equals(grant.origin()) && !state.pendingSessions.containsKey(grant.grantId())
+                    && isActive(proof, sessionId, defaultsRevision, nowEpochSeconds)) return true;
+        }
+        return false;
+    }
+
+    private boolean isActive(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        SiteGrant grant = proof.statement();
+        return binds(grant) && grant.defaultsRevision().equals(defaultsRevision) && grant.isCurrent(nowEpochSeconds)
+                && (grant.sessionId() == null || (grant.sessionId().equals(sessionId)
+                        && sessionId.equals(liveSessionGrants.get(grant.grantId()))))
+                && signatures.verifies(proof);
+    }
+
+    private boolean binds(SiteGrant grant) {
+        return enrollment.ownerId().equals(grant.ownerId()) && enrollment.phoneId().equals(grant.phoneId());
+    }
+
+    private State decode(byte[] contents) throws IOException {
+        var state = new State(new LinkedHashMap<>(), new HashMap<>(), new HashMap<>());
+        if (contents == null) return state;
+        try (var input = new DataInputStream(new ByteArrayInputStream(contents))) {
+            int format = input.readInt();
+            if (format != 1 && format != STATE_FORMAT) throw new IOException("Unrecognized site-grant state");
+            int grantCount = count(input.readInt());
+            for (int i = 0; i < grantCount; i++) {
+                SiteGrant grant = readClaims(input);
+                var proof = new SignedSiteGrant(grant, input.readUTF(), input.readUTF());
+                if (!binds(grant) || state.grants.putIfAbsent(grant.grantId(), proof) != null) {
+                    throw new IOException("Invalid stored site grant");
+                }
+            }
+            int revokedCount = count(input.readInt());
+            for (int i = 0; i < revokedCount; i++) {
+                String id = input.readUTF();
+                SiteGrant claims = input.readBoolean() ? readClaims(input) : null;
+                if (!SiteGrant.validId(id) || state.revoked.containsKey(id) || state.grants.containsKey(id)
+                        || (claims != null && (!claims.grantId().equals(id) || !binds(claims)))) {
+                    throw new IOException("Invalid site-grant revocation");
+                }
+                state.revoked.put(id, claims);
+            }
+            if (format == STATE_FORMAT) {
+                int pendingCount = count(input.readInt());
+                for (int i = 0; i < pendingCount; i++) {
+                    String id = input.readUTF();
+                    String session = input.readUTF();
+                    SignedSiteGrant proof = state.grants.get(id);
+                    if (proof == null || !SiteGrant.validId(session)
+                            || (proof.statement().sessionId() != null && !session.equals(proof.statement().sessionId()))
+                            || state.pendingSessions.putIfAbsent(id, session) != null) {
+                        throw new IOException("Invalid pending site grant");
+                    }
+                }
+            }
+            if (input.read() != -1) throw new IOException("Unexpected site-grant state data");
+            return state;
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid site-grant state", invalid);
+        }
+    }
+
+    private static byte[] encode(State state) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var output = new DataOutputStream(bytes)) {
+            output.writeInt(STATE_FORMAT);
+            output.writeInt(count(state.grants.size()));
+            for (SignedSiteGrant proof : state.grants.values()) {
+                writeClaims(output, proof.statement());
+                output.writeUTF(proof.signatureBase64());
+                output.writeUTF(proof.passkeySignatureBase64());
+            }
+            output.writeInt(count(state.revoked.size()));
+            for (var entry : state.revoked.entrySet()) {
+                output.writeUTF(entry.getKey());
+                output.writeBoolean(entry.getValue() != null);
+                if (entry.getValue() != null) writeClaims(output, entry.getValue());
+            }
+            output.writeInt(count(state.pendingSessions.size()));
+            for (var entry : state.pendingSessions.entrySet()) {
+                output.writeUTF(entry.getKey());
+                output.writeUTF(entry.getValue());
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    private static int count(int entries) throws IOException {
+        if (entries < 0 || entries > MAX_ENTRIES) throw new IOException("Invalid site-grant entry count");
+        return entries;
+    }
+
+    private static SiteGrant readClaims(DataInputStream input) throws IOException {
+        String grantId = input.readUTF();
+        String ownerId = input.readUTF();
+        String phoneId = input.readUTF();
+        String origin = input.readUTF();
+        String group = input.readUTF();
+        String duration = input.readUTF();
+        String sessionId = input.readUTF();
+        return new SiteGrant(grantId, ownerId, phoneId, origin, group, duration,
+                sessionId.isEmpty() ? null : sessionId, input.readLong(), input.readLong(), input.readUTF());
+    }
+
+    private static void writeClaims(DataOutputStream output, SiteGrant grant) throws IOException {
+        output.writeUTF(grant.grantId());
+        output.writeUTF(grant.ownerId());
+        output.writeUTF(grant.phoneId());
+        output.writeUTF(grant.origin());
+        output.writeUTF(grant.group());
+        output.writeUTF(grant.duration());
+        output.writeUTF(grant.sessionId() == null ? "" : grant.sessionId());
+        output.writeLong(grant.issuedAtEpochSecond());
+        output.writeLong(grant.expiresAtEpochSecond());
+        output.writeUTF(grant.defaultsRevision());
+    }
+}

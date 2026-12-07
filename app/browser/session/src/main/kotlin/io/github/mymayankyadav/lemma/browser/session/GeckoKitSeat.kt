@@ -15,6 +15,7 @@ import org.lemma.browser.approvals.DriveSetupSelection
 import org.lemma.browser.approvals.GeckoDriveSeat
 import org.lemma.browser.approvals.LemmaColors
 import org.lemma.browser.core.InstalledDriveRuntime
+import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.rules.RuleEngine
@@ -31,7 +32,7 @@ class GeckoKitSeat(
     extension: WebExtension,
     initialPage: URI,
     theme: LemmaColors,
-    engine: RuleEngine,
+    private val engine: RuleEngine,
     inputs: (Origin, ActionClass) -> DriveRuleInputs?,
     classifyTarget: (StepTarget) -> ActionClass?,
     guard: DriveGuard,
@@ -55,7 +56,7 @@ class GeckoKitSeat(
     fun onPictureInPictureModeChanged(active: Boolean) = seat.onPictureInPictureModeChanged(active)
 
     internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit) =
-        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume)
+        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume) { InstalledRuleEvaluation.siteAccessAuthenticating(engine) }
 
     internal fun pauseRetainingPage() = InstalledDriveRuntime.pauseSeat(seat)
     internal fun resumeRetainedPage(): Boolean = InstalledDriveRuntime.resumeSeat(seat)

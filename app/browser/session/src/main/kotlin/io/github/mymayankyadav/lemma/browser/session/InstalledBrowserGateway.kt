@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.session
 
+import android.app.Activity
 import android.content.Context
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Attach
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Gateway
@@ -51,6 +52,9 @@ internal class InstalledBrowserGateway(
     private val worker = Executors.newSingleThreadExecutor { action -> Thread(action, "lemma-browser-session") }
     private val attempt = AtomicLong()
     private val window = AtomicReference<BrowserBinding?>()
+    private val running = AtomicReference<BrowserBinding?>()
+    private val siteAccess = AtomicReference<SiteAccessDependencyAdapter.Binding?>()
+    @Volatile private var siteAccessOwner = BooleanSupplier { false }
     @Volatile private var lastConnection: Connection? = null
     @Volatile private var closed = false
 
@@ -82,7 +86,7 @@ internal class InstalledBrowserGateway(
             val authorization = previous.connection.commands().beginAuthorization(intent)
             check(current(request))
             val window = previous.gateway.resumeBrowser(previous.connection, authorization, previous.window)
-            bind(previous.gateway, previous.connection, window, previous.setup, null)
+            bind(previous.gateway, previous.connection, window, previous.setup, null, previous.policy.siteAccess)
         }
     }
 
@@ -98,17 +102,35 @@ internal class InstalledBrowserGateway(
     override fun connect(permit: Permit, kit: Recipient): Lease {
         val current = binding(permit)
         check(current.gateway.current(current.connection))
-        return current.connection.commands().open(current.window.approval(), kit)
+        val lease = current.connection.commands().open(current.window.approval(), kit)
+        running.set(current)
+        try {
+            current.policy.siteAccess?.attach()
+            return lease
+        } catch (failure: RuntimeException) {
+            running.compareAndSet(current, null)
+            lease.close()
+            throw failure
+        }
     }
 
     override fun pause(session: UUID, reason: Pause) {
         val current = window.get()?.takeIf { it.permit.session() == session } ?: return
-        if (reason == Pause.EXPIRED) window.compareAndSet(current, null)
+        running.compareAndSet(current, null)
+        current.policy.siteAccess?.cancelPending()
+        if (reason == Pause.EXPIRED) sessionEnded(session)
         pauseCore(current, reason == Pause.TAKE_OVER)
+    }
+
+    override fun sessionEnded(session: UUID) {
+        val current = window.get()?.takeIf { it.permit.session() == session } ?: return
+        running.compareAndSet(current, null)
+        if (window.compareAndSet(current, null)) runCatching { current.policy.siteAccess?.end() }
     }
 
     override fun cancelPending() {
         attempt.incrementAndGet()
+        siteAccess.get()?.cancelPending()
         pauseMount()
     }
 
@@ -117,7 +139,9 @@ internal class InstalledBrowserGateway(
         val gateway = AndroidLifeGateway.instance()
         val connection = lastConnection
         gateway?.stopLocal()
+        running.set(null)
         window.set(null)
+        runCatching { siteAccess.get()?.end() }
         cancelMount()
         if (gateway != null && connection != null) worker.execute {
             runCatching { gateway.notifyCoreOfStop(connection) }
@@ -138,8 +162,15 @@ internal class InstalledBrowserGateway(
     override fun close() {
         closed = true
         attempt.incrementAndGet()
+        running.set(null)
+        window.set(null)
+        runCatching { siteAccess.getAndSet(null)?.close() }
         worker.shutdown()
     }
+
+    override fun bindSiteAccessOwner(present: BooleanSupplier) { siteAccessOwner = present }
+
+    override fun siteAccessAuthenticating() = siteAccess.get()?.authenticating() == true
 
     private fun prepare(request: Long, intent: BooleanSupplier, load: () -> BrowserBinding): CompletableFuture<Started> =
         OwnerIntentFence.submit(intent, worker) { access(load) }.thenCompose { prepared ->
@@ -149,19 +180,35 @@ internal class InstalledBrowserGateway(
                 mount(prepared, isCurrent).thenApply {
                     check(isCurrent())
                     window.set(prepared)
+                    val access = prepared.policy.siteAccess
+                    val prior = siteAccess.getAndSet(access)
+                    if (prior !== access) runCatching { prior?.close() }
                     prepared.started()
-                }.whenComplete { _, failure -> if (failure != null) pauseCore(prepared, false) }
+                }.whenComplete { _, failure -> if (failure != null) discard(prepared) }
             } catch (failure: RuntimeException) {
-                pauseCore(prepared, false)
+                discard(prepared)
                 CompletableFuture<Started>().apply { completeExceptionally(failure) }
             }
         }
 
     private fun bind(gateway: AndroidLifeGateway, connection: Connection, window: BrowserWindow,
-                     setup: Setup, address: String?): BrowserBinding {
-        val session = window.approval().permit().session()
+                     setup: Setup, address: String?, priorAccess: SiteAccessDependencyAdapter.Binding? = null): BrowserBinding {
+        val permit = window.approval().permit()
+        val session = permit.session()
         return try {
-            val policy = BrowserSessionPolicy.load(context, gateway, connection, session, setup)
+            val policy = BrowserSessionPolicy.load(context, gateway, connection, session, setup) { defaults, rules ->
+                priorAccess ?: (context as? Activity)?.let { activity ->
+                    SiteAccessDependencyAdapter.open(activity, gateway, connection, session, permit.ends(), defaults,
+                        object : SiteAccessDependencyAdapter.InstalledRules {
+                            override fun blockSite(origin: String) = rules.blockSite(origin)
+                            override fun siteBlocked(origin: String) = rules.siteBlocked(origin)
+                        }, setup.task(), permit.mode() == Mode.DRIVE, {
+                            val active = running.get()
+                            active != null && active.permit.session() == session && active.connection === connection &&
+                                active.window.approval().current() && siteAccessOwner.asBoolean
+                        }, worker)
+                }
+            }
             BrowserBinding(gateway, connection, window, setup, address, policy)
         } catch (failure: Exception) {
             runCatching { gateway.pauseBrowser(connection, session, false) }
@@ -179,6 +226,12 @@ internal class InstalledBrowserGateway(
         if (!worker.isShutdown) worker.execute {
             runCatching { binding.gateway.pauseBrowser(binding.connection, binding.permit.session(), handedOver) }
         }
+    }
+
+    private fun discard(binding: BrowserBinding) {
+        val access = binding.policy.siteAccess
+        if (access !== siteAccess.get()) runCatching { access?.close() }
+        pauseCore(binding, false)
     }
 
     private fun current(request: Long) = !closed && attempt.get() == request

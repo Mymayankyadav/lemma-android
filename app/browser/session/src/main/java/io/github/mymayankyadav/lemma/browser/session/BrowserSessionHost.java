@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 
 /** Owns the supervised window on the activity thread. Losing visibility revokes it before any I/O. */
 public final class BrowserSessionHost implements AutoCloseable {
@@ -70,6 +71,9 @@ public final class BrowserSessionHost implements AutoCloseable {
         CompletionStage<UUID> approveAttach(UUID session, String reference, UUID request, UUID client);
         Lease connect(Permit permit, CommandGateway.Recipient kit);
         void pause(UUID session, Pause reason);
+        default void sessionEnded(UUID session) {}
+        default void bindSiteAccessOwner(BooleanSupplier present) {}
+        default boolean siteAccessAuthenticating() { return false; }
         default void cancelPending() {}
         /** Stops the account's active windows locally before issuing Core Stop. */
         void stop();
@@ -235,6 +239,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                     ui.execute(() -> {
                         if (running == started) {
                             detach(started, false);
+                            gateway.sessionEnded(started.permit().session());
                             surface.paused(Pause.EXPIRED);
                         }
                     });

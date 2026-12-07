@@ -136,6 +136,25 @@ public final class RuleStore {
         }
     }
 
+    void blockSite(String origin) {
+        var edits = new ArrayList<Edit>();
+        for (var action : Action.values()) {
+            edits.add(new Edit(new Key(TargetKind.SITE, origin, action, null), Decision.BLOCKED, null, null, null));
+        }
+        importEdits(edits);
+    }
+
+    boolean siteBlocked(String origin) {
+        synchronized (storageLock) {
+            var current = loadPermanent();
+            for (var action : Action.values()) {
+                var row = current.get(new Key(TargetKind.SITE, origin, action, null));
+                if (row == null || row.decision() != Decision.BLOCKED) return false;
+            }
+            return true;
+        }
+    }
+
     Map<Key, Row> importSnapshot(Observation beforeFetch, UUID session, List<Edit> edits) throws IOException {
         synchronized (storageLock) {
             if (beforeFetch != observation.current) throw new IOException("Browser policy changed during the rules fetch");

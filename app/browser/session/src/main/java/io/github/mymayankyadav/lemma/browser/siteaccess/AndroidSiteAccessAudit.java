@@ -1,0 +1,124 @@
+package io.github.mymayankyadav.lemma.browser.siteaccess;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/** Durable What it saw outbox for one owner and phone. Reason text has no storage field. */
+public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements SiteAccessCoordinator.Audit {
+    public record PendingRow(long id, SiteAccessCoordinator.AuditRow row) {}
+
+    public AndroidSiteAccessAudit(Context context, String ownerId, String phoneId) {
+        super(context.getApplicationContext(), databaseName(context, ownerId, phoneId), null, 1);
+    }
+
+    @Override public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE site_access_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "event TEXT NOT NULL, session_id TEXT, origin TEXT, level TEXT, duration TEXT, "
+                + "timestamp_ms INTEGER NOT NULL, source TEXT, refusal TEXT, delivered INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("CREATE INDEX site_access_audit_pending ON site_access_audit(delivered, id)");
+    }
+
+    @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        throw new IllegalStateException("Unsupported site-access audit version");
+    }
+
+    /** A failed insert propagates, so the coordinator cannot publish an unaudited grant. */
+    @Override public synchronized void record(SiteAccessCoordinator.AuditRow row) {
+        Objects.requireNonNull(row);
+        Objects.requireNonNull(row.event());
+        Objects.requireNonNull(row.time());
+        if ((row.sessionId() != null && !SiteGrant.validId(row.sessionId()))
+                || (row.origin() != null && !SiteGrant.isCanonicalOrigin(row.origin()))) {
+            throw new IllegalArgumentException("Invalid site-access audit context");
+        }
+        var values = new ContentValues();
+        values.put("event", row.event().name());
+        values.put("session_id", row.sessionId());
+        values.put("origin", row.origin());
+        values.put("level", row.level() == null ? null : row.level().wireName);
+        values.put("duration", row.duration() == null ? null : row.duration().wireName);
+        values.put("timestamp_ms", row.time().toEpochMilli());
+        values.put("source", row.source() == null ? null : row.source().wireName);
+        values.put("refusal", row.refusal() == null ? null : row.refusal().wireName);
+        getWritableDatabase().insertOrThrow("site_access_audit", null, values);
+    }
+
+    /** The dependency adapter publishes these exact rows through the authenticated gateway. */
+    public synchronized List<PendingRow> pendingRows(int limit) {
+        if (limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid audit batch size");
+        var result = new ArrayList<PendingRow>();
+        try (Cursor cursor = getReadableDatabase().query("site_access_audit", new String[] {
+                "id", "event", "session_id", "origin", "level", "duration", "timestamp_ms", "source", "refusal"
+        }, "delivered = 0", null, null, null, "id ASC", Integer.toString(limit))) {
+            while (cursor.moveToNext()) {
+                var row = new SiteAccessCoordinator.AuditRow(
+                        SiteAccessCoordinator.Event.valueOf(cursor.getString(1)), nullable(cursor, 2), nullable(cursor, 3),
+                        level(nullable(cursor, 4)), duration(nullable(cursor, 5)), Instant.ofEpochMilli(cursor.getLong(6)),
+                        source(nullable(cursor, 7)), refusal(nullable(cursor, 8)));
+                result.add(new PendingRow(cursor.getLong(0), row));
+            }
+        }
+        return java.util.Collections.unmodifiableList(result);
+    }
+
+    /** Call only after the gateway acknowledges this owner's row; historical local rows remain intact. */
+    public synchronized void acknowledge(long id) {
+        if (id < 1) throw new IllegalArgumentException("Invalid audit row ID");
+        var values = new ContentValues();
+        values.put("delivered", 1);
+        if (getWritableDatabase().update("site_access_audit", values, "id = ?", new String[] {Long.toString(id)}) != 1) {
+            throw new IllegalStateException("Unknown site-access audit row");
+        }
+    }
+
+    private static String nullable(Cursor cursor, int column) {
+        return cursor.isNull(column) ? null : cursor.getString(column);
+    }
+
+    private static SiteAccessCoordinator.Level level(String wire) {
+        if (wire == null) return null;
+        for (var value : SiteAccessCoordinator.Level.values()) if (value.wireName.equals(wire)) return value;
+        throw new IllegalStateException("Invalid stored access level");
+    }
+
+    private static SiteAccessCoordinator.Duration duration(String wire) {
+        if (wire == null) return null;
+        for (var value : SiteAccessCoordinator.Duration.values()) if (value.wireName.equals(wire)) return value;
+        throw new IllegalStateException("Invalid stored access duration");
+    }
+
+    private static SiteAccessCoordinator.Source source(String wire) {
+        if (wire == null) return null;
+        for (var value : SiteAccessCoordinator.Source.values()) if (value.wireName.equals(wire)) return value;
+        throw new IllegalStateException("Invalid stored audit source");
+    }
+
+    private static SiteAccessCoordinator.Refusal refusal(String wire) {
+        if (wire == null) return null;
+        for (var value : SiteAccessCoordinator.Refusal.values()) if (value.wireName.equals(wire)) return value;
+        throw new IllegalStateException("Invalid stored refusal");
+    }
+
+    private static String databaseName(Context context, String owner, String phone) {
+        if (!SiteGrant.validId(owner) || !SiteGrant.validId(phone)) throw new IllegalArgumentException("Invalid audit owner");
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest((owner + "\n" + phone + "\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            var name = new StringBuilder("lemma.a20.audit.");
+            for (byte value : hash) name.append(String.format(java.util.Locale.ROOT, "%02x", value & 0xff));
+            return context.getApplicationContext().getNoBackupFilesDir().toPath().resolve(name + ".db").toString();
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 is unavailable", unavailable);
+        }
+    }
+}
