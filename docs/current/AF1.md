@@ -84,3 +84,27 @@ Consequently these entries are independently verified published hashes, not loca
 Available checks pass: all 12 added hashes match downloaded artifacts and the pinned Kit; binary names and hashes match the published `.module` variants; an additive XML comparison confirms exactly eight new coordinates and preserves every existing component/configuration byte; the 27 gate/merge/artifact tests and `git diff --check` pass. The PR body records this repair’s pushed head and its requested `e2e-check`. The three prior wiring self-review rounds remain complete; this is the narrowly ordered checksum CI repair, not a fourth wiring review.
 
 Nothing remains in the authorized runtime-entry edit. Full release-classpath Gradle generation, strict Canary compilation and on-device verification remain unrun locally for the stated environment reasons; the Ready-triggered `pr-gate` is the remaining build validation.
+
+## Annotation-processor verification CI repair
+
+[Control’s 7 Dec 12:07 UTC note](https://github.com/Mymayankyadav/lemma-control/blob/204dba7886c8b5133ea901654f692569f2f4304e/specs/AF1.md) names Room `room-compiler:2.7.2` and its complete build-time annotation-processor classpath under A6’s dependencies. The [PR gate on `69efaeb`](https://github.com/Mymayankyadav/lemma-android/actions/runs/47815138839/job/146615339893) failed at `:browser-shell:javaPreCompileRelease` while verifying `:browser-shell:releaseAnnotationProcessorClasspath`.
+
+This repair adds exactly the **54 missing artifacts across 32 coordinates** from that failure: **22 JARs, 15 POMs and 17 Gradle module files**. They include Room compiler/processing/ANTLR/migration, Kotlin metadata and KSP, JavaPoet/KotlinPoet, Guava and its parent, AutoValue, SQLite JDBC, and the remaining resolved build-time dependencies. These pins describe the existing processor classpath; no dependency version or declaration changes. No production code or Kit pin changes.
+
+Every new hash matches the pinned Kit and the primary published bytes: nine files from Google Maven and 45 from Maven Central. The 22 JARs were streamed and hashed, and 32 cached primary POM/module files were rehashed. There were no mismatches or unavailable primary artifacts. The exact CI list is used as the allowlist: no unrelated entries from the earlier broad preview are included. All **548 existing components**, including the preceding 12 runtime hashes, and the verification configuration are byte-for-byte unchanged. Removing the 32 added component blocks reproduces the `69efaeb` file exactly.
+
+Generation now targets the whole release task so it can encounter runtime, compile and annotation-processor classpaths together:
+
+```sh
+./gradlew --no-daemon --write-verification-metadata sha256 assembleCanaryRelease
+```
+
+The command was attempted and failed at the Gradle 8.14.3 wrapper download with `java.net.SocketException: Network is unreachable`, before project configuration or classpath resolution. After the entries were added, the requested whole-release build was also attempted:
+
+```sh
+./gradlew --no-daemon assembleCanaryRelease
+```
+
+It failed at the same bootstrap step. No successful local Gradle generation, full release assembly, or assurance that every release classpath has passed is claimed. The workspace also ran out of disk during scratch evidence preparation; deleting our downloaded compiler ZIP cache freed space without deleting checkouts or unpushed work. The full SDK/build tools and KVM remain unavailable. Verification and signing gates are unchanged; no release key was used.
+
+Available verification: `AF1_PROCESSOR_VERIFICATION_PASS` confirms exactly the 54 CI tuples and single hashes from the immutable Kit pin, primary-byte matches, 32 additive coordinates, preserved previous components/configuration and an otherwise identical XML file. The 27 gate/merge/artifact tests and `git diff --check` pass. This scoped checksum repair follows the already completed three wiring self-review rounds; no fourth full review was run. The PR body records the new head and its one `e2e-check` request. Under Builder’s unavailable-suite instruction, Ready lists both blocked Gradle commands and leaves the whole strict build to CI.
