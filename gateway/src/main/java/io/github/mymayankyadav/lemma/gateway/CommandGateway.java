@@ -59,6 +59,38 @@ public final class CommandGateway implements AutoCloseable {
         }
     }
 
+    /** Local approval captured when the owner begins the first-party window request. */
+    public final class Authorization {
+        private final Object generation;
+
+        private Authorization(Object generation) {
+            this.generation = generation;
+        }
+
+        /** Called with the verified Core receipt for that same request. */
+        public AuthorizedPermit complete(Permit permit) {
+            var approved = new AuthorizedPermit(generation, Objects.requireNonNull(permit));
+            if (!approved.current()) throw new IllegalStateException("Phone access is unavailable");
+            return approved;
+        }
+    }
+
+    public final class AuthorizedPermit {
+        private final Object generation;
+        private final Permit permit;
+
+        private AuthorizedPermit(Object generation, Permit permit) {
+            this.generation = generation;
+            this.permit = permit;
+        }
+
+        public Permit permit() { return permit; }
+
+        public boolean current() {
+            return backend.signedIn(phone) && permitCurrent(generation, permit);
+        }
+    }
+
     public record Policy(boolean enabled, long epoch) {}
     public record Session(UUID id, UUID device, UUID key, UUID client, Mode mode, long epoch,
             String state, Instant ends) {}
@@ -111,12 +143,14 @@ public final class CommandGateway implements AutoCloseable {
 
     public final class Window implements Lease {
         private final Permit permit;
+        private final Object generation;
         private final Recipient recipient;
         private volatile WindowState state = WindowState.OPEN;
         private ScheduledFuture<?> expiration;
 
-        private Window(Permit permit, Recipient recipient) {
-            this.permit = permit;
+        private Window(AuthorizedPermit approved, Recipient recipient) {
+            this.permit = approved.permit;
+            this.generation = approved.generation;
             this.recipient = recipient;
         }
 
@@ -125,7 +159,7 @@ public final class CommandGateway implements AutoCloseable {
         }
 
         private boolean permitCurrent() {
-            return !closed && permit.epoch() > stoppedThrough && clock.instant().isBefore(permit.ends());
+            return CommandGateway.this.permitCurrent(generation, permit);
         }
 
         @Override
@@ -163,7 +197,7 @@ public final class CommandGateway implements AutoCloseable {
     private AutoCloseable subscription;
     private ScheduledFuture<?> authCheck;
     private Window inFlightAct;
-    private long latestAuthorizedEpoch = -1;
+    private volatile Object authorizationGeneration = new Object();
     private volatile long stoppedThrough = -1;
     private volatile boolean closed;
 
@@ -176,8 +210,16 @@ public final class CommandGateway implements AutoCloseable {
         timers.setRemoveOnCancelPolicy(true);
     }
 
-    public Window open(Permit permit, Recipient recipient) {
-        Window window = new Window(Objects.requireNonNull(permit), Objects.requireNonNull(recipient));
+    public Authorization beginAuthorization() {
+        synchronized (lock) {
+            if (closed) throw new IllegalStateException("Phone access is unavailable");
+            return new Authorization(authorizationGeneration);
+        }
+    }
+
+    public Window open(AuthorizedPermit approved, Recipient recipient) {
+        Window window = new Window(Objects.requireNonNull(approved), Objects.requireNonNull(recipient));
+        Permit permit = approved.permit();
         synchronized (lock) {
             if (!window.active() || !backend.signedIn(phone)) {
                 throw new IllegalStateException("Phone access is unavailable");
@@ -199,7 +241,6 @@ public final class CommandGateway implements AutoCloseable {
             if (authCheck == null) {
                 authCheck = timers.scheduleWithFixedDelay(this::verifyWindows, 1, 1, TimeUnit.SECONDS);
             }
-            latestAuthorizedEpoch = Math.max(latestAuthorizedEpoch, permit.epoch());
         }
         wake();
         return window;
@@ -234,7 +275,7 @@ public final class CommandGateway implements AutoCloseable {
     public void stopLocal() {
         List<Window> ending;
         synchronized (lock) {
-            stoppedThrough = Math.max(stoppedThrough, latestAuthorizedEpoch);
+            authorizationGeneration = new Object();
             ending = new ArrayList<>(windows);
         }
         endWindows(ending);
@@ -335,6 +376,7 @@ public final class CommandGateway implements AutoCloseable {
     private void closeOnUnverifiedStop() {
         List<Window> ending;
         synchronized (lock) {
+            authorizationGeneration = new Object();
             ending = new ArrayList<>(windows);
             // A paused window is detached from Realtime and may still owe an ACT receipt.
             if (inFlightAct != null && !ending.contains(inFlightAct)) ending.add(inFlightAct);
@@ -568,6 +610,11 @@ public final class CommandGateway implements AutoCloseable {
 
     private boolean live(Window window, Queued command) {
         return command.expires().isAfter(clock.instant()) && backend.signedIn(phone) && window.active();
+    }
+
+    private boolean permitCurrent(Object generation, Permit permit) {
+        return !closed && permit.epoch() > stoppedThrough && clock.instant().isBefore(permit.ends())
+                && generation == authorizationGeneration;
     }
 
     private boolean canFinish(Window window, Queued command, boolean allowPaused) {

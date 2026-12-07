@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -52,7 +53,8 @@ public final class CommandGatewayTest {
         pauseDoesNotReportPageData();
         stopCancelsPausedActionReceipt();
         stopDrill();
-        stopFencesTheLastAuthorizedEpochAfterPause();
+        stopInvalidatesPendingApprovalAfterPause();
+        stopInvalidatesTheFirstApprovedLookup();
         stopWhileClaimIsInFlight();
         disabledPolicyAllowsItsGenerationAfterReenable();
         ownerlessStopAfterPolicyReenabled();
@@ -78,7 +80,7 @@ public final class CommandGatewayTest {
 
     static void idleWindowEndsOnExpiryAndSignOut() throws Exception {
         try (var fixture = new Fixture(Clock.systemUTC())) {
-            var window = fixture.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 2,
+            var window = fixture.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 2,
                     Instant.now().plusMillis(450)), fixture.recipient);
             check(window.active(), "test did not start an authorized window");
             check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && fixture.core.closed.get() == 1
@@ -169,7 +171,7 @@ public final class CommandGatewayTest {
                 fixture.core.authority = authority;
                 fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT,
                         2, 1, kind == Kind.TAB ? 2 : 1, kind, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
-                fixture.gateway.open(permit, fixture.recipient);
+                fixture.open(permit, fixture.recipient);
                 fixture.refused(Refusal.SESSION);
                 fixture.noEffects();
             }
@@ -247,7 +249,7 @@ public final class CommandGatewayTest {
             fixture.core.authority = new Authority(GOOD_POLICY, new Session(COMMAND, DEVICE, KEY, CLIENT,
                     Mode.LOOKUP, 2, "active", GOOD_SESSION.ends()), new Grant(GRANT, CLIENT, "life.lookup", 2,
                     GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
-            fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()), fixture.recipient);
+            fixture.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()), fixture.recipient);
             var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
             check(receipt != null && receipt.context().sessionId().equals(COMMAND) && fixture.ran.get() == 1,
                     "Lookup result must bind to Core's short command session under the active lookup grant");
@@ -305,7 +307,7 @@ public final class CommandGatewayTest {
                 }
                 @Override public void stopped() {}
             };
-            var drive = fixture.gateway.open(DRIVE, guardedKit);
+            var drive = fixture.open(DRIVE, guardedKit);
             Work work = fixture.work.poll(2, TimeUnit.SECONDS);
             check(work != null && effects.get() == 1, "the first step was never applied");
             drive.pause();
@@ -387,7 +389,7 @@ public final class CommandGatewayTest {
             fixture.result = new CompletableFuture<>();
             fixture.core.commands = List.of(GOOD);
             var drive = fixture.open();
-            var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, NOW.plusSeconds(25)),
+            var lookup = fixture.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, NOW.plusSeconds(25)),
                     fixture.recipient);
             Work running = fixture.work.poll(2, TimeUnit.SECONDS);
             check(running != null && running.active().getAsBoolean(), "test never reached a live kit operation");
@@ -412,23 +414,64 @@ public final class CommandGatewayTest {
         }
     }
 
-    static void stopFencesTheLastAuthorizedEpochAfterPause() throws Exception {
+    static void stopInvalidatesPendingApprovalAfterPause() throws Exception {
         try (var fixture = new Fixture()) {
             var drive = fixture.open();
             drive.pause();
+            var queued = fixture.approve(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()));
             check(!fixture.gateway.hasWindows(), "the test must Stop with no registered leases");
             fixture.core.policy = null;
             fixture.gateway.stopLocal();
             try {
-                fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()), fixture.recipient);
+                fixture.gateway.open(queued, fixture.recipient);
                 throw new AssertionError("old lookup authorization reopened after offline Stop");
             } catch (IllegalStateException expected) {
                 fixture.noEffects();
             }
-            fixture.core.policy = new Policy(true, 3);
-            var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 3, DRIVE.ends()),
+            fixture.core.policy = GOOD_POLICY;
+            var lookup = fixture.open(new Permit(Mode.LOOKUP, null, CLIENT, OTHER, 2, DRIVE.ends()),
                     fixture.recipient);
-            check(lookup.active(), "a later authorized epoch could not re-arm the phone");
+            check(lookup.active(), "fresh consent in the same Core generation did not re-arm the phone");
+        }
+    }
+
+    static void stopInvalidatesTheFirstApprovedLookup() throws Exception {
+        try (var fixture = new Fixture()) {
+            var oldPermit = new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends());
+            var queued = fixture.approve(oldPermit);
+            var inFlight = fixture.gateway.beginAuthorization();
+            var coreResponse = new CompletableFuture<Permit>();
+            var pending = coreResponse.thenApply(inFlight::complete);
+
+            fixture.core.policy = null;
+            fixture.gateway.stopLocal();
+            check(!queued.current(), "Stop left a first lookup receipt current before any lease opened");
+            try {
+                fixture.gateway.open(queued, fixture.recipient);
+                throw new AssertionError("a first lookup ticket opened after offline Stop");
+            } catch (IllegalStateException expected) {
+                // An issued but unused receipt belongs to the revoked local authorization.
+            }
+            coreResponse.complete(oldPermit);
+            try {
+                pending.get(2, TimeUnit.SECONDS);
+                throw new AssertionError("an approval already pending at Stop received a fresh local authorization");
+            } catch (ExecutionException refused) {
+                check(refused.getCause() instanceof IllegalStateException, "late approval failed for the wrong reason");
+            }
+            check(fixture.core.opened.get() == 0, "a stopped first approval opened Realtime");
+            fixture.noEffects();
+
+            fixture.core.policy = GOOD_POLICY;
+            fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, COMMAND, OTHER, 2, 1, 2,
+                    Kind.LOOKUP, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+            fixture.core.authority = new Authority(GOOD_POLICY, new Session(COMMAND, DEVICE, KEY, CLIENT,
+                    Mode.LOOKUP, 2, "active", DRIVE.ends()), new Grant(OTHER, CLIENT, Mode.LOOKUP.scope, 2,
+                    GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
+            var fresh = fixture.approve(new Permit(Mode.LOOKUP, null, CLIENT, OTHER, 2, DRIVE.ends()));
+            fixture.gateway.open(fresh, fixture.recipient);
+            check(fixture.core.uploads.poll(2, TimeUnit.SECONDS) != null && fixture.ran.get() == 1,
+                    "freshly approved lookup did not recover in the unchanged Core generation");
         }
     }
 
@@ -467,7 +510,7 @@ public final class CommandGatewayTest {
                     new Grant(GRANT, CLIENT, "life.browser", 3, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
             fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 3, 1, 1,
                     Kind.SNAPSHOT, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
-            fixture.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3, DRIVE.ends()), fixture.recipient);
+            fixture.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3, DRIVE.ends()), fixture.recipient);
             check(fixture.core.uploads.poll(2, TimeUnit.SECONDS) != null,
                     "Core's re-enabled generation could not run its newly granted command");
         }
@@ -501,7 +544,7 @@ public final class CommandGatewayTest {
             fixture.gateway.checkStop();
             check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && !previous.active()
                     && !work.active().getAsBoolean(), "old work survived Stop after re-enable");
-            var current = fixture.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3L,
+            var current = fixture.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3L,
                     NOW.plusSeconds(30)), fixture.recipient);
             check(current.active(), "an enabled epoch was stopped along with the old one");
         }
@@ -530,7 +573,7 @@ public final class CommandGatewayTest {
                 fixture.result = new CompletableFuture<>();
                 fixture.core.commands = List.of(GOOD);
                 var drive = fixture.open();
-                var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2,
+                var lookup = fixture.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2,
                         NOW.plusSeconds(25)), fixture.recipient);
                 Work work = fixture.work.poll(2, TimeUnit.SECONDS);
                 check(work != null && work.active().getAsBoolean(), "test did not reach the kit");
@@ -560,7 +603,7 @@ public final class CommandGatewayTest {
             fixture.result = new CompletableFuture<>();
             fixture.core.commands = List.of(GOOD);
             var drive = fixture.open();
-            var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()),
+            var lookup = fixture.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()),
                     fixture.recipient);
             Work work = fixture.work.poll(2, TimeUnit.SECONDS);
             check(work != null, "test did not enter the kit");
@@ -732,7 +775,9 @@ public final class CommandGatewayTest {
                 return changeReceipt.apply(new SignedDeviceResult(context, bytes, new byte[] {1}));
             }, clock, rejections::add);
         }
-        CommandGateway.Window open() { return gateway.open(DRIVE, recipient); }
+        CommandGateway.AuthorizedPermit approve(Permit permit) { return gateway.beginAuthorization().complete(permit); }
+        CommandGateway.Window open(Permit permit, Recipient kit) { return gateway.open(approve(permit), kit); }
+        CommandGateway.Window open() { return open(DRIVE, recipient); }
         void refused(Refusal expected) throws InterruptedException {
             Refusal got = rejections.poll(2, TimeUnit.SECONDS);
             check(got == expected, "expected " + expected + ", got " + got);

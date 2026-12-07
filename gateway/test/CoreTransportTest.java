@@ -192,7 +192,7 @@ public final class CoreTransportTest {
             var fresh = new AtomicReference<CommandGateway.Window>();
             core.onInput = () -> {
                 phone.core.policy = new Policy(true, 3);
-                fresh.set(phone.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3, DRIVE.ends()),
+                fresh.set(phone.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 3, DRIVE.ends()),
                         phone.recipient));
             };
             AndroidLifeGateway.notifyCoreOfStop(core.core, binding, () -> connection);
