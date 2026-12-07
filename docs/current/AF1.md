@@ -18,7 +18,7 @@ The Kit pin is `9d09f43da7661edcf8a522626d61bbab47a26292`, the fetched `lemma-br
 
 The app calls the OS-F3 table/RPC contract with the signed-in owner token. It does not use a service credential, create a local grant, or substitute a fake Core. At inspected Core PR [#1991](https://github.com/Mymayankyadav/lemma/pull/1991), head `43f1291a7de39281cf7c493a85c843f06a858a0d`, session creation/state writes, `life_register_browser_attach` and `life_phone_decide_access` remain restricted. Unavailable operations show **This feature needs a Lemma update** and leave authority closed. Per Control, the unmerged Core dependency does not hold this wiring round.
 
-Canary accepts its separate Firebase Android client values through `CANARY_FCM_APPLICATION_ID`, `CANARY_FCM_API_KEY`, `CANARY_FCM_PROJECT_ID`, `CANARY_FCM_SENDER_ID`, or local `android/app/canary-firebase.properties` for a direct Gradle build. The staged builder receives the environment values. No credentials or client values were invented or committed. A named Firebase installation gives Life a separate token; registration refuses a collision with the timer token and binds the Life token to the enrolled A5 app device. Missing push configuration is reported in the browser UI and does not grant access. Active supervised windows also use Realtime.
+Canary accepts its separate Firebase Android client values through `CANARY_FCM_APPLICATION_ID`, `CANARY_FCM_API_KEY`, `CANARY_FCM_PROJECT_ID`, `CANARY_FCM_SENDER_ID`, or local `android/app/canary-firebase.properties` for a direct Gradle build. The staged builder receives the environment values. No credentials or client values were invented or committed. The values populate separate `LIFE_FCM_*` fields; Canary’s existing timer `FCM_*` fields remain blank. A named Firebase installation initializes directly from Life’s options without a default app or timer token; registration refuses a collision with an existing timer token and binds the Life token to the enrolled A5 app device. Missing push configuration is reported in the browser UI and does not grant access. Active supervised windows also use Realtime.
 
 ## Tests run
 
@@ -26,10 +26,11 @@ The final PR body records the exact head’s checks and fresh self-review rounds
 
 - The A6 gateway/Core transport/enrollment, A8 session/rule concurrency and A11 lookup host suites, including the new installed-runtime refusal and cancellation cases.
 - A5 exact-byte device-result verification with all 14 published Java/OpenSSL vectors.
-- The Kotlin command fence against the actual Kit `StepRunner` and `DriveRulePolicy`.
+- The Kotlin command fence against the actual Kit `StepRunner` and `DriveRulePolicy`. It also checks selected-page admission independently of AI rule permission: unknown-site reads and effects stay denied.
 - `node --test app/browser/session/test/build-wiring.test.mjs`: the actual staging archive contains all three members; current Kit preparation is reproducible and refuses source tampering.
 - Real API compilation of the pinned Kit core and shell against Gecko 145, Room and Android 36. Only generated Android `R` constants are substituted for this compile check.
 - Canary startup/FCM Java compiled against the real Firebase Messaging 24.1.0, Firebase Common 21.0.0, Play Services Tasks 18.0.1 and Basement 18.5.0 jars, checked against repository SHA-256 metadata. Generated BuildConfig/R and unchanged legacy host classes are compile-only substitutes; this is not an APK or a live delivery test.
+- The unchanged `DistributionIsolationTest` and new `LifeDistributionIsolationTest`: 3 JUnit tests pass for each of blank and configured Life BuildConfig fixtures, against the actual shipping Java classes and Firebase SDK.
 - A8/A11 instrumentation Java compilation, the existing gate/build-artifact tests, browser bridge tests, manifest checks, shell syntax and `git diff --check`.
 
 Local limitations: the environment has the JDK compiler module but lacks the `ct.sym` metadata required by `javac --release 17`, so Java verification uses `-source 17 -target 17` against API 36. The Gradle wrapper could not download its distribution (`Network is unreachable`); there is no complete Android SDK Build Tools installation or KVM. APK assembly, Gradle unit/lint and on-device fixture execution are therefore unrun locally. CI’s `pr-gate` compiles/checks the Canary variant through the Community `--checks` entry point. The requested full `e2e-check` smoke runs on the pushed head; that existing workflow checks the Community package and WebView origin, not AF1’s standalone native instrumentation fixtures. No live Core grant, FCM delivery or locked physical-phone result is claimed.
@@ -43,5 +44,9 @@ Control explicitly places findings outside this round’s wiring/diff here:
 - Core can omit the exact site’s signed rule receipt when a stricter group masks it. The phone keeps Blocked when the exact loosening proof is unavailable.
 - Current Kit built-in site defaults enumerate fixture origins; this host preserves the rule engine’s refusal of unknown sites and never adds permissive synthetic defaults or untrusted target classifications.
 - Live Life push delivery depends on the configured Canary Firebase project and Core. Core’s `command_pending` currently has a Realtime wake; the receiver accepts its specified FCM kind when delivered.
+
+The first wiring self-review’s five findings are fixed with regression coverage: owner-tap authority before queuing, retained attach review after notification focus loss, session admission independent of AI rules, isolated Life FCM configuration, and the instrumentation startup wait. The Kit patch files also pass whitespace checks without changing the applied source tree.
+
+The first full `e2e-check` on `1c9f886` stopped before native compilation at the unchanged web-artifact provenance download (`curl` HTTP error 22). The identical attestation request subsequently returned HTTP 200; the previous smoke run verified that same pinned release. Verification remains intact, and the revised head requests a new full check.
 
 The authorized Android wiring is complete; the explicit Core update-required state, current contract-pin refusal and local test limitations above are retained. Nothing left in this wiring round after the final checks and review recorded in the PR body.

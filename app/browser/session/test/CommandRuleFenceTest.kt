@@ -21,6 +21,9 @@ import org.lemma.browser.agent.ScrollDirection
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.agent.StepRunner
+import org.lemma.browser.agent.StepPermission
+import org.lemma.browser.rules.ActionClass
+import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Preset
 import org.lemma.browser.rules.RuleDefaults
 import org.lemma.browser.rules.RuleEngine
@@ -49,10 +52,30 @@ object CommandRuleFenceTest {
         val work = Work(command, claim, Permit(Mode.DRIVE, session, client, grant, 7, expires)) { live.get() }
         val fence = CommandRuleFence()
         val defaults = RuleDefaults.bundled()
-        val policy = fence.policy(RuleEngine(defaults), { origin, action ->
+        val engine = RuleEngine(defaults)
+        val policy = fence.policy(engine, { origin, action ->
             DriveRuleInputs(RuleRequest(owner.toString(), phone.toString(), session.toString(), defaults.revision,
                 origin, action, Preset.STANDARD), approvedInSetup = true)
         }) { null }
+
+        // Session setup and attach can succeed for an ordinary selected HTTPS page. That is not
+        // authority to bypass the pinned defaults: actual AI reads and steps remain denied.
+        val selectedPage = URI("https://example.com/owner-selected")
+        val selectedOrigin = checkNotNull(SessionPage.origin(selectedPage))
+        check(selectedOrigin.value == "https://example.com")
+        check(SessionPage.origin(URI("about:blank")) == null)
+        check(SessionPage.origin(URI("https://owner@example.com/")) == null)
+        val fixtureOrigin = checkNotNull(SessionPage.origin(URI("https://general.fixture.invalid/")))
+        fun read(origin: org.lemma.browser.rules.Origin) = RuleRequest(owner.toString(), phone.toString(),
+            session.toString(), defaults.revision, origin, ActionClass.READ, Preset.STANDARD)
+        check(engine.evaluate(read(selectedOrigin)) == Decision.BLOCKED)
+        check(engine.evaluate(read(fixtureOrigin)) == Decision.SESSION_ONLY)
+        fence.run(work) {
+            check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1", selectedPage)) == StepPermission.Block)
+            check(policy.evaluate(StepContext(DriveStep.Scroll(ScrollDirection.DOWN), "t1",
+                URI("https://general.fixture.invalid/"))) == StepPermission.Allow)
+            CompletableFuture.completedFuture(Unit)
+        }.join()
 
         val first = DriveStep.Scroll(ScrollDirection.DOWN)
         val second = DriveStep.Scroll(ScrollDirection.UP)

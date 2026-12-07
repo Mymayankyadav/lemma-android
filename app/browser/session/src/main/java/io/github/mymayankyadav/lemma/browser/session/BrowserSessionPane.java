@@ -165,11 +165,15 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             return;
         }
         if (!"attach".equals(request.flow())) return;
-        if (!host.mayApproveAttach(request)) {
-            Toast.makeText(activity, "Resume the session that created the attach code first.", Toast.LENGTH_SHORT).show();
-            return;
+        if (!host.requestAttach(request)) {
+            Toast.makeText(activity, "This attach request is unavailable.", Toast.LENGTH_SHORT).show();
+        } else if (!host.mayApproveAttach(request)) {
+            Toast.makeText(activity, "Resume the session to review this chat.", Toast.LENGTH_SHORT).show();
         }
-        if (setup != null) return;
+    }
+
+    @Override public void reviewAttach(AccessRequest request) {
+        if (!host.mayApproveAttach(request) || setup != null) return;
         var form = setupForm("Allow this chat to attach?");
         var client = new TextView(activity);
         client.setText(request.label());

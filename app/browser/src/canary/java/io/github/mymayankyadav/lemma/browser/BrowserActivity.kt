@@ -25,6 +25,7 @@ import io.github.mymayankyadav.lemma.browser.session.GeckoKitHistory
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway.BrowserBinding
+import io.github.mymayankyadav.lemma.browser.session.SessionPage
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
@@ -231,10 +232,10 @@ class BrowserActivity : Activity() {
         main.post {
             val policy = binding.policy
             val address = binding.address?.let { runCatching { URI(it) }.getOrNull() }
-            val origin = address?.let(BrowserSessionPolicy::origin)
+            val origin = address?.let(SessionPage::origin)
             val manual = browser
             if (!mayMount(current) || manual == null || openingGuard || guarded != null || address == null ||
-                origin == null || !policy.permitsRead(origin)
+                origin == null
             ) {
                 reply.completeExceptionally(IllegalStateException("This page is unavailable for a session"))
                 return@post
@@ -298,7 +299,7 @@ class BrowserActivity : Activity() {
         } else null
         val seat = GeckoKitSeat(this, runtime.runtime, runtime.pageMap, address, colors, policy.engine,
             policy::inputs, policy::classify, runtime.driveGuard, policy.audit,
-            { BrowserSessionPolicy.origin(it) == origin && policy.permitsRead(origin) },
+            { SessionPage.origin(it) == origin },
             { false }, { _, _ -> }, { if (guarded?.runtime === runtime) pane.stopSession() })
         val commands = GeckoKitCommands({ seat }, ::cancelGuarded, history) { guardMode == DriveMode.DRIVING }
         guarded = Guarded(reply, seat, runtime, commands)

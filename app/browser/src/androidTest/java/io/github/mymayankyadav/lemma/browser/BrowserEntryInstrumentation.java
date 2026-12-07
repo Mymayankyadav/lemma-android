@@ -64,7 +64,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         var activity = (BrowserActivity) startActivitySync(launcher);
         try {
-            awaitAddress(activity, "about:blank");
+            awaitUi(() -> find(activity.findViewById(android.R.id.content), ManualTabView.class,
+                    shell -> shell.isShown()) != null, "The cold browser did not mount its manual shell");
             awaitUi(() -> {
                 var pane = find(activity.findViewById(android.R.id.content), BrowserSessionPane.class, view -> true);
                 if (pane == null || !pane.visibleAndUnlocked()) return false;

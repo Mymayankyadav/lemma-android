@@ -38,6 +38,7 @@ public final class BrowserSessionHostTest {
     static final Setup SELECTION = new Setup(Mode.DRIVE, null, null, "Find a public document", "research", false);
 
     public static void main(String[] args) throws Exception {
+        attachNoticeSurvivesFocusLossAndExplicitResume();
         backgroundPausesAndRequiresOwnerResume();
         repeatedResumeDoesNotDuplicateTheRequest();
         failedResumeCanBeRetried();
@@ -299,6 +300,25 @@ public final class BrowserSessionHostTest {
             fake.attachReply.complete(fake.attachGrant);
             check(fake.attachApprovalSucceeded && differentGrant.get().status().equals("refused")
                     && expectedGrant.get().status().equals("done"), "the pending command did not check the returned grant");
+        }
+    }
+
+    private static void attachNoticeSurvivesFocusLossAndExplicitResume() throws Exception {
+        try (Fixture fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            var request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Exact notified chat", Mode.DRIVE,
+                    "attach", SID, List.of(), "", 15, NOW.plusSeconds(120));
+            fake.visible = false;
+            fake.host.pause(Pause.BACKGROUND);
+            fake.visible = true;
+            check(fake.host.requestAttach(request) && fake.reviewedAttach == null,
+                    "notification shade must leave the exact request waiting for explicit resume");
+            fake.host.resume();
+            check(fake.reviewedAttach == request && !fake.attachApprovalSucceeded,
+                    "resuming lost or automatically approved the notified attach request");
+            fake.host.approveAttach(fake.reviewedAttach);
+            check(fake.attachApprovalSucceeded, "the original notification could not complete after explicit resume");
         }
     }
 
@@ -689,6 +709,7 @@ public final class BrowserSessionHostTest {
         boolean updateCanResume;
         int resumeCalls, startCalls, cancelPendingCalls, connectCalls, screenOnCalls;
         int needsUpdateCalls, attachNeedsUpdateCalls, attachApprovalCalls;
+        AccessRequest reviewedAttach;
         UUID approvedRequest, approvedClient, approvedSession;
         final UUID attachGrant = UUID.randomUUID();
         CompletableFuture<UUID> attachReply = CompletableFuture.completedFuture(attachGrant);
@@ -762,6 +783,7 @@ public final class BrowserSessionHostTest {
             attachApprovalSucceeded = approved;
         }
         public void attachNeedsUpdate() { attachNeedsUpdateCalls++; }
+        public void reviewAttach(AccessRequest request) { reviewedAttach = request; }
         public void paused(Pause reason) { paused = reason; }
         public void idle() { idle = true; }
         public void unavailable(boolean canResume) {

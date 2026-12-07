@@ -8,6 +8,8 @@ import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Started
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.UpdateRequired
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
+import io.github.mymayankyadav.lemma.gateway.OwnerIntentFence
+import java.util.function.BooleanSupplier
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.BrowserWindow
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
@@ -53,13 +55,15 @@ internal class InstalledBrowserGateway(
 
     override fun start(setup: Setup): CompletableFuture<Started> {
         val address = selectedAddress()
+        val gateway = try { runtime() } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
+        val intent = try { gateway.beginOwnerIntent() } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
         val request = attempt.incrementAndGet()
-        return prepare(request) {
-            val gateway = runtime()
+        return prepare(request, intent) {
+            check(intent.asBoolean)
             val connection = gateway.connect()
             lastConnection = connection
             check(current(request))
-            val authorization = connection.commands().beginAuthorization()
+            val authorization = connection.commands().beginAuthorization(intent)
             check(current(request))
             val window = gateway.startBrowser(connection, authorization, setup.mode(), setup.request(), setup.client(),
                 setup.task(), setup.preset(), setup.history())
@@ -68,11 +72,13 @@ internal class InstalledBrowserGateway(
     }
 
     override fun resume(paused: Started): CompletableFuture<Started> {
+        val previous = try { binding(paused.permit()) } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
+        val intent = try { previous.gateway.beginOwnerIntent() } catch (failure: Exception) { return CompletableFuture.failedFuture(failure) }
         val request = attempt.incrementAndGet()
-        return prepare(request) {
-            val previous = binding(paused.permit())
+        return prepare(request, intent) {
+            check(intent.asBoolean)
             check(current(request) && previous.gateway.current(previous.connection))
-            val authorization = previous.connection.commands().beginAuthorization()
+            val authorization = previous.connection.commands().beginAuthorization(intent)
             check(current(request))
             val window = previous.gateway.resumeBrowser(previous.connection, authorization, previous.window)
             bind(previous.gateway, previous.connection, window, previous.setup, previous.address)
@@ -134,8 +140,8 @@ internal class InstalledBrowserGateway(
         worker.shutdown()
     }
 
-    private fun prepare(request: Long, load: () -> BrowserBinding): CompletableFuture<Started> =
-        CompletableFuture.supplyAsync({ access(load) }, worker).thenCompose { prepared ->
+    private fun prepare(request: Long, intent: BooleanSupplier, load: () -> BrowserBinding): CompletableFuture<Started> =
+        OwnerIntentFence.submit(intent, worker) { access(load) }.thenCompose { prepared ->
             val isCurrent = { current(request) && prepared.window.approval().current() }
             try {
                 check(isCurrent())

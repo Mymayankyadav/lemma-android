@@ -87,6 +87,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         void unavailable(boolean canResume);
         default void needsUpdate(boolean canResume) { unavailable(canResume); }
         default void attachNeedsUpdate() { attachApproval(false); }
+        default void reviewAttach(AccessRequest request) {}
     }
 
     @FunctionalInterface
@@ -111,6 +112,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private long attempt;
     private Started running;
     private Started paused;
+    private AccessRequest pendingAttachRequest;
     private Lease subscription;
     private AutoCloseable expiry;
     private AutoCloseable hideAttach;
@@ -250,6 +252,9 @@ public final class BrowserSessionHost implements AutoCloseable {
                 surface.attach(started.attach());
                 hideAttach = after(started.attach().expires(), () -> surface.attach(null));
             }
+            if (pendingAttachRequest != null && mayApproveAttach(pendingAttachRequest)) {
+                surface.reviewAttach(pendingAttachRequest);
+            }
         } catch (RuntimeException unavailable) {
             pause(Pause.BACKGROUND);
             surface.unavailable(paused != null && clock.instant().isBefore(permit.ends()));
@@ -332,6 +337,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         starting = false;
         resuming = false;
         paused = null;
+        pendingAttachRequest = null;
         try {
             // The account-wide revocation must see the browser lease before it is released.
             gateway.stop();
@@ -359,6 +365,20 @@ public final class BrowserSessionHost implements AutoCloseable {
                 && approvals.allows(running.permit());
     }
 
+    /** Retain the authenticated notification through focus loss and explicit owner resume. */
+    public boolean requestAttach(AccessRequest request) {
+        var session = running != null ? running : paused;
+        if (closed || session == null || session.attach() == null || attachConsumed || approvedAttachGrant != null
+                || !"attach".equals(request.flow()) || request.mode() != session.permit().mode()
+                || !session.permit().session().equals(request.session())
+                || !clock.instant().isBefore(request.expires()) || !clock.instant().isBefore(session.attach().expires())) {
+            return false;
+        }
+        pendingAttachRequest = request;
+        if (mayApproveAttach(request)) surface.reviewAttach(request);
+        return true;
+    }
+
     public boolean mayApproveAttach(AccessRequest request) {
         Started current = running;
         if (closed || attachApproval != null || approvedAttachGrant != null || current == null || current.attach() == null) {
@@ -372,6 +392,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     /** Confirms an unfamiliar chat against the original attach session, without starting a new session. */
     public void approveAttach(AccessRequest request) {
         if (!mayApproveAttach(request)) return;
+        pendingAttachRequest = null;
         Started current = running;
         var pending = new CompletableFuture<UUID>();
         attachApproval = pending;

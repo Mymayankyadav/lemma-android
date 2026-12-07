@@ -24,7 +24,6 @@ import org.lemma.browser.rules.RuleScope
 import org.lemma.browser.rules.ScopedRule
 import java.net.URI
 import java.time.Clock
-import java.util.Locale
 import java.util.UUID
 
 /** Binds A8's verified rule snapshot to the Kit's exact owner, phone, session and preset. */
@@ -95,12 +94,7 @@ internal class BrowserSessionPolicy private constructor(
                 BrowserRuleSnapshot.load(gateway, connection, session, stores), journal)
         }
 
-        fun origin(uri: URI): Origin? {
-            if (uri.scheme != "https" || uri.rawUserInfo != null) return null
-            val host = uri.host?.lowercase(Locale.ROOT) ?: return null
-            val port = if (uri.port == -1 || uri.port == 443) "" else ":${uri.port}"
-            return Origin.parse("https://$host$port")
-        }
+        fun origin(uri: URI): Origin? = SessionPage.origin(uri)
     }
 }
 

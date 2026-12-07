@@ -12,7 +12,7 @@ diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.k
 @@ -167,6 +168,21 @@
          return SelectedTab(page.tabId ?: return null, page.location ?: return null)
      }
- 
+
 +    /** Load an Android link using the ordinary personal-tab navigation rules. */
 +    fun openExternalAddress(address: String) {
 +        val target = webAddress(address)?.toASCIIString() ?: return
@@ -38,7 +38,7 @@ diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.k
 -        attached?.browser?.navigate(target)
 +        attached?.navigateTo(target)
      }
- 
+
      private fun editingAddress() = address.hasFocus() || ask.actions.hasFocus()
 @@ -554,6 +570,14 @@
          var title: String = resources.getString(R.string.tab_loading)
@@ -52,12 +52,12 @@ diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.k
 +            canReuseStartPage = false
 +            opened.navigate(address)
 +        }
- 
+
          fun open(): BrowserPage? = try {
              val page = if (privateMode) {
 @@ -575,6 +599,7 @@
          }
- 
+
          override fun onLocation(location: String) {
 +            if (location != startPage) canReuseStartPage = false
              val address = geckoWebAddress(location)?.toASCIIString()
