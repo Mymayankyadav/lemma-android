@@ -5,8 +5,11 @@ import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.TargetKind;
 import io.github.mymayankyadav.lemma.gateway.keys.PolicyEditVerifier;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
+import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -20,6 +23,20 @@ import java.util.function.Function;
 
 /** Imports authenticated Core rule changes for the Kit. The Kit evaluates the resulting policy. */
 public final class RuleStore {
+    // Share observations by monitor identity without retaining retired stores.
+    private static final List<StorageObservation> OBSERVATIONS = new ArrayList<>();
+
+    static final class Observation {
+        private Observation() {}
+    }
+
+    private static final class StorageObservation extends WeakReference<Object> {
+        // Accessed only while holding the backing store's transaction monitor.
+        private Observation current = new Observation();
+
+        private StorageObservation(Object monitor) { super(monitor); }
+    }
+
     public record Key(TargetKind kind, String target, Action action, UUID session) {
         public Key {
             Objects.requireNonNull(kind);
@@ -67,6 +84,7 @@ public final class RuleStore {
     private final Enrollment enrollment;
     private final PermanentRules persistence;
     private final Object storageLock;
+    private final StorageObservation observation;
     private final Clock clock;
     private final Function<Key, Decision> baseline;
     private final Consumer<Rejected> audit;
@@ -81,8 +99,27 @@ public final class RuleStore {
         this.baseline = Objects.requireNonNull(baseline);
         this.audit = Objects.requireNonNull(audit);
         storageLock = Objects.requireNonNull(persistence.transactionLock());
+        observation = observationFor(storageLock);
         synchronized (storageLock) {
             rows = loadPermanent();
+        }
+    }
+
+    private static StorageObservation observationFor(Object monitor) {
+        synchronized (OBSERVATIONS) {
+            OBSERVATIONS.removeIf(storage -> storage.get() == null);
+            for (var storage : OBSERVATIONS) {
+                if (storage.get() == monitor) return storage;
+            }
+            var storage = new StorageObservation(monitor);
+            OBSERVATIONS.add(storage);
+            return storage;
+        }
+    }
+
+    Observation observe() {
+        synchronized (storageLock) {
+            return observation.current;
         }
     }
 
@@ -95,18 +132,19 @@ public final class RuleStore {
 
     public void importEdits(List<Edit> edits) {
         synchronized (storageLock) {
-            importEdits(session, edits);
+            applyEdits(session, edits, false);
         }
     }
 
-    Map<Key, Row> importSnapshot(UUID session, List<Edit> edits) {
+    Map<Key, Row> importSnapshot(Observation beforeFetch, UUID session, List<Edit> edits) throws IOException {
         synchronized (storageLock) {
-            importEdits(session, edits);
+            if (beforeFetch != observation.current) throw new IOException("Browser policy changed during the rules fetch");
+            applyEdits(session, edits, true);
             return Collections.unmodifiableMap(rows);
         }
     }
 
-    private void importEdits(UUID session, List<Edit> edits) {
+    private void applyEdits(UUID session, List<Edit> edits, boolean acceptedSnapshot) {
         // Re-read and verify against durable state under the same lock as the replacement.
         Map<Key, Row> updated = loadPermanent();
         if (Objects.equals(this.session, session)) {
@@ -115,6 +153,7 @@ public final class RuleStore {
             });
         }
         boolean permanentChanged = false;
+        boolean accepted = acceptedSnapshot;
         for (Edit edit : edits) {
             Key key = edit.key();
             if (key.session() != null && !key.session().equals(session)) {
@@ -123,7 +162,10 @@ public final class RuleStore {
             }
             Row current = updated.get(key);
             Decision prior = current == null ? base(key) : current.decision();
-            if (current != null && edit.decision() == prior) continue;
+            if (current != null && edit.decision() == prior) {
+                accepted = true;
+                continue;
+            }
             Set<String> revisions = current == null ? Collections.emptySet() : current.signedRevisions();
             if (edit.decision().ordinal() > prior.ordinal()) {
                 Refusal failure = checkProof(edit, prior, revisions);
@@ -135,8 +177,11 @@ public final class RuleStore {
                 revisions.add(edit.revision());
             }
             updated.put(key, new Row(edit.decision(), revisions));
+            accepted = true;
             if (key.session() == null) permanentChanged = true;
         }
+        // A repeated Block still supersedes snapshots already in flight.
+        if (accepted) observation.current = new Observation();
         if (permanentChanged) {
             Map<Key, Row> permanent = new HashMap<>(updated);
             permanent.keySet().removeIf(key -> key.session() != null);

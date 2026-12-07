@@ -37,14 +37,30 @@ public final class BrowserRuleSnapshot {
 
     public String revision() { return revision; }
 
+    @FunctionalInterface
+    interface RulesFetch {
+        AndroidLifeGateway.RulesSnapshot read() throws IOException;
+    }
+
     /** Fetch off the activity thread before handing the policy to the Kit. */
     public static BrowserRuleSnapshot load(AndroidLifeGateway gateway, AndroidLifeGateway.Connection connection,
             UUID session, RuleStore store) throws IOException {
-        return importPolicy(gateway.rules(connection), session, connection.defaultsRevision(), store);
+        return load(() -> gateway.rules(connection), session, connection.defaultsRevision(), store);
+    }
+
+    static BrowserRuleSnapshot load(RulesFetch fetch, UUID session, String defaultsRevision, RuleStore store)
+            throws IOException {
+        var beforeFetch = store.observe();
+        return importPolicy(fetch.read(), session, defaultsRevision, store, beforeFetch);
     }
 
     static BrowserRuleSnapshot importPolicy(AndroidLifeGateway.RulesSnapshot response, UUID session,
             String defaultsRevision, RuleStore store) throws IOException {
+        return load(() -> response, session, defaultsRevision, store);
+    }
+
+    private static BrowserRuleSnapshot importPolicy(AndroidLifeGateway.RulesSnapshot response, UUID session,
+            String defaultsRevision, RuleStore store, RuleStore.Observation beforeFetch) throws IOException {
         try {
             var policy = response.policy();
             var revision = text(policy, "revision");
@@ -68,7 +84,7 @@ public final class BrowserRuleSnapshot {
                 readEdits(edits, row.getJSONArray("permanent"), kind, target, null);
                 if (session != null) readEdits(edits, row.getJSONArray("session"), kind, target, session);
             }
-            return new BrowserRuleSnapshot(store.importSnapshot(session, edits), session, revision, groups);
+            return new BrowserRuleSnapshot(store.importSnapshot(beforeFetch, session, edits), session, revision, groups);
         } catch (JSONException | RuntimeException malformed) {
             throw new IOException("Invalid browser rule snapshot", malformed);
         }

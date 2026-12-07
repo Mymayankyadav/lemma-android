@@ -172,11 +172,12 @@ public final class BrowserSessionHostTest {
             // This receipt was approved before Stop, but Android has not started its service yet.
             var queuedLookup = new Permit(Mode.LOOKUP, null, UUID.randomUUID(), UUID.randomUUID(), 7,
                     NOW.plusSeconds(900));
+            var approvedLookup = commands.beginAuthorization().complete(queuedLookup);
             fake.host.stop();
             check(!commands.hasWindows() && !fake.connected && !fake.keepOn && fake.idle && fake.kitStopped,
                     "owner Stop left the supervised seat active");
             try {
-                commands.open(queuedLookup, new Recipient() {
+                commands.open(approvedLookup, new Recipient() {
                     public CompletableFuture<Outcome> run(Work work) {
                         throw new AssertionError("A stopped approval must never reach the Kit");
                     }
@@ -184,7 +185,7 @@ public final class BrowserSessionHostTest {
                 });
                 throw new AssertionError("a queued same-epoch lookup receipt reopened after owner Stop");
             } catch (IllegalStateException expected) {
-                // Stop must remember the epoch even when this was the only active window and Core is offline.
+                // Stop must invalidate the original approval even when no active window remains and Core is offline.
             }
         }
     }
@@ -641,6 +642,7 @@ public final class BrowserSessionHostTest {
         boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped, expectsUnavailable, sawUnavailable;
         boolean canRetry, stopOnConnect, leasePaused;
         CommandGateway nativeGateway;
+        CommandGateway.AuthorizedPermit nativeApproval;
         boolean stopThrowsAfterRevocation;
         boolean visible = true;
         int resumeCalls, startCalls;
@@ -655,6 +657,13 @@ public final class BrowserSessionHostTest {
 
         public CompletableFuture<Started> start(Setup selection) {
             startCalls++;
+            if (nativeGateway != null) {
+                var authorization = nativeGateway.beginAuthorization();
+                return started.thenApply(receipt -> {
+                    if (receipt != null) nativeApproval = authorization.complete(receipt.permit());
+                    return receipt;
+                });
+            }
             return started;
         }
         public CompletableFuture<Started> resume(Started paused) {
@@ -671,7 +680,11 @@ public final class BrowserSessionHostTest {
         public Lease connect(Permit permit, Recipient recipient) {
             this.recipient = recipient;
             connected = true;
-            var window = nativeGateway == null ? null : nativeGateway.open(permit, recipient);
+            if (nativeGateway != null) {
+                check(nativeApproval != null && nativeApproval.permit().equals(permit),
+                        "the browser used another approval receipt");
+            }
+            var window = nativeGateway == null ? null : nativeGateway.open(nativeApproval, recipient);
             if (stopOnConnect) recipient.stopped();
             return new Lease() {
                 public void pause() {

@@ -4,8 +4,11 @@ import android.content.SharedPreferences;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.Scope;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.TargetKind;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.RulesSnapshot;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
@@ -22,7 +25,14 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** Real Android rule serialization, two independent stores, and real A9 signatures. */
 public final class RuleStoreConcurrencyTest {
@@ -34,6 +44,8 @@ public final class RuleStoreConcurrencyTest {
         unrelatedWritesPreserveTightenings();
         staleWriterCannotEraseConsumedReceipts();
         staleProofUsesTheLatestPersistedPrior();
+        delayedSnapshotCannotUndoAnObservedBlock(true);
+        delayedSnapshotCannotUndoAnObservedBlock(false);
         System.out.println("A8_RULE_STORE_CONCURRENCY_PASS");
     }
 
@@ -79,6 +91,78 @@ public final class RuleStoreConcurrencyTest {
                 "a proof for an obsolete prior decision undid another store's tightening");
         check(fixture.refusals.stream().anyMatch(row -> row.reason() == RuleStore.Refusal.INVALID_PROOF),
                 "proof verification did not bind the current persisted prior");
+    }
+
+    private static void delayedSnapshotCannotUndoAnObservedBlock(boolean coreUpdate) throws Exception {
+        var fixture = new Fixture(ignored -> Decision.BLOCKED);
+        var reader = fixture.open();
+        var writer = fixture.open();
+        writer.importEdits(List.of(block(X)));
+        String defaults = fixture.enrollment.defaultsRevision();
+        var old = snapshot("f".repeat(64), defaults, fixture.proof(Decision.BLOCKED, Decision.ALLOW, "a".repeat(64)));
+        var current = snapshot("0".repeat(64), defaults, block(X));
+        var fetching = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var delayed = new CompletableFuture<BrowserRuleSnapshot>();
+        new Thread(() -> {
+            try {
+                delayed.complete(BrowserRuleSnapshot.load(() -> {
+                    fetching.countDown();
+                    try {
+                        if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("Timed out waiting for the later update");
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(interrupted);
+                    }
+                    return old;
+                }, null, defaults, reader));
+            } catch (Exception | AssertionError failed) {
+                delayed.completeExceptionally(failed);
+            }
+        }, "delayed-rule-snapshot").start();
+
+        check(fetching.await(5, TimeUnit.SECONDS), "The old Core snapshot read did not start");
+        try {
+            if (coreUpdate) {
+                var newer = BrowserRuleSnapshot.load(() -> current, null, defaults, writer);
+                check(newer.scoped(X.target(), Action.READ, false) == Decision.BLOCKED,
+                        "The newer Core snapshot did not retain the block");
+            } else {
+                writer.importEdits(List.of(block(X)));
+            }
+        } finally {
+            release.countDown();
+        }
+
+        try {
+            delayed.get(5, TimeUnit.SECONDS);
+            throw new AssertionError("A delayed signed Allow was accepted after a newer Block observation");
+        } catch (ExecutionException refused) {
+            check(refused.getCause() instanceof IOException stale
+                    && "Browser policy changed during the rules fetch".equals(stale.getMessage()),
+                    "The delayed fetch failed for an unrelated reason");
+        }
+        check(reader.decision(X) == Decision.BLOCKED && fixture.open().decision(X) == Decision.BLOCKED,
+                "The stale snapshot changed the live or reopened rule");
+        var retry = BrowserRuleSnapshot.load(() -> current, null, defaults, reader);
+        check(retry.scoped(X.target(), Action.READ, false) == Decision.BLOCKED,
+                "Retrying with a fresh observation did not preserve the effective block");
+    }
+
+    private static RulesSnapshot snapshot(String revision, String defaults, RuleStore.Edit edit) throws JSONException {
+        var choice = new JSONObject().put("action", edit.key().action().wireName())
+                .put("decision", edit.decision().wireName()).put("scopedDecision", edit.decision().wireName())
+                .put("unsigned", edit.statement() == null);
+        if (edit.statement() != null) {
+            var proof = new JSONObject().put("statement", new String(edit.statement(), StandardCharsets.US_ASCII))
+                    .put("signatureBase64", edit.signature());
+            choice.put("policyEdit", proof).put("acceptedAt", edit.acceptedAt().toString());
+        }
+        var site = new JSONObject().put("kind", "site").put("target", edit.key().target())
+                .put("permanent", new JSONArray().put(choice));
+        var policy = new JSONObject().put("revision", revision).put("defaultsRevision", defaults)
+                .put("targets", new JSONArray().put(site));
+        return new RulesSnapshot(policy, new JSONArray());
     }
 
     private static RuleStore.Key key(String origin) {
