@@ -68,6 +68,16 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         await(() -> stop.stops.get() == 1 && stop.closed.get() == 1
                 && notification(notices, "lemma.lookup.window", null) == null, "Stop did not close the service window");
 
+        var dismissed = new FakePhone(60, false);
+        openFromNotification(app, notices, dismissed);
+        var shown = notification(notices, "lemma.lookup.window", null);
+        check(shown != null && shown.getNotification().deleteIntent != null,
+                "Dismissing the notification does not stop the window");
+        shown.getNotification().deleteIntent.send();
+        await(() -> dismissed.stops.get() == 1 && dismissed.closed.get() == 1
+                && notification(notices, "lemma.lookup.window", null) == null,
+                "Dismissal left a window with no owner-visible Stop");
+
         var expires = new FakePhone(8, false);
         openFromNotification(app, notices, expires);
         await(() -> expires.closed.get() == 1 && notification(notices, "lemma.lookup.window", null) == null,
@@ -79,6 +89,8 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
         runOnMainSync(() -> LookupService.install(fake));
         ActivityMonitor monitor = addMonitor(LookupApprovalActivity.class.getName(), null, false);
         runOnMainSync(() -> LookupService.notifyRequest(app, fake.request));
+        await(() -> notification(notices, "lemma.lookup.requests", fake.request.id().toString()) != null,
+                "The lookup request notification was not posted");
         var requested = notification(notices, "lemma.lookup.requests", fake.request.id().toString());
         check(requested != null, "The lookup request notification was not posted");
         PendingIntent review = requested.getNotification().contentIntent;

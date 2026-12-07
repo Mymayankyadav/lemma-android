@@ -85,6 +85,12 @@ public final class LookupService extends Service {
         if (manager == null || !manager.areNotificationsEnabled()) return false;
         manager.createNotificationChannel(new NotificationChannel(WINDOW_CHANNEL, "Active lookup",
                 NotificationManager.IMPORTANCE_LOW));
+        return canShowStop(context);
+    }
+
+    private static boolean canShowStop(Context context) {
+        var manager = context.getSystemService(NotificationManager.class);
+        if (manager == null || !manager.areNotificationsEnabled()) return false;
         var channel = manager.getNotificationChannel(WINDOW_CHANNEL);
         return channel != null && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
@@ -163,7 +169,7 @@ public final class LookupService extends Service {
             grant = approved;
             window = new LookupWindow(approved.approval(), approved.transport(), approved.recipes(),
                     approved.pinnedLookupV2(), Clock.systemUTC(), SystemClock::elapsedRealtime,
-                    () -> approved.current().getAsBoolean() && unlocked(this), () -> main.post(() -> {
+                    () -> approved.current().getAsBoolean() && canShowStop(this) && unlocked(this), () -> main.post(() -> {
                         if (running.equals(windowId)) finishWindow();
                     }));
             Notification notification = notification();
@@ -188,6 +194,10 @@ public final class LookupService extends Service {
         events.addAction(Intent.ACTION_SCREEN_OFF);
         events.addAction(Intent.ACTION_USER_PRESENT);
         events.addAction(Intent.ACTION_TIME_CHANGED);
+        if (Build.VERSION.SDK_INT >= 28) {
+            events.addAction(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED);
+            events.addAction(NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED);
+        }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(display, events, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(display, events);
         registered = true;
@@ -211,6 +221,7 @@ public final class LookupService extends Service {
                 .setOngoing(true)
                 .setPublicVersion(publicNote)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setDeleteIntent(action)
                 .addAction(new Notification.Action.Builder(null, "Stop", action).build())
                 .build();
     }
@@ -230,8 +241,11 @@ public final class LookupService extends Service {
     private void expire() {
         main.removeCallbacks(timer);
         if (window == null) return;
-        if (grant == null || !grant.current().getAsBoolean() || window.remainingMillis() == 0) finishWindow();
-        else main.postDelayed(timer, window.remainingMillis());
+        if (grant == null || !grant.current().getAsBoolean() || !canShowStop(this) || window.remainingMillis() == 0) {
+            finishWindow();
+        } else {
+            main.postDelayed(timer, window.remainingMillis());
+        }
     }
 
     private void finishWindow() {
