@@ -14,6 +14,7 @@ public final class SmsCodeExtractor {
     private static final String REFERENCE_LABEL = "(?:awb|booking|invoice|order|package|parcel|pnr|ref(?:erence)?"
             + "|shipment|ticket|tracking|train|transaction|ट्रेन|टिकट|बुकिंग|ऑर्डर|पैकेज|पार्सल|खेप|संदर्भ)";
     private static final String NUMBER_ABBREVIATION = "(?:no|नं)";
+    private static final String ABBREVIATED_REFERENCE = REFERENCE_LABEL + "\\h+" + NUMBER_ABBREVIATION + "\\.\\h*\\p{Nd}+";
     private static final String OTHER_CODE_TYPE = "(?:area|country|coupon|discount|error|hsn|ifsc|postal(?:\\h+pin)?"
             + "|product|promo|referral|upi\\h+pin|zip|कूपन|छूट|डाक(?:\\h+पिन)?|यूपीआई\\h+पिन|उत्पाद)";
     private static final int IGNORE_CASE = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
@@ -36,11 +37,14 @@ public final class SmsCodeExtractor {
     private static final Pattern OTHER_UNIT = Pattern.compile("\\h*(?:₹|(?:inr|rs|rupees?|usd|mins?|minutes?|"
             + "hours?|रुपये|रुपए|मिनट|घंटे)(?!" + LETTER + "))", IGNORE_CASE);
     private static final Pattern DIGITS = Pattern.compile("\\p{Nd}+");
-    // Periods inside amounts or immediately before a labeled reference are not sentence breaks.
+    // Only the last alternative captures a break. The first two match periods inside an amount.
     private static final Pattern SENTENCE_PUNCTUATION = Pattern.compile("(?<=\\p{Nd})\\.(?=\\p{Nd})"
-            + "|(?<![\\p{L}\\p{M}\\p{N}_])(?:" + RUPEE_ABBREVIATION + "|" + REFERENCE_LABEL
-            + "\\h+" + NUMBER_ABBREVIATION + ")\\.(?=\\h*\\p{Nd})"
+            + "|(?<![\\p{L}\\p{M}\\p{N}_])" + RUPEE_ABBREVIATION + "\\.(?=\\h*\\p{Nd})"
             + "|([.!?;।॥])", IGNORE_CASE);
+    // Cross a reference abbreviation only when the whole clause identifies the candidate as the code.
+    private static final Pattern CODE_AFTER_REFERENCE = Pattern.compile(
+            "\\h+(?:for\\h+(?:(?:your|the|this)\\h+)?" + ABBREVIATED_REFERENCE + "\\h+is\\h*[:=]?\\h*"
+            + "|" + ABBREVIATED_REFERENCE + "\\h+के\\h+लिए\\h+(?=\\p{Nd}+\\h+है(?!" + LETTER + ")))", IGNORE_CASE);
     // A code on the immediately following line can follow a complete instruction.
     // Never cross an arbitrary sentence or accept a labelled reference number as that code.
     private static final Pattern NEXT_CODE_LINE = Pattern.compile("[^\\r\\n.!?;।॥\\p{Nd}]*[.!?।॥]\\h*\\R\\h*");
@@ -74,6 +78,7 @@ public final class SmsCodeExtractor {
         var payment = PAYMENT_ON_CARD.matcher(message);
         var units = OTHER_UNIT.matcher(message);
         var punctuation = SENTENCE_PUNCTUATION.matcher(message).useTransparentBounds(true);
+        var afterReference = CODE_AFTER_REFERENCE.matcher(message).useTransparentBounds(true);
         Span best = null;
         long bestDistance = Long.MAX_VALUE;
         boolean ambiguous = false;
@@ -95,7 +100,8 @@ public final class SmsCodeExtractor {
                 int gapEnd = Math.max(start, cue.start);
                 // An OTP mention in another sentence is not evidence that these digits are a code.
                 if (crossesSentence(punctuation, gapStart, gapEnd)
-                        && !explicitNextLine(message, cue, start, end)) continue;
+                        && !explicitNextLine(message, cue, start, end)
+                        && (cue.end >= start || !afterReference.region(cue.end, start).matches())) continue;
                 long distance = gapEnd - gapStart;
                 if (distance < bestDistance) {
                     best = new Span(start, end);

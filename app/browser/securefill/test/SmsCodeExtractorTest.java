@@ -85,6 +85,12 @@ public final class SmsCodeExtractorTest {
         absent("unlabelled number after an OTP sentence", "The OTP is in the app. Contact us on 482910.");
         absent("order number abbreviation does not connect separate sentences",
                 "The OTP is in the app. Order no. 902847: call 482910.");
+        absent("an abbreviated order number does not make a support number a code",
+                "OTP already sent for order no. 902847: call 482910 for help.");
+        absent("an abbreviated order number does not make a contact number a code",
+                "Your OTP was sent for order no. 902847, contact us at 482910.");
+        absent("a Hindi order number does not make a following call instruction a code",
+                "ओटीपी ऑर्डर नं. ९०२८४७ के लिए ४८२९१० पर कॉल करें।");
         absent("unlabelled number after a real sentence break following a decimal amount",
                 "The OTP is in your bank app for Rs. 1,999.00. Contact us on 482910.");
         absent("PIN in the same sentence as an amount and an OTP mention",
