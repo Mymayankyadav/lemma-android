@@ -7,6 +7,7 @@ import io.github.mymayankyadav.lemma.gateway.keys.PolicyEditVerifier;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +26,11 @@ public final class RuleStore {
         }
     }
 
-    public record Edit(Key key, Decision decision, String revision, byte[] statement, String signature) {
+    public record Edit(Key key, Decision decision, String revision, byte[] statement, String signature,
+            Instant acceptedAt) {
+        public Edit(Key key, Decision decision, String revision, byte[] statement, String signature) {
+            this(key, decision, revision, statement, signature, null);
+        }
         public Edit {
             Objects.requireNonNull(key);
             Objects.requireNonNull(decision);
@@ -92,7 +97,7 @@ public final class RuleStore {
             }
             Row current = updated.get(key);
             Decision prior = current == null ? base(key) : current.decision();
-            if (edit.decision() == prior) continue;
+            if (current != null && edit.decision() == prior) continue;
             String signedRevision = current == null ? null : current.signedRevision();
             if (edit.decision().ordinal() > prior.ordinal()) {
                 Refusal failure = checkProof(edit, prior, signedRevision);
@@ -130,7 +135,14 @@ public final class RuleStore {
         var expected = new PolicyEditVerifier.Expected(enrollment.keyId(), enrollment.ownerId(), enrollment.phoneId(),
                 revision, enrollment.defaultsRevision(), key.kind(), key.target(), key.action(), Scope.PERMANENT,
                 prior, edit.decision());
-        return PolicyEditVerifier.verify(expected, enrollment.spki(), edit.statement(), edit.signature(),
-                clock.instant().getEpochSecond()) ? null : Refusal.INVALID_PROOF;
+        Instant now = clock.instant();
+        Instant checkedAt = edit.acceptedAt() == null ? now : edit.acceptedAt();
+        return !checkedAt.isAfter(now) && PolicyEditVerifier.verify(expected, enrollment.spki(), edit.statement(),
+                edit.signature(), checkedAt.getEpochSecond()) ? null : Refusal.INVALID_PROOF;
+    }
+
+    synchronized Decision scopedDecision(Key key) {
+        Row row = rows.get(key);
+        return row == null ? null : row.decision();
     }
 }

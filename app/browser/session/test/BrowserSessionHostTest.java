@@ -6,6 +6,7 @@ import static io.github.mymayankyadav.lemma.gateway.CommandGateway.*;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.Scope;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.TargetKind;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action;
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import java.security.KeyPairGenerator;
@@ -24,6 +25,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 public final class BrowserSessionHostTest {
     static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
@@ -36,7 +38,9 @@ public final class BrowserSessionHostTest {
         backgroundPausesAndRequiresOwnerResume();
         attachFlowAgainstFakeGateway();
         lateStartDoesNotConnect();
+        commandExpiryStopsTheKit();
         importedLooseningRequiresThePhonesProof();
+        coreGroupProofDoesNotAuthorizeAnUnrelatedSite();
         System.out.println("A8_SESSION_PASS");
     }
 
@@ -100,8 +104,25 @@ public final class BrowserSessionHostTest {
             fake.visible = false;
             fake.host.pause(Pause.BACKGROUND);
             fake.started.complete(STARTED);
-            check(!fake.connected && fake.line == null && fake.markedPaused && !fake.keepOn,
+            check(!fake.connected && fake.line == null && fake.markedPaused && !fake.keepOn && fake.idle,
                     "a late start opened an unobserved seat");
+        }
+    }
+
+    private static void commandExpiryStopsTheKit() {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            UUID id = UUID.randomUUID();
+            var command = new Queued(id, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), SID,
+                    UUID.randomUUID(), 7, 1, 1, Kind.SNAPSHOT, NOW, NOW.plusSeconds(1), "expires");
+            var claim = new Claimed(id, command.device(), SID, 1, command.kind(), command.issued(),
+                    command.expires(), command.nonce(), new JSONObject());
+            var result = fake.recipient.run(new Work(command, claim, STARTED.permit(), () -> true));
+            check(!result.isDone() && fake.kitStarted, "test did not enter the Kit");
+            result.cancel(false);
+            check(fake.kitStopped && fake.kitWork.isCancelled() && !fake.connected && !fake.keepOn,
+                    "expired command kept the real Kit batch active");
         }
     }
 
@@ -148,13 +169,60 @@ public final class BrowserSessionHostTest {
                 "replayed statement loosened a tightened rule");
     }
 
+    private static void coreGroupProofDoesNotAuthorizeAnUnrelatedSite() throws Exception {
+        var generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        var pair = generator.generateKeyPair();
+        byte[] spki = pair.getPublic().getEncoded();
+        var keyId = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(spki));
+        var enrollment = new RuleStore.Enrollment("owner", "phone", keyId, "a".repeat(64), spki);
+        var later = Clock.fixed(NOW.plusSeconds(300), ZoneOffset.UTC);
+        var rejected = new ArrayList<RuleStore.Rejected>();
+        var store = new RuleStore(enrollment, new RuleStore.PermanentRules() {
+            public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment current) { return Map.of(); }
+            public void replace(RuleStore.Enrollment current, Map<RuleStore.Key, RuleStore.Row> output) {}
+        }, later, key -> Decision.BLOCKED, rejected::add);
+        var group = UUID.randomUUID();
+        String member = "https://member.fixture.invalid";
+        String unrelated = "https://unrelated.fixture.invalid";
+        var statement = new PolicyEditStatement(keyId, enrollment.ownerId(), enrollment.phoneId(), "b".repeat(64),
+                enrollment.defaultsRevision(), TargetKind.GROUP, "_" + group, Action.READ, Scope.PERMANENT,
+                Decision.BLOCKED, Decision.SESSION_ONLY, NOW.getEpochSecond(), NOW.plusSeconds(60).getEpochSecond());
+        var signer = Signature.getInstance("SHA256withECDSA");
+        signer.initSign(pair.getPrivate());
+        signer.update(statement.signingBytes());
+        var proof = new JSONObject().put("statement", new String(statement.signingBytes(), java.nio.charset.StandardCharsets.US_ASCII))
+                .put("signatureBase64", Base64.getEncoder().encodeToString(signer.sign()));
+        var choice = new JSONObject().put("action", "read").put("decision", "session-only")
+                .put("scopedDecision", "session-only").put("unsigned", false).put("policyEdit", proof)
+                .put("acceptedAt", NOW.plusSeconds(5).toString());
+        var groupRule = new JSONObject().put("kind", "group").put("target", "_" + group)
+                .put("permanent", new JSONArray().put(choice));
+        var wrongSite = new JSONObject().put("kind", "site").put("target", unrelated)
+                .put("permanent", new JSONArray().put(choice));
+        var policy = new JSONObject().put("revision", "c".repeat(64)).put("defaultsRevision", enrollment.defaultsRevision())
+                .put("targets", new JSONArray().put(groupRule).put(wrongSite));
+        var membership = new JSONArray().put(new JSONObject().put("id", group.toString())
+                .put("sites", new JSONArray().put(member)));
+        var snapshot = BrowserRuleSnapshot.importPolicy(new AndroidLifeGateway.RulesSnapshot(policy, membership),
+                null, enrollment.defaultsRevision(), store);
+        check(snapshot.scoped(member, Action.READ, false) == Decision.SESSION_ONLY
+                && snapshot.scoped(unrelated, Action.READ, false) == null && rejected.size() == 1,
+                "an inherited group proof escaped its scope or a permanent proof expired after acceptance");
+    }
+
     private static final class Fixture implements Gateway, Surface, AutoCloseable {
         final CompletableFuture<Started> started = new CompletableFuture<>();
+        final CompletableFuture<Outcome> kitWork = new CompletableFuture<>();
         final FakeClock clock = new FakeClock();
-        final BrowserSessionHost host = new BrowserSessionHost(this, this,
-                work -> CompletableFuture.completedFuture(Outcome.refused("unsupported")),
-                new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
-        boolean connected, keepOn, markedPaused;
+        final BrowserSessionHost host = new BrowserSessionHost(this, this, new Kit() {
+            @Override public CompletableFuture<Outcome> execute(Work work) {
+                kitStarted = true;
+                return kitWork;
+            }
+            @Override public void pause() { kitStopped = true; }
+        }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
+        boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped;
         boolean visible = true;
         Pause paused;
         Attach line;
@@ -175,6 +243,7 @@ public final class BrowserSessionHostTest {
         public void keepScreenOn(boolean on) { keepOn = on; }
         public void attach(Attach line) { this.line = line; }
         public void paused(Pause reason) { paused = reason; }
+        public void idle() { idle = true; }
         public void unavailable() { throw new AssertionError("unexpected host error"); }
         public void close() { host.close(); }
     }

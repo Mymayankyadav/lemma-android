@@ -230,6 +230,8 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         setState("This session is unavailable", true, false, false);
     }
 
+    @Override public void idle() { setState("", true, false, false); }
+
     @Override public void close() {
         if (closed) return;
         closed = true;

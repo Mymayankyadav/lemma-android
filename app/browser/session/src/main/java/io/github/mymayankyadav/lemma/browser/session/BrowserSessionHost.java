@@ -10,7 +10,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -18,10 +17,10 @@ import java.util.concurrent.Executor;
 
 /** Owns the supervised window on the activity thread. Losing visibility revokes it before any I/O. */
 public final class BrowserSessionHost implements AutoCloseable {
-    private static final Set<String> PRESETS = Set.of("research", "shopping", "errands", "custom");
+    private static final java.util.List<String> PRESETS = java.util.Arrays.asList("research", "shopping", "errands", "custom");
 
     public enum Pause {
-        BACKGROUND("left_browser"), LOCKED("locked"), TAKE_OVER("owner_touch"), EXPIRED("expired");
+        BACKGROUND("left_browser"), LOCKED("locked"), TAKE_OVER("owner_touch"), EXPIRED("expired"), COMMAND_ENDED("idle");
 
         public final String wire;
         Pause(String wire) { this.wire = wire; }
@@ -62,6 +61,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         void keepScreenOn(boolean on);
         void attach(Attach line);
         void paused(Pause reason);
+        void idle();
         void unavailable();
     }
 
@@ -92,6 +92,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private AutoCloseable hideAttach;
     private boolean closed;
     private boolean attachConsumed;
+    private boolean starting;
 
     public BrowserSessionHost(Gateway gateway, Surface surface, Kit kit, ApprovalStore approvals,
             Clock clock, Executor ui, Timer timer) {
@@ -106,18 +107,24 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     /** Only the Start button calls this method. Receiving a request does not approve it. */
     public void start(Setup selection) {
-        if (closed || running != null || !surface.visibleAndUnlocked()) return;
+        if (closed || starting || running != null || !surface.visibleAndUnlocked()) return;
         paused = null;
         long request = ++attempt;
+        starting = true;
         surface.prepare(selection);
         try {
             gateway.start(selection).whenComplete((started, error) -> ui.execute(() -> {
                 if (request != attempt || closed || !surface.visibleAndUnlocked()) {
+                    if (request == attempt) {
+                        starting = false;
+                        surface.idle();
+                    }
                     if (started != null && started.permit() != null) {
                         gateway.pause(started.permit().session(), Pause.BACKGROUND);
                     }
                     return;
                 }
+                starting = false;
                 if (error != null || !matches(started, selection)) {
                     if (started != null && started.permit() != null) {
                         gateway.pause(started.permit().session(), Pause.BACKGROUND);
@@ -129,6 +136,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                 activate(started);
             }));
         } catch (RuntimeException unavailable) {
+            starting = false;
             surface.unavailable();
         }
     }
@@ -167,7 +175,10 @@ public final class BrowserSessionHost implements AutoCloseable {
                         try {
                             var answer = kit.execute(work);
                             result.whenComplete((ignored, failure) -> {
-                                if (result.isCancelled()) answer.cancel(false);
+                                if (result.isCancelled()) ui.execute(() -> {
+                                    if (running == started) pause(Pause.COMMAND_ENDED);
+                                    answer.cancel(false);
+                                });
                             });
                             answer.whenComplete((value, error) -> {
                                 if (error == null) result.complete(value);
@@ -223,7 +234,12 @@ public final class BrowserSessionHost implements AutoCloseable {
     public void pause(Pause reason) {
         attempt++;
         Started prior = running;
-        if (prior == null) return;
+        boolean interruptedStart = starting;
+        starting = false;
+        if (prior == null) {
+            if (interruptedStart) surface.idle();
+            return;
+        }
         detach(prior);
         paused = reason == Pause.EXPIRED ? null : prior;
         surface.paused(reason);
@@ -232,6 +248,7 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     public void stop() {
         attempt++;
+        starting = false;
         paused = null;
         Started prior = running;
         if (prior != null) detach(prior);
