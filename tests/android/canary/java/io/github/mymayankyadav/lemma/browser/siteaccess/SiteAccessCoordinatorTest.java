@@ -22,7 +22,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -64,6 +66,7 @@ public final class SiteAccessCoordinatorTest {
             activatesBeforePublishingFinalResult(new Fixture(temp.resolve("pending")));
             recoversExactResultAfterMirrorFailure(new Fixture(temp.resolve("mirror")));
             recoversCrashBeforeFirstUpload(new Fixture(temp.resolve("crash")));
+            recoversGrantAfterJournalCommit(new Fixture(temp.resolve("grant-audit-committed")));
             reconcilesExpiredCommandAndEndedSession(new Fixture(temp.resolve("expired")));
             doesNotReplayRevokedDelivery(new Fixture(temp.resolve("revoked-delivery")));
             localStepUsesSignedInventory(new Fixture(temp.resolve("local-step")));
@@ -71,7 +74,10 @@ public final class SiteAccessCoordinatorTest {
             doesNotGrantAfterActivationFailure(new Fixture(temp.resolve("activate-failed")));
             finalReceiptNeedsNoFurtherStorageWrite(new Fixture(temp.resolve("acknowledged")));
             doesNotSendAnInvalidProof(new Fixture(temp.resolve("invalid-proof")));
-            doesNotGrantAfterAuditFailure(new Fixture(temp.resolve("audit")));
+            doesNotGrantAfterAuditFailure(new Fixture(temp.resolve("audit-permanent")), EVERYDAY_PERMANENT);
+            doesNotGrantAfterAuditFailure(new Fixture(temp.resolve("audit-session")), READ_FOR_SESSION);
+            doesNotRecoverUnauditedEndedSession(new Fixture(temp.resolve("audit-session-ended")));
+            doesNotListRevokingUnauditedGrant(new Fixture(temp.resolve("audit-revoking")));
             doesNotGrantAfterRevokeDuringMirror(new Fixture(temp.resolve("race")));
             doesNotGrantAfterOwnerLeaves(new Fixture(temp.resolve("left")));
         } finally {
@@ -400,14 +406,30 @@ public final class SiteAccessCoordinatorTest {
         catch (ProcessExit expected) { /* Process state is discarded below. */ }
         var delivery = f.openStore().pendingDeliveries().get(0);
         check(f.gateway.mirrors == 0 && f.audit.stream().noneMatch(row -> row.event() == Event.GRANT),
-                "the crash occurs after activation but before audit projection or first upload");
+                "the crash occurs after the sealed intent commits but before the journal or first upload");
+        requireHiddenGrant(f, "after crashing before the journal commit");
         f.crashBeforeAudit = false;
         var recovered = f.settings().synchronize(null);
         f.worker.drain();
         recovered.join();
         check(f.gateway.lastDelivery.equals(delivery) && f.openStore().pendingDeliveries().isEmpty()
                         && f.audit.stream().filter(row -> row.event() == Event.GRANT).count() == 1,
-                "a new coordinator recovers the exact activated proof, result and redacted audit intent");
+                "a new coordinator journals and delivers the exact proof and result from the sealed intent");
+    }
+
+    private static void recoversGrantAfterJournalCommit(Fixture f) {
+        f.failAfterGrantAudit = true;
+        var reply = approve(f, "grant-audit-lost-reply", ORIGIN, EVERYDAY_PERMANENT);
+        f.worker.drain();
+        var delivery = f.openStore().pendingDeliveries().get(0);
+        check(reply.isCompletedExceptionally() && f.gateway.mirrors == 0
+                        && f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).grants().equals(List.of(delivery.proof())),
+                "the durable row activates the sealed proof even if the write confirmation was lost");
+        var recovered = f.settings().synchronize(null);
+        f.worker.drain(); recovered.join();
+        check(f.audit.stream().filter(row -> row.event() == Event.GRANT).count() == 1
+                        && delivery.equals(f.gateway.lastDelivery) && f.gateway.mirrors == 1 && f.signatures == 1,
+                "restart recognizes the existing row and delivers the same envelope without another signature or audit row");
     }
 
     private static void reconcilesExpiredCommandAndEndedSession(Fixture f) {
@@ -507,18 +529,86 @@ public final class SiteAccessCoordinatorTest {
                 "an accepted final result needs no later storage write or still-pending command claim");
     }
 
-    private static void doesNotGrantAfterAuditFailure(Fixture f) {
+    private static void doesNotGrantAfterAuditFailure(Fixture f, Selection selection) throws Exception {
         f.failGrantAudit = true;
-        var result = approve(f, "audit-failure", ORIGIN, EVERYDAY_PERMANENT);
-        f.worker.drain();
+        var auditStarted = new CompletableFuture<Void>();
+        var releaseAudit = new CompletableFuture<Void>();
+        f.onGrantAudit = () -> {
+            auditStarted.complete(null);
+            releaseAudit.join();
+        };
+        var result = approve(f, "audit-failure", ORIGIN, selection);
+        var commit = CompletableFuture.runAsync(f.worker::drain);
+        try {
+            auditStarted.get(5, TimeUnit.SECONDS);
+            // The signed list receiver obtains its grants from the same live or idle snapshot.
+            CompletableFuture.runAsync(() -> requireHiddenGrant(f, "while the journal write is pending"))
+                    .get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseAudit.complete(null);
+            commit.get(5, TimeUnit.SECONDS);
+        }
+        requireHiddenGrant(f, "after the journal write fails");
+        var deliveries = f.openStore().pendingDeliveries();
         check(result.isCompletedExceptionally() && f.gateway.mirrors == 0
-                        && f.openStore().pendingDeliveries().size() == 1,
-                "failed audit projection withholds remote publication and retains its atomic durable intent");
+                        && deliveries.size() == 1 && f.audit.stream().noneMatch(row -> row.event() == Event.GRANT),
+                "a journal failure leaves only the sealed intent and the exact, unpublished result");
+        f.failGrantAudit = false;
+        boolean sessionOnly = selection.duration() == Duration.SESSION;
+        var retry = sessionOnly ? f.coordinator.synchronize(f.session) : f.settings().synchronize(null);
+        f.worker.drain(); retry.join();
+        var delivery = deliveries.get(0);
+        check(f.audit.stream().filter(row -> row.event() == Event.GRANT).toList().equals(List.of(new AuditRow(
+                        Event.GRANT, SESSION, ORIGIN, selection.level(), selection.duration(), NOW, Source.CHAT, null)))
+                        && f.gateway.mirrors == 1 && delivery.equals(f.gateway.lastDelivery) && f.signatures == 1
+                        && f.coordinator.snapshot(f.session).grants().equals(List.of(delivery.proof()))
+                        && f.gateway.inventory.grants().equals(List.of(delivery.proof())),
+                "recovery journals the original decision once and publishes the exact saved grant and result");
+        check(f.openStore().snapshot(SESSION, REVISION, NOW.getEpochSecond()).grants()
+                        .equals(sessionOnly ? List.of() : List.of(delivery.proof())),
+                "reopening after recovery retains only until-revoked grants");
+    }
+
+    private static void requireHiddenGrant(Fixture f, String phase) {
+        var live = f.coordinator.snapshot(f.session).grants();
+        var reopened = f.openStore().snapshot(SESSION, REVISION, NOW.getEpochSecond()).grants();
+        var active = f.coordinator.list(f.session).stream().filter(site -> site.source() == SiteSource.GRANTED).toList();
+        var idle = f.settings().list(null).stream().filter(site -> site.source() == SiteSource.GRANTED).toList();
+        check(live.isEmpty() && reopened.isEmpty() && active.isEmpty() && idle.isEmpty(),
+                "Grant must stay hidden " + phase + " (live snapshot=" + live.size() + ", reopened snapshot="
+                        + reopened.size() + ", live list=" + active.size() + ", idle list=" + idle.size() + ")");
+    }
+
+    private static void doesNotRecoverUnauditedEndedSession(Fixture f) {
+        f.failGrantAudit = true;
+        var result = approve(f, "ended-without-audit", ORIGIN, READ_FOR_SESSION);
+        f.worker.drain();
+        check(result.isCompletedExceptionally(), "the temporary proof still needs its journal row");
+        f.coordinator.endSession(f.session);
+        f.failGrantAudit = false;
+        var retry = f.coordinator.synchronize(null);
+        f.worker.drain(); retry.join();
+        requireHiddenGrant(f, "after the unaudited session has ended");
+        check(f.audit.stream().noneMatch(row -> row.event() == Event.GRANT) && f.gateway.mirrors == 0
+                        && f.gateway.inventory.grants().isEmpty() && f.openStore().pendingDeliveries().isEmpty(),
+                "recovery retires the unaudited proof and reconciles the inventory without reporting a grant");
+    }
+
+    private static void doesNotListRevokingUnauditedGrant(Fixture f) {
+        f.failGrantAudit = true;
+        var result = approve(f, "revoked-without-audit", ORIGIN, EVERYDAY_PERMANENT);
+        f.worker.drain();
+        check(result.isCompletedExceptionally(), "the permanent proof still needs its journal row");
+        f.gateway.onRevoke = ignored -> requireHiddenGrant(f, "while the unaudited proof is being revoked");
+        var revoke = f.coordinator.revoke(new Revocation(f.lastSigned.grantId(), null), Source.PHONE, f.session);
+        f.worker.drain();
+        check(revoke.join().revoked(), "the signed revoke can retire a prepared proof");
         f.failGrantAudit = false;
         var retry = f.settings().synchronize(null);
         f.worker.drain(); retry.join();
-        check(f.audit.stream().filter(row -> row.event() == Event.GRANT).count() == 1 && f.gateway.mirrors == 1,
-                "the same committed grant is audited once and delivered after storage becomes available");
+        check(f.audit.stream().noneMatch(row -> row.event() == Event.GRANT) && f.gateway.mirrors == 0
+                        && f.gateway.inventory.grants().isEmpty() && f.openStore().pendingDeliveries().isEmpty(),
+                "recovery retains the tombstone without granting a withdrawn proof or leaving it in inventory");
     }
 
     private static void doesNotSendAnInvalidProof(Fixture f) {
@@ -598,12 +688,14 @@ public final class SiteAccessCoordinatorTest {
         int signatures;
         SiteGrant lastSigned;
         boolean failGrantAudit;
+        boolean failAfterGrantAudit;
         boolean failRevocationAudit;
         boolean failAfterRevocationAudit;
         boolean failActivation;
         boolean crashBeforeAudit;
         boolean invalidProof;
-        final HashSet<String> auditedGrants = new HashSet<>();
+        Runnable onGrantAudit = () -> {};
+        final ConcurrentHashMap<String, AuditRow> auditedGrants = new ConcurrentHashMap<>();
         final HashSet<String> auditedRevocations = new HashSet<>();
         final Audit journal = new Audit() {
             public void record(AuditRow row) {
@@ -612,9 +704,14 @@ public final class SiteAccessCoordinatorTest {
                 audit.add(row);
             }
             public void recordGrantOnce(String id, AuditRow row) {
+                onGrantAudit.run();
                 if (crashBeforeAudit) throw new ProcessExit();
                 if (failGrantAudit) throw new IllegalStateException("audit write failed");
-                if (auditedGrants.add(id)) audit.add(row);
+                if (!auditedGrants.containsKey(id)) {
+                    audit.add(row);
+                    auditedGrants.put(id, row);
+                    if (failAfterGrantAudit) throw new IllegalStateException("lost grant journal commit reply");
+                }
             }
             public void recordRevocationOnce(String operation, String entry, AuditRow row) {
                 if (failRevocationAudit) throw new IllegalStateException("revoke audit write failed");
@@ -664,7 +761,8 @@ public final class SiteAccessCoordinatorTest {
                 gateway, journal, clock, worker); }
 
         SiteGrantStore openStore() {
-            return new SiteGrantStore(enrollment, new SealedSiteGrantFile(directory, enrollment.ownerId(), enrollment.phoneId(), () -> ring));
+            return new SiteGrantStore(enrollment, new SealedSiteGrantFile(directory, enrollment.ownerId(), enrollment.phoneId(), () -> ring),
+                    auditedGrants::get);
         }
     }
 

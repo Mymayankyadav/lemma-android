@@ -45,19 +45,27 @@ public final class SiteAccessStoreInstrumentationChecks {
         Path directory = context.getNoBackupFilesDir().toPath().resolve("lemma.a20." + binding);
         String aliases = "lemma.a20.v1." + binding + ".";
         check(!Files.exists(directory), "The instrumentation store must have a fresh namespace");
-        try {
-            var store = AndroidSiteGrantStore.open(context, enrollment);
+        var journal = new AndroidSiteAccessAudit(context, owner, phone);
+        try (journal; var reopenedJournal = new AndroidSiteAccessAudit(context, owner, phone)) {
+            var store = AndroidSiteGrantStore.open(context, enrollment, journal);
             check(store.put(temporary, sessionId, REVISION, NOW), "Save session grant in Android Keystore-backed store");
-            check(store.put(persistent, sessionId, REVISION, NOW), "Save until-revoked grant");
+            var delivery = new SiteGrantStore.Delivery("local-request", sessionId, "step", NOW * 1000, persistent, null);
+            check(store.putPending(persistent, sessionId, REVISION, NOW)
+                            && store.prepareDelivery(persistent, sessionId, REVISION, NOW, delivery),
+                    "Seal the until-revoked proof and delivery intent");
+            var reopened = AndroidSiteGrantStore.open(context, enrollment, reopenedJournal);
+            check(store.snapshot(sessionId, REVISION, NOW).grants().equals(List.of(temporary))
+                            && reopened.snapshot(null, REVISION, NOW).grants().isEmpty(),
+                    "A prepared proof has no authority before the actual SQLite journal commits");
+            journal.recordGrantOnce(persistent.statement().grantId(), SiteAccessCoordinator.grantAuditRow(delivery));
             check(store.snapshot(sessionId, REVISION, NOW).grants().equals(List.of(temporary, persistent)),
                     "Both proofs are present in the active session");
-            var reopened = AndroidSiteGrantStore.open(context, enrollment);
             check(reopened.snapshot(sessionId, REVISION, NOW).grants().equals(List.of(persistent)),
                     "Reopening the store only restores until-revoked access");
             store.endSession(sessionId);
             check(store.snapshot(sessionId, REVISION, NOW).grants().equals(List.of(persistent)), "Retire session access");
 
-            Path previous = directory.resolve("state-2");
+            Path previous = directory.resolve("state-3");
             byte[] valid = Files.readAllBytes(previous);
             byte[] modified = valid.clone();
             modified[modified.length - 1] ^= 1;
@@ -69,11 +77,11 @@ public final class SiteAccessStoreInstrumentationChecks {
 
             String revoked = persistent.statement().grantId();
             check(reopened.revoke(revoked), "Commit the revocation");
-            var afterRevoke = AndroidSiteGrantStore.open(context, enrollment);
+            var afterRevoke = AndroidSiteGrantStore.open(context, enrollment, reopenedJournal);
             check(afterRevoke.snapshot(null, REVISION, NOW).equals(new SiteGrantStore.Snapshot(List.of(), Set.of(revoked))),
                     "Reopen with the same durable tombstone");
             check(!afterRevoke.put(persistent, sessionId, REVISION, NOW), "Reject the same valid signatures after revoke");
-            Files.write(directory.resolve("state-3"), valid);
+            Files.write(directory.resolve("state-4"), valid);
             expectUnavailable(afterRevoke, sessionId);
         } finally {
             try {
@@ -83,6 +91,7 @@ public final class SiteAccessStoreInstrumentationChecks {
                     if (alias.startsWith(aliases)) keystore.deleteEntry(alias);
                 }
             } finally {
+                context.deleteDatabase(journal.getDatabaseName());
                 if (Files.isDirectory(directory)) {
                     try (var files = Files.walk(directory)) {
                         for (Path file : files.sorted(Comparator.reverseOrder()).toArray(Path[]::new)) Files.delete(file);

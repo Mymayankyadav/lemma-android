@@ -18,10 +18,14 @@ public final class AndroidSiteGrantStore {
 
     private AndroidSiteGrantStore() {}
 
-    public static SiteGrantStore open(Context context, SiteGrantStore.Enrollment enrollment) {
+    public static SiteGrantStore open(Context context, SiteGrantStore.Enrollment enrollment, AndroidSiteAccessAudit journal) {
+        if (!journal.belongsTo(context, enrollment.ownerId(), enrollment.phoneId())) {
+            throw new IllegalArgumentException("The site-grant journal belongs to another enrollment");
+        }
         var directory = context.getApplicationContext().getNoBackupFilesDir().toPath();
         return new SiteGrantStore(enrollment,
-                new SealedSiteGrantFile(directory, enrollment.ownerId(), enrollment.phoneId(), AndroidKeys::open));
+                new SealedSiteGrantFile(directory, enrollment.ownerId(), enrollment.phoneId(), AndroidKeys::open),
+                journal::grantRow);
     }
 
     private record AndroidKeys(KeyStore store) implements SealedSiteGrantFile.KeyRing {

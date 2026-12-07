@@ -16,9 +16,19 @@ import java.util.Objects;
 /** Durable What it saw outbox for one owner and phone. Reason text has no storage field. */
 public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements SiteAccessCoordinator.Audit {
     public record PendingRow(long id, SiteAccessCoordinator.AuditRow row) {}
+    private boolean closed;
 
     public AndroidSiteAccessAudit(Context context, String ownerId, String phoneId) {
         super(context.getApplicationContext(), databaseName(context, ownerId, phoneId), null, 2);
+    }
+
+    boolean belongsTo(Context context, String ownerId, String phoneId) {
+        return getDatabaseName().equals(databaseName(context, ownerId, phoneId));
+    }
+
+    @Override public synchronized void close() {
+        closed = true;
+        super.close();
     }
 
     @Override public void onCreate(SQLiteDatabase db) {
@@ -47,6 +57,11 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
         insert(row, "grant:" + grantId);
     }
 
+    synchronized SiteAccessCoordinator.AuditRow grantRow(String grantId) {
+        if (!SiteGrant.validId(grantId)) throw new IllegalArgumentException("Invalid grant audit identity");
+        return rowWithKey("grant:" + grantId);
+    }
+
     @Override public synchronized void recordRevocationOnce(String operationId, String entryId,
             SiteAccessCoordinator.AuditRow row) {
         boolean validEntry = "installed".equals(entryId) || "empty".equals(entryId)
@@ -57,6 +72,7 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
     }
 
     private void insert(SiteAccessCoordinator.AuditRow row, String key) {
+        requireOpen();
         Objects.requireNonNull(row);
         Objects.requireNonNull(row.event());
         Objects.requireNonNull(row.time());
@@ -79,12 +95,18 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
             // A crash after this commit but before delivery cleanup must not duplicate the audit event.
             var db = getWritableDatabase();
             db.beginTransaction();
-            try (Cursor existing = db.query("site_access_audit", new String[] {"id"}, "event_key = ?",
-                    new String[] {key}, null, null, null)) {
-                if (!existing.moveToFirst()) db.insertOrThrow("site_access_audit", null, values);
+            try {
+                var existing = rowWithKey(key);
+                if (existing == null) db.insertOrThrow("site_access_audit", null, values);
+                else if (!existing.equals(row)) throw new IllegalStateException("Site-access audit key changed its row");
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
         }
+    }
+
+    private SiteAccessCoordinator.AuditRow rowWithKey(String key) {
+        var rows = readRows("event_key = ?", new String[] {key}, null, 1);
+        return rows.isEmpty() ? null : rows.get(0).row();
     }
 
     /** Local journal outbox. Core projects remote audit rows from verified command results. */
@@ -100,6 +122,7 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
     }
 
     private List<PendingRow> readRows(String selection, String[] arguments, String order, int limit) {
+        requireOpen();
         if (limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid audit batch size");
         var result = new ArrayList<PendingRow>();
         try (Cursor cursor = getReadableDatabase().query("site_access_audit", new String[] {
@@ -118,12 +141,17 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
 
     /** Call only after the gateway acknowledges this owner's row; historical local rows remain intact. */
     public synchronized void acknowledge(long id) {
+        requireOpen();
         if (id < 1) throw new IllegalArgumentException("Invalid audit row ID");
         var values = new ContentValues();
         values.put("delivered", 1);
         if (getWritableDatabase().update("site_access_audit", values, "id = ?", new String[] {Long.toString(id)}) != 1) {
             throw new IllegalStateException("Unknown site-access audit row");
         }
+    }
+
+    private void requireOpen() {
+        if (closed) throw new IllegalStateException("Site access history is closed");
     }
 
     private static String nullable(Cursor cursor, int column) {

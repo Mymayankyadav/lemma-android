@@ -10,7 +10,7 @@ test_root=$(cd -- "$(dirname -- "$0")" && pwd)
 source_root="$test_root/../../session/src/main/java/io/github/mymayankyadav/lemma/browser/siteaccess"
 adapter="$test_root/../../session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt"
 kit=$(cd -- "$1" && pwd)
-head=11179d708e21b620f586e0bda40d9a87f9393c0e
+head=d3417a9042f16ad45fad49e7e3407c228c48e55e
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/browser" "$work/classes"

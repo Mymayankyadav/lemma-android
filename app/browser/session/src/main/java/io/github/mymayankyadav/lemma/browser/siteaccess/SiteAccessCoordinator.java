@@ -320,7 +320,7 @@ public final class SiteAccessCoordinator {
         var selected = answer.selection;
         var statement = proof.statement();
         boolean staged = false;
-        boolean activated = false;
+        boolean prepared = false;
         synchronized (deliveryLock) {
             try {
                 synchronized (this) {
@@ -332,28 +332,29 @@ public final class SiteAccessCoordinator {
                     if (!store.putPending(proof, pending.session.id, policy.defaultsRevision(), clock.instant().getEpochSecond()))
                         throw new IllegalStateException("Cannot stage site grant");
                 }
-                // Prepare the exact signed result before activation, without publishing it.
+                // Seal the exact signed result before writing the journal, without publishing it.
                 var envelope = gateway.prepareGrant(pending.key.id, pending.session.id, proof, () -> live(pending));
                 var delivery = new SiteGrantStore.Delivery(pending.key.id, pending.session.id, pending.source.wireName,
                         clock.instant().toEpochMilli(), proof, envelope);
                 synchronized (this) {
                     if (!validApproval(pending, selected, statement)
-                            || !store.activate(proof, pending.session.id, policy.defaultsRevision(),
+                            || !store.prepareDelivery(proof, pending.session.id, policy.defaultsRevision(),
                                     clock.instant().getEpochSecond(), delivery))
-                        throw new IllegalStateException("Cannot activate the approved site grant");
-                    activated = true;
-                    // The durable decision now survives the approval window and owns its delivery.
+                        throw new IllegalStateException("Cannot prepare the approved site grant");
+                    prepared = true;
                     if (visible == pending) visible = null;
                 }
+                if (!journalGrant(delivery)) throw new IllegalStateException("The approved site grant is no longer available");
                 deliverPending(pending.session, false);
                 synchronized (this) { finish(pending, new Result(selected, statement.grantId(), null)); }
             } catch (Exception unavailable) {
-                if (activated) {
-                    // A transport/audit failure is not a refusal of an already committed owner decision.
-                    // Its exact result and audit intent remain for attach/Settings recovery.
-                    pending.result.completeExceptionally(unavailable);
+                if (prepared || (staged && !fenceUnconfirmedGrant(statement.grantId()))) {
+                    // The next synchronization can recover an unresolved owner decision from the sealed intent.
+                    synchronized (this) {
+                        if (visible == pending) visible = null;
+                        pending.result.completeExceptionally(unavailable);
+                    }
                 } else {
-                    if (staged) fenceUnconfirmedGrant(statement.grantId());
                     refuse(pending, selected, Refusal.INVALID);
                 }
             }
@@ -381,15 +382,12 @@ public final class SiteAccessCoordinator {
         for (var delivery : deliveries) {
             var proof = delivery.proof();
             var grant = proof.statement();
-            var choice = entry(grant, SiteStatus.ACTIVE);
-            audit.recordGrantOnce(grant.grantId(), new AuditRow(Event.GRANT, delivery.sessionId(), grant.origin(),
-                    choice.level, choice.duration, Instant.ofEpochMilli(delivery.auditTimeMillis()),
-                    "step".equals(delivery.source()) ? Source.STEP : Source.CHAT, null));
             BooleanSupplier active = () -> {
                 var saved = snapshot(session);
                 return saved.grants().contains(proof) && !saved.revokedGrantIds().contains(grant.grantId());
             };
-            if (delivery.result() != null && active.getAsBoolean() && gateway.mirrorGrant(delivery, active)) {
+            if (journalGrant(delivery) && delivery.result() != null && active.getAsBoolean()
+                    && gateway.mirrorGrant(delivery, active)) {
                 acknowledge(delivery);
             } else {
                 // Never replay a revoked/ended proof. An expired command needs Core's signed inventory route.
@@ -408,6 +406,24 @@ public final class SiteAccessCoordinator {
         }
     }
 
+    private boolean journalGrant(SiteGrantStore.Delivery delivery) {
+        if (store.hasGrantAudit(delivery)) return true;
+        var grant = delivery.proof().statement();
+        if (revokingIds.contains(grant.grantId()) || revokingOrigins.contains(grant.origin())
+                || !store.canJournal(delivery, policy.defaultsRevision(), clock.instant().getEpochSecond())) return false;
+        audit.recordGrantOnce(grant.grantId(), grantAuditRow(delivery));
+        // The journal row is the activation point. The sealed intent already contains everything needed for delivery.
+        if (!store.hasGrantAudit(delivery)) throw new IllegalStateException("Cannot verify the site-grant journal row");
+        return true;
+    }
+
+    static AuditRow grantAuditRow(SiteGrantStore.Delivery delivery) {
+        var grant = delivery.proof().statement();
+        var choice = entry(grant, SiteStatus.ACTIVE);
+        return new AuditRow(Event.GRANT, delivery.sessionId(), grant.origin(), choice.level, choice.duration,
+                Instant.ofEpochMilli(delivery.auditTimeMillis()), "step".equals(delivery.source()) ? Source.STEP : Source.CHAT, null);
+    }
+
     private SiteGrantStore.Snapshot activeInventory(Session session) {
         var saved = snapshot(session);
         return new SiteGrantStore.Snapshot(saved.grants().stream()
@@ -416,18 +432,20 @@ public final class SiteAccessCoordinator {
     }
 
     private void acknowledge(SiteGrantStore.Delivery delivery) {
-        try { store.acknowledgeDelivery(delivery); }
+        try { store.acknowledgeDelivery(delivery, clock.instant().getEpochSecond()); }
         catch (RuntimeException unavailable) {
             // The result is already acknowledged. Retaining exact bytes is safe for an idempotent retry.
         }
     }
 
-    private void fenceUnconfirmedGrant(String grantId) {
+    private boolean fenceUnconfirmedGrant(String grantId) {
         revokingIds.add(grantId);
         try {
-            if (store.revoke(grantId)) revokingIds.remove(grantId);
+            if (!store.revoke(grantId)) return false;
+            revokingIds.remove(grantId);
+            return true;
         } catch (RuntimeException unavailable) {
-            // The in-memory fence stays in force until storage is available.
+            return false;
         }
     }
 
@@ -582,6 +600,7 @@ public final class SiteAccessCoordinator {
             SiteGrantStore.RevocationIntent intent;
             synchronized (this) {
                 var site = installed.get(selector.installedOrigin);
+                rememberRevokingGrants(selector, session);
                 intent = store.revokeWithAudit(operationId, selector.grantId, selector.installedOrigin, source.wireName,
                         session == null ? null : session.id, clock.instant().toEpochMilli(),
                         site == null ? null : site.level.wireName);
@@ -593,6 +612,18 @@ public final class SiteAccessCoordinator {
             result.complete(new RevokeResult(true, selector));
         } catch (Exception unavailable) {
             result.completeExceptionally(unavailable);
+        }
+    }
+
+    private void rememberRevokingGrants(Revocation selector, Session session) {
+        try {
+            for (var proof : snapshot(session).grants()) {
+                var grant = proof.statement();
+                if (grant.grantId().equals(selector.grantId) || grant.origin().equals(selector.installedOrigin))
+                    revokingGrants.put(grant.grantId(), grant);
+            }
+        } catch (RuntimeException unavailable) {
+            // A previously unreadable proof can't be shown as revoking. Continue with the durable tightening.
         }
     }
 
@@ -609,10 +640,7 @@ public final class SiteAccessCoordinator {
     private void fenceRevocation(SiteGrantStore.RevocationIntent intent) {
         if (intent.origin() != null) revokingOrigins.add(intent.origin());
         if (intent.grantId() != null) revokingIds.add(intent.grantId());
-        for (var grant : intent.statements()) {
-            revokingIds.add(grant.grantId());
-            revokingGrants.put(grant.grantId(), grant);
-        }
+        for (var grant : intent.statements()) revokingIds.add(grant.grantId());
     }
 
     private void clearRevocationFence(SiteGrantStore.RevocationIntent intent) {

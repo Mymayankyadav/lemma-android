@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Current grants and durable revocations for one verified owner and phone. */
 public final class SiteGrantStore {
@@ -90,7 +91,7 @@ public final class SiteGrantStore {
         }
     }
 
-    /** Activation and its redacted audit/delivery intent share one authenticated durable commit. */
+    /** The sealed intent retains the exact proof, audit metadata and optional result before audit delivery. */
     public record Delivery(String requestId, String sessionId, String source, long auditTimeMillis,
             SignedSiteGrant proof, GrantResult result) {
         public Delivery {
@@ -109,6 +110,7 @@ public final class SiteGrantStore {
     private final Enrollment enrollment;
     private final SealedSiteGrantFile file;
     private final SiteGrantSignatures signatures;
+    private final Function<String, SiteAccessCoordinator.AuditRow> grantJournal;
     // A new store instance cannot reactivate a session proof from disk. The proof is retained for revoke metadata.
     private final Map<String, String> liveSessionGrants = new HashMap<>();
     private final Map<String, String> livePending = new HashMap<>();
@@ -116,8 +118,14 @@ public final class SiteGrantStore {
     private final Set<String> pendingRevocations = new HashSet<>();
 
     SiteGrantStore(Enrollment enrollment, SealedSiteGrantFile file) {
+        this(enrollment, file, ignored -> null);
+    }
+
+    SiteGrantStore(Enrollment enrollment, SealedSiteGrantFile file,
+            Function<String, SiteAccessCoordinator.AuditRow> grantJournal) {
         this.enrollment = enrollment;
         this.file = file;
+        this.grantJournal = Objects.requireNonNull(grantJournal);
         try {
             signatures = new SiteGrantSignatures(enrollment.rulesSpki(), enrollment.approvalSpki(),
                     enrollment.approvalKeyId());
@@ -139,7 +147,7 @@ public final class SiteGrantStore {
             for (SignedSiteGrant proof : state.grants.values()) {
                 String id = proof.statement().grantId();
                 if (!revoked.contains(id) && !state.pendingSessions.containsKey(id)
-                        && isActive(proof, sessionId, defaultsRevision, nowEpochSeconds)) {
+                        && isActive(proof, sessionId, defaultsRevision, nowEpochSeconds) && journaled(state, id)) {
                     active.add(proof);
                 }
             }
@@ -179,7 +187,8 @@ public final class SiteGrantStore {
                 if (!existing.equals(proof)) return false;
                 String stagedSession = current.pendingSessions.get(id);
                 return pending ? sessionId.equals(stagedSession) && sessionId.equals(livePending.get(id))
-                        : stagedSession == null && isActive(existing, sessionId, defaultsRevision, nowEpochSeconds);
+                        : stagedSession == null && isActive(existing, sessionId, defaultsRevision, nowEpochSeconds)
+                                && journaled(current, id);
             }
             if (hasActiveOrigin(current, claims.origin(), sessionId, defaultsRevision, nowEpochSeconds)) return false;
             current.grants.put(id, proof);
@@ -195,13 +204,20 @@ public final class SiteGrantStore {
 
     /** Activates the exact staged proof only in the window that submitted it. */
     synchronized boolean activate(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
-        return activate(proof, sessionId, defaultsRevision, nowEpochSeconds, null);
+        return completePreparation(proof, sessionId, defaultsRevision, nowEpochSeconds, null);
     }
 
-    synchronized boolean activate(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds,
+    /** Prepares the original result without granting access until its journal row commits. */
+    synchronized boolean prepareDelivery(SignedSiteGrant proof, String sessionId, String defaultsRevision,
+            long nowEpochSeconds, Delivery delivery) {
+        Objects.requireNonNull(delivery);
+        if (!proof.equals(delivery.proof()) || !sessionId.equals(delivery.sessionId())) return false;
+        return completePreparation(proof, sessionId, defaultsRevision, nowEpochSeconds, delivery);
+    }
+
+    private boolean completePreparation(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds,
             Delivery delivery) {
         if (!admissible(proof, sessionId, defaultsRevision, nowEpochSeconds)) return false;
-        if (delivery != null && (!proof.equals(delivery.proof()) || !sessionId.equals(delivery.sessionId()))) return false;
         SiteGrant claims = proof.statement();
         String id = claims.grantId();
         if (!sessionId.equals(livePending.get(id))) return false;
@@ -219,16 +235,52 @@ public final class SiteGrantStore {
         });
     }
 
+    boolean hasGrantAudit(Delivery delivery) {
+        try {
+            return SiteAccessCoordinator.grantAuditRow(delivery)
+                    .equals(grantJournal.apply(delivery.proof().statement().grantId()));
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private boolean journaled(State state, String grantId) {
+        // Older outbox entries also require journal evidence. Acknowledged entries already had it.
+        var delivery = state.deliveries.get(grantId);
+        return delivery == null || hasGrantAudit(delivery);
+    }
+
+    synchronized boolean canJournal(Delivery delivery, String defaultsRevision, long nowEpochSeconds) {
+        var grant = delivery.proof().statement();
+        var id = grant.grantId();
+        return file.access(transaction -> {
+            State current = decode(transaction.read());
+            return delivery.equals(current.deliveries.get(id)) && delivery.proof().equals(current.grants.get(id))
+                    && !current.pendingSessions.containsKey(id) && !pendingRevocations.contains(id)
+                    && isActive(delivery.proof(), grant.sessionId(), defaultsRevision, nowEpochSeconds);
+        });
+    }
+
     /** Retains ended/revoked intents for audit and full-snapshot reconciliation, never for renewed authority. */
     public synchronized List<Delivery> pendingDeliveries() {
         return file.access(transaction -> Collections.unmodifiableList(new ArrayList<>(decode(transaction.read()).deliveries.values())));
     }
 
-    public synchronized void acknowledgeDelivery(Delivery delivered) {
+    synchronized void acknowledgeDelivery(Delivery delivered, long nowEpochSeconds) {
         file.access(transaction -> {
             State current = decode(transaction.read());
             String id = delivered.proof().statement().grantId();
             if (delivered.equals(current.deliveries.get(id))) {
+                var proof = current.grants.get(id);
+                if (proof != null && !hasGrantAudit(delivered)) {
+                    var grant = proof.statement();
+                    if (nowEpochSeconds < grant.expiresAtEpochSecond() && !endedSessions.contains(grant.sessionId()))
+                        return null;
+                    // Retire an expired unaudited proof in the same commit that removes its gate.
+                    current.grants.remove(id);
+                    current.pendingSessions.remove(id);
+                    current.revoked.put(id, grant);
+                }
                 current.deliveries.remove(id);
                 transaction.replace(encode(current));
             }

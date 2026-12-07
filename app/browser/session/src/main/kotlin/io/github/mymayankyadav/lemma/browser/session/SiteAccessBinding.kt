@@ -186,8 +186,8 @@ object SiteAccessBinding {
         val owner: UUID = connection.phone().owner()
         val phone: UUID = connection.phone().device()
         val clock = transport.clock
-        val store = AndroidSiteGrantStore.open(context, pin)
         val audit = AndroidSiteAccessAudit(context, owner.toString(), phone.toString())
+        val store = AndroidSiteGrantStore.open(context, pin, audit)
         val window = AtomicReference<Binding?>()
         private val receipts = ConcurrentHashMap<UUID, RevokeReceipt>()
         private val closed = AtomicBoolean(false)

@@ -48,6 +48,7 @@ public final class SiteGrantStoreTest {
             interruptedWrite(temporary.resolve("interruption"), fixtures);
             lostCommitReply(temporary.resolve("lost-reply"), fixtures);
             auditBeforeActivation(temporary.resolve("audit"), fixtures);
+            outstandingDeliveryRequiresExactJournalRow(temporary.resolve("audit-delivery"), fixtures);
             concurrentRevocation(temporary.resolve("concurrent"), fixtures);
             legacyStateAndOperationReplay(temporary.resolve("legacy-revoke"), fixtures);
         } finally {
@@ -219,8 +220,8 @@ public final class SiteGrantStoreTest {
         var delivery = new SiteGrantStore.Delivery("local-step-01", SESSION, "step", NOW * 1000,
                 fixtures.permanent, null);
         check(store.putPending(fixtures.permanent, SESSION, REVISION, NOW)
-                        && store.activate(fixtures.permanent, SESSION, REVISION, NOW, delivery),
-                "activate a grant with a durable outstanding delivery");
+                        && store.prepareDelivery(fixtures.permanent, SESSION, REVISION, NOW, delivery),
+                "prepare a grant with a durable outstanding delivery");
         var generator = KeyPairGenerator.getInstance("EC");
         generator.initialize(new ECGenParameterSpec("secp256r1"));
         var replacement = new SiteGrantStore.Enrollment(OWNER, PHONE, RULES_KEY, fixtures.enrollment.rulesSpki(),
@@ -232,7 +233,7 @@ public final class SiteGrantStoreTest {
                 "retired-key proofs have no authority but cannot corrupt authenticated history or recovery intent");
         check(rotated.revokeWithReceipt(fixtures.permanent.statement().grantId()).accepted(),
                 "the new enrollment can still tighten old-key records");
-        rotated.acknowledgeDelivery(delivery);
+        rotated.acknowledgeDelivery(delivery, NOW);
         check(rotated.pendingDeliveries().isEmpty() && rotated.snapshot(null, REVISION, NOW).revokedGrantIds()
                         .containsAll(Set.of(tombstone, fixtures.permanent.statement().grantId())),
                 "reconciliation retires the old delivery without discarding unrelated revocations");
@@ -367,6 +368,41 @@ public final class SiteGrantStoreTest {
         check(store.put(fixtures.permanent, SESSION, REVISION, NOW, audited::incrementAndGet), "audited write succeeds");
         check(store.put(fixtures.permanent, SESSION, REVISION, NOW, audited::incrementAndGet), "idempotent accepted proof");
         check(audited.get() == 1, "audit runs exactly once before the grant is saved");
+    }
+
+    private static void outstandingDeliveryRequiresExactJournalRow(Path path, Fixtures fixtures) {
+        var keys = new TestKeys();
+        var file = new SealedSiteGrantFile(path, OWNER, PHONE, () -> keys);
+        var store = new SiteGrantStore(fixtures.enrollment, file);
+        var delivery = new SiteGrantStore.Delivery("unaudited-step", SESSION, "step", NOW * 1000,
+                fixtures.permanent, null);
+        check(store.putPending(fixtures.permanent, SESSION, REVISION, NOW)
+                        && store.prepareDelivery(fixtures.permanent, SESSION, REVISION, NOW, delivery),
+                "save the format-4 outbox intent before journal availability");
+
+        var reopened = open(path, keys, fixtures.enrollment);
+        reopened.acknowledgeDelivery(delivery, NOW);
+        check(reopened.pendingDeliveries().equals(List.of(delivery)) && reopened.snapshot(null, REVISION, NOW).grants().isEmpty(),
+                "bare reads and premature acknowledgment cannot expose a reopened proof without journal evidence");
+
+        var expected = SiteAccessCoordinator.grantAuditRow(delivery);
+        var wrong = new SiteAccessCoordinator.AuditRow(expected.event(), expected.sessionId(), expected.origin(),
+                expected.level(), expected.duration(), expected.time().plusMillis(1), expected.source(), expected.refusal());
+        var mismatched = new SiteGrantStore(fixtures.enrollment, file, id -> wrong);
+        mismatched.acknowledgeDelivery(delivery, NOW);
+        check(mismatched.snapshot(null, REVISION, NOW).grants().isEmpty()
+                        && mismatched.pendingDeliveries().equals(List.of(delivery)),
+                "a row with the right key and a different deadline-independent timestamp cannot remove the gate");
+
+        var unavailable = new SiteGrantStore(fixtures.enrollment, file, id -> { throw new IllegalStateException(); });
+        check(unavailable.snapshot(null, REVISION, NOW).grants().isEmpty(), "a journal read failure withholds the grant");
+        var audited = new SiteGrantStore(fixtures.enrollment, file, id ->
+                fixtures.permanent.statement().grantId().equals(id) ? expected : null);
+        check(audited.snapshot(null, REVISION, NOW).grants().equals(List.of(fixtures.permanent)),
+                "the exact row activates the previously sealed proof without a second storage write");
+        audited.acknowledgeDelivery(delivery, NOW);
+        check(reopened.pendingDeliveries().isEmpty() && reopened.snapshot(null, REVISION, NOW).grants().equals(List.of(fixtures.permanent)),
+                "the acknowledged proof stays active when the audited delivery is retired");
     }
 
     private static SiteGrantStore open(Path path, TestKeys keys, SiteGrantStore.Enrollment pin) {
