@@ -93,6 +93,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private boolean closed;
     private boolean attachConsumed;
     private boolean starting;
+    private boolean resuming;
 
     public BrowserSessionHost(Gateway gateway, Surface surface, Kit kit, ApprovalStore approvals,
             Clock clock, Executor ui, Timer timer) {
@@ -107,7 +108,7 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     /** Only the Start button calls this method. Receiving a request does not approve it. */
     public void start(Setup selection) {
-        if (closed || starting || running != null || !surface.visibleAndUnlocked()) return;
+        if (closed || starting || resuming || running != null || !surface.visibleAndUnlocked()) return;
         paused = null;
         long request = ++attempt;
         starting = true;
@@ -236,6 +237,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         Started prior = running;
         boolean interruptedStart = starting;
         starting = false;
+        resuming = false;
         if (prior == null) {
             if (interruptedStart) surface.idle();
             return;
@@ -249,6 +251,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     public void stop() {
         attempt++;
         starting = false;
+        resuming = false;
         paused = null;
         Started prior = running;
         if (prior != null) detach(prior);
@@ -268,22 +271,30 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     public void resume() {
         Started previous = paused;
-        if (closed || running != null || previous == null || !surface.visibleAndUnlocked()) return;
+        if (closed || starting || resuming || running != null || previous == null || !surface.visibleAndUnlocked()) {
+            return;
+        }
         if (!clock.instant().isBefore(previous.permit().ends())) {
             paused = null;
             surface.paused(Pause.EXPIRED);
             return;
         }
         long request = ++attempt;
+        resuming = true;
         try {
             gateway.resume(previous).whenComplete((started, error) -> ui.execute(() -> {
                 if (request != attempt || closed || !surface.visibleAndUnlocked()) {
-                    if (started != null) gateway.pause(previous.permit().session(), Pause.BACKGROUND);
+                    if (request == attempt) resuming = false;
+                    boolean reused = running != null && running.permit().session().equals(previous.permit().session())
+                            || resuming && paused == previous;
+                    if (started != null && !reused) gateway.pause(previous.permit().session(), Pause.BACKGROUND);
                     return;
                 }
+                resuming = false;
                 if (error != null || started == null || !previous.permit().equals(started.permit())
                         || !Objects.equals(previous.attach(), started.attach())
                         || !clock.instant().isBefore(started.permit().ends())) {
+                    if (started != null) gateway.pause(previous.permit().session(), Pause.BACKGROUND);
                     surface.unavailable();
                     return;
                 }
@@ -291,6 +302,7 @@ public final class BrowserSessionHost implements AutoCloseable {
                 activate(started);
             }));
         } catch (RuntimeException unavailable) {
+            resuming = false;
             surface.unavailable();
         }
     }

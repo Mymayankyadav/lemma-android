@@ -36,6 +36,7 @@ public final class BrowserSessionHostTest {
 
     public static void main(String[] args) throws Exception {
         backgroundPausesAndRequiresOwnerResume();
+        repeatedResumeDoesNotDuplicateTheRequest();
         attachFlowAgainstFakeGateway();
         lateStartDoesNotConnect();
         commandExpiryStopsTheKit();
@@ -60,6 +61,20 @@ public final class BrowserSessionHostTest {
             fake.host.pause(Pause.LOCKED);
             check(!fake.connected && !fake.keepOn && fake.paused == Pause.LOCKED,
                     "locking left the supervised seat running");
+        }
+    }
+
+    private static void repeatedResumeDoesNotDuplicateTheRequest() {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            fake.host.pause(Pause.BACKGROUND);
+            fake.resumeReply = new CompletableFuture<>();
+            fake.host.resume();
+            fake.host.resume();
+            check(fake.resumeCalls == 1 && !fake.connected, "repeated taps issued parallel resume requests");
+            fake.resumeReply.complete(STARTED);
+            check(fake.connected && fake.keepOn, "the single accepted resume did not activate Drive");
         }
     }
 
@@ -213,6 +228,7 @@ public final class BrowserSessionHostTest {
 
     private static final class Fixture implements Gateway, Surface, AutoCloseable {
         final CompletableFuture<Started> started = new CompletableFuture<>();
+        CompletableFuture<Started> resumeReply = CompletableFuture.completedFuture(STARTED);
         final CompletableFuture<Outcome> kitWork = new CompletableFuture<>();
         final FakeClock clock = new FakeClock();
         final BrowserSessionHost host = new BrowserSessionHost(this, this, new Kit() {
@@ -224,12 +240,16 @@ public final class BrowserSessionHostTest {
         }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
         boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped;
         boolean visible = true;
+        int resumeCalls;
         Pause paused;
         Attach line;
         Recipient recipient;
 
         public CompletableFuture<Started> start(Setup selection) { return started; }
-        public CompletableFuture<Started> resume(Started paused) { return CompletableFuture.completedFuture(paused); }
+        public CompletableFuture<Started> resume(Started paused) {
+            resumeCalls++;
+            return resumeReply;
+        }
         public AutoCloseable connect(Permit permit, Recipient recipient) {
             this.recipient = recipient;
             connected = true;
