@@ -35,9 +35,11 @@ public final class BrowserSessionHost implements AutoCloseable {
         }
     }
 
-    public record Attach(String code, Instant expires) {
+    public record Attach(String code, String reference, Instant expires) {
         public Attach {
-            if (!WireValues.opaque(code) || expires == null) throw new IllegalArgumentException("Invalid attach code");
+            if (!WireValues.opaque(code) || !WireValues.opaque(reference) || expires == null) {
+                throw new IllegalArgumentException("Invalid attachment");
+            }
         }
 
         public String line() { return "Use Lemma's browser_read to attach with code " + code + "."; }
@@ -218,7 +220,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         Attach line = started.attach();
         var args = work.claim().args();
         if (attachConsumed || line == null || !clock.instant().isBefore(line.expires()) || args.length() != 1
-                || !line.code().equals(args.opt("attach_ref"))) return Outcome.refused("expired");
+                || !line.reference().equals(args.opt("attach_ref"))) return Outcome.refused("expired");
         attachConsumed = true;
         surface.attach(null);
         var payload = new org.json.JSONObject();

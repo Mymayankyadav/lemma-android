@@ -30,7 +30,7 @@ import org.json.JSONArray;
 public final class BrowserSessionHostTest {
     static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
     static final UUID SID = UUID.randomUUID();
-    static final Attach LINE = new Attach("test-code", NOW.plusSeconds(300));
+    static final Attach LINE = new Attach("LMA-123", "attach-fixture", NOW.plusSeconds(300));
     static final Started STARTED = new Started(new Permit(Mode.DRIVE, SID, null, null, 7, NOW.plusSeconds(900)), LINE);
     static final Setup SELECTION = new Setup(Mode.DRIVE, null, null, "Find a public document", "research", false);
 
@@ -96,14 +96,15 @@ public final class BrowserSessionHostTest {
             fake.host.start(SELECTION);
             check(!fake.connected && fake.line == null, "attach appeared before the authenticated start response");
             fake.started.complete(STARTED);
-            check(fake.line.line().equals("Use Lemma's browser_read to attach with code test-code.")
+            check(fake.line.line().equals("Use Lemma's browser_read to attach with code LMA-123.")
                     && fake.host.mayShare(LINE), "attach line cannot be copied or opened");
-            check(fake.recipient.run(attachment("wrong-code")).get().status().equals("refused"), "wrong code accepted");
-            var good = fake.recipient.run(attachment("test-code")).get();
+            check(fake.recipient.run(attachment("LMA-123")).get().status().equals("refused"),
+                    "display code was accepted in place of the Core reference");
+            var good = fake.recipient.run(attachment("attach-fixture")).get();
             check(good.status().equals("done") && good.payload().getString("session_id").equals(SID.toString()),
                     "core did not receive the active session id");
             check(fake.line == null && !fake.host.mayShare(LINE)
-                    && fake.recipient.run(attachment("test-code")).get().status().equals("refused"),
+                    && fake.recipient.run(attachment("attach-fixture")).get().status().equals("refused"),
                     "attach code was reusable");
         }
         try (var fake = new Fixture()) {
@@ -111,7 +112,7 @@ public final class BrowserSessionHostTest {
             fake.started.complete(STARTED);
             fake.clock.now = NOW.plusSeconds(300);
             check(!fake.host.mayShare(LINE)
-                    && fake.recipient.run(attachment("test-code")).get().status().equals("refused"),
+                    && fake.recipient.run(attachment("attach-fixture")).get().status().equals("refused"),
                     "expired attach line still worked");
             check(fake.connected, "attach expiry ended the session prematurely");
         }
