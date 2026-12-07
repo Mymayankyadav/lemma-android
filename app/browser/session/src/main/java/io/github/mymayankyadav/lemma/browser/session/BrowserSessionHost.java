@@ -7,6 +7,8 @@ import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work;
 import io.github.mymayankyadav.lemma.gateway.WireValues;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -44,6 +46,14 @@ public final class BrowserSessionHost implements AutoCloseable {
         }
 
         public String line() { return "Use Lemma's browser_read to attach with code " + code + "."; }
+
+        public URI claudeLink() {
+            try {
+                return new URI("https", "claude.ai", "/new", "q=" + line(), null);
+            } catch (URISyntaxException invalid) {
+                throw new IllegalStateException("Invalid Claude attach link", invalid);
+            }
+        }
     }
 
     public record Started(Permit permit, Attach attach) {}
@@ -67,7 +77,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         void attachApproval(boolean approved);
         void paused(Pause reason);
         void idle();
-        void unavailable();
+        void unavailable(boolean canResume);
     }
 
     @FunctionalInterface
@@ -101,6 +111,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private UUID approvedAttachGrant;
     private boolean starting;
     private boolean resuming;
+    private boolean historyAllowed;
 
     public BrowserSessionHost(Gateway gateway, Surface surface, Kit kit, ApprovalStore approvals,
             Clock clock, Executor ui, Timer timer) {
@@ -128,25 +139,26 @@ public final class BrowserSessionHost implements AutoCloseable {
                         surface.idle();
                     }
                     if (started != null && started.permit() != null) {
-                        gateway.pause(started.permit().session(), Pause.BACKGROUND);
+                        notifyPause(started.permit().session(), Pause.BACKGROUND);
                     }
                     return;
                 }
                 starting = false;
                 if (error != null || !matches(started, selection)) {
                     if (started != null && started.permit() != null) {
-                        gateway.pause(started.permit().session(), Pause.BACKGROUND);
+                        notifyPause(started.permit().session(), Pause.BACKGROUND);
                     }
-                    surface.unavailable();
+                    surface.unavailable(false);
                     return;
                 }
                 attachConsumed = false;
                 approvedAttachGrant = null;
+                historyAllowed = selection.history();
                 activate(started);
             }));
         } catch (RuntimeException unavailable) {
             starting = false;
-            surface.unavailable();
+            surface.unavailable(false);
         }
     }
 
@@ -159,7 +171,8 @@ public final class BrowserSessionHost implements AutoCloseable {
                 && now.isBefore(permit.ends()) && !permit.ends().isAfter(now.plusSeconds(900))
                 && (selection.request() != null
                     ? selection.client().equals(permit.client()) && permit.grant() != null && line == null
-                    : line != null && now.isBefore(line.expires()) && !line.expires().isAfter(now.plusSeconds(300))
+                    : permit.client() == null && line != null && now.isBefore(line.expires())
+                        && !line.expires().isAfter(now.plusSeconds(300))
                         && !line.expires().isAfter(permit.ends()));
     }
 
@@ -168,7 +181,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         Permit permit = started.permit();
         try {
             approvals.save(permit);
-            subscription = gateway.connect(permit, new CommandGateway.Recipient() {
+            AutoCloseable opened = gateway.connect(permit, new CommandGateway.Recipient() {
                 @Override public CompletableFuture<Outcome> run(Work work) {
                     var result = new CompletableFuture<Outcome>();
                     ui.execute(() -> {
@@ -180,6 +193,10 @@ public final class BrowserSessionHost implements AutoCloseable {
                             attachAfterApproval(started, work, result);
                             return;
                         }
+                        if (work.command().kind() == CommandGateway.Kind.HISTORY && !historyAllowed) {
+                            result.complete(Outcome.refused("denied"));
+                            return;
+                        }
                         try {
                             var answer = kit.execute(work);
                             result.whenComplete((ignored, failure) -> {
@@ -188,10 +205,13 @@ public final class BrowserSessionHost implements AutoCloseable {
                                     answer.cancel(false);
                                 });
                             });
-                            answer.whenComplete((value, error) -> {
-                                if (error == null) result.complete(value);
+                            answer.whenComplete((value, error) -> ui.execute(() -> {
+                                if (result.isDone()) return;
+                                if (work.command().kind() != CommandGateway.Kind.ACT && !mayRoute(started, work)) {
+                                    result.complete(Outcome.refused("owner_required"));
+                                } else if (error == null) result.complete(value);
                                 else result.completeExceptionally(error);
-                            });
+                            }));
                         } catch (RuntimeException unavailable) {
                             result.complete(Outcome.refused("offline"));
                         }
@@ -208,6 +228,11 @@ public final class BrowserSessionHost implements AutoCloseable {
                     });
                 }
             });
+            if (running != started) {
+                release(opened);
+                return;
+            }
+            subscription = Objects.requireNonNull(opened);
             expiry = after(permit.ends(), () -> pause(Pause.EXPIRED));
             surface.active(permit.mode());
             surface.keepScreenOn(permit.mode() == Mode.DRIVE);
@@ -217,13 +242,13 @@ public final class BrowserSessionHost implements AutoCloseable {
             }
         } catch (RuntimeException unavailable) {
             pause(Pause.BACKGROUND);
-            surface.unavailable();
+            surface.unavailable(paused != null && clock.instant().isBefore(permit.ends()));
         }
     }
 
     private boolean mayRoute(Started started, Work work) {
-        return running == started && surface.visibleAndUnlocked() && approvals.allows(started.permit())
-                && work.active().getAsBoolean();
+        return running == started && surface.visibleAndUnlocked() && started.permit().equals(work.permit())
+                && approvals.allows(started.permit()) && work.active().getAsBoolean();
     }
 
     private void attachAfterApproval(Started started, Work work, CompletableFuture<Outcome> result) {
@@ -277,7 +302,15 @@ public final class BrowserSessionHost implements AutoCloseable {
         detach(prior);
         paused = reason == Pause.EXPIRED ? null : prior;
         surface.paused(reason);
-        gateway.pause(prior.permit().session(), reason);
+        notifyPause(prior.permit().session(), reason);
+    }
+
+    private void notifyPause(UUID session, Pause reason) {
+        try {
+            gateway.pause(session, reason);
+        } catch (RuntimeException unavailable) {
+            // The local permit is already closed when Core cannot be reached.
+        }
     }
 
     public void stop() {
@@ -287,6 +320,7 @@ public final class BrowserSessionHost implements AutoCloseable {
         paused = null;
         Started prior = running;
         if (prior != null) detach(prior);
+        surface.idle();
         gateway.stop();
     }
 
@@ -297,8 +331,9 @@ public final class BrowserSessionHost implements AutoCloseable {
     }
 
     public boolean mayShare(Attach attach) {
-        return !attachConsumed && running != null && running.attach() == attach && surface.visibleAndUnlocked()
-                && clock.instant().isBefore(attach.expires()) && approvals.allows(running.permit());
+        return attach != null && !attachConsumed && running != null && running.attach() == attach
+                && surface.visibleAndUnlocked() && clock.instant().isBefore(attach.expires())
+                && approvals.allows(running.permit());
     }
 
     public boolean mayApproveAttach(AccessRequest request) {
@@ -353,15 +388,15 @@ public final class BrowserSessionHost implements AutoCloseable {
                     if (request == attempt) resuming = false;
                     boolean reused = running != null && running.permit().session().equals(previous.permit().session())
                             || resuming && paused == previous;
-                    if (started != null && !reused) gateway.pause(previous.permit().session(), Pause.BACKGROUND);
+                    if (started != null && !reused) notifyPause(previous.permit().session(), Pause.BACKGROUND);
                     return;
                 }
                 resuming = false;
                 if (error != null || started == null || !previous.permit().equals(started.permit())
                         || !Objects.equals(previous.attach(), started.attach())
                         || !clock.instant().isBefore(started.permit().ends())) {
-                    if (started != null) gateway.pause(previous.permit().session(), Pause.BACKGROUND);
-                    surface.unavailable();
+                    if (started != null) notifyPause(previous.permit().session(), Pause.BACKGROUND);
+                    surface.unavailable(clock.instant().isBefore(previous.permit().ends()));
                     return;
                 }
                 paused = null;
@@ -369,7 +404,7 @@ public final class BrowserSessionHost implements AutoCloseable {
             }));
         } catch (RuntimeException unavailable) {
             resuming = false;
-            surface.unavailable();
+            surface.unavailable(clock.instant().isBefore(previous.permit().ends()));
         }
     }
 
@@ -385,9 +420,9 @@ public final class BrowserSessionHost implements AutoCloseable {
         expiry = null;
         release(hideAttach);
         hideAttach = null;
-        kit.pause();
         surface.attach(null);
         surface.keepScreenOn(false);
+        kit.pause();
     }
 
     private static void release(AutoCloseable handle) {

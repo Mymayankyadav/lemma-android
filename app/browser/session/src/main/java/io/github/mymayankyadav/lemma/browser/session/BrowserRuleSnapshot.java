@@ -22,13 +22,14 @@ import static io.github.mymayankyadav.lemma.gateway.WireValues.*;
 
 /** Binds the Kit's scoped rules to the owner-authenticated Core policy snapshot. */
 public final class BrowserRuleSnapshot {
-    private final RuleStore store;
+    private final Map<RuleStore.Key, RuleStore.Row> rules;
     private final UUID session;
     private final String revision;
     private final Map<String, List<String>> groups;
 
-    private BrowserRuleSnapshot(RuleStore store, UUID session, String revision, Map<String, List<String>> groups) {
-        this.store = store;
+    private BrowserRuleSnapshot(Map<RuleStore.Key, RuleStore.Row> rules, UUID session, String revision,
+            Map<String, List<String>> groups) {
+        this.rules = rules;
         this.session = session;
         this.revision = revision;
         this.groups = groups;
@@ -47,7 +48,7 @@ public final class BrowserRuleSnapshot {
         try {
             var policy = response.policy();
             var revision = text(policy, "revision");
-            if (!defaultsRevision.equals(text(policy, "defaultsRevision")) || !revision.matches("[a-f0-9]{64}")
+            if (!defaultsRevision.equals(text(policy, "defaultsRevision")) || !RuleStore.validRevision(revision)
                     || !java.util.Objects.equals(session, optionalUuid(policy, "sessionId"))) {
                 throw new IOException("Browser policy changed");
             }
@@ -67,9 +68,7 @@ public final class BrowserRuleSnapshot {
                 readEdits(edits, row.getJSONArray("permanent"), kind, target, null);
                 if (session != null) readEdits(edits, row.getJSONArray("session"), kind, target, session);
             }
-            store.bindSession(session);
-            store.importEdits(edits);
-            return new BrowserRuleSnapshot(store, session, revision, groups);
+            return new BrowserRuleSnapshot(store.importSnapshot(session, edits), session, revision, groups);
         } catch (JSONException | RuntimeException malformed) {
             throw new IOException("Invalid browser rule snapshot", malformed);
         }
@@ -79,14 +78,19 @@ public final class BrowserRuleSnapshot {
     public Decision scoped(String origin, Action action, boolean duringSession) {
         UUID scope = duringSession ? session : null;
         if (duringSession && scope == null) return null;
-        Decision decision = store.scopedDecision(new RuleStore.Key(TargetKind.SITE, origin, action, scope));
+        Decision decision = decision(new RuleStore.Key(TargetKind.SITE, origin, action, scope));
         for (String group : groups.getOrDefault(origin, java.util.Collections.emptyList())) {
-            Decision groupDecision = store.scopedDecision(new RuleStore.Key(TargetKind.GROUP, group, action, scope));
+            Decision groupDecision = decision(new RuleStore.Key(TargetKind.GROUP, group, action, scope));
             if (groupDecision != null && (decision == null || groupDecision.ordinal() < decision.ordinal())) {
                 decision = groupDecision;
             }
         }
         return decision;
+    }
+
+    private Decision decision(RuleStore.Key key) {
+        var row = rules.get(key);
+        return row == null ? null : row.decision();
     }
 
     private static Map<String, List<String>> groups(JSONArray rows) throws JSONException {
@@ -111,9 +115,9 @@ public final class BrowserRuleSnapshot {
             String scopedDecision = row.optString("scopedDecision", null);
             if (scopedDecision == null || row.isNull("scopedDecision")) continue;
             final Action action = action(text(row, "action"));
-            var scoped = decision(scopedDecision);
-            var effective = row.isNull("decision") ? scoped : decision(text(row, "decision"));
-            final Decision decision = effective.ordinal() < scoped.ordinal() ? effective : scoped;
+            // Group membership is applied when looking up an origin. An inherited restriction
+            // must not overwrite the saved choice at this exact target and scope.
+            var decision = decision(scopedDecision);
             var key = new RuleStore.Key(kind, target, action, session);
             var proof = row.optJSONObject("policyEdit");
             if (proof != null && Boolean.FALSE.equals(row.opt("unsigned"))) {

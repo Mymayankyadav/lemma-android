@@ -9,6 +9,7 @@ import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Actio
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TreeSet;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -22,21 +23,34 @@ public final class AndroidRuleStore implements RuleStore.PermanentRules {
     }
 
     @Override public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment enrollment) {
+        return decode(enrollment, prefs.getString(name(enrollment), "{}"));
+    }
+
+    static Map<RuleStore.Key, RuleStore.Row> decode(RuleStore.Enrollment enrollment, String contents) {
         Map<RuleStore.Key, RuleStore.Row> result = new HashMap<>();
         try {
-            JSONObject saved = new JSONObject(prefs.getString(name(enrollment), "{}"));
+            JSONObject saved = new JSONObject(contents);
             boolean samePin = enrollment.keyId().equals(saved.optString("keyId"))
                     && enrollment.defaultsRevision().equals(saved.optString("defaults"));
             JSONArray rows = saved.optJSONArray("rows");
             for (int i = 0; rows != null && i < rows.length(); i++) {
                 JSONObject row = rows.getJSONObject(i);
-                String revision = row.isNull("revision") ? null : row.getString("revision");
+                var revisions = new TreeSet<String>();
+                var receipts = row.optJSONArray("revisions");
+                if (row.has("revisions") && receipts == null) throw new IllegalArgumentException("Invalid rule receipts");
+                for (int j = 0; receipts != null && j < receipts.length(); j++) {
+                    revisions.add(receipts.getString(j));
+                }
+                if (!row.isNull("revision")) revisions.add(row.getString("revision"));
+                if (!revisions.stream().allMatch(RuleStore::validRevision)) {
+                    throw new IllegalArgumentException("Invalid saved policy revision");
+                }
                 var key = new RuleStore.Key(TargetKind.valueOf(row.getString("kind")), row.getString("target"),
                         Action.valueOf(row.getString("action")), null);
                 // A changed key or baseline invalidates accepted relaxations and keeps tightenings.
-                var decision = revision == null || samePin ? Decision.valueOf(row.getString("decision"))
+                var decision = revisions.isEmpty() || samePin ? Decision.valueOf(row.getString("decision"))
                         : Decision.BLOCKED;
-                result.put(key, new RuleStore.Row(decision, revision));
+                result.put(key, new RuleStore.Row(decision, revisions));
             }
             return result;
         } catch (JSONException | RuntimeException corrupt) {
@@ -46,6 +60,12 @@ public final class AndroidRuleStore implements RuleStore.PermanentRules {
 
     @Override @SuppressLint("ApplySharedPref")
     public void replace(RuleStore.Enrollment enrollment, Map<RuleStore.Key, RuleStore.Row> current) {
+        if (!prefs.edit().putString(name(enrollment), encode(enrollment, current)).commit()) {
+            throw new IllegalStateException("Cannot commit browser rules");
+        }
+    }
+
+    static String encode(RuleStore.Enrollment enrollment, Map<RuleStore.Key, RuleStore.Row> current) {
         JSONArray rows = new JSONArray();
         current.forEach((key, row) -> {
             JSONObject value = new JSONObject();
@@ -53,16 +73,17 @@ public final class AndroidRuleStore implements RuleStore.PermanentRules {
             WireValues.put(value, "target", key.target());
             WireValues.put(value, "action", key.action().name());
             WireValues.put(value, "decision", row.decision().name());
-            WireValues.put(value, "revision", row.signedRevision());
+            var revisions = new TreeSet<>(row.signedRevisions());
+            // Older builds compare their one stored revision lexically.
+            WireValues.put(value, "revision", revisions.isEmpty() ? null : revisions.last());
+            WireValues.put(value, "revisions", new JSONArray(revisions));
             rows.put(value);
         });
         JSONObject saved = new JSONObject();
         WireValues.put(saved, "keyId", enrollment.keyId());
         WireValues.put(saved, "defaults", enrollment.defaultsRevision());
         WireValues.put(saved, "rows", rows);
-        if (!prefs.edit().putString(name(enrollment), saved.toString()).commit()) {
-            throw new IllegalStateException("Cannot commit browser rules");
-        }
+        return saved.toString();
     }
 
     private static String name(RuleStore.Enrollment enrollment) {

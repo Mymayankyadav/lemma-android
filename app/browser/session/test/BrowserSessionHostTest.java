@@ -38,14 +38,20 @@ public final class BrowserSessionHostTest {
     public static void main(String[] args) throws Exception {
         backgroundPausesAndRequiresOwnerResume();
         repeatedResumeDoesNotDuplicateTheRequest();
+        failedResumeCanBeRetried();
         receiptExpiringDuringActivationIsRefused();
+        stopDuringConnectionDoesNotActivate();
         attachFlowAgainstFakeGateway();
+        phoneStartRefusesUnexpectedChatBinding();
         unfamiliarChatApprovalUsesTheExistingAttachSession();
         commandWaitsForAttachApprovalReceipt();
         lateStartDoesNotConnect();
         commandExpiryStopsTheKit();
+        hiddenBrowserWithholdsPendingRead();
+        historyRequiresTheOwnersSetupChoice();
         importedLooseningRequiresThePhonesProof();
         coreGroupProofDoesNotAuthorizeAnUnrelatedSite();
+        ruleSnapshotKeepsItsExactChoicesAndMembership();
         System.out.println("A8_SESSION_PASS");
     }
 
@@ -82,6 +88,22 @@ public final class BrowserSessionHostTest {
         }
     }
 
+    private static void failedResumeCanBeRetried() {
+        try (var fake = new Fixture()) {
+            fake.expectsUnavailable = true;
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            fake.host.pause(Pause.BACKGROUND);
+            fake.resumeReply = CompletableFuture.failedFuture(new java.io.IOException("offline"));
+            fake.host.resume();
+            check(fake.sawUnavailable && fake.canRetry && !fake.connected && !fake.keepOn,
+                    "resume failure should keep the pane paused and allow an owner retry");
+            fake.resumeReply = CompletableFuture.completedFuture(STARTED);
+            fake.host.resume();
+            check(fake.connected && fake.keepOn, "the owner could not retry a failed resume");
+        }
+    }
+
     private static void receiptExpiringDuringActivationIsRefused() {
         try (var fake = new Fixture()) {
             fake.expectsUnavailable = true;
@@ -94,6 +116,16 @@ public final class BrowserSessionHostTest {
         }
     }
 
+    private static void stopDuringConnectionDoesNotActivate() {
+        try (var fake = new Fixture()) {
+            fake.stopOnConnect = true;
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            check(!fake.connected && !fake.keepOn && fake.line == null && fake.kitStopped,
+                    "a window revoked during connection still activated the pane");
+        }
+    }
+
     private static void attachFlowAgainstFakeGateway() throws Exception {
         try (var fake = new Fixture()) {
             fake.host.start(SELECTION);
@@ -101,6 +133,10 @@ public final class BrowserSessionHostTest {
             fake.started.complete(STARTED);
             check(fake.line.line().equals("Use Lemma's browser_read to attach with code LMA-123.")
                     && fake.host.mayShare(LINE), "attach line cannot be copied or opened");
+            var link = fake.line.claudeLink();
+            check(link.getScheme().equals("https") && link.getHost().equals("claude.ai")
+                    && link.getPath().equals("/new") && link.getQuery().equals("q=" + fake.line.line()),
+                    "Open Claude did not prefill the exact line used by Copy");
             check(fake.recipient.run(attachment("LMA-123")).get().status().equals("refused"),
                     "display code was accepted in place of the Core reference");
             var good = fake.recipient.run(attachment("attach-fixture")).get();
@@ -118,6 +154,17 @@ public final class BrowserSessionHostTest {
                     && fake.recipient.run(attachment("attach-fixture")).get().status().equals("refused"),
                     "expired attach line still worked");
             check(fake.connected, "attach expiry ended the session prematurely");
+        }
+    }
+
+    private static void phoneStartRefusesUnexpectedChatBinding() {
+        try (var fake = new Fixture()) {
+            fake.expectsUnavailable = true;
+            fake.host.start(SELECTION);
+            var other = new Permit(Mode.DRIVE, SID, UUID.randomUUID(), UUID.randomUUID(), 7, NOW.plusSeconds(900));
+            fake.started.complete(new Started(other, LINE));
+            check(fake.sawUnavailable && fake.markedPaused && !fake.connected && fake.line == null,
+                    "starting from the phone unexpectedly granted a chat access");
         }
     }
 
@@ -192,17 +239,51 @@ public final class BrowserSessionHostTest {
         try (var fake = new Fixture()) {
             fake.host.start(SELECTION);
             fake.started.complete(STARTED);
-            UUID id = UUID.randomUUID();
-            var command = new Queued(id, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), SID,
-                    UUID.randomUUID(), 7, 1, 1, Kind.SNAPSHOT, NOW, NOW.plusSeconds(1), "expires");
-            var claim = new Claimed(id, command.device(), SID, 1, command.kind(), command.issued(),
-                    command.expires(), command.nonce(), new JSONObject());
-            var result = fake.recipient.run(new Work(command, claim, STARTED.permit(), () -> true));
+            var result = fake.recipient.run(browserCommand(Kind.SNAPSHOT, new JSONObject()));
             check(!result.isDone() && fake.kitStarted, "test did not enter the Kit");
             result.cancel(false);
             check(fake.kitStopped && fake.kitWork.isCancelled() && !fake.connected && !fake.keepOn,
                     "expired command kept the real Kit batch active");
         }
+    }
+
+    private static void hiddenBrowserWithholdsPendingRead() {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            var result = fake.recipient.run(browserCommand(Kind.SNAPSHOT, new JSONObject()));
+            check(!result.isDone() && fake.kitStarted, "test did not enter the Kit");
+            fake.visible = false;
+            fake.kitWork.complete(Outcome.done(new JSONObject()));
+            check(result.join().status().equals("refused"), "a pending page result crossed the visibility boundary");
+        }
+    }
+
+    private static void historyRequiresTheOwnersSetupChoice() throws Exception {
+        var history = browserCommand(Kind.HISTORY, new JSONObject().put("limit", 1));
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            check(fake.recipient.run(history).join().status().equals("refused") && !fake.kitStarted,
+                    "the host sent history to the Kit without owner consent");
+        }
+        try (var fake = new Fixture()) {
+            fake.host.start(new Setup(Mode.DRIVE, null, null, "Find a public document", "research", true));
+            fake.started.complete(STARTED);
+            fake.host.pause(Pause.BACKGROUND);
+            fake.host.resume();
+            var result = fake.recipient.run(history);
+            check(fake.kitStarted && !result.isDone(), "owner-approved history did not reach the Kit after resume");
+        }
+    }
+
+    private static Work browserCommand(Kind kind, JSONObject args) {
+        UUID id = UUID.randomUUID();
+        var command = new Queued(id, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), SID,
+                UUID.randomUUID(), 7, 1, 1, kind, NOW, NOW.plusSeconds(1), "test");
+        var claim = new Claimed(id, command.device(), SID, 1, command.kind(), command.issued(),
+                command.expires(), command.nonce(), args);
+        return new Work(command, claim, STARTED.permit(), () -> true);
     }
 
     private static void importedLooseningRequiresThePhonesProof() throws Exception {
@@ -214,10 +295,12 @@ public final class BrowserSessionHostTest {
         var enrollment = new RuleStore.Enrollment("owner", "phone", keyId, "a".repeat(64), spki);
         var rejected = new ArrayList<RuleStore.Rejected>();
         class InMemoryPermanent implements RuleStore.PermanentRules {
-            Map<RuleStore.Key, RuleStore.Row> persisted = Map.of();
-            public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment pin) { return persisted; }
+            String persisted = "{}";
+            public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment pin) {
+                return AndroidRuleStore.decode(pin, persisted);
+            }
             public void replace(RuleStore.Enrollment pin, Map<RuleStore.Key, RuleStore.Row> current) {
-                persisted = Map.copyOf(current);
+                persisted = AndroidRuleStore.encode(pin, current);
             }
         }
         var disk = new InMemoryPermanent();
@@ -239,13 +322,68 @@ public final class BrowserSessionHostTest {
         var accepted = new RuleStore.Edit(key, Decision.SESSION_ONLY, statement.policyRevision(), bytes, signature);
         rules.importEdits(List.of(accepted));
         check(rules.decision(key) == Decision.SESSION_ONLY, "valid A9 signature not accepted");
-        rules.importEdits(List.of(new RuleStore.Edit(key, Decision.BLOCKED, null, null, null)));
+        var blocked = new RuleStore.Edit(key, Decision.BLOCKED, null, null, null);
+        rules.importEdits(List.of(blocked));
         check(rules.decision(key) == Decision.BLOCKED, "unsigned tightening failed");
+
+        // The earlier preference format kept one revision on the tightened rule.
+        disk.persisted = new JSONObject().put("keyId", keyId).put("defaults", enrollment.defaultsRevision())
+                .put("rows", new JSONArray().put(new JSONObject().put("kind", "GROUP").put("target", key.target())
+                        .put("action", "READ").put("decision", "BLOCKED").put("revision", statement.policyRevision())))
+                .toString();
+        rules = new RuleStore(enrollment, disk, clock, ignored -> Decision.BLOCKED, rejected::add);
+        var later = new PolicyEditStatement(keyId, enrollment.ownerId(), enrollment.phoneId(), "0".repeat(63) + "5",
+                enrollment.defaultsRevision(), key.kind(), key.target(), key.action(), Scope.PERMANENT,
+                Decision.BLOCKED, Decision.SESSION_ONLY, NOW.getEpochSecond(), NOW.plusSeconds(60).getEpochSecond());
+        signer.initSign(pair.getPrivate());
+        signer.update(later.signingBytes());
+        var unordered = new RuleStore.Edit(key, Decision.SESSION_ONLY, later.policyRevision(), later.signingBytes(),
+                Base64.getEncoder().encodeToString(signer.sign()));
+        rules.importEdits(List.of(unordered));
+        check(rules.decision(key) == Decision.SESSION_ONLY, "fresh unordered revision was treated as a replay");
+        rules.importEdits(List.of(blocked));
         var restored = new RuleStore(enrollment, disk, clock, ignored -> Decision.BLOCKED, rejected::add);
-        restored.importEdits(List.of(accepted));
-        check(restored.decision(key) == Decision.BLOCKED
+        restored.importEdits(List.of(accepted, unordered));
+        check(restored.decision(key) == Decision.BLOCKED && rejected.size() == 4
+                && rejected.get(rejected.size() - 2).reason() == RuleStore.Refusal.STALE_REVISION
                 && rejected.get(rejected.size() - 1).reason() == RuleStore.Refusal.STALE_REVISION,
-                "replayed statement loosened a tightened rule");
+                "replayed statement loosened a tightened rule after reopening");
+    }
+
+    private static void ruleSnapshotKeepsItsExactChoicesAndMembership() throws Exception {
+        var defaults = "a".repeat(64);
+        var store = new RuleStore(new RuleStore.Enrollment("owner", "phone", "b".repeat(64), defaults, new byte[0]),
+                new RuleStore.PermanentRules() {
+                    public Map<RuleStore.Key, RuleStore.Row> load(RuleStore.Enrollment pin) { return Map.of(); }
+                    public void replace(RuleStore.Enrollment pin, Map<RuleStore.Key, RuleStore.Row> rows) {}
+                }, Clock.fixed(NOW, ZoneOffset.UTC), ignored -> Decision.ALLOW, ignored -> {});
+        String origin = "https://member.fixture.invalid";
+        var group = UUID.randomUUID();
+        var blocked = new JSONObject().put("action", "read").put("decision", "blocked").put("scopedDecision", "blocked");
+        var siteChoice = new JSONObject().put("action", "read").put("decision", "blocked")
+                .put("scopedDecision", "session-only");
+        var groupRow = new JSONObject().put("kind", "group").put("target", "_" + group)
+                .put("permanent", new JSONArray().put(blocked));
+        var siteRow = new JSONObject().put("kind", "site").put("target", origin)
+                .put("permanent", new JSONArray().put(siteChoice));
+        var policy = new JSONObject().put("revision", "c".repeat(64)).put("defaultsRevision", defaults)
+                .put("targets", new JSONArray().put(groupRow).put(siteRow));
+        var member = new JSONObject().put("id", group.toString()).put("sites", new JSONArray().put(origin));
+        var first = BrowserRuleSnapshot.importPolicy(new AndroidLifeGateway.RulesSnapshot(policy, new JSONArray().put(member)),
+                null, defaults, store);
+        check(first.scoped(origin, Action.READ, false) == Decision.BLOCKED, "a group's restriction must apply to its member");
+        policy.put("revision", "d".repeat(64));
+        siteChoice.put("decision", "session-only");
+        member.put("sites", new JSONArray());
+        var second = BrowserRuleSnapshot.importPolicy(new AndroidLifeGateway.RulesSnapshot(policy, new JSONArray().put(member)),
+                null, defaults, store);
+        check(first.scoped(origin, Action.READ, false) == Decision.BLOCKED
+                && second.scoped(origin, Action.READ, false) == Decision.SESSION_ONLY,
+                "the inherited group rule overwrote the site's exact choice or prior membership changed");
+        var siteKey = new RuleStore.Key(TargetKind.SITE, origin, Action.READ, null);
+        store.importEdits(List.of(new RuleStore.Edit(siteKey, Decision.BLOCKED, null, null, null)));
+        check(second.scoped(origin, Action.READ, false) == Decision.SESSION_ONLY,
+                "a newer rule was read through an older policy snapshot");
     }
 
     private static void coreGroupProofDoesNotAuthorizeAnUnrelatedSite() throws Exception {
@@ -303,6 +441,7 @@ public final class BrowserSessionHostTest {
             @Override public void pause() { kitStopped = true; }
         }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
         boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped, expectsUnavailable, sawUnavailable;
+        boolean canRetry, stopOnConnect;
         boolean visible = true;
         int resumeCalls, startCalls;
         UUID approvedRequest, approvedClient, approvedSession;
@@ -332,6 +471,7 @@ public final class BrowserSessionHostTest {
         public AutoCloseable connect(Permit permit, Recipient recipient) {
             this.recipient = recipient;
             connected = true;
+            if (stopOnConnect) recipient.stopped();
             return () -> connected = false;
         }
         public void pause(UUID id, Pause reason) { markedPaused = id.equals(SID); }
@@ -344,9 +484,10 @@ public final class BrowserSessionHostTest {
         public void attachApproval(boolean approved) { attachApprovalSucceeded = approved; }
         public void paused(Pause reason) { paused = reason; }
         public void idle() { idle = true; }
-        public void unavailable() {
+        public void unavailable(boolean canResume) {
             check(expectsUnavailable, "unexpected host error");
             sawUnavailable = true;
+            canRetry = canResume;
         }
         public void close() { host.close(); }
     }

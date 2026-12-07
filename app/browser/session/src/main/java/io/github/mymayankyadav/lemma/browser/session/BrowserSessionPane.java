@@ -81,10 +81,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         addView(share);
         LinearLayout actions = new LinearLayout(activity);
         resume = button("Give back to Claude", host::resume);
-        stop = button("Stop", () -> {
-            host.stop();
-            setState("", true, false, false);
-        });
+        stop = button("Stop", host::stop);
         actions.addView(resume);
         actions.addView(stop);
         addView(actions);
@@ -99,13 +96,24 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     /** The Activity calls this for its own lifecycle, never for another app window. */
     public void setResumed(boolean value) {
         resumed = value;
-        if (!resumed) {
-            dismissSetup();
-            host.pause(Pause.BACKGROUND);
-        }
+        if (!resumed) leftBrowser();
     }
 
     public void enteredPictureInPicture() {
+        leftBrowser();
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        if (!visible && host != null) leftBrowser();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        leftBrowser();
+        super.onDetachedFromWindow();
+    }
+
+    private void leftBrowser() {
         dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
@@ -115,11 +123,12 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     public void request(AccessRequest request) {
-        if (request.mode() == Mode.LOOKUP) return;
-        if (!"attach".equals(request.flow())) {
+        if (request.mode() == Mode.LOOKUP || !visibleAndUnlocked()) return;
+        if ("chat_start".equals(request.flow())) {
             setup(request.mode(), request);
             return;
         }
+        if (!"attach".equals(request.flow())) return;
         if (!host.mayApproveAttach(request)) {
             Toast.makeText(activity, "Resume the session that created the attach code first.", Toast.LENGTH_SHORT).show();
             return;
@@ -221,7 +230,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         buttons.addView(button("Open Claude", () -> {
             if (!host.mayShare(line)) return;
             try {
-                activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://claude.ai/new")));
+                activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(line.claudeLink().toASCIIString())));
             } catch (ActivityNotFoundException unavailable) {
                 status.setText("Claude could not be opened. Copy the line to paste it into a chat.");
             }
@@ -249,8 +258,8 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         setState(ended ? "Session ended" : "You are driving", ended, !ended, !ended);
     }
 
-    @Override public void unavailable() {
-        setState("This session is unavailable", true, false, false);
+    @Override public void unavailable(boolean canResume) {
+        setState("This session is unavailable", !canResume, canResume, canResume);
     }
 
     @Override public void idle() { setState("", true, false, false); }

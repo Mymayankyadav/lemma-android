@@ -1,6 +1,5 @@
 package io.github.mymayankyadav.lemma.browser.session;
 
-import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.Scope;
 import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.TargetKind;
 import io.github.mymayankyadav.lemma.gateway.keys.PolicyEditVerifier;
@@ -8,10 +7,13 @@ import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Actio
 import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -43,7 +45,11 @@ public final class RuleStore {
     public enum Refusal { SESSION_CHANGED, MISSING_PROOF, STALE_REVISION, INVALID_PROOF }
 
     public record Rejected(Key key, Refusal reason) {}
-    public record Row(Decision decision, String signedRevision) {}
+    public record Row(Decision decision, Set<String> signedRevisions) {
+        public Row {
+            signedRevisions = Collections.unmodifiableSet(new HashSet<>(signedRevisions));
+        }
+    }
 
     /** The caller builds the store from this phone's A5 enrollment, never from a rule row. */
     public record Enrollment(String ownerId, String phoneId, String keyId, String defaultsRevision, byte[] spki) {
@@ -75,19 +81,23 @@ public final class RuleStore {
         rows.keySet().removeIf(key -> key.session() != null);
     }
 
-    public synchronized void bindSession(UUID session) {
-        if (Objects.equals(this.session, session)) return;
-        rows.keySet().removeIf(key -> key.session() != null);
-        this.session = session;
-    }
-
     public synchronized Decision decision(Key key) {
         Row row = rows.get(key);
         return row == null ? base(key) : row.decision();
     }
 
     public synchronized void importEdits(List<Edit> edits) {
+        importEdits(session, edits);
+    }
+
+    synchronized Map<Key, Row> importSnapshot(UUID session, List<Edit> edits) {
+        importEdits(session, edits);
+        return Collections.unmodifiableMap(rows);
+    }
+
+    private void importEdits(UUID session, List<Edit> edits) {
         Map<Key, Row> updated = new HashMap<>(rows);
+        if (!Objects.equals(this.session, session)) updated.keySet().removeIf(key -> key.session() != null);
         boolean permanentChanged = false;
         for (Edit edit : edits) {
             Key key = edit.key();
@@ -98,16 +108,17 @@ public final class RuleStore {
             Row current = updated.get(key);
             Decision prior = current == null ? base(key) : current.decision();
             if (current != null && edit.decision() == prior) continue;
-            String signedRevision = current == null ? null : current.signedRevision();
+            Set<String> revisions = current == null ? Collections.emptySet() : current.signedRevisions();
             if (edit.decision().ordinal() > prior.ordinal()) {
-                Refusal failure = checkProof(edit, prior, signedRevision);
+                Refusal failure = checkProof(edit, prior, revisions);
                 if (failure != null) {
                     audit.accept(new Rejected(key, failure));
                     continue;
                 }
-                signedRevision = edit.revision();
+                revisions = new HashSet<>(revisions);
+                revisions.add(edit.revision());
             }
-            updated.put(key, new Row(edit.decision(), signedRevision));
+            updated.put(key, new Row(edit.decision(), revisions));
             if (key.session() == null) permanentChanged = true;
         }
         if (permanentChanged) {
@@ -116,6 +127,7 @@ public final class RuleStore {
             persistence.replace(enrollment, permanent);
         }
         rows = updated;
+        this.session = session;
     }
 
     private Decision base(Key key) {
@@ -123,11 +135,10 @@ public final class RuleStore {
         return decision == null ? Decision.BLOCKED : decision;
     }
 
-    private Refusal checkProof(Edit edit, Decision prior, String previousRevision) {
+    private Refusal checkProof(Edit edit, Decision prior, Set<String> signedRevisions) {
         if (edit.statement() == null || edit.signature() == null) return Refusal.MISSING_PROOF;
         String revision = edit.revision();
-        if (revision == null || !revision.matches("[a-f0-9]{64}")
-                || previousRevision != null && revision.compareTo(previousRevision) <= 0) return Refusal.STALE_REVISION;
+        if (!validRevision(revision) || signedRevisions.contains(revision)) return Refusal.STALE_REVISION;
         Key key = edit.key();
         // A9's policy-edit frame has no session ID. Session loosening needs the separate B11
         // statement, which the Kit checks at use time. A permanent proof can never authorize it.
@@ -141,8 +152,7 @@ public final class RuleStore {
                 edit.signature(), checkedAt.getEpochSecond()) ? null : Refusal.INVALID_PROOF;
     }
 
-    synchronized Decision scopedDecision(Key key) {
-        Row row = rows.get(key);
-        return row == null ? null : row.decision();
+    static boolean validRevision(String revision) {
+        return revision != null && revision.matches("[a-f0-9]{64}");
     }
 }
