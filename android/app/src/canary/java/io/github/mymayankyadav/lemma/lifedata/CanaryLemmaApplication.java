@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.lifedata;
 
 import android.app.Activity;
+import io.github.mymayankyadav.lemma.CanaryLifeRuntime;
 import io.github.mymayankyadav.lemma.LemmaApplication;
 import io.github.mymayankyadav.lemma.health.HealthHost;
 import io.github.mymayankyadav.lemma.mail.MailHost;
@@ -19,6 +20,11 @@ public final class CanaryLemmaApplication extends LemmaApplication
     private CanaryHealthHost health;
     private CanaryUsageHost usage;
     private CanaryMailHost mail;
+    private CanaryLifeRuntime life;
+
+    @Override protected void initializeLifeGateway() {
+        life = new CanaryLifeRuntime(this);
+    }
 
     @Override protected void initializeLifeData() {
         LifeDataSessionClient sessions = new LifeDataSessionClient(this);
@@ -39,6 +45,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
     }
 
     @Override public void phoneDataSessionChanged() {
+        if (life != null) life.sessionChanged();
         if (health == null || usage == null || mail == null) return;
         restore(CanaryHealthModule::onSessionChanged);
         restore(CanaryUsageModule::restore);

@@ -8,7 +8,16 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost;
+import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway;
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -22,6 +31,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import org.lemma.browser.shell.ManualTabView;
 
 /** Exercises Android's real filters and the Kit instance that receives each launch. */
@@ -42,12 +57,113 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             require(FIXTURE_PACKAGE.equals(getTargetContext().getPackageName()), "Expected the dedicated test package");
             filtersResolveToTheBrowser();
             internationalLinksPreserveTheirOrigin();
+            missingLifeContractKeepsTheMountedBrowserManual();
             linksPreservePersonalTabs();
-            result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity");
+            BrowserStateInstrumentation.run(this);
+            unavailableNativeGatewayCompletesWithoutMounting();
+            result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
+                    + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    /** Run this fixture on API 26/30 as well as current Android: failedFuture is only API 31+. */
+    private void unavailableNativeGatewayCompletesWithoutMounting() throws Exception {
+        require(AndroidLifeGateway.instance() == null, "The dedicated browser fixture unexpectedly installed Life");
+        var mounts = new AtomicInteger();
+        var address = new AtomicReference<String>();
+        try (var nativeGateway = new InstalledBrowserGateway(getTargetContext(), address::get,
+                (binding, current) -> {
+                    mounts.incrementAndGet();
+                    return CompletableFuture.completedFuture(kotlin.Unit.INSTANCE);
+                }, () -> kotlin.Unit.INSTANCE, () -> kotlin.Unit.INSTANCE)) {
+            var chat = new BrowserSessionHost.Setup(CommandGateway.Mode.DRIVE, UUID.randomUUID(), UUID.randomUUID(),
+                    "Read the selected page", "research", false);
+            for (String unavailable : new String[] {null, "about:blank", "http://example.com/", "https://owner@example.com/"}) {
+                address.set(unavailable);
+                require(!nativeGateway.hasStartPage(), "The gateway admitted an unusable start page");
+                requireFailure(nativeGateway.start(chat), IllegalStateException.class);
+            }
+            address.set("https://example.com/");
+            require(nativeGateway.hasStartPage(), "The gateway did not admit a selected HTTPS page");
+            requireFailure(nativeGateway.start(chat), BrowserSessionHost.UpdateRequired.class);
+            for (var mode : new CommandGateway.Mode[] {CommandGateway.Mode.WATCH, CommandGateway.Mode.DRIVE}) {
+                var setup = new BrowserSessionHost.Setup(mode, null, null, "Read the selected page", "research", false);
+                requireFailure(nativeGateway.start(setup), BrowserSessionHost.UpdateRequired.class);
+            }
+            var permit = new CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null,
+                    1, java.time.Instant.now().plusSeconds(900));
+            requireFailure(nativeGateway.resume(new BrowserSessionHost.Started(permit, null)), IllegalStateException.class);
+            require(mounts.get() == 0, "Unavailable native requests mounted an authorized seat");
+        }
+    }
+
+    private static void requireFailure(CompletableFuture<?> request, Class<? extends Throwable> expected) throws Exception {
+        try {
+            request.get(2, TimeUnit.SECONDS);
+            throw new AssertionError("Unavailable native request succeeded");
+        } catch (ExecutionException failure) {
+            require(expected.isInstance(failure.getCause()), "Wrong unavailable native request failure");
+        }
+    }
+
+    private void missingLifeContractKeepsTheMountedBrowserManual() throws IOException {
+        Files.deleteIfExists(getTargetContext().getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1"));
+        var launcher = new Intent(getTargetContext(), BrowserActivity.class).setAction(Intent.ACTION_MAIN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var activity = (BrowserActivity) startActivitySync(launcher);
+        try {
+            awaitUi(() -> find(activity.findViewById(android.R.id.content), ManualTabView.class,
+                    shell -> shell.isShown()) != null, "The cold browser did not mount its manual shell");
+            awaitUi(() -> {
+                var pane = find(activity.findViewById(android.R.id.content), BrowserSessionPane.class, view -> true);
+                if (pane == null || !pane.visibleAndUnlocked()) return false;
+                var startWatch = label(pane, "Watch with Claude");
+                if (startWatch == null) return false;
+                startWatch.performClick();
+                var task = find(pane, EditText.class, view -> true);
+                require(task != null, "The installed browser did not show session setup");
+                task.setText("Read the selected page");
+                var start = label(pane, "Start");
+                require(start != null && start.performClick(), "The installed browser could not submit setup");
+                return true;
+            }, "The mounted Watch control did not become available");
+            runOnMainSync(() -> {
+                View content = activity.findViewById(android.R.id.content);
+                require(label(content, "Open an HTTPS page in this browser") != null
+                                && label(content, "Watch and Drive need a Lemma update") == null,
+                        "Blank-page Start reached Core or discarded the setup");
+            });
+            String selected = "https://example.invalid/session-start";
+            getTargetContext().startActivity(linkIntent(selected));
+            awaitAddress(activity, selected);
+            awaitUi(() -> {
+                View content = activity.findViewById(android.R.id.content);
+                var pane = find(content, BrowserSessionPane.class, view -> true);
+                if (pane == null || !pane.visibleAndUnlocked()) return false;
+                var continueSetup = label(pane, "Continue setup");
+                require(continueSetup != null && continueSetup.performClick(), "Page selection discarded setup");
+                require(label(pane, "Read the selected page") instanceof EditText, "Page selection discarded the task");
+                var start = label(pane, "Start");
+                require(start != null && start.performClick(), "The installed browser could not retry setup");
+                return true;
+            }, "The selected page did not return to the browser");
+            awaitUi(() -> {
+                View content = activity.findViewById(android.R.id.content);
+                if (label(content, "Watch and Drive need a Lemma update") == null) return false;
+                require(find(content, ManualTabView.class, shell -> shell.isShown()) != null,
+                        "Unavailable Core replaced the personal shell");
+                require((activity.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) == 0,
+                        "Unavailable Core held the browser awake");
+                require(label(content, "Copy") == null, "Unavailable Core rendered an attach code");
+                return true;
+            }, "The unavailable Life runtime did not display an update state");
+        } finally {
+            runOnMainSync(activity::finish);
+            waitForIdleSync();
         }
     }
 
@@ -165,19 +281,38 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     }
 
     private void awaitAddress(BrowserActivity activity, String address) {
+        awaitUi(() -> {
+            ManualTabView shell = find(activity.findViewById(android.R.id.content), ManualTabView.class, view -> true);
+            if (shell == null) return false;
+            ManualTabView.SelectedTab selected = shell.selectedPersonalTab();
+            return selected != null && address.equals(selected.getAddress());
+        }, "The expected browser task did not receive " + address);
+    }
+
+    private void awaitUi(java.util.function.BooleanSupplier condition, String failure) {
         AtomicBoolean matched = new AtomicBoolean();
         long deadline = SystemClock.uptimeMillis() + 20_000;
         while (SystemClock.uptimeMillis() < deadline) {
-            runOnMainSync(() -> {
-                ViewGroup content = activity.findViewById(android.R.id.content);
-                if (!(content.getChildAt(0) instanceof ManualTabView shell)) return;
-                ManualTabView.SelectedTab selected = shell.selectedPersonalTab();
-                matched.set(selected != null && address.equals(selected.getAddress()));
-            });
+            runOnMainSync(() -> matched.set(condition.getAsBoolean()));
             if (matched.get()) return;
             SystemClock.sleep(100);
         }
-        throw new AssertionError("The expected browser task did not receive " + address);
+        throw new AssertionError(failure);
+    }
+
+    private static TextView label(View root, String text) {
+        return find(root, TextView.class, view -> view.isShown() && text.contentEquals(view.getText()));
+    }
+
+    private static <T extends View> T find(View root, Class<T> type, Predicate<T> matches) {
+        if (type.isInstance(root) && matches.test(type.cast(root))) return type.cast(root);
+        if (root instanceof ViewGroup group) {
+            for (int index = 0; index < group.getChildCount(); index++) {
+                T result = find(group.getChildAt(index), type, matches);
+                if (result != null) return result;
+            }
+        }
+        return null;
     }
 
     private static void serveFixture(ServerSocket server) {

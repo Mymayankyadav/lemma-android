@@ -15,6 +15,10 @@ android {
         community { dimension 'distribution' }
         canary { dimension 'distribution' }
     }
+    sourceSets {
+        canary.java.srcDirs 'session/src/main/java', 'session/src/main/kotlin'
+        androidTestCanary.java.srcDir 'session/src/androidTest/java'
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -34,4 +38,6 @@ androidComponents {
 
 dependencies {
     canaryImplementation project(':browser-shell')
+    canaryImplementation project(':browser-core')
+    canaryImplementation project(':gateway')
 }

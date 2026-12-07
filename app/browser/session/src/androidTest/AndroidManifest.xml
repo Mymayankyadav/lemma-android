@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.mymayankyadav.lemma.browser.session.fixture">
+    <application android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".BrowserSessionPresetInstrumentation$FixtureActivity" android:exported="false" />
+    </application>
+    <instrumentation android:name=".BrowserSessionPresetInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.browser.session.fixture" />
+</manifest>

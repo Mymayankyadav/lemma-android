@@ -4,9 +4,13 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
+import java.util.UUID;
 
 /** Shared browser entry points for the app and the browser activity. */
 public final class BrowserEntry {
+    private static final String ACCESS_REQUEST = "io.github.mymayankyadav.lemma.life.ACCESS_REQUEST";
+
     private BrowserEntry() {}
 
     public static boolean isAvailable(Context context) {
@@ -15,6 +19,26 @@ public final class BrowserEntry {
 
     public static boolean isWebAddress(String url) {
         return BrowserIntent.webAddress(url) != null;
+    }
+
+    /** Open a request for review. The Activity resolves it against the signed-in owner's requests. */
+    public static Intent accessIntent(Context context, UUID request) {
+        Intent intent = new Intent(context, BrowserActivity.class).setAction(Intent.ACTION_MAIN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(ACCESS_REQUEST, request.toString());
+        if (Build.VERSION.SDK_INT >= 29) intent.setIdentifier(request.toString());
+        return intent;
+    }
+
+    static UUID accessRequest(Intent intent) {
+        if (intent == null || !Intent.ACTION_MAIN.equals(intent.getAction()) || intent.getData() != null) return null;
+        try {
+            String value = intent.getStringExtra(ACCESS_REQUEST);
+            if (value == null || value.length() != 36) return null;
+            UUID id = UUID.fromString(value);
+            return id.toString().equals(value) ? id : null;
+        } catch (RuntimeException malformed) {
+            return null;
+        }
     }
 
     public static boolean open(Context context, String url) {
