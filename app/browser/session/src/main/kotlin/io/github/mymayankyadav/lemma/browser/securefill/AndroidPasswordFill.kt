@@ -107,10 +107,9 @@ internal class AndroidPasswordFill(
     fun cancel() = activity.runOnUiThread { pending?.let(::retire) }
 
     fun trustedPromptHasFocus(): Boolean {
-        // API 31's platform dropdown can take window focus without starting an Activity.
-        // Below API 32, only AF1's foreground host and its exact shown picker can own focus.
+        // On Android 11 and 12 the dropdown takes window focus without starting an Activity.
         // Foreign vault authentication still requires the public task visibility signal.
-        if (Build.VERSION.SDK_INT < 31) return false
+        if (Build.VERSION.SDK_INT < 30) return false
         val request = pending ?: return false
         return runCatching {
             val selected = request.manager.autofillServiceComponentName

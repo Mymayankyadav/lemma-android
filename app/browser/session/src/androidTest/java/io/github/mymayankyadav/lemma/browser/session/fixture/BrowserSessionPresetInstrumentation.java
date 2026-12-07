@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Attach;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Gateway;
@@ -187,6 +188,10 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
         }
 
         @Override public void onTopResumedActivityChanged(boolean top) { pane.setTopResumed(top); }
+
+        void showPickerPage(View view) {
+            pane.addView(view, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
 
         @Override public void startActivity(Intent intent) { launched = intent; }
 

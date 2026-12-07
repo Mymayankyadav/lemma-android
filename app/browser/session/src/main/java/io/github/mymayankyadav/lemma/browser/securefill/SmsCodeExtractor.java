@@ -37,12 +37,15 @@ public final class SmsCodeExtractor {
     private static final Pattern SENTENCE_PUNCTUATION = Pattern.compile("(?<=\\p{Nd})\\.(?=\\p{Nd})"
             + "|(?<![\\p{L}\\p{M}\\p{N}_])" + RUPEE_ABBREVIATION + "\\.(?=\\h*\\p{Nd})"
             + "|([.!?;।॥])", IGNORE_CASE);
-    // A bare code on the immediately following line can follow a complete instruction.
+    // A code on the immediately following line can follow a complete instruction.
     // Never cross an arbitrary sentence or accept a labelled reference number as that code.
     private static final Pattern NEXT_CODE_LINE = Pattern.compile("[^\\r\\n.!?;।॥\\p{Nd}]*[.!?।॥]\\h*\\R\\h*");
     private static final Pattern NEXT_LINE_INSTRUCTION = Pattern.compile("(?<!" + LETTER + ")"
             + "(?:enter|use|type|below|following|डालें|दर्ज|उपयोग|इस्तेमाल|नीचे)(?!" + LETTER + ")", IGNORE_CASE);
-    private static final Pattern LINE_END = Pattern.compile("\\h*(?:\\R|\\z)");
+    private static final Pattern CODE_LINE_END = Pattern.compile("(?:\\h+(?:(?:is\\h+)?valid\\h+for\\h+"
+            + "\\p{Nd}{1,3}\\h+(?:seconds?|minutes?|hours?)"
+            + "|(?:अगले\\h+)?\\p{Nd}{1,3}\\h+(?:सेकंड|मिनट|घंटे)\\h+(?:तक|के\\h+लिए)"
+            + "\\h+(?:वैध|मान्य)(?:\\h+है)?))?[.!।॥]?\\h*(?:\\R|\\z)", IGNORE_CASE);
     private static final String NUMBER_JOINERS = ".,/-‐‑–:٫٬";
     private static final String IDENTIFIER_JOINERS = "-‐‑–/";
 
@@ -104,7 +107,7 @@ public final class SmsCodeExtractor {
 
     private static boolean explicitNextLine(String message, Span cue, int start, int end) {
         if (cue.end >= start || !NEXT_CODE_LINE.matcher(message).region(cue.end, start).matches()
-                || !LINE_END.matcher(message).region(end, message.length()).lookingAt()) return false;
+                || !CODE_LINE_END.matcher(message).region(end, message.length()).lookingAt()) return false;
         // The directive must be on the label's own line, not in an earlier sentence.
         int lineStart = Math.max(message.lastIndexOf('\n', cue.start - 1),
                 message.lastIndexOf('\r', cue.start - 1)) + 1;

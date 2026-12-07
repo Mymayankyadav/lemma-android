@@ -6,6 +6,15 @@
             android:name="io.github.mymayankyadav.lemma.browser.session.fixture.BrowserSessionPresetInstrumentation$FixtureActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <service
+            android:name="io.github.mymayankyadav.lemma.browser.session.fixture.FixturePasswordVault"
+            android:exported="true"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE"
+            android:process=":autofill">
+            <intent-filter>
+                <action android:name="android.service.autofill.AutofillService" />
+            </intent-filter>
+        </service>
     </application>
     <!-- Keep the Gradle testInstrumentationRunner first for the manifest merger's name override. -->
     <instrumentation

@@ -38,6 +38,10 @@ public final class SmsCodeExtractorTest {
                 "Your one-time code is below.\n048215");
         code("Hindi complete instruction followed by bare code", "048215",
                 "साइन इन करने के लिए इस कोड का उपयोग करें।\n०४८२१५");
+        code("English next-line code with its validity statement", "048215",
+                "Bank login: OTP is below.\n048215 is valid for 5 minutes.\nOrder 902847.");
+        code("Hindi next-line code with its validity statement", "048215",
+                "बैंक लॉगिन: ओटीपी नीचे है।\n०४८२१५ अगले ५ मिनट तक वैध है।");
         code("English package reference is not the code", "048215",
                 "Package 902847, code is 048215");
         code("Hindi package reference is not the code", "048215",
@@ -45,6 +49,8 @@ public final class SmsCodeExtractorTest {
         absent("unrelated next-line number", "The OTP is in your bank app.\n482910");
         absent("next-line reference after an instruction", "Use this OTP to sign in.\nPackage 902847");
         absent("next-line non-bare candidate", "Use this OTP to sign in.\n482910 583912");
+        absent("next-line number described as a reference", "The OTP is below.\n482910 is your order number.");
+        absent("validity phrase cannot hide a second candidate", "The OTP is below.\n482910 is valid for 5 minutes 583912.");
         code("nearest valid number", "042917",
                 "4918 was your previous attempt. Your code is 042917, then go to the next page 8409.");
         code("nearest number before a label", "468240", "Use 468240 (OTP) to sign in. 910624 is the service ID.");
