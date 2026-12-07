@@ -42,6 +42,7 @@ public final class SiteGrantStoreTest {
             lifetimeAndRestart(temporary.resolve("lifetime"), fixtures);
             stagedProofRequiresAcknowledgment(temporary.resolve("staged"), fixtures);
             revocationAndRollback(temporary.resolve("rollback"), fixtures);
+            rotationKeepsPendingDeliveryReadable(temporary.resolve("rotation-delivery"), fixtures);
             tamperingAndCopy(temporary.resolve("copy"), fixtures);
             encryptionAndScopeBinding(temporary.resolve("binding"));
             interruptedWrite(temporary.resolve("interruption"), fixtures);
@@ -173,6 +174,33 @@ public final class SiteGrantStoreTest {
         var reEnrolled = open(path, keys, rotated);
         check(reEnrolled.snapshot(null, REVISION, NOW).revokedGrantIds().contains(id),
                 "approval rotation retains the phone's revoked IDs");
+    }
+
+    private static void rotationKeepsPendingDeliveryReadable(Path path, Fixtures fixtures) throws Exception {
+        var keys = new TestKeys();
+        var store = open(path, keys, fixtures.enrollment);
+        String tombstone = "unrelated-revoked-grant";
+        check(store.revoke(tombstone), "save unrelated revoke history");
+        var delivery = new SiteGrantStore.Delivery("local-step-01", SESSION, "step", NOW * 1000,
+                fixtures.permanent, null);
+        check(store.putPending(fixtures.permanent, SESSION, REVISION, NOW)
+                        && store.activate(fixtures.permanent, SESSION, REVISION, NOW, delivery),
+                "activate a grant with a durable outstanding delivery");
+        var generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new ECGenParameterSpec("secp256r1"));
+        var replacement = new SiteGrantStore.Enrollment(OWNER, PHONE, RULES_KEY, fixtures.enrollment.rulesSpki(),
+                "replacement-approval-key", generator.generateKeyPair().getPublic().getEncoded());
+        var rotated = open(path, keys, replacement);
+        var snapshot = rotated.snapshot(null, REVISION, NOW);
+        check(snapshot.grants().isEmpty() && snapshot.revokedGrantIds().contains(tombstone)
+                        && rotated.pendingDeliveries().equals(List.of(delivery)),
+                "retired-key proofs have no authority but cannot corrupt authenticated history or recovery intent");
+        check(rotated.revokeWithReceipt(fixtures.permanent.statement().grantId()).accepted(),
+                "the new enrollment can still tighten old-key records");
+        rotated.acknowledgeDelivery(delivery);
+        check(rotated.pendingDeliveries().isEmpty() && rotated.snapshot(null, REVISION, NOW).revokedGrantIds()
+                        .containsAll(Set.of(tombstone, fixtures.permanent.statement().grantId())),
+                "reconciliation retires the old delivery without discarding unrelated revocations");
     }
 
     private static void stagedProofRequiresAcknowledgment(Path path, Fixtures fixtures) throws Exception {

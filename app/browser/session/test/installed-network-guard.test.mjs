@@ -196,6 +196,14 @@ test('installed network guard', async t => {
     await expectDecision(guard, request(destination), false, 'rule-block');
   });
 
+  await t.test('the shipping empty route catalog cannot turn an origin grant into an unclassified GET permission', async () => {
+    const guard = bridge(event => ({ id: event.id, epoch: event.epoch, decision: 'allow' }));
+    await drive(guard, { siteAccess: true, ownerBootstrap: url(ownerPage) });
+    await expectDecision(guard, request(ownerPage, { originUrl: undefined, documentUrl: undefined }), true, 'owner-bootstrap');
+    await expectDecision(guard, request('https://approved.fixture.test/catalogue'), false, 'unclassified-get');
+    assert.deepEqual(guard.holds, [], 'the missing route authority precedes even an allowed native origin decision');
+  });
+
   await t.test('a revoked grant cannot release a previously allowed foreign route after audit', async () => {
     const destination = 'https://approved.fixture.test/catalogue';
     let granted = true;

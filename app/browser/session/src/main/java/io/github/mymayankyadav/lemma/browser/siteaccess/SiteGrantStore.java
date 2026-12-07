@@ -196,7 +196,7 @@ public final class SiteGrantStore {
 
     /** Retains ended/revoked intents for audit and full-snapshot reconciliation, never for renewed authority. */
     public synchronized List<Delivery> pendingDeliveries() {
-        return file.access(transaction -> List.copyOf(decode(transaction.read()).deliveries.values()));
+        return file.access(transaction -> Collections.unmodifiableList(new ArrayList<>(decode(transaction.read()).deliveries.values())));
     }
 
     public synchronized void acknowledgeDelivery(Delivery delivered) {
@@ -321,7 +321,9 @@ public final class SiteGrantStore {
                     var delivery = new Delivery(request, session, source, time, proof, input.readBoolean()
                             ? new GrantResult(readBytes(input, 1_048_576), readBytes(input, 128)) : null);
                     String id = proof.statement().grantId();
-                    if (!binds(proof.statement()) || !signatures.verifies(proof)
+                    // The sealed commit authenticates historical records. Rotation invalidates their
+                    // authority in isActive, not the owner's unrelated grants and revoke tombstones.
+                    if (!binds(proof.statement())
                             || (!proof.equals(state.grants.get(id)) && !state.revoked.containsKey(id))
                             || state.deliveries.putIfAbsent(id, delivery) != null)
                         throw new IOException("Invalid stored grant delivery");

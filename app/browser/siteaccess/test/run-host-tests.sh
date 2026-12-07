@@ -28,6 +28,8 @@ java -m jdk.compiler/com.sun.tools.javac.Main -source 17 -target 17 -d "$work" \
     "$tests/SiteGrantStoreTest.java" \
     "$tests/SiteAccessCoordinatorTest.java"
 
+python3 "$here/verify-api-floor.py" "$work"
+
 java -Djava.io.tmpdir="$work" -cp "$work" \
     io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalDecisionTest
 java -Djava.io.tmpdir="$work" -cp "$work" \

@@ -383,10 +383,10 @@ public final class SiteAccessCoordinator {
         if (fullInventory) {
             var grants = activeInventory(session);
             var sites = list(session).stream().filter(site -> site.source == SiteSource.INSTALLED
-                    && site.status == SiteStatus.ACTIVE).toList();
+                    && site.status == SiteStatus.ACTIVE).collect(java.util.stream.Collectors.toList());
             gateway.synchronizeGrants(grants, sites, () -> grants.equals(activeInventory(session))
                     && sites.equals(list(session).stream().filter(site -> site.source == SiteSource.INSTALLED
-                            && site.status == SiteStatus.ACTIVE).toList()));
+                            && site.status == SiteStatus.ACTIVE).collect(java.util.stream.Collectors.toList())));
             for (var delivery : reconciled) acknowledge(delivery);
         }
     }
@@ -394,7 +394,8 @@ public final class SiteAccessCoordinator {
     private SiteGrantStore.Snapshot activeInventory(Session session) {
         var saved = snapshot(session);
         return new SiteGrantStore.Snapshot(saved.grants().stream()
-                .filter(proof -> !saved.revokedGrantIds().contains(proof.statement().grantId())).toList(), saved.revokedGrantIds());
+                .filter(proof -> !saved.revokedGrantIds().contains(proof.statement().grantId()))
+                .collect(java.util.stream.Collectors.toList()), saved.revokedGrantIds());
     }
 
     private void acknowledge(SiteGrantStore.Delivery delivery) {
