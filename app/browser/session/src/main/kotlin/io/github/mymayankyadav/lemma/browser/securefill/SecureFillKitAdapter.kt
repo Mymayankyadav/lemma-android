@@ -101,13 +101,14 @@ internal object SecureFillKitAdapter {
         browserPorts: () -> BrowserPorts?,
     ): GeckoDriveSeat {
         val passkeyEnabled = BrowserSafetySettings.featureEnabled(activity)
+        val supervisedAutofill = passkeyEnabled && browserPorts()?.ownsDriveAutofill() == true
         val metadata = ApprovalMetadataProvider { context ->
             policy.approvalFrom(context) { target -> browserPorts()?.approvalMetadata(target) }
         }
         val kitPolicy = createPolicy(policy, metadata, passkeyEnabled)
         // The pin update attaches B23 SecureFill and B25 ApprovalAuthority at this constructor.
         return GeckoDriveSeat(activity, runtime, extension, initialPage, theme, kitPolicy, guard, audit, allowsUri,
-            receiveDownload, onTabSession, onStop, paymentHandover, true, passkeyEnabled)
+            receiveDownload, onTabSession, onStop, paymentHandover, true, supervisedAutofill)
     }
 
     @Suppress("UNUSED_PARAMETER")
@@ -241,6 +242,8 @@ internal class BrowserPorts private constructor(
     fun trustedPromptHasFocus(): Boolean = current() &&
         (sms.isInitialized() && sms.value.trustedPromptHasFocus() || passwords.trustedPromptHasFocus() ||
             sheet.trustedPromptHasFocus() || approval.trustedPromptHasFocus())
+
+    fun ownsDriveAutofill(): Boolean = !closed && binding.current()
 
     fun cancel() {
         if (sms.isInitialized()) sms.value.cancel()

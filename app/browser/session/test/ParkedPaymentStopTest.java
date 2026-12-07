@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.session;
 
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
 import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult;
+import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -9,39 +10,163 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/** Exercises the real authorization's Stop epoch after its command lease has been released. */
+/** Exercises the real Stop policy read while the owner keeps checkout and the AI window is closed. */
 public final class ParkedPaymentStopTest {
-    public static void main(String[] args) {
-        for (boolean remote : new boolean[]{false, true}) verify(remote);
+    private static final Instant NOW = Instant.parse("2026-12-07T12:00:00Z");
+    private static final CommandGateway.Policy ACTIVE = new CommandGateway.Policy(true, 7);
+
+    public static void main(String[] args) throws Exception {
+        localStopAfterParking();
+        remoteStopWithoutNotification();
+        unavailablePolicyFailsClosed();
+        stalledPolicyFailsClosed();
+        closingTheSeatStopsPolling();
         System.out.println("A19_PARKED_PAYMENT_STOP_PASS");
     }
 
-    private static void verify(boolean remote) {
-        var now = Instant.parse("2026-12-07T12:00:00Z");
-        var phone = new CommandGateway.Phone(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
-        var backend = new CommandGateway.Backend() {
-            public boolean signedIn(CommandGateway.Phone ignored) { return true; }
-            public CommandGateway.Policy policy(CommandGateway.Phone ignored) { return new CommandGateway.Policy(true, 7); }
-            public List<CommandGateway.Queued> pending(CommandGateway.Phone ignored) { return Collections.emptyList(); }
-            public CommandGateway.Authority authority(CommandGateway.Phone ignored, CommandGateway.Queued queued, CommandGateway.Permit permit) { throw new AssertionError("No command is dispatched"); }
-            public CommandGateway.Claimed claim(CommandGateway.Phone ignored, CommandGateway.Queued queued) { throw new AssertionError("No command is claimed"); }
-            public void upload(CommandGateway.Phone ignored, SignedDeviceResult result) { throw new AssertionError("No receipt is uploaded"); }
-            public AutoCloseable subscribe(CommandGateway.Phone ignored, Runnable wake) { return () -> {}; }
-        };
-        try (var gateway = new CommandGateway(phone, backend, (context, bytes) -> { throw new AssertionError("No signature is requested"); },
-                Clock.fixed(now, ZoneOffset.UTC), ignored -> {})) {
-            var permit = new CommandGateway.Permit(CommandGateway.Mode.DRIVE, UUID.randomUUID(), null, null, 7, now.plusSeconds(900));
-            var approval = gateway.beginAuthorization().complete(permit);
-            var lease = gateway.open(approval, new CommandGateway.Recipient() {
+    private static void localStopAfterParking() throws Exception {
+        try (var fixture = new Fixture(); var payment = fixture.parkAndMonitor()) {
+            check(payment.getAsBoolean(), "Closing the AI lease must preserve the owner's checkout");
+            fixture.gateway.stopLocal();
+            check(!payment.getAsBoolean(), "Local Stop left the parked payment authorized");
+        }
+    }
+
+    private static void remoteStopWithoutNotification() throws Exception {
+        try (var fixture = new Fixture(); var payment = fixture.parkAndMonitor()) {
+            check(fixture.backend.polls.poll(2, TimeUnit.SECONDS) != null && payment.getAsBoolean(),
+                    "The parked owner did not start checking an active policy");
+            fixture.backend.stopPolicy = () -> new CommandGateway.Policy(false, 8);
+            fixture.awaitRevocation("A Core epoch change without a push did not revoke the parked permit");
+            check(!payment.getAsBoolean(), "A physical payment would still have authority after Core Stop");
+            fixture.checkParked();
+        }
+    }
+
+    private static void unavailablePolicyFailsClosed() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.backend.stopPolicy = () -> { throw new IOException("Offline fixture"); };
+            try (var payment = fixture.parkAndMonitor()) {
+                fixture.awaitRevocation("An unavailable Core policy left the original permit current");
+                check(!payment.getAsBoolean(), "An unavailable policy left the parked payment authorized");
+                fixture.checkParked();
+            }
+        }
+    }
+
+    private static void stalledPolicyFailsClosed() throws Exception {
+        var release = new CountDownLatch(1);
+        try (var fixture = new Fixture()) {
+            fixture.backend.stopPolicy = () -> {
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Fixture did not release the read");
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Fixture read interrupted", stopped);
+                }
+                return ACTIVE;
+            };
+            try (var payment = fixture.parkAndMonitor()) {
+                check(fixture.backend.polls.poll(2, TimeUnit.SECONDS) != null, "No Stop policy read was started");
+                fixture.awaitRevocation("A blocked Core policy read escaped the gateway's Stop deadline");
+                check(!payment.getAsBoolean(), "A stalled policy left the parked payment authorized");
+                fixture.checkParked();
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
+    private static void closingTheSeatStopsPolling() throws Exception {
+        try (var fixture = new Fixture(); var payment = fixture.parkAndMonitor()) {
+            check(fixture.backend.polls.poll(2, TimeUnit.SECONDS) != null, "The payment monitor never polled");
+            payment.close();
+            check(fixture.approval.current() && !payment.getAsBoolean(), "Closing only the watcher did not withdraw payment authority");
+            // One read may already have been queued by CommandGateway when the host closed the monitor.
+            if (fixture.backend.polls.poll(1_300, TimeUnit.MILLISECONDS) != null) {
+                check(fixture.backend.polls.poll(1_300, TimeUnit.MILLISECONDS) == null, "The closed monitor continued polling");
+            }
+            fixture.checkParked();
+        }
+    }
+
+    private static final class Fixture implements AutoCloseable {
+        private final Backend backend = new Backend();
+        private final CommandGateway gateway = new CommandGateway(
+                new CommandGateway.Phone(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID()),
+                backend, (context, bytes) -> { throw new AssertionError("No signature is requested"); },
+                Clock.fixed(NOW, ZoneOffset.UTC), ignored -> {});
+        private final CommandGateway.Permit permit = new CommandGateway.Permit(CommandGateway.Mode.DRIVE,
+                UUID.randomUUID(), null, null, ACTIVE.epoch(), NOW.plusSeconds(900));
+        private final CommandGateway.AuthorizedPermit approval = gateway.beginAuthorization().complete(permit);
+
+        private OwnerPaymentStopMonitor parkAndMonitor() throws InterruptedException {
+            try (var lease = gateway.open(approval, new CommandGateway.Recipient() {
                 public CompletableFuture<CommandGateway.Outcome> run(CommandGateway.Work work) { throw new AssertionError("No work is dispatched"); }
                 public void stopped() {}
-            });
-            var payment = OwnerPaymentSignals.beforeDeadline(permit.ends(), () -> now, () -> 20_000, approval::current);
-            lease.close();
-            if (!payment.getAsBoolean()) throw new AssertionError("Closing the AI lease must preserve the owner handover");
-            if (remote) gateway.stopBefore(8); else gateway.stopLocal();
-            if (payment.getAsBoolean()) throw new AssertionError("An account Stop must end the parked owner's payment authority");
+            })) {
+                check(backend.firstDrain.await(2, TimeUnit.SECONDS), "The original AI lease never checked its policy");
+            }
+            checkParked();
+            check(approval.current(), "The original owner's permit did not survive the AI lease closure");
+            var authority = OwnerPaymentSignals.beforeDeadline(permit.ends(), () -> NOW, Fixture::elapsed, approval::current);
+            return new OwnerPaymentStopMonitor(gateway, authority, Fixture::elapsed);
         }
+
+        private void awaitRevocation(String failure) throws InterruptedException {
+            long deadline = elapsed() + 4_000;
+            while (approval.current() && elapsed() < deadline) Thread.sleep(10);
+            check(!approval.current(), failure);
+        }
+
+        private void checkParked() {
+            check(!gateway.hasWindows() && !backend.subscribed && backend.subscriptions.get() == 1,
+                    "Owner Stop polling reopened the command window or Realtime subscription");
+        }
+
+        private static long elapsed() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime()); }
+
+        @Override public void close() { gateway.close(); }
+    }
+
+    @FunctionalInterface
+    private interface PolicyRead {
+        CommandGateway.Policy read() throws IOException;
+    }
+
+    private static final class Backend implements CommandGateway.Backend {
+        private final CountDownLatch firstDrain = new CountDownLatch(1);
+        private final LinkedBlockingQueue<Boolean> polls = new LinkedBlockingQueue<>();
+        private final AtomicInteger subscriptions = new AtomicInteger();
+        private volatile boolean subscribed;
+        private volatile PolicyRead stopPolicy = () -> ACTIVE;
+
+        public boolean signedIn(CommandGateway.Phone ignored) { return true; }
+        public CommandGateway.Policy policy(CommandGateway.Phone ignored) throws IOException {
+            if (subscribed) return ACTIVE;
+            polls.add(true);
+            return stopPolicy.read();
+        }
+        public List<CommandGateway.Queued> pending(CommandGateway.Phone ignored) {
+            firstDrain.countDown();
+            return Collections.emptyList();
+        }
+        public CommandGateway.Authority authority(CommandGateway.Phone ignored, CommandGateway.Queued queued, CommandGateway.Permit permit) { throw new AssertionError("No command is dispatched"); }
+        public CommandGateway.Claimed claim(CommandGateway.Phone ignored, CommandGateway.Queued queued) { throw new AssertionError("No command is claimed"); }
+        public void upload(CommandGateway.Phone ignored, SignedDeviceResult result) { throw new AssertionError("No receipt is uploaded"); }
+        public AutoCloseable subscribe(CommandGateway.Phone ignored, Runnable wake) {
+            subscriptions.incrementAndGet();
+            subscribed = true;
+            return () -> subscribed = false;
+        }
+    }
+
+    private static void check(boolean passed, String message) {
+        if (!passed) throw new AssertionError(message);
     }
 }

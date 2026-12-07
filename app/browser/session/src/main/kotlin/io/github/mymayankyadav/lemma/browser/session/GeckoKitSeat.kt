@@ -65,15 +65,23 @@ class GeckoKitSeat(
             onTabSession(id, session)
         }, onStop, originalBinding?.let { binding -> PaymentHandover { binding.recordPayment(it.wireValue) } },
         { ports })
-    private val paymentOwnership = originalBinding?.let { binding ->
+    private val paymentWatch = originalBinding?.let { binding ->
         val current = OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now,
             SystemClock::elapsedRealtime, binding::ownerPaymentCurrent)
-        InstalledDriveRuntime.bindOwnerPayment(seat, runtime) {
-            !closed && current.asBoolean
+        OwnerPaymentStopMonitor(binding.connection.commands(), current, SystemClock::elapsedRealtime)
+    }
+    private val paymentOwnership = paymentWatch?.let { watch ->
+        try {
+            InstalledDriveRuntime.bindOwnerPayment(seat, runtime) { !closed && watch.asBoolean }
+        } catch (failure: RuntimeException) {
+            watch.close()
+            throw failure
         }
     }
-    private val paymentStop = originalBinding?.let {
-        OwnerPaymentSignals.register(activity) { InstalledDriveRuntime.cancelOwnerPayment(seat) }
+    private val paymentStop = paymentWatch?.let { watch ->
+        OwnerPaymentSignals.register(activity) {
+            try { InstalledDriveRuntime.cancelOwnerPayment(seat) } finally { watch.close() }
+        }
     }
 
     val view get() = seat.view
@@ -122,6 +130,7 @@ class GeckoKitSeat(
     override fun close() {
         if (closed) return
         closed = true
+        paymentWatch?.close()
         closePorts()
         paymentStop?.close()
         paymentOwnership?.close()

@@ -1,5 +1,5 @@
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index 504edf8..5d6dcf3 100644
+index 504edf8..1093e9e 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 @@ -55,7 +55,18 @@ function normalizePolicy(message) {
@@ -36,7 +36,18 @@ index 504edf8..5d6dcf3 100644
    if (attributed && policy.safe.some(route => matchesRoute(route, url, details.method))) return ['allow', 'safe-list'];
    return [attributed ? 'hold' : 'hold-unattributed', 'form.submit'];
  }
-@@ -320,7 +336,17 @@ export function installGuard(api, {
+@@ -266,7 +282,9 @@ export function installGuard(api, {
+       if (allow) {
+         const acknowledged = await acknowledgedAudit(message, started);
+         if (scope !== active?.scope || scope.abort.signal.aborted) return finish(false, 'scope-ended');
+-        if (owner && (!acknowledged || owner !== connection.paymentOwner)) return denyPayment();
++        if (owner && (!acknowledged || owner !== connection.paymentOwner)) {
++          return reason === 'owner-payment-merchant' ? finish(false, 'owner-payment-parked') : denyPayment();
++        }
+         return acknowledged ? ALLOW : finish(false, 'audit-unavailable');
+       }
+       const reporting = reportDenial(message);
+@@ -320,7 +338,22 @@ export function installGuard(api, {
        return denyPayment();
      }
      if (scope.mode !== 'drive') return finish(false, 'stopped');
@@ -49,8 +60,83 @@ index 504edf8..5d6dcf3 100644
 +    }
      const [decision, value] = decideDrive(details, url, scope);
 +    if (scope.ownerPaymentParked && (event.method !== 'GET' || decision !== 'allow')) {
++      const owner = connection.paymentOwner;
++      if (routes.length === 0 && owner && details.tabId === owner.tabId && event.method === 'GET' &&
++          details.type === 'main_frame' && url.protocol === 'https:' && url.origin === scope.site) {
++        return finish(true, 'owner-payment-merchant', owner);
++      }
 +      return finish(false, 'owner-payment-parked');
 +    }
      if (decision === 'allow' || decision === 'block') return finish(decision === 'allow', value);
      const ruleEvent = decision === 'hold' ? event : { ...event, initiator: null };
      return hold(connection.port, scope, ruleEvent, value, started).then(([allow, reason]) =>
+diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
+index 4e4f4e4..0830889 100644
+--- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
++++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
+@@ -8,6 +8,7 @@ import java.net.URI
+ import java.util.Locale
+ import java.util.UUID
+ import java.util.WeakHashMap
++import java.util.concurrent.atomic.AtomicBoolean
+ import org.json.JSONArray
+ import org.json.JSONObject
+ import org.lemma.browser.rules.Decision
+@@ -47,6 +48,12 @@ internal class DriveScope(
+     val evaluate: (String?, String?, String?) -> GeckoResult<Decision>,
+ )
+
++/** One HTTP admission for the merchant navigation proved by a native checkout tap. */
++internal class OwnerPaymentMerchant(val destination: URI, val revision: String) {
++    private val claimed = AtomicBoolean()
++    fun claim(): Boolean = claimed.compareAndSet(false, true)
++}
++
+ /**
+  * Guard for a runtime owned by the AI/browser host. The runtime must have no unguarded
+  * sessions when guard installation begins. Use this API on the Android main thread.
+@@ -131,6 +138,7 @@ internal class NetworkGuard private constructor(
+     }
+
+     val auditRevision: String get() = epoch.toString()
++    internal val ownerPaymentParked: Boolean get() = mode == "drive" && configuration.opt("ownerPaymentParked") == true
+
+     internal fun reportNavigationDenial(sink: AuditChannel, reason: String, revision: String = auditRevision) {
+         enqueueNativeAudit(sink, navigationDenial(revision, reason))
+@@ -258,7 +266,8 @@ internal class NetworkGuard private constructor(
+         if (phase != null) {
+             if (phase == NetworkAuditPhase.PRE_RELEASE) {
+                 if (!current) return null
+-                if (raw.string("reason") == OWNER_PAYMENT_GATEWAY) {
++                val reason = raw.string("reason")
++                if (reason == OWNER_PAYMENT_GATEWAY || reason == OWNER_PAYMENT_MERCHANT) {
+                     val rawTab = (raw.opt("paymentTabId") as? Number)?.toDouble() ?: return null
+                     val tab = rawTab.toInt()
+                     if (tab < 0 || tab.toDouble() != rawTab || raw.string("source") != "tab") return null
+@@ -266,6 +275,9 @@ internal class NetworkGuard private constructor(
+                     val from = raw.string("paymentFrom")
+                     fun owner() = if (watchesPayments && paymentOwnerTabId == tab) onOwnerPayment?.invoke(tab, url, from) else null
+                     val checkout = owner() ?: return null
++                    if (reason == OWNER_PAYMENT_MERCHANT) {
++                        if (!ownerPaymentParked || from != null || checkout !is OwnerPaymentMerchant || !checkout.claim()) return null
++                    } else if (checkout is OwnerPaymentMerchant) return null
+                     return record(raw, revision, id, phase, audit) {
+                         acknowledged == epoch && revision == epoch.toString() && route == audit.route && owner() === checkout
+                     }
+@@ -347,7 +359,7 @@ internal class NetworkGuard private constructor(
+         val elapsed = (raw.opt("elapsedMs") as? Number)?.toLong()?.takeIf { it >= 0L } ?: return null
+         val reason = raw.string("reason")?.takeIf { REASON.matches(it) } ?: return null
+         val auditId = raw.string("auditId")?.takeIf(AUDIT_ID::matches) ?: return null
+-        val payment = reason == OWNER_PAYMENT_GATEWAY
++        val payment = reason == OWNER_PAYMENT_GATEWAY || reason == OWNER_PAYMENT_MERCHANT
+         val decision = NetworkDecision(
+             revision, auditId, if (payment) null else raw.string("method")?.takeIf(METHOD::matches), source,
+             if (payment) null else raw.string("initiator")?.let { networkOrigin(it, AUDIT_SCHEMES) },
+@@ -435,6 +447,7 @@ internal class NetworkGuard private constructor(
+         private const val NATIVE_AUDIT_RETRY_MS = 250L
+         private const val PAYMENT_AUDIT_ROUTE = "lemma-payment"
+         private const val OWNER_PAYMENT_GATEWAY = "owner-payment-gateway"
++        private const val OWNER_PAYMENT_MERCHANT = "owner-payment-merchant"
+         private val REQUEST_ID = Regex("[0-9]{1,15}")
+         private val AUDIT_ID = Regex("[a-f0-9]{32}-[0-9]{1,15}-[ad]")
+         private val METHOD = Regex("[A-Z]{1,16}")

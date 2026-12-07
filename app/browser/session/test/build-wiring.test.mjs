@@ -8,6 +8,35 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const source = readFileSync(join(root, 'scripts/build-community-android.sh'), 'utf8');
+const session = 'app/browser/session';
+const browserKotlin = `${session}/src/main/kotlin/io/github/mymayankyadav/lemma/browser`;
+const read = (path) => readFileSync(join(root, path), 'utf8');
+
+test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive takeover', () => {
+    const adapter = read(`${browserKotlin}/securefill/SecureFillKitAdapter.kt`);
+    const host = read(`${browserKotlin}/session/GeckoKitSeat.kt`);
+    const binding = read(`${browserKotlin}/session/BrowserSecureFillBinding.kt`);
+    const patch = read(`${session}/kit-seat.patch`);
+
+    // The rollout must be on even when an authenticated Drive binding owns the seat.
+    assert.match(adapter, /val passkeyEnabled = BrowserSafetySettings\.featureEnabled\(activity\)/);
+    assert.match(adapter, /val supervisedAutofill = passkeyEnabled && browserPorts\(\)\?\.ownsDriveAutofill\(\) == true/);
+    assert.match(adapter, /paymentHandover, true, supervisedAutofill/);
+    // Watch uses the same Gecko seat but a Watch permit cannot own Drive ports.
+    assert.match(binding, /fun current\(\): Boolean = !revoked && ownerPaymentCurrent\(\)/);
+    assert.match(binding, /fun ownerPaymentCurrent\(\): Boolean = enabled\(\) && permit\.mode\(\) == Mode\.DRIVE/);
+    assert.match(binding, /bindings\[context\]\?\.takeIf \{ it\.current\(\) \}/);
+    assert.match(host, /val originalBinding = BrowserSecureFillBinding\.current\(activity\)\s+private var ports = originalBinding\?\.let\(::openPorts\)/);
+    assert.match(adapter, /fun ownsDriveAutofill\(\): Boolean = !closed && binding\.current\(\)/);
+
+    assert.match(patch, /private val supervisedAutofill: Boolean = false/);
+    assert.match(patch, /if \(supervisedAutofill\) setAutofillSuppressed\(true\)/);
+    assert.doesNotMatch(patch, /if \(deferOwnerPage\)[^\n]*[Aa]utofill/);
+    // Retiring the host request must precede restoring the delegate and the view's original importance.
+    assert.match(patch, /hostState\(state\)[\s\S]*?setAutofillSuppressed\(mode == DriveMode\.DRIVING \|\| mode == DriveMode\.WAITING_FOR_YOU\)/);
+    assert.match(patch, /gecko\.setAutofillEnabled\(!suppress\)/);
+    assert.match(patch, /if \(suppress\) View\.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS else ownerAutofillImportance/);
+});
 
 test('the actual staging archive includes the three installed AF1 members', () => {
     const command = source.match(/git -C "\$repo" archive "\$android_source" ([\s\S]*?)\| tar -xf/);
@@ -45,15 +74,7 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
             assert.ok(readFileSync(join(checkout, path), 'utf8').length > 0, `${path} must be supplied by the pinned Kit`);
         }
         const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
-        const adapter = readFileSync(join(root,
-            'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/securefill/SecureFillKitAdapter.kt'), 'utf8');
-        // AF1 always defers the first page. That lifecycle choice must not turn off
-        // the owner's native Autofill service when A19's independent flag is off.
-        assert.match(seat, /private val supervisedAutofill: Boolean = false/);
-        assert.match(seat, /if \(supervisedAutofill\) \{[\s\S]*?setAutofillEnabled\(false\)/);
-        assert.doesNotMatch(seat, /if \(deferOwnerPage\) \{[^}]*setAutofillEnabled\(false\)/);
-        assert.match(adapter, /val passkeyEnabled = BrowserSafetySettings\.featureEnabled\(activity\)/);
-        assert.match(adapter, /paymentHandover, true, passkeyEnabled/);
+        assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');
         const tampered = prepare();
         assert.notEqual(tampered.status, 0);
