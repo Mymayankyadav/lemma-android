@@ -38,16 +38,22 @@ public final class CommandGatewayTest {
 
     public static void main(String[] args) throws Exception {
         connectionFollowsAWindow();
+        idleWindowEndsOnExpiryAndSignOut();
         rejectionsBeforeClaim();
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
+        lookupSignsThePerCommandSession();
         lookupAndTabRefusalsHaveTheirContractFields();
         lostResponseRetriesExactSignedResult();
+        unavailableCoreDoesNotRouteWork();
         duplicateNonceWithDifferentId();
         stopDrill();
+        stopWhileClaimIsInFlight();
         ownerlessStopAfterPolicyReenabled();
         ownerlessStopWhenPolicyIsUnavailable();
+        ownerlessStopWhilePolicyReadStalls();
         stopWakeDuringPolicyReadIsChecked();
+        stopReceiptRequiresConfirmedEpoch();
         wrongAndStalePushes();
         ruleReadRejectsMembershipFromAnotherRevision();
         System.out.println("A6_GATEWAY_PASS");
@@ -61,6 +67,24 @@ public final class CommandGatewayTest {
             check(fixture.core.opened.get() == 1, "window opens one connection");
             window.close();
             check(fixture.core.closed.get() == 1, "window closes its connection");
+        }
+    }
+
+    static void idleWindowEndsOnExpiryAndSignOut() throws Exception {
+        try (var fixture = new Fixture(Clock.systemUTC())) {
+            var window = fixture.gateway.open(new Permit(Mode.DRIVE, SESSION, CLIENT, GRANT, 2,
+                    Instant.now().plusMillis(450)), fixture.recipient);
+            check(window.active(), "test did not start an authorized window");
+            check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && fixture.core.closed.get() == 1
+                    && !window.active(), "idle Realtime survived window expiry");
+        }
+        try (var fixture = new Fixture()) {
+            var window = fixture.open();
+            check(fixture.core.polls.poll(2, TimeUnit.SECONDS) != null, "initial pending read did not run");
+            fixture.core.signedIn = false;
+            check(fixture.stops.poll(3, TimeUnit.SECONDS) != null && fixture.core.closed.get() == 1
+                    && !window.active(), "idle Realtime survived sign-out");
+            fixture.noEffects();
         }
     }
 
@@ -101,12 +125,19 @@ public final class CommandGatewayTest {
                 "paused", GOOD_SESSION.ends()), GOOD_GRANT), Refusal.SESSION);
         rejectAuthority(f -> new Authority(GOOD_POLICY, new Session(SESSION, DEVICE, KEY, CLIENT, Mode.DRIVE, 2,
                 "active", NOW), GOOD_GRANT), Refusal.SESSION);
+        rejectAuthority(f -> new Authority(GOOD_POLICY, new Session(SESSION, OTHER, KEY, CLIENT, Mode.DRIVE, 2,
+                "active", GOOD_SESSION.ends()), GOOD_GRANT), Refusal.SESSION);
+        rejectAuthority(f -> new Authority(GOOD_POLICY, new Session(SESSION, DEVICE, OTHER, CLIENT, Mode.DRIVE, 2,
+                "active", GOOD_SESSION.ends()), GOOD_GRANT), Refusal.SESSION);
+        rejectAuthority(f -> new Authority(GOOD_POLICY, new Session(SESSION, DEVICE, KEY, CLIENT, Mode.WATCH, 2,
+                "active", GOOD_SESSION.ends()), GOOD_GRANT), Refusal.SESSION);
         rejectAuthority(f -> new Authority(GOOD_POLICY, GOOD_SESSION, null), Refusal.GRANT);
         for (Grant invalid : List.of(
                 new Grant(OTHER, CLIENT, "life.browser", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
                 new Grant(GRANT, OTHER, "life.browser", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
                 new Grant(GRANT, CLIENT, "life.watch", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
                 new Grant(GRANT, CLIENT, "life.browser", 1, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false),
+                new Grant(GRANT, CLIENT, "life.browser", 2, NOW.plusSeconds(1), GOOD_GRANT.ends(), false),
                 new Grant(GRANT, CLIENT, "life.browser", 2, GOOD_GRANT.begins(), NOW, false),
                 new Grant(GRANT, CLIENT, "life.browser", 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), true))) {
             rejectAuthority(f -> new Authority(GOOD_POLICY, GOOD_SESSION, invalid), Refusal.GRANT);
@@ -144,11 +175,26 @@ public final class CommandGatewayTest {
         }
         try (var fixture = new Fixture()) {
             fixture.core.commands = List.of(GOOD);
+            fixture.core.claim = command -> null;
+            fixture.open();
+            fixture.refused(Refusal.CLAIM);
+            check(fixture.ran.get() == 0 && fixture.core.uploads.isEmpty(), "a missing atomic claim reached the kit");
+        }
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
             fixture.signingBroken = true;
             fixture.open();
             fixture.refused(Refusal.RESULT);
             check(fixture.ran.get() == 1, "authorized command should reach the kit");
             check(fixture.core.uploads.isEmpty(), "signer failure must not upload");
+        }
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.changeReceipt = receipt -> new SignedDeviceResult(receipt.context(),
+                    "{}".getBytes(StandardCharsets.UTF_8), receipt.signatureDer());
+            fixture.open();
+            fixture.refused(Refusal.RESULT);
+            check(fixture.core.uploads.isEmpty(), "a receipt with changed bytes escaped the signer boundary");
         }
     }
 
@@ -167,6 +213,34 @@ public final class CommandGatewayTest {
             fixture.core.broadcast();
             fixture.refused(Refusal.NONCE);
             check(fixture.ran.get() == 1 && fixture.core.claims.get() == 1, "command ran twice");
+        }
+    }
+
+    static void lookupSignsThePerCommandSession() throws Exception {
+        try (var fixture = new Fixture()) {
+            var lookup = new Queued(COMMAND, OWNER, DEVICE, KEY, COMMAND, GRANT, 2, 1, 2, Kind.LOOKUP,
+                    GOOD.issued(), GOOD.expires(), "lookup-nonce");
+            fixture.core.commands = List.of(lookup);
+            fixture.core.authority = new Authority(GOOD_POLICY, new Session(COMMAND, DEVICE, KEY, CLIENT,
+                    Mode.LOOKUP, 2, "active", GOOD_SESSION.ends()), new Grant(GRANT, CLIENT, "life.lookup", 2,
+                    GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
+            fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()), fixture.recipient);
+            var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null && receipt.context().sessionId().equals(COMMAND) && fixture.ran.get() == 1,
+                    "Lookup result must bind to Core's short command session under the active lookup grant");
+        }
+    }
+
+    static void unavailableCoreDoesNotRouteWork() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.core.pendingError = new IOException("fake Core unavailable");
+            fixture.open();
+            fixture.refused(Refusal.UNAVAILABLE);
+            fixture.noEffects();
+            fixture.core.pendingError = null;
+            fixture.core.broadcast();
+            check(fixture.core.uploads.poll(2, TimeUnit.SECONDS) != null, "live wake did not recover after Core returned");
         }
     }
 
@@ -218,6 +292,29 @@ public final class CommandGatewayTest {
             } catch (IllegalStateException expected) {
                 // Only a later server epoch can re-arm the phone.
             }
+        }
+    }
+
+    static void stopWhileClaimIsInFlight() throws Exception {
+        var releaseClaim = new CountDownLatch(1);
+        try (var fixture = new Fixture()) {
+            var claiming = new CountDownLatch(1);
+            var claim = fixture.core.claim;
+            fixture.core.claim = command -> {
+                claiming.countDown();
+                await(releaseClaim);
+                return claim.apply(command);
+            };
+            fixture.core.commands = List.of(GOOD);
+            var window = fixture.open();
+            check(claiming.await(2, TimeUnit.SECONDS), "test did not reach the atomic claim");
+            fixture.gateway.stop(3);
+            check(!window.active() && fixture.core.closed.get() == 1, "Stop left the claim window authorized");
+            releaseClaim.countDown();
+            fixture.refused(Refusal.STOPPED);
+            check(fixture.ran.get() == 0 && fixture.core.uploads.isEmpty(), "work escaped Stop during claim");
+        } finally {
+            releaseClaim.countDown();
         }
     }
 
@@ -302,6 +399,34 @@ public final class CommandGatewayTest {
         }
     }
 
+    static void ownerlessStopWhilePolicyReadStalls() throws Exception {
+        var finishRead = new CountDownLatch(1);
+        try (var fixture = new Fixture()) {
+            fixture.result = new CompletableFuture<>();
+            fixture.core.commands = List.of(GOOD);
+            var drive = fixture.open();
+            var lookup = fixture.gateway.open(new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, DRIVE.ends()),
+                    fixture.recipient);
+            Work work = fixture.work.poll(2, TimeUnit.SECONDS);
+            check(work != null, "test did not enter the kit");
+            var reading = new CountDownLatch(1);
+            fixture.core.stopPolicy = () -> {
+                reading.countDown();
+                await(finishRead);
+                return new Policy(false, 3);
+            };
+            fixture.gateway.checkStop();
+            check(reading.await(2, TimeUnit.SECONDS), "test did not enter the Stop policy read");
+            check(fixture.stops.poll(4, TimeUnit.SECONDS) != null && fixture.stops.poll(1, TimeUnit.SECONDS) != null
+                    && !drive.active() && !lookup.active() && !work.active().getAsBoolean()
+                    && fixture.core.closed.get() == 1, "a stalled policy read held a local window open");
+            fixture.result.complete(Outcome.done(put(new JSONObject(), "kind", "ack")));
+            check(fixture.core.uploads.poll(200, TimeUnit.MILLISECONDS) == null, "a result escaped the Stop watchdog");
+        } finally {
+            finishRead.countDown();
+        }
+    }
+
     static void stopWakeDuringPolicyReadIsChecked() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.result = new CompletableFuture<>();
@@ -354,6 +479,21 @@ public final class CommandGatewayTest {
         check(snapshot.policy() == tightened && snapshot.groups() == members, "stable rule read was rejected");
     }
 
+    static void stopReceiptRequiresConfirmedEpoch() throws Exception {
+        var receipt = new JSONObject().put("generation", 3).put("stopped_at", "2026-01-01T00:00:00+00:00");
+        check(AndroidLifeGateway.stoppedGeneration(receipt) == 3, "the Core Stop response lost its generation");
+        for (var invalid : List.of(new JSONObject(), new JSONObject(receipt.toString()).put("generation", -1),
+                new JSONObject(receipt.toString()).put("generation", "3"),
+                new JSONObject(receipt.toString()).put("stopped_at", JSONObject.NULL))) {
+            try {
+                AndroidLifeGateway.stoppedGeneration(invalid);
+                throw new AssertionError("an unconfirmed Stop generation was accepted");
+            } catch (IOException expected) {
+                // A malformed response cannot advance the local stop watermark.
+            }
+        }
+    }
+
     static final class FakeCore implements Backend {
         @FunctionalInterface
         interface PolicyRead { Policy read() throws IOException; }
@@ -361,6 +501,8 @@ public final class CommandGatewayTest {
         volatile List<Queued> commands = List.of();
         volatile Policy policy = GOOD_POLICY;
         volatile PolicyRead stopPolicy;
+        volatile IOException pendingError;
+        volatile boolean signedIn = true;
         volatile Authority authority = new Authority(GOOD_POLICY, GOOD_SESSION, GOOD_GRANT);
         volatile UnaryOperator<Claimed> mutate = value -> value;
         volatile java.util.function.Function<Queued, Claimed> claim = command -> mutate.apply(new Claimed(command.id(),
@@ -372,13 +514,18 @@ public final class CommandGatewayTest {
         volatile SignedDeviceResult firstReceipt;
         volatile boolean loseFirstResponse;
         final LinkedBlockingQueue<SignedDeviceResult> uploads = new LinkedBlockingQueue<>();
-        public boolean signedIn(Phone phone) { return PHONE.equals(phone); }
+        final LinkedBlockingQueue<Boolean> polls = new LinkedBlockingQueue<>();
+        public boolean signedIn(Phone phone) { return signedIn && PHONE.equals(phone); }
         public Policy policy(Phone phone) throws IOException {
             var lookup = stopPolicy;
             return lookup != null && "lemma-gateway-stop".equals(Thread.currentThread().getName())
                     ? lookup.read() : policy;
         }
-        public List<Queued> pending(Phone phone) { return commands; }
+        public List<Queued> pending(Phone phone) throws IOException {
+            polls.add(Boolean.TRUE);
+            if (pendingError != null) throw pendingError;
+            return commands;
+        }
         public Authority authority(Phone phone, Queued command, Permit local) { return authority; }
         public Claimed claim(Phone phone, Queued command) {
             claims.incrementAndGet();
@@ -410,6 +557,7 @@ public final class CommandGatewayTest {
         final LinkedBlockingQueue<Boolean> stops = new LinkedBlockingQueue<>();
         volatile CompletableFuture<Outcome> result = CompletableFuture.completedFuture(Outcome.refused("unsupported"));
         volatile boolean signingBroken;
+        volatile UnaryOperator<SignedDeviceResult> changeReceipt = UnaryOperator.identity();
         final Recipient recipient = new Recipient() {
             public CompletableFuture<Outcome> run(Work next) {
                 ran.incrementAndGet();
@@ -418,11 +566,15 @@ public final class CommandGatewayTest {
             }
             public void stopped() { stops.add(Boolean.TRUE); }
         };
-        final CommandGateway gateway = new CommandGateway(PHONE, core, (context, bytes) -> {
-            if (signingBroken) throw new java.security.SignatureException();
-            // A5's separate vector suite verifies signatures with the actual frame and verifier.
-            return new SignedDeviceResult(context, bytes, new byte[] {1});
-        }, Clock.fixed(NOW, ZoneOffset.UTC), rejections::add);
+        final CommandGateway gateway;
+        Fixture() { this(Clock.fixed(NOW, ZoneOffset.UTC)); }
+        Fixture(Clock clock) {
+            gateway = new CommandGateway(PHONE, core, (context, bytes) -> {
+                if (signingBroken) throw new java.security.SignatureException();
+                // The A5 vector suite verifies the production signing frame and verifier.
+                return changeReceipt.apply(new SignedDeviceResult(context, bytes, new byte[] {1}));
+            }, clock, rejections::add);
+        }
         CommandGateway.Window open() { return gateway.open(DRIVE, recipient); }
         void refused(Refusal expected) throws InterruptedException {
             Refusal got = rejections.poll(2, TimeUnit.SECONDS);
@@ -435,6 +587,14 @@ public final class CommandGatewayTest {
     }
 
     static UUID id(long value) { return new UUID(0, value); }
+    static void await(CountDownLatch latch) {
+        try {
+            check(latch.await(8, TimeUnit.SECONDS), "test did not release the blocked Core operation");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
     static void check(boolean passed, String what) {
         if (!passed) throw new AssertionError(what);
     }

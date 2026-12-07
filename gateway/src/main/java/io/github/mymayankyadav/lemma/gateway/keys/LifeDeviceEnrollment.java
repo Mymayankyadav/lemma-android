@@ -33,16 +33,26 @@ public final class LifeDeviceEnrollment {
             String defaultsRevision, RegisterKey rpc) throws GeneralSecurityException, IOException {
         // Refuse Life enrollment on a phone without a secure lock.
         var keys = new AndroidDeviceKeys(context, true);
-        var rules = keys.ensureRulesKey();
-        var device = keys.ensureDeviceKey();
+        return enroll(gateway, owner, token, defaultsRevision, rpc, keys.ensureRulesKey(), keys.ensureDeviceKey());
+    }
+
+    static Enrolled enroll(DeviceKeyGateway gateway, UUID owner, String token, String defaultsRevision, RegisterKey rpc,
+            AndroidDeviceKeys.PublicKeyInfo rules, AndroidDeviceKeys.PublicKeyInfo device)
+            throws GeneralSecurityException, IOException {
+        if (defaultsRevision == null || !defaultsRevision.matches("[a-f0-9]{64}")) {
+            throw new IOException("Invalid installed rule defaults revision");
+        }
+        String rulesId = rules.keyId();
+        if (rulesId.equals(device.keyId())) throw new GeneralSecurityException("Life requires separate phone keys");
         var registration = gateway.register(owner, token, "Lemma Android");
         UUID id = registration.deviceId();
         if (!registration.deviceKey().equals(AppDevicePublicKey.encode(device.spki()))) {
             throw new GeneralSecurityException("A5 registration has changed");
         }
         UUID deviceKey = register(rpc, id, "device", device, null);
-        register(rpc, id, "rules", rules, defaultsRevision);
-        return new Enrolled(id, deviceKey, rules.keyId(), rules.spki(),
+        UUID rulesKey = register(rpc, id, "rules", rules, defaultsRevision);
+        if (deviceKey.equals(rulesKey)) throw new IOException("Life enrollment returned the same key for both purposes");
+        return new Enrolled(id, deviceKey, rulesId, rules.spki(),
                 (binding, bytes) -> gateway.signResult(registration, binding, bytes));
     }
 
@@ -58,6 +68,7 @@ public final class LifeDeviceEnrollment {
             if (receipt != null && uuid(receipt, "device_id").equals(deviceId)
                     && "p256".equals(text(receipt, "algorithm")) && purpose.equals(text(receipt, "purpose"))
                     && key.keyId().equals(text(receipt, "key_id"))
+                    && receipt.has("installed_defaults_revision")
                     && (defaultsRevision == null ? receipt.isNull("installed_defaults_revision")
                         : defaultsRevision.equals(text(receipt, "installed_defaults_revision")))) {
                 return uuid(receipt, "id");

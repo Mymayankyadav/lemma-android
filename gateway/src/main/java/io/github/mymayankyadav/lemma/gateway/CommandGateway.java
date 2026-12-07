@@ -6,6 +6,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,12 +16,15 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult;
 import org.json.JSONObject;
@@ -100,6 +105,7 @@ public final class CommandGateway implements AutoCloseable {
         private final Permit permit;
         private final Recipient recipient;
         private final AtomicBoolean open = new AtomicBoolean(true);
+        private ScheduledFuture<?> expiration;
 
         private Window(Permit permit, Recipient recipient) {
             this.permit = permit;
@@ -107,16 +113,17 @@ public final class CommandGateway implements AutoCloseable {
         }
 
         public boolean active() {
-            return open.get() && clock.instant().isBefore(permit.ends());
+            return open.get() && !closed && permit.epoch() > stoppedThrough && clock.instant().isBefore(permit.ends());
         }
 
         @Override
         public void close() {
-            end(this);
+            endWindows(Collections.singletonList(this));
         }
     }
 
     private static final int MAX_NONCES = 2048;
+    private static final Duration MAX_TIMER_DELAY = Duration.ofMillis(Long.MAX_VALUE);
     private final Object lock = new Object();
     private final Phone phone;
     private final Backend backend;
@@ -127,11 +134,17 @@ public final class CommandGateway implements AutoCloseable {
     private final Map<String, Instant> used = new HashMap<>();
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(2), new ThreadPoolExecutor.DiscardPolicy());
+    private final ScheduledThreadPoolExecutor timers = new ScheduledThreadPoolExecutor(1, task -> {
+        Thread thread = new Thread(task, "lemma-gateway-timer");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final AtomicBoolean dirty = new AtomicBoolean();
     private final AtomicBoolean draining = new AtomicBoolean();
     private final AtomicBoolean stopPending = new AtomicBoolean();
     private final AtomicBoolean checkingStop = new AtomicBoolean();
     private AutoCloseable subscription;
+    private ScheduledFuture<?> authCheck;
     private volatile long stoppedThrough = -1;
     private volatile boolean closed;
 
@@ -141,12 +154,13 @@ public final class CommandGateway implements AutoCloseable {
         this.signer = Objects.requireNonNull(signer);
         this.clock = Objects.requireNonNull(clock);
         this.rejected = Objects.requireNonNull(rejected);
+        timers.setRemoveOnCancelPolicy(true);
     }
 
     public Window open(Permit permit, Recipient recipient) {
-        Window window = new Window(permit, Objects.requireNonNull(recipient));
+        Window window = new Window(Objects.requireNonNull(permit), Objects.requireNonNull(recipient));
         synchronized (lock) {
-            if (closed || permit.epoch() <= stoppedThrough || !window.active() || !backend.signedIn(phone)) {
+            if (!window.active() || !backend.signedIn(phone)) {
                 throw new IllegalStateException("Phone access is unavailable");
             }
             if (windows.stream().anyMatch(existing -> existing.permit.mode() == Mode.LOOKUP
@@ -155,10 +169,16 @@ public final class CommandGateway implements AutoCloseable {
             }
             windows.add(window);
             try {
-                if (subscription == null) subscription = backend.subscribe(phone, this::wake);
+                if (subscription == null) subscription = Objects.requireNonNull(backend.subscribe(phone, this::wake));
             } catch (RuntimeException unavailable) {
                 windows.remove(window);
                 throw unavailable;
+            }
+            var remaining = Duration.between(clock.instant(), permit.ends());
+            long delay = remaining.compareTo(MAX_TIMER_DELAY) < 0 ? remaining.toMillis() : Long.MAX_VALUE;
+            window.expiration = timers.schedule(window::close, delay, TimeUnit.MILLISECONDS);
+            if (authCheck == null) {
+                authCheck = timers.scheduleWithFixedDelay(this::verifyWindows, 1, 1, TimeUnit.SECONDS);
             }
         }
         wake();
@@ -187,7 +207,7 @@ public final class CommandGateway implements AutoCloseable {
                 if (window.permit.epoch() <= newEpoch) ending.add(window);
             }
         }
-        for (Window window : ending) window.close();
+        endWindows(ending);
     }
 
     /** Owner Stop or sign-out revokes local work before any server call. */
@@ -197,7 +217,7 @@ public final class CommandGateway implements AutoCloseable {
             ending = new ArrayList<>(windows);
             for (Window window : ending) stoppedThrough = Math.max(stoppedThrough, window.permit.epoch());
         }
-        for (Window window : ending) window.close();
+        endWindows(ending);
     }
 
     /** Authenticated FCM delivery with no owner field is verified against Core before applying Stop. */
@@ -214,14 +234,22 @@ public final class CommandGateway implements AutoCloseable {
     private void verifyStops() {
         try {
             while (stopPending.getAndSet(false) && !closed) {
+                ScheduledFuture<?> deadline;
+                synchronized (lock) {
+                    if (closed) return;
+                    // A stalled Core read cannot hold a local window open after a Stop wake.
+                    deadline = timers.schedule(() -> endWindows(windowSnapshot()), 2, TimeUnit.SECONDS);
+                }
                 Policy policy = null;
                 try {
                     if (backend.signedIn(phone)) policy = backend.policy(phone);
                 } catch (IOException | RuntimeException unavailable) {
                     // Fall back to closing the local windows if Core cannot confirm the owner's epoch.
+                } finally {
+                    deadline.cancel(false);
                 }
                 if (policy == null) {
-                    for (Window window : windowSnapshot()) window.close();
+                    endWindows(windowSnapshot());
                 } else {
                     stop(policy.enabled() ? policy.epoch() - 1 : policy.epoch());
                 }
@@ -235,37 +263,73 @@ public final class CommandGateway implements AutoCloseable {
     @Override
     public void close() {
         synchronized (lock) {
+            if (closed) return;
             closed = true;
         }
         stopLocal();
         worker.shutdownNow();
+        timers.shutdownNow();
     }
 
-    private void end(Window window) {
-        if (!window.open.getAndSet(false)) return;
+    private void endWindows(List<Window> ending) {
+        var ended = new ArrayList<Window>();
         synchronized (lock) {
-            windows.remove(window);
-            if (windows.isEmpty() && subscription != null) {
-                try {
-                    subscription.close();
-                } catch (Exception ignored) {
-                    // The local permit was already revoked.
+            for (var window : ending) {
+                if (window.open.getAndSet(false)) {
+                    windows.remove(window);
+                    window.expiration.cancel(false);
+                    ended.add(window);
                 }
-                subscription = null;
+            }
+            if (windows.isEmpty()) {
+                if (authCheck != null) {
+                    authCheck.cancel(false);
+                    authCheck = null;
+                }
+                if (subscription != null) {
+                    try {
+                        subscription.close();
+                    } catch (Exception ignore) {
+                        // All local permits were already revoked.
+                    }
+                    subscription = null;
+                }
             }
         }
-        window.recipient.stopped();
+        for (var window : ended) {
+            try {
+                window.recipient.stopped();
+            } catch (RuntimeException ignore) {
+                // A host callback cannot prevent the other hosts from observing Stop.
+            }
+        }
+    }
+
+    private void verifyWindows() {
+        var current = windowSnapshot();
+        if (current.isEmpty()) return;
+        boolean signedIn;
+        try {
+            signedIn = backend.signedIn(phone);
+        } catch (RuntimeException unavailable) {
+            signedIn = false;
+        }
+        if (!signedIn) endWindows(current);
+        else endWindows(current.stream().filter(window -> !window.active()).collect(Collectors.toList()));
     }
 
     private void drain() {
         try {
             while (dirty.getAndSet(false) && !closed) {
                 List<Window> active = windowSnapshot();
-                for (Window window : active) {
-                    if (!window.active() || !backend.signedIn(phone)) window.close();
-                }
-                if (active.stream().noneMatch(Window::active)) continue;
+                if (active.isEmpty()) continue;
                 try {
+                    if (!backend.signedIn(phone)) {
+                        endWindows(active);
+                        continue;
+                    }
+                    endWindows(active.stream().filter(window -> !window.active()).collect(Collectors.toList()));
+                    if (active.stream().noneMatch(Window::active)) continue;
                     Policy policy = backend.policy(phone);
                     if (policy == null) {
                         rejected.accept(Refusal.POLICY);
@@ -275,9 +339,8 @@ public final class CommandGateway implements AutoCloseable {
                         stop(policy.epoch());
                         continue;
                     }
-                    for (Window window : active) {
-                        if (window.permit.epoch() != policy.epoch()) window.close();
-                    }
+                    endWindows(active.stream().filter(window -> window.permit.epoch() != policy.epoch())
+                            .collect(Collectors.toList()));
                     if (active.stream().noneMatch(Window::active)) continue;
                     for (Queued command : backend.pending(phone)) {
                         Window window = choose(command, active);
@@ -355,7 +418,12 @@ public final class CommandGateway implements AutoCloseable {
         try {
             SignedDeviceResult.Context context = new SignedDeviceResult.Context(phone.owner(), phone.device(),
                     command.id(), command.session());
-            SignedDeviceResult signed = signer.sign(context, ResultWire.encode(command, outcome, clock.instant()));
+            byte[] bytes = ResultWire.encode(command, outcome, clock.instant());
+            SignedDeviceResult signed = signer.sign(context, bytes);
+            if (signed == null || !context.equals(signed.context()) || !Arrays.equals(bytes, signed.resultUtf8())) {
+                rejected.accept(Refusal.RESULT);
+                return;
+            }
             upload(window, command, signed);
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
             rejected.accept(Refusal.RESULT);
@@ -441,8 +509,7 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     private boolean live(Window window, Queued command) {
-        return !closed && window.active() && command.epoch() > stoppedThrough
-                && command.expires().isAfter(clock.instant()) && backend.signedIn(phone);
+        return window.active() && command.expires().isAfter(clock.instant()) && backend.signedIn(phone);
     }
 
     private static boolean matching(Queued queued, Claimed claimed) {

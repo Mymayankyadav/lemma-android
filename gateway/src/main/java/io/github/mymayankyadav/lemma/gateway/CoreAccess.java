@@ -45,10 +45,21 @@ public final class CoreAccess {
 
     private final Supplier<AppSession> sessions;
     private final Clock clock;
+    private final Connections connections;
+
+    @FunctionalInterface
+    interface Connections {
+        HttpsURLConnection open(URI uri) throws IOException;
+    }
 
     public CoreAccess(Supplier<AppSession> sessions, Clock clock) {
+        this(sessions, clock, uri -> (HttpsURLConnection) uri.toURL().openConnection());
+    }
+
+    CoreAccess(Supplier<AppSession> sessions, Clock clock, Connections connections) {
         this.sessions = Objects.requireNonNull(sessions);
         this.clock = Objects.requireNonNull(clock);
+        this.connections = Objects.requireNonNull(connections);
     }
 
     /** Core verifies the token signature. Locally reject wrong issuer, owner and OAuth client tokens. */
@@ -107,7 +118,7 @@ public final class CoreAccess {
         if (!ORIGIN.getAuthority().equals(uri.getAuthority()) || !"https".equals(uri.getScheme())) {
             throw new IOException("Invalid Core endpoint");
         }
-        HttpsURLConnection connection = (HttpsURLConnection) uri.toURL().openConnection();
+        HttpsURLConnection connection = connections.open(uri);
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(3500);

@@ -8,5 +8,9 @@ classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
 android_jar="$ANDROID_HOME/platforms/android-36/android.jar"
 mapfile -d '' -t sources < <(find "$root/keys/src/main/java" "$root/src/main/java" -name '*.java' -print0 | sort -z)
-"$JAVA_HOME/bin/javac" --release 17 -cp "$android_jar:$LEMMA_JSON_JAR" -d "$classes" "${sources[@]}" "$root/test/CommandGatewayTest.java"
-"$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.gateway.CommandGatewayTest
+mapfile -d '' -t tests < <(find "$root/test" -name '*.java' -print0 | sort -z)
+"$JAVA_HOME/bin/javac" --release 17 -cp "$android_jar:$LEMMA_JSON_JAR" -d "$classes" "${sources[@]}" "${tests[@]}"
+test_classpath="$classes:$LEMMA_JSON_JAR:$android_jar"
+"$JAVA_HOME/bin/java" -cp "$test_classpath" io.github.mymayankyadav.lemma.gateway.CommandGatewayTest
+"$JAVA_HOME/bin/java" -cp "$test_classpath" io.github.mymayankyadav.lemma.gateway.CoreTransportTest
+"$JAVA_HOME/bin/java" -cp "$test_classpath" io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollmentTest

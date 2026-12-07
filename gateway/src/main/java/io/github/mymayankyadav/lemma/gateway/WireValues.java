@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.gateway;
 
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.json.JSONException;
@@ -54,6 +55,7 @@ public final class WireValues {
     }
 
     public static Instant time(JSONObject object, String key) throws JSONException {
-        return Instant.parse(text(object, key));
+        // PostgREST timestamps carry an explicit offset. Claims use whole UTC seconds with Z.
+        return OffsetDateTime.parse(text(object, key)).toInstant();
     }
 }

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -32,7 +33,7 @@ public final class AndroidLifeGateway {
     private final Clock clock;
     private final Supplier<String> revision;
     private final NoticeSink notices;
-    private volatile Connection active;
+    private final AtomicReference<Connection> active = new AtomicReference<>();
 
     public interface NoticeSink {
         void show(AccessRequest request);
@@ -80,12 +81,10 @@ public final class AndroidLifeGateway {
         if (binding == null) throw new IOException("Sign in to Lemma on this phone");
         String defaults = revision.get();
         if (defaults == null || !defaults.matches("[a-f0-9]{64}")) throw new IOException("Rule defaults are unavailable");
-        var prior = active;
+        var prior = active.get();
         if (prior != null) {
-            if (prior.phone().owner().equals(binding.owner()) && prior.phone().authSession().equals(binding.sessionId())
-                    && prior.defaultsRevision().equals(defaults)) return prior;
-            active = null;
-            prior.commands().close();
+            if (matches(prior, binding) && prior.defaultsRevision().equals(defaults)) return prior;
+            if (active.compareAndSet(prior, null)) prior.commands().close();
         }
         var device = DeviceKeyGateway.create(app, CoreAccess.ORIGIN, binding.key(), true);
         var keys = LifeDeviceEnrollment.enroll(app, device, binding.owner(), binding.token(), defaults,
@@ -100,13 +99,13 @@ public final class AndroidLifeGateway {
         // Only the enrollment handle is persisted. A push cannot restore permits or start a session.
         app.getSharedPreferences(ENROLLMENT, Context.MODE_PRIVATE).edit()
                 .putString("owner", phone.owner().toString()).putString("device", phone.device().toString()).apply();
-        active = connected;
+        active.set(connected);
         return connected;
     }
 
     /** Route from the existing Firebase messaging service. Returns true for any Life message kind. */
     public static boolean onMessage(Map<String, String> data) {
-        if (!LifePush.isLife(data.get("kind"))) return false;
+        if (data == null || !LifePush.isLife(data.get("kind"))) return false;
         AndroidLifeGateway runtime = installed;
         if (runtime != null) runtime.receive(data);
         return true;
@@ -114,14 +113,14 @@ public final class AndroidLifeGateway {
 
     private void receive(Map<String, String> data) {
         var binding = core.current();
+        var connection = active.get();
+        if (connection != null && !matches(connection, binding)) {
+            if (active.compareAndSet(connection, null)) connection.commands().close();
+            connection = null;
+        }
         if (binding == null) return;
         var push = LifePush.parse(data, binding.owner());
         if (push == null) return;
-        var connection = active;
-        if (connection != null && !current(connection)) {
-            connection.commands().close();
-            connection = null;
-        }
         if (push.kind() == LifePush.Kind.STOP) {
             if (connection != null) {
                 if (push.canStopLocally()) {
@@ -140,7 +139,8 @@ public final class AndroidLifeGateway {
             try {
                 for (AccessRequest request : requests(binding, device)) {
                     if (push.request().equals(request.id())
-                            && (request.mode() == Mode.LOOKUP) == (push.kind() == LifePush.Kind.ACCESS_REQUEST)) {
+                            && (request.mode() == Mode.LOOKUP) == (push.kind() == LifePush.Kind.ACCESS_REQUEST)
+                            && core.current(binding.owner(), binding.sessionId()) != null) {
                         notices.show(request);
                         return;
                     }
@@ -152,10 +152,16 @@ public final class AndroidLifeGateway {
     }
 
     public boolean current(Connection connection) {
-        return connection == active && core.current(connection.phone().owner(), connection.phone().authSession()) != null;
+        return connection != null && connection == active.get() && matches(connection, core.current());
+    }
+
+    private static boolean matches(Connection connection, CoreAccess.Credentials binding) {
+        return binding != null && connection.phone().owner().equals(binding.owner())
+                && connection.phone().authSession().equals(binding.sessionId());
     }
 
     public List<AccessRequest> requests(Connection connection) throws IOException {
+        if (!current(connection)) throw new IOException("The app session has changed");
         return requests(connection.binding(), connection.phone().device());
     }
 
@@ -232,13 +238,30 @@ public final class AndroidLifeGateway {
 
     /** The owner can always stop local work, including if Core is unreachable. Run the RPC off-main. */
     public void stopLocal() {
-        var connection = active;
+        var connection = active.get();
         if (connection != null) connection.commands().stopLocal();
         notices.clear();
     }
 
     public void notifyCoreOfStop(Connection connection) throws IOException {
-        core.request(connection.binding(), "/rest/v1/rpc/life_stop_all", new JSONObject());
+        var binding = connection.binding();
+        var receipt = core.object(binding, "/rest/v1/rpc/life_stop_all", new JSONObject());
+        long generation = stoppedGeneration(receipt);
+        var current = active.get();
+        if (current != null && matches(current, binding)) current.commands().stop(generation);
+    }
+
+    static long stoppedGeneration(JSONObject receipt) throws IOException {
+        try {
+            if (receipt != null) {
+                long generation = integer(receipt, "generation");
+                time(receipt, "stopped_at");
+                if (generation >= 0) return generation;
+            }
+        } catch (JSONException | RuntimeException malformed) {
+            throw new IOException("Invalid Stop receipt", malformed);
+        }
+        throw new IOException("Invalid Stop receipt");
     }
 
     private UUID savedDevice(UUID owner) {
