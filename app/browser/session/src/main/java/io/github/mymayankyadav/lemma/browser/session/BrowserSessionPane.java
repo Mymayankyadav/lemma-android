@@ -1,0 +1,256 @@
+package io.github.mymayankyadav.lemma.browser.session;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.KeyguardManager;
+import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PersistableBundle;
+import android.os.PowerManager;
+import android.text.InputFilter;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.Spinner;
+import android.widget.TextView;
+import java.time.Clock;
+import java.util.UUID;
+
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
+import static io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.*;
+
+/** Native setup and attachment controls for the Activity that owns the Kit surface. */
+public final class BrowserSessionPane extends LinearLayout implements Surface, AutoCloseable {
+    private static final String[] PRESET_LABELS = {"Research", "Shopping", "Errands", "Custom"};
+    private static final String[] PRESETS = {"research", "shopping", "errands", "custom"};
+    private final Activity activity;
+    private final BrowserSessionHost host;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final TextView status;
+    private final LinearLayout controls;
+    private final LinearLayout share;
+    private final Button resume;
+    private final Button stop;
+    private AlertDialog setup;
+    private boolean resumed;
+    private boolean addedKeepOn;
+    private boolean closed;
+    private final BroadcastReceiver screen = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                dismissSetup();
+                host.pause(Pause.LOCKED);
+            }
+        }
+    };
+
+    public BrowserSessionPane(Activity activity, Gateway gateway, Kit kit) {
+        super(activity);
+        this.activity = activity;
+        setOrientation(VERTICAL);
+        Clock clock = Clock.systemUTC();
+        host = new BrowserSessionHost(gateway, this, kit, new ApprovalStore(clock), clock, main::post,
+                (delay, run) -> {
+                    main.postDelayed(run, delay);
+                    return () -> main.removeCallbacks(run);
+                });
+        controls = new LinearLayout(activity);
+        controls.addView(button("Watch with Claude", () -> setup(Mode.WATCH, null)));
+        controls.addView(button("Let Claude drive", () -> setup(Mode.DRIVE, null)));
+        addView(controls);
+        status = new TextView(activity);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        addView(status);
+        share = new LinearLayout(activity);
+        share.setOrientation(VERTICAL);
+        addView(share);
+        LinearLayout actions = new LinearLayout(activity);
+        resume = button("Give back to Claude", host::resume);
+        stop = button("Stop", () -> {
+            host.stop();
+            setState("", true, false, false);
+        });
+        actions.addView(resume);
+        actions.addView(stop);
+        addView(actions);
+        setState("", true, false, false);
+        if (Build.VERSION.SDK_INT >= 33) {
+            activity.registerReceiver(screen, new IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            activity.registerReceiver(screen, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+        }
+    }
+
+    /** The Activity calls this for its own lifecycle, never for another app window. */
+    public void setResumed(boolean value) {
+        resumed = value;
+        if (!resumed) {
+            dismissSetup();
+            host.pause(Pause.BACKGROUND);
+        }
+    }
+
+    public void enteredPictureInPicture() {
+        dismissSetup();
+        host.pause(Pause.BACKGROUND);
+    }
+
+    public void ownerTookOver() {
+        host.pause(Pause.TAKE_OVER);
+    }
+
+    public void request(AccessRequest request) {
+        if (request.mode() != Mode.LOOKUP) setup(request.mode(), request);
+    }
+
+    @Override public boolean visibleAndUnlocked() {
+        var keyguard = activity.getSystemService(KeyguardManager.class);
+        var power = activity.getSystemService(PowerManager.class);
+        return !closed && resumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
+                && isShown() && getWindowVisibility() == View.VISIBLE
+                && keyguard != null && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
+                && power != null && power.isInteractive();
+    }
+
+    private void setup(Mode mode, AccessRequest request) {
+        if (!visibleAndUnlocked() || setup != null) return;
+        var form = new LinearLayout(activity);
+        form.setOrientation(VERTICAL);
+        int padding = Math.round(24 * getResources().getDisplayMetrics().density);
+        form.setPadding(padding, 0, padding, 0);
+        var client = new TextView(activity);
+        client.setText(request == null ? "Attach a chat after starting" : request.label());
+        form.addView(client);
+        var task = new EditText(activity);
+        task.setHint("Task");
+        task.setFilters(new InputFilter[] { new InputFilter.LengthFilter(200) });
+        if (request != null) task.setText(request.task());
+        form.addView(task);
+        var preset = new Spinner(activity);
+        preset.setContentDescription("Rules preset");
+        var presets = new ArrayAdapter<>(activity, android.R.layout.simple_spinner_item, PRESET_LABELS);
+        presets.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        preset.setAdapter(presets);
+        form.addView(preset);
+        var duration = new TextView(activity);
+        duration.setText("15 minutes");
+        form.addView(duration);
+        var history = new CheckBox(activity);
+        history.setText("Allow history search");
+        form.addView(history);
+        setup = new AlertDialog.Builder(activity)
+                .setTitle(mode == Mode.DRIVE ? "Let Claude drive" : "Watch with Claude")
+                .setView(form).setNegativeButton("Cancel", null).setPositiveButton("Start", null).create();
+        setup.setOnDismissListener(ignored -> setup = null);
+        setup.setOnShowListener(ignored -> setup.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            if (task.getText().toString().trim().isEmpty()) {
+                task.setError("Enter a task");
+                return;
+            }
+            UUID requestId = request == null ? null : request.id();
+            UUID clientId = request == null ? null : request.client();
+            var selection = new Setup(mode, requestId, clientId, task.getText().toString(),
+                    PRESETS[preset.getSelectedItemPosition()], history.isChecked());
+            dismissSetup();
+            host.start(selection);
+        }));
+        setup.show();
+    }
+
+    private void dismissSetup() {
+        if (setup != null) setup.dismiss();
+    }
+
+    @Override public void prepare(Setup selection) { setState("Starting session…", false, false, true); }
+
+    @Override public void active(Mode mode) {
+        setState(mode == Mode.DRIVE ? "Claude is driving" : "Claude is watching", false,
+                false, true);
+    }
+
+    @Override public void keepScreenOn(boolean on) {
+        int flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        if (on && (activity.getWindow().getAttributes().flags & flag) == 0) {
+            activity.getWindow().addFlags(flag);
+            addedKeepOn = true;
+        } else if (!on && addedKeepOn) {
+            activity.getWindow().clearFlags(flag);
+            addedKeepOn = false;
+        }
+    }
+
+    @Override public void attach(Attach line) {
+        share.removeAllViews();
+        if (line == null) return;
+        var text = new TextView(activity);
+        text.setText(line.line());
+        share.addView(text);
+        var buttons = new LinearLayout(activity);
+        buttons.addView(button("Open Claude", () -> {
+            if (!host.mayShare(line)) return;
+            try {
+                activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://claude.ai/new")));
+            } catch (ActivityNotFoundException unavailable) {
+                status.setText("Claude could not be opened. Copy the line to paste it into a chat.");
+            }
+        }));
+        buttons.addView(button("Copy", () -> {
+            if (!host.mayShare(line)) return;
+            var clipboard = activity.getSystemService(ClipboardManager.class);
+            if (clipboard == null) return;
+            var clip = ClipData.newPlainText("Lemma attach line", line.line());
+            var extras = new PersistableBundle();
+            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            clip.getDescription().setExtras(extras);
+            clipboard.setPrimaryClip(clip);
+        }));
+        share.addView(buttons);
+    }
+
+    @Override public void paused(Pause reason) {
+        boolean ended = reason == Pause.EXPIRED;
+        setState(ended ? "Session ended" : "You are driving", ended, !ended, !ended);
+    }
+
+    @Override public void unavailable() {
+        setState("This session is unavailable", true, false, false);
+    }
+
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        dismissSetup();
+        host.close();
+        activity.unregisterReceiver(screen);
+    }
+
+    private void setState(String text, boolean launch, boolean canResume, boolean canStop) {
+        status.setText(text);
+        status.setVisibility(text.isEmpty() ? GONE : VISIBLE);
+        controls.setVisibility(launch ? VISIBLE : GONE);
+        resume.setVisibility(canResume ? VISIBLE : GONE);
+        stop.setVisibility(canStop ? VISIBLE : GONE);
+    }
+
+    private Button button(String title, Runnable click) {
+        Button button = new Button(activity);
+        button.setText(title);
+        button.setAllCaps(false);
+        button.setOnClickListener(ignored -> click.run());
+        return button;
+    }
+}

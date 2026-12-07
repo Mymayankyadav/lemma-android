@@ -1,0 +1,136 @@
+package io.github.mymayankyadav.lemma.browser.session;
+
+import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement;
+import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.Scope;
+import io.github.mymayankyadav.lemma.bridge.PolicyEditStatement.TargetKind;
+import io.github.mymayankyadav.lemma.gateway.keys.PolicyEditVerifier;
+import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action;
+import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Decision;
+import java.time.Clock;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.Function;
+
+/** Imports authenticated Core rule changes for the Kit. The Kit evaluates the resulting policy. */
+public final class RuleStore {
+    public record Key(TargetKind kind, String target, Action action, UUID session) {
+        public Key {
+            Objects.requireNonNull(kind);
+            Objects.requireNonNull(target);
+            Objects.requireNonNull(action);
+        }
+    }
+
+    public record Edit(Key key, Decision decision, String revision, byte[] statement, String signature) {
+        public Edit {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(decision);
+            statement = statement == null ? null : statement.clone();
+        }
+
+        @Override public byte[] statement() { return statement == null ? null : statement.clone(); }
+    }
+
+    public enum Refusal { SESSION_CHANGED, MISSING_PROOF, STALE_REVISION, INVALID_PROOF }
+
+    public record Rejected(Key key, Refusal reason) {}
+    public record Row(Decision decision, String signedRevision) {}
+
+    /** The caller builds the store from this phone's A5 enrollment, never from a rule row. */
+    public record Enrollment(String ownerId, String phoneId, String keyId, String defaultsRevision, byte[] spki) {
+        public Enrollment { spki = spki.clone(); }
+        @Override public byte[] spki() { return spki.clone(); }
+    }
+
+    public interface PermanentRules {
+        Map<Key, Row> load(Enrollment enrollment);
+        void replace(Enrollment enrollment, Map<Key, Row> current);
+    }
+
+    private final Enrollment enrollment;
+    private final PermanentRules persistence;
+    private final Clock clock;
+    private final Function<Key, Decision> baseline;
+    private final Consumer<Rejected> audit;
+    private Map<Key, Row> rows;
+    private UUID session;
+
+    public RuleStore(Enrollment enrollment, PermanentRules persistence, Clock clock,
+            Function<Key, Decision> baseline, Consumer<Rejected> audit) {
+        this.enrollment = Objects.requireNonNull(enrollment);
+        this.persistence = Objects.requireNonNull(persistence);
+        this.clock = Objects.requireNonNull(clock);
+        this.baseline = Objects.requireNonNull(baseline);
+        this.audit = Objects.requireNonNull(audit);
+        rows = new HashMap<>(persistence.load(enrollment));
+        rows.keySet().removeIf(key -> key.session() != null);
+    }
+
+    public synchronized void bindSession(UUID session) {
+        if (Objects.equals(this.session, session)) return;
+        rows.keySet().removeIf(key -> key.session() != null);
+        this.session = session;
+    }
+
+    public synchronized Decision decision(Key key) {
+        Row row = rows.get(key);
+        return row == null ? base(key) : row.decision();
+    }
+
+    public synchronized void importEdits(List<Edit> edits) {
+        Map<Key, Row> updated = new HashMap<>(rows);
+        boolean permanentChanged = false;
+        for (Edit edit : edits) {
+            Key key = edit.key();
+            if (key.session() != null && !key.session().equals(session)) {
+                audit.accept(new Rejected(key, Refusal.SESSION_CHANGED));
+                continue;
+            }
+            Row current = updated.get(key);
+            Decision prior = current == null ? base(key) : current.decision();
+            if (edit.decision() == prior) continue;
+            String signedRevision = current == null ? null : current.signedRevision();
+            if (edit.decision().ordinal() > prior.ordinal()) {
+                Refusal failure = checkProof(edit, prior, signedRevision);
+                if (failure != null) {
+                    audit.accept(new Rejected(key, failure));
+                    continue;
+                }
+                signedRevision = edit.revision();
+            }
+            updated.put(key, new Row(edit.decision(), signedRevision));
+            if (key.session() == null) permanentChanged = true;
+        }
+        if (permanentChanged) {
+            Map<Key, Row> permanent = new HashMap<>(updated);
+            permanent.keySet().removeIf(key -> key.session() != null);
+            persistence.replace(enrollment, permanent);
+        }
+        rows = updated;
+    }
+
+    private Decision base(Key key) {
+        Decision decision = baseline.apply(key);
+        return decision == null ? Decision.BLOCKED : decision;
+    }
+
+    private Refusal checkProof(Edit edit, Decision prior, String previousRevision) {
+        if (edit.statement() == null || edit.signature() == null) return Refusal.MISSING_PROOF;
+        String revision = edit.revision();
+        if (revision == null || !revision.matches("[a-f0-9]{64}")
+                || previousRevision != null && revision.compareTo(previousRevision) <= 0) return Refusal.STALE_REVISION;
+        Key key = edit.key();
+        // A9's policy-edit frame has no session ID. Session loosening needs the separate B11
+        // statement, which the Kit checks at use time. A permanent proof can never authorize it.
+        if (key.session() != null) return Refusal.INVALID_PROOF;
+        var expected = new PolicyEditVerifier.Expected(enrollment.keyId(), enrollment.ownerId(), enrollment.phoneId(),
+                revision, enrollment.defaultsRevision(), key.kind(), key.target(), key.action(), Scope.PERMANENT,
+                prior, edit.decision());
+        return PolicyEditVerifier.verify(expected, enrollment.spki(), edit.statement(), edit.signature(),
+                clock.instant().getEpochSecond()) ? null : Refusal.INVALID_PROOF;
+    }
+}

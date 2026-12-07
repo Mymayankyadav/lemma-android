@@ -1,0 +1,303 @@
+package io.github.mymayankyadav.lemma.browser.session;
+
+import io.github.mymayankyadav.lemma.gateway.CommandGateway;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit;
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work;
+import io.github.mymayankyadav.lemma.gateway.WireValues;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executor;
+
+/** Owns the supervised window on the activity thread. Losing visibility revokes it before any I/O. */
+public final class BrowserSessionHost implements AutoCloseable {
+    private static final Set<String> PRESETS = Set.of("research", "shopping", "errands", "custom");
+
+    public enum Pause {
+        BACKGROUND("left_browser"), LOCKED("locked"), TAKE_OVER("owner_touch"), EXPIRED("expired");
+
+        public final String wire;
+        Pause(String wire) { this.wire = wire; }
+    }
+
+    public record Setup(Mode mode, UUID request, UUID client, String task, String preset, boolean history) {
+        public Setup {
+            if (mode == null || mode == Mode.LOOKUP || task == null || task.trim().isEmpty()
+                    || task.codePointCount(0, task.length()) > 200 || !PRESETS.contains(preset)
+                    || (request == null) != (client == null)) throw new IllegalArgumentException("Invalid setup");
+            task = task.trim();
+        }
+    }
+
+    public record Attach(String code, Instant expires) {
+        public Attach {
+            if (!WireValues.opaque(code) || expires == null) throw new IllegalArgumentException("Invalid attach code");
+        }
+
+        public String line() { return "Use Lemma's browser_read to attach with code " + code + "."; }
+    }
+
+    public record Started(Permit permit, Attach attach) {}
+
+    public interface Gateway {
+        CompletionStage<Started> start(Setup setup);
+        CompletionStage<Started> resume(Started paused);
+        AutoCloseable connect(Permit permit, CommandGateway.Recipient kit);
+        void pause(UUID session, Pause reason);
+        /** Stops the account's active windows locally before issuing Core Stop. */
+        void stop();
+    }
+
+    public interface Surface {
+        boolean visibleAndUnlocked();
+        void prepare(Setup selection);
+        void active(Mode mode);
+        void keepScreenOn(boolean on);
+        void attach(Attach line);
+        void paused(Pause reason);
+        void unavailable();
+    }
+
+    @FunctionalInterface
+    public interface Kit {
+        CompletableFuture<Outcome> execute(Work work);
+
+        default void pause() {}
+    }
+
+    @FunctionalInterface
+    public interface Timer {
+        AutoCloseable after(long milliseconds, Runnable callback);
+    }
+
+    private final Gateway gateway;
+    private final Surface surface;
+    private final Kit kit;
+    private final ApprovalStore approvals;
+    private final Clock clock;
+    private final Executor ui;
+    private final Timer timer;
+    private long attempt;
+    private Started running;
+    private Started paused;
+    private AutoCloseable subscription;
+    private AutoCloseable expiry;
+    private AutoCloseable hideAttach;
+    private boolean closed;
+    private boolean attachConsumed;
+
+    public BrowserSessionHost(Gateway gateway, Surface surface, Kit kit, ApprovalStore approvals,
+            Clock clock, Executor ui, Timer timer) {
+        this.gateway = Objects.requireNonNull(gateway);
+        this.surface = Objects.requireNonNull(surface);
+        this.kit = Objects.requireNonNull(kit);
+        this.approvals = Objects.requireNonNull(approvals);
+        this.clock = Objects.requireNonNull(clock);
+        this.ui = Objects.requireNonNull(ui);
+        this.timer = Objects.requireNonNull(timer);
+    }
+
+    /** Only the Start button calls this method. Receiving a request does not approve it. */
+    public void start(Setup selection) {
+        if (closed || running != null || !surface.visibleAndUnlocked()) return;
+        paused = null;
+        long request = ++attempt;
+        surface.prepare(selection);
+        try {
+            gateway.start(selection).whenComplete((started, error) -> ui.execute(() -> {
+                if (request != attempt || closed || !surface.visibleAndUnlocked()) {
+                    if (started != null && started.permit() != null) {
+                        gateway.pause(started.permit().session(), Pause.BACKGROUND);
+                    }
+                    return;
+                }
+                if (error != null || !matches(started, selection)) {
+                    if (started != null && started.permit() != null) {
+                        gateway.pause(started.permit().session(), Pause.BACKGROUND);
+                    }
+                    surface.unavailable();
+                    return;
+                }
+                attachConsumed = false;
+                activate(started);
+            }));
+        } catch (RuntimeException unavailable) {
+            surface.unavailable();
+        }
+    }
+
+    private boolean matches(Started started, Setup selection) {
+        if (started == null || started.permit() == null) return false;
+        Permit permit = started.permit();
+        Instant now = clock.instant();
+        Attach line = started.attach();
+        return permit.mode() == selection.mode() && permit.session() != null
+                && now.isBefore(permit.ends()) && !permit.ends().isAfter(now.plusSeconds(900))
+                && (selection.request() != null
+                    ? selection.client().equals(permit.client()) && permit.grant() != null && line == null
+                    : line != null && now.isBefore(line.expires()) && !line.expires().isAfter(now.plusSeconds(300))
+                        && !line.expires().isAfter(permit.ends()));
+    }
+
+    private void activate(Started started) {
+        running = started;
+        Permit permit = started.permit();
+        approvals.save(permit);
+        try {
+            subscription = gateway.connect(permit, new CommandGateway.Recipient() {
+                @Override public CompletableFuture<Outcome> run(Work work) {
+                    var result = new CompletableFuture<Outcome>();
+                    ui.execute(() -> {
+                        if (result.isDone() || running != started || !surface.visibleAndUnlocked()
+                                || !approvals.allows(permit) || !work.active().getAsBoolean()) {
+                            result.complete(Outcome.refused("owner_required"));
+                            return;
+                        }
+                        if (work.command().kind() == CommandGateway.Kind.ATTACH) {
+                            result.complete(attach(started, work));
+                            return;
+                        }
+                        try {
+                            var answer = kit.execute(work);
+                            result.whenComplete((ignored, failure) -> {
+                                if (result.isCancelled()) answer.cancel(false);
+                            });
+                            answer.whenComplete((value, error) -> {
+                                if (error == null) result.complete(value);
+                                else result.completeExceptionally(error);
+                            });
+                        } catch (RuntimeException unavailable) {
+                            result.complete(Outcome.refused("offline"));
+                        }
+                    });
+                    return result;
+                }
+
+                @Override public void stopped() {
+                    ui.execute(() -> {
+                        if (running == started) {
+                            detach(started);
+                            surface.paused(Pause.EXPIRED);
+                        }
+                    });
+                }
+            });
+            expiry = after(permit.ends(), () -> pause(Pause.EXPIRED));
+            surface.active(permit.mode());
+            surface.keepScreenOn(permit.mode() == Mode.DRIVE);
+            if (!attachConsumed && started.attach() != null && clock.instant().isBefore(started.attach().expires())) {
+                surface.attach(started.attach());
+                hideAttach = after(started.attach().expires(), () -> surface.attach(null));
+            }
+        } catch (RuntimeException unavailable) {
+            pause(Pause.BACKGROUND);
+            surface.unavailable();
+        }
+    }
+
+    private Outcome attach(Started started, Work work) {
+        Attach line = started.attach();
+        var args = work.claim().args();
+        if (attachConsumed || line == null || !clock.instant().isBefore(line.expires()) || args.length() != 1
+                || !line.code().equals(args.opt("attach_ref"))) return Outcome.refused("expired");
+        attachConsumed = true;
+        surface.attach(null);
+        var payload = new org.json.JSONObject();
+        WireValues.put(payload, "kind", "session");
+        WireValues.put(payload, "session_id", started.permit().session().toString());
+        return Outcome.done(payload);
+    }
+
+    private AutoCloseable after(Instant deadline, Runnable callback) {
+        long left = Duration.between(clock.instant(), deadline).toMillis();
+        return timer.after(Math.max(0, left), callback);
+    }
+
+    public void pause(Pause reason) {
+        attempt++;
+        Started prior = running;
+        if (prior == null) return;
+        detach(prior);
+        paused = reason == Pause.EXPIRED ? null : prior;
+        surface.paused(reason);
+        gateway.pause(prior.permit().session(), reason);
+    }
+
+    public void stop() {
+        attempt++;
+        paused = null;
+        Started prior = running;
+        if (prior != null) detach(prior);
+        gateway.stop();
+    }
+
+    @Override public void close() {
+        closed = true;
+        pause(Pause.BACKGROUND);
+        paused = null;
+    }
+
+    public boolean mayShare(Attach attach) {
+        return !attachConsumed && running != null && running.attach() == attach && surface.visibleAndUnlocked()
+                && clock.instant().isBefore(attach.expires()) && approvals.allows(running.permit());
+    }
+
+    public void resume() {
+        Started previous = paused;
+        if (closed || running != null || previous == null || !surface.visibleAndUnlocked()) return;
+        if (!clock.instant().isBefore(previous.permit().ends())) {
+            paused = null;
+            surface.paused(Pause.EXPIRED);
+            return;
+        }
+        long request = ++attempt;
+        try {
+            gateway.resume(previous).whenComplete((started, error) -> ui.execute(() -> {
+                if (request != attempt || closed || !surface.visibleAndUnlocked()) {
+                    if (started != null) gateway.pause(previous.permit().session(), Pause.BACKGROUND);
+                    return;
+                }
+                if (error != null || started == null || !previous.permit().equals(started.permit())
+                        || !Objects.equals(previous.attach(), started.attach())
+                        || !clock.instant().isBefore(started.permit().ends())) {
+                    surface.unavailable();
+                    return;
+                }
+                paused = null;
+                activate(started);
+            }));
+        } catch (RuntimeException unavailable) {
+            surface.unavailable();
+        }
+    }
+
+    private void detach(Started previous) {
+        running = null;
+        approvals.revoke(previous.permit().session());
+        release(subscription);
+        subscription = null;
+        release(expiry);
+        expiry = null;
+        release(hideAttach);
+        hideAttach = null;
+        kit.pause();
+        surface.attach(null);
+        surface.keepScreenOn(false);
+    }
+
+    private static void release(AutoCloseable handle) {
+        if (handle == null) return;
+        try {
+            handle.close();
+        } catch (Exception ignored) {
+            // Local approval has already been revoked.
+        }
+    }
+}
