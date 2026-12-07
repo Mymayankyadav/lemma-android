@@ -41,6 +41,7 @@ public final class BrowserSessionHostTest {
         receiptExpiringDuringActivationIsRefused();
         attachFlowAgainstFakeGateway();
         unfamiliarChatApprovalUsesTheExistingAttachSession();
+        commandWaitsForAttachApprovalReceipt();
         lateStartDoesNotConnect();
         commandExpiryStopsTheKit();
         importedLooseningRequiresThePhonesProof();
@@ -156,6 +157,23 @@ public final class BrowserSessionHostTest {
                     "the attach command used a different grant");
             check(fake.recipient.run(attachment(LINE.reference(), fake.attachGrant)).get().status().equals("done"),
                     "the approved client could not attach");
+        }
+    }
+
+    private static void commandWaitsForAttachApprovalReceipt() throws Exception {
+        try (var fake = new Fixture()) {
+            fake.attachReply = new CompletableFuture<>();
+            var request = new AccessRequest(UUID.randomUUID(), UUID.randomUUID(), "Fixture chat", Mode.DRIVE,
+                    "attach", SID, java.util.List.of(), "", 15, NOW.plusSeconds(120));
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            fake.host.approveAttach(request);
+            var differentGrant = fake.recipient.run(attachment(LINE.reference()));
+            var expectedGrant = fake.recipient.run(attachment(LINE.reference(), fake.attachGrant));
+            check(!differentGrant.isDone() && !expectedGrant.isDone(), "command passed before the approval receipt");
+            fake.attachReply.complete(fake.attachGrant);
+            check(fake.attachApprovalSucceeded && differentGrant.get().status().equals("refused")
+                    && expectedGrant.get().status().equals("done"), "the pending command did not check the returned grant");
         }
     }
 
@@ -289,6 +307,7 @@ public final class BrowserSessionHostTest {
         int resumeCalls, startCalls;
         UUID approvedRequest, approvedClient, approvedSession;
         final UUID attachGrant = UUID.randomUUID();
+        CompletableFuture<UUID> attachReply = CompletableFuture.completedFuture(attachGrant);
         String approvedReference;
         boolean attachApprovalSucceeded;
         Pause paused;
@@ -308,7 +327,7 @@ public final class BrowserSessionHostTest {
             approvedReference = reference;
             approvedRequest = request;
             approvedClient = client;
-            return CompletableFuture.completedFuture(attachGrant);
+            return attachReply;
         }
         public AutoCloseable connect(Permit permit, Recipient recipient) {
             this.recipient = recipient;

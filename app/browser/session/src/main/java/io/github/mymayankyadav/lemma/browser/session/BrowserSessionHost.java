@@ -97,7 +97,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private AutoCloseable hideAttach;
     private boolean closed;
     private boolean attachConsumed;
-    private boolean approvingAttach;
+    private CompletableFuture<UUID> attachApproval;
     private UUID approvedAttachGrant;
     private boolean starting;
     private boolean resuming;
@@ -172,13 +172,12 @@ public final class BrowserSessionHost implements AutoCloseable {
                 @Override public CompletableFuture<Outcome> run(Work work) {
                     var result = new CompletableFuture<Outcome>();
                     ui.execute(() -> {
-                        if (result.isDone() || running != started || !surface.visibleAndUnlocked()
-                                || !approvals.allows(permit) || !work.active().getAsBoolean()) {
+                        if (result.isDone() || !mayRoute(started, work)) {
                             result.complete(Outcome.refused("owner_required"));
                             return;
                         }
                         if (work.command().kind() == CommandGateway.Kind.ATTACH) {
-                            result.complete(attach(started, work));
+                            attachAfterApproval(started, work, result);
                             return;
                         }
                         try {
@@ -220,6 +219,28 @@ public final class BrowserSessionHost implements AutoCloseable {
             pause(Pause.BACKGROUND);
             surface.unavailable();
         }
+    }
+
+    private boolean mayRoute(Started started, Work work) {
+        return running == started && surface.visibleAndUnlocked() && approvals.allows(started.permit())
+                && work.active().getAsBoolean();
+    }
+
+    private void attachAfterApproval(Started started, Work work, CompletableFuture<Outcome> result) {
+        var pending = attachApproval;
+        if (pending == null) {
+            result.complete(attach(started, work));
+            return;
+        }
+        // Core can enqueue the command as soon as it commits the grant, before replying to the phone.
+        pending.whenComplete((grant, failure) -> {
+            if (result.isDone()) return;
+            if (failure != null || grant == null || !mayRoute(started, work)) {
+                result.complete(Outcome.refused("owner_required"));
+            } else {
+                result.complete(attach(started, work));
+            }
+        });
     }
 
     private Outcome attach(Started started, Work work) {
@@ -282,7 +303,9 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     public boolean mayApproveAttach(AccessRequest request) {
         Started current = running;
-        if (closed || approvingAttach || approvedAttachGrant != null || current == null || current.attach() == null) return false;
+        if (closed || attachApproval != null || approvedAttachGrant != null || current == null || current.attach() == null) {
+            return false;
+        }
         return "attach".equals(request.flow()) && current.permit().session().equals(request.session())
                 && current.permit().mode() == request.mode() && clock.instant().isBefore(request.expires())
                 && mayShare(current.attach());
@@ -292,24 +315,24 @@ public final class BrowserSessionHost implements AutoCloseable {
     public void approveAttach(AccessRequest request) {
         if (!mayApproveAttach(request)) return;
         Started current = running;
-        long approvalAttempt = attempt;
-        approvingAttach = true;
+        var pending = new CompletableFuture<UUID>();
+        attachApproval = pending;
         try {
             gateway.approveAttach(current.permit().session(), current.attach().reference(), request.id(), request.client())
                     .whenComplete((grant, failure) -> ui.execute(() -> {
-                        if (running != current || approvalAttempt != attempt) return;
-                        approvingAttach = false;
-                        if (failure != null || grant == null || !mayShare(current.attach())) {
-                            surface.attachApproval(false);
-                            return;
-                        }
-                        approvedAttachGrant = grant;
-                        surface.attachApproval(true);
+                        if (running != current || attachApproval != pending) return;
+                        finishAttachApproval(pending, failure == null && mayShare(current.attach()) ? grant : null);
                     }));
         } catch (RuntimeException unavailable) {
-            approvingAttach = false;
-            surface.attachApproval(false);
+            finishAttachApproval(pending, null);
         }
+    }
+
+    private void finishAttachApproval(CompletableFuture<UUID> pending, UUID grant) {
+        attachApproval = null;
+        approvedAttachGrant = grant;
+        pending.complete(grant);
+        surface.attachApproval(grant != null);
     }
 
     public void resume() {
@@ -352,7 +375,9 @@ public final class BrowserSessionHost implements AutoCloseable {
 
     private void detach(Started previous) {
         running = null;
-        approvingAttach = false;
+        var pending = attachApproval;
+        attachApproval = null;
+        if (pending != null) pending.complete(null);
         approvals.revoke(previous.permit().session());
         release(subscription);
         subscription = null;
