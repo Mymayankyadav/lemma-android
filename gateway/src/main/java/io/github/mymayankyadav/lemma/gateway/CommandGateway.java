@@ -129,6 +129,7 @@ public final class CommandGateway implements AutoCloseable {
             new ArrayBlockingQueue<>(2), new ThreadPoolExecutor.DiscardPolicy());
     private final AtomicBoolean dirty = new AtomicBoolean();
     private final AtomicBoolean draining = new AtomicBoolean();
+    private final AtomicBoolean stopPending = new AtomicBoolean();
     private final AtomicBoolean checkingStop = new AtomicBoolean();
     private AutoCloseable subscription;
     private volatile long stoppedThrough = -1;
@@ -201,11 +202,20 @@ public final class CommandGateway implements AutoCloseable {
 
     /** Authenticated FCM delivery with no owner field is verified against Core before applying Stop. */
     public void checkStop() {
+        stopPending.set(true);
         if (!closed && checkingStop.compareAndSet(false, true)) {
             // Stop must not be queued behind a kit operation or an upload.
-            Thread control = new Thread(() -> {
+            Thread control = new Thread(this::verifyStops, "lemma-gateway-stop");
+            control.setDaemon(true);
+            control.start();
+        }
+    }
+
+    private void verifyStops() {
+        try {
+            while (stopPending.getAndSet(false) && !closed) {
                 try {
-                    if (!closed && backend.signedIn(phone)) {
+                    if (backend.signedIn(phone)) {
                         Policy policy = backend.policy(phone);
                         if (policy != null) {
                             stop(policy.enabled() ? policy.epoch() - 1 : policy.epoch());
@@ -213,12 +223,11 @@ public final class CommandGateway implements AutoCloseable {
                     }
                 } catch (IOException ignored) {
                     // A missed notification cannot authorize work. Each command checks Core independently.
-                } finally {
-                    checkingStop.set(false);
                 }
-            }, "lemma-gateway-stop");
-            control.setDaemon(true);
-            control.start();
+            }
+        } finally {
+            checkingStop.set(false);
+            if (!closed && stopPending.get()) checkStop();
         }
     }
 

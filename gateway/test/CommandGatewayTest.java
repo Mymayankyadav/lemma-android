@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,6 +44,7 @@ public final class CommandGatewayTest {
         duplicateNonceWithDifferentId();
         stopDrill();
         ownerlessStopAfterPolicyReenabled();
+        stopWakeDuringPolicyReadIsChecked();
         wrongAndStalePushes();
         System.out.println("A6_GATEWAY_PASS");
     }
@@ -249,9 +251,42 @@ public final class CommandGatewayTest {
         }
     }
 
+    static void stopWakeDuringPolicyReadIsChecked() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.result = new CompletableFuture<>();
+            fixture.core.commands = List.of(GOOD);
+            var window = fixture.open();
+            Work work = fixture.work.poll(2, TimeUnit.SECONDS);
+            check(work != null, "test did not enter the kit");
+            var firstRead = new CountDownLatch(1);
+            var returnOldPolicy = new CountDownLatch(1);
+            var reads = new AtomicInteger();
+            fixture.core.stopPolicy = () -> {
+                if (reads.incrementAndGet() == 1) {
+                    firstRead.countDown();
+                    try {
+                        check(returnOldPolicy.await(2, TimeUnit.SECONDS), "test did not release the stale policy read");
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(interrupted);
+                    }
+                    return GOOD_POLICY;
+                }
+                return new Policy(false, 3L);
+            };
+            fixture.gateway.checkStop();
+            check(firstRead.await(2, TimeUnit.SECONDS), "first Stop policy read did not start");
+            fixture.gateway.checkStop();
+            returnOldPolicy.countDown();
+            check(fixture.stops.poll(2, TimeUnit.SECONDS) != null && reads.get() == 2 && !window.active()
+                    && !work.active().getAsBoolean(), "second Stop hint was lost during the stale policy read");
+        }
+    }
+
     static final class FakeCore implements Backend {
         volatile List<Queued> commands = List.of();
         volatile Policy policy = GOOD_POLICY;
+        volatile java.util.function.Supplier<Policy> stopPolicy;
         volatile Authority authority = new Authority(GOOD_POLICY, GOOD_SESSION, GOOD_GRANT);
         volatile UnaryOperator<Claimed> mutate = value -> value;
         volatile java.util.function.Function<Queued, Claimed> claim = command -> mutate.apply(new Claimed(command.id(),
@@ -264,7 +299,10 @@ public final class CommandGatewayTest {
         volatile boolean loseFirstResponse;
         final LinkedBlockingQueue<SignedDeviceResult> uploads = new LinkedBlockingQueue<>();
         public boolean signedIn(Phone phone) { return PHONE.equals(phone); }
-        public Policy policy(Phone phone) { return policy; }
+        public Policy policy(Phone phone) {
+            var lookup = stopPolicy;
+            return lookup != null && "lemma-gateway-stop".equals(Thread.currentThread().getName()) ? lookup.get() : policy;
+        }
         public List<Queued> pending(Phone phone) { return commands; }
         public Authority authority(Phone phone, Queued command, Permit local) { return authority; }
         public Claimed claim(Phone phone, Queued command) {
