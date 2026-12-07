@@ -16,6 +16,7 @@ final class SiteAccessAuditInstrumentationChecks {
         String phone = UUID.randomUUID().toString();
         String session = UUID.randomUUID().toString();
         String grant = UUID.randomUUID().toString();
+        String operation = UUID.randomUUID().toString();
         String origin = "https://catalogue.fixture.invalid:8443";
         Instant time = Instant.ofEpochMilli(1_700_000_120_123L);
         var rows = java.util.Arrays.asList(
@@ -29,6 +30,8 @@ final class SiteAccessAuditInstrumentationChecks {
             database = audit.getDatabaseName();
             for (var row : rows) {
                 if (row.event() == SiteAccessCoordinator.Event.GRANT) audit.recordGrantOnce(grant, row);
+                else if (row.event() == SiteAccessCoordinator.Event.REVOCATION)
+                    audit.recordRevocationOnce(operation, "grant:" + grant, row);
                 else audit.record(row);
             }
             check(audit.pendingRows(100).stream().map(AndroidSiteAccessAudit.PendingRow::row)
@@ -52,11 +55,17 @@ final class SiteAccessAuditInstrumentationChecks {
         try {
             try (var restored = new AndroidSiteAccessAudit(context, owner, phone)) {
                 restored.recordGrantOnce(grant, rows.get(1));
+                restored.recordRevocationOnce(operation, "grant:" + grant, rows.get(3));
                 var pending = restored.pendingRows(100);
                 check(pending.stream().map(AndroidSiteAccessAudit.PendingRow::row)
                         .collect(java.util.stream.Collectors.toList()).equals(rows),
-                        "A restart lost rows or duplicated the recovered grant audit intent");
+                        "A restart lost rows or duplicated a recovered grant or revoke audit intent");
                 restored.acknowledge(pending.get(0).id());
+                var newest = restored.historyRows(2, 0);
+                var older = restored.historyRows(2, newest.get(1).id());
+                check(newest.size() == 2 && older.size() == 2
+                                && newest.get(0).row().equals(rows.get(3)) && older.get(1).row().equals(rows.get(0)),
+                        "Native What it saw pagination omitted delivered history or repeated rows");
                 check(restored.pendingRows(1).get(0).row().equals(rows.get(1)),
                         "An acknowledgment dropped or reordered another pending audit row");
                 try (var cursor = restored.getReadableDatabase().rawQuery("SELECT COUNT(*) FROM site_access_audit", null)) {

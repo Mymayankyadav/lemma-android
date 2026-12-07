@@ -19,7 +19,7 @@ import java.util.Set;
 
 /** Current grants and durable revocations for one verified owner and phone. */
 public final class SiteGrantStore {
-    private static final int STATE_FORMAT = 3;
+    private static final int STATE_FORMAT = 4;
     private static final int MAX_ENTRIES = 16_384;
 
     public record Enrollment(String ownerId, String phoneId, String rulesKeyId, byte[] rulesSpki,
@@ -45,6 +45,30 @@ public final class SiteGrantStore {
     }
 
     public record Revocation(boolean accepted, SiteGrant statement) {}
+
+    /** The operation and its original audit metadata commit with the tombstones, before journal delivery. */
+    public record RevocationIntent(String operationId, String grantId, String origin, String source,
+            String sessionId, long auditTimeMillis, String installedLevel, List<SiteGrant> statements) {
+        public RevocationIntent {
+            if (!SiteGrant.validId(operationId) || (grantId == null) == (origin == null)
+                    || (grantId != null && !SiteGrant.validId(grantId))
+                    || (origin != null && !SiteGrant.isCanonicalOrigin(origin))
+                    || !("phone".equals(source) || "web".equals(source) || "ipad".equals(source))
+                    || (sessionId != null && !SiteGrant.validId(sessionId)) || auditTimeMillis < 0
+                    || (installedLevel != null && (origin == null || !("read-only".equals(installedLevel)
+                            || "everyday".equals(installedLevel) || "transaction".equals(installedLevel))))) {
+                throw new IllegalArgumentException("Invalid revoke audit intent");
+            }
+            statements = Collections.unmodifiableList(new ArrayList<>(statements));
+            for (SiteGrant grant : statements) {
+                if ((grantId != null && !grantId.equals(grant.grantId()))
+                        || (origin != null && !origin.equals(grant.origin())))
+                    throw new IllegalArgumentException("Revoke audit claims do not match the selector");
+            }
+        }
+    }
+
+    private record StoredRevocation(RevocationIntent intent, boolean audited) {}
 
     /** Exact A5 result bytes: a newly signed retry is not idempotent at Core. */
     public record GrantResult(byte[] resultUtf8, byte[] signatureDer) {
@@ -79,7 +103,8 @@ public final class SiteGrantStore {
     }
 
     private record State(Map<String, SignedSiteGrant> grants, Map<String, SiteGrant> revoked,
-            Map<String, String> pendingSessions, Map<String, Delivery> deliveries) {}
+            Map<String, String> pendingSessions, Map<String, Delivery> deliveries,
+            Map<String, StoredRevocation> revocations) {}
 
     private final Enrollment enrollment;
     private final SealedSiteGrantFile file;
@@ -234,26 +259,70 @@ public final class SiteGrantStore {
         return result;
     }
 
-    /** Tombstones every stored proof for an exact origin, including inactive Drive proofs. */
-    synchronized List<SiteGrant> revokeOrigin(String origin) {
-        if (!SiteGrant.isCanonicalOrigin(origin)) throw new IllegalArgumentException("Invalid site-grant origin");
-        var revoked = file.access(transaction -> {
+    /** An idempotent Core operation retains its first audit context across restart and retransmission. */
+    synchronized RevocationIntent revokeWithAudit(String operationId, String grantId, String origin, String source,
+            String sessionId, long auditTimeMillis, String installedLevel) {
+        var requested = new RevocationIntent(operationId, grantId, origin, source, sessionId, auditTimeMillis,
+                installedLevel, Collections.emptyList());
+        var intent = file.access(transaction -> {
             State current = decode(transaction.read());
-            var statements = new ArrayList<SiteGrant>();
-            var grants = current.grants.values().iterator();
-            while (grants.hasNext()) {
-                var grant = grants.next().statement();
-                if (!origin.equals(grant.origin())) continue;
-                grants.remove();
-                current.pendingSessions.remove(grant.grantId());
-                current.revoked.put(grant.grantId(), grant);
-                statements.add(grant);
+            var existing = current.revocations.get(operationId);
+            if (existing != null) {
+                var first = existing.intent();
+                if (!Objects.equals(first.grantId(), grantId) || !Objects.equals(first.origin(), origin)
+                        || !first.source().equals(source))
+                    throw new IllegalArgumentException("The revoke operation changed its selector or source");
+                return first;
             }
-            if (!statements.isEmpty()) transaction.replace(encode(current));
-            return statements;
+            var statements = new ArrayList<SiteGrant>();
+            if (grantId != null) {
+                var proof = current.grants.remove(grantId);
+                current.pendingSessions.remove(grantId);
+                SiteGrant grant = proof == null ? current.revoked.get(grantId) : proof.statement();
+                current.revoked.put(grantId, grant);
+                if (grant != null) statements.add(grant);
+            } else {
+                var grants = current.grants.values().iterator();
+                while (grants.hasNext()) {
+                    var grant = grants.next().statement();
+                    if (!origin.equals(grant.origin())) continue;
+                    grants.remove();
+                    current.pendingSessions.remove(grant.grantId());
+                    current.revoked.put(grant.grantId(), grant);
+                    statements.add(grant);
+                }
+            }
+            var committed = new RevocationIntent(requested.operationId(), grantId, origin, source, sessionId,
+                    auditTimeMillis, installedLevel, statements);
+            current.revocations.put(operationId, new StoredRevocation(committed, false));
+            transaction.replace(encode(current));
+            return committed;
         });
-        for (var grant : revoked) clearLiveGrant(grant.grantId());
-        return revoked;
+        if (intent.grantId() != null) clearLiveGrant(intent.grantId());
+        for (var grant : intent.statements()) clearLiveGrant(grant.grantId());
+        return intent;
+    }
+
+    synchronized List<RevocationIntent> pendingRevocationAudits() {
+        return file.access(transaction -> {
+            var intents = new ArrayList<RevocationIntent>();
+            for (var record : decode(transaction.read()).revocations.values()) {
+                if (!record.audited()) intents.add(record.intent());
+            }
+            return intents;
+        });
+    }
+
+    synchronized void acknowledgeRevocationAudit(RevocationIntent delivered) {
+        file.access(transaction -> {
+            State current = decode(transaction.read());
+            var stored = current.revocations.get(delivered.operationId());
+            if (stored != null && stored.intent().equals(delivered) && !stored.audited()) {
+                current.revocations.put(delivered.operationId(), new StoredRevocation(delivered, true));
+                transaction.replace(encode(current));
+            }
+            return null;
+        });
     }
 
     private void clearLiveGrant(String grantId) {
@@ -300,7 +369,8 @@ public final class SiteGrantStore {
     }
 
     private State decode(byte[] contents) throws IOException {
-        var state = new State(new LinkedHashMap<>(), new HashMap<>(), new HashMap<>(), new LinkedHashMap<>());
+        var state = new State(new LinkedHashMap<>(), new HashMap<>(), new HashMap<>(), new LinkedHashMap<>(),
+                new LinkedHashMap<>());
         if (contents == null) return state;
         try (var input = new DataInputStream(new ByteArrayInputStream(contents))) {
             int format = input.readInt();
@@ -355,6 +425,29 @@ public final class SiteGrantStore {
                         throw new IOException("Invalid stored grant delivery");
                 }
             }
+            if (format >= 4) {
+                int operations = count(input.readInt());
+                for (int i = 0; i < operations; i++) {
+                    String operation = input.readUTF();
+                    String grantId = nullable(input);
+                    String origin = nullable(input);
+                    String source = input.readUTF();
+                    String session = nullable(input);
+                    long time = input.readLong();
+                    String level = nullable(input);
+                    var statements = new ArrayList<SiteGrant>();
+                    int affected = count(input.readInt());
+                    for (int j = 0; j < affected; j++) {
+                        var grant = readClaims(input);
+                        if (!binds(grant) || !grant.equals(state.revoked.get(grant.grantId())))
+                            throw new IOException("Revoke audit intent does not match a saved tombstone");
+                        statements.add(grant);
+                    }
+                    var intent = new RevocationIntent(operation, grantId, origin, source, session, time, level, statements);
+                    if (state.revocations.putIfAbsent(operation, new StoredRevocation(intent, input.readBoolean())) != null)
+                        throw new IOException("Duplicate revoke operation");
+                }
+            }
             if (input.read() != -1) throw new IOException("Unexpected site-grant state data");
             return state;
         } catch (IllegalArgumentException invalid) {
@@ -398,8 +491,31 @@ public final class SiteGrantStore {
                     writeBytes(output, delivery.result().signatureDer());
                 }
             }
+            output.writeInt(count(state.revocations.size()));
+            for (var record : state.revocations.values()) {
+                var intent = record.intent();
+                output.writeUTF(intent.operationId());
+                nullable(output, intent.grantId());
+                nullable(output, intent.origin());
+                output.writeUTF(intent.source());
+                nullable(output, intent.sessionId());
+                output.writeLong(intent.auditTimeMillis());
+                nullable(output, intent.installedLevel());
+                output.writeInt(count(intent.statements().size()));
+                for (SiteGrant grant : intent.statements()) writeClaims(output, grant);
+                output.writeBoolean(record.audited());
+            }
         }
         return bytes.toByteArray();
+    }
+
+    private static String nullable(DataInputStream input) throws IOException {
+        return input.readBoolean() ? input.readUTF() : null;
+    }
+
+    private static void nullable(DataOutputStream output, String value) throws IOException {
+        output.writeBoolean(value != null);
+        if (value != null) output.writeUTF(value);
     }
 
     private static byte[] readBytes(DataInputStream input, int limit) throws IOException {

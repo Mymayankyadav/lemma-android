@@ -49,12 +49,47 @@ public final class SiteGrantStoreTest {
             lostCommitReply(temporary.resolve("lost-reply"), fixtures);
             auditBeforeActivation(temporary.resolve("audit"), fixtures);
             concurrentRevocation(temporary.resolve("concurrent"), fixtures);
+            legacyStateAndOperationReplay(temporary.resolve("legacy-revoke"), fixtures);
         } finally {
             try (var paths = Files.walk(temporary)) {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new)) Files.delete(path);
             }
         }
         System.out.println("SiteGrantStoreTest passed");
+    }
+
+    private static void legacyStateAndOperationReplay(Path path, Fixtures fixtures) throws Exception {
+        var keys = new TestKeys();
+        var store = open(path, keys, fixtures.enrollment);
+        check(store.put(fixtures.permanent, SESSION, REVISION, NOW), "save the legacy permanent grant");
+        var file = new SealedSiteGrantFile(path, OWNER, PHONE, () -> keys);
+        file.access(transaction -> {
+            byte[] current = transaction.read();
+            check(java.nio.ByteBuffer.wrap(current).getInt() == 4
+                            && java.nio.ByteBuffer.wrap(current, current.length - 4, 4).getInt() == 0,
+                    "the pre-revocation state has no format-4 operation records");
+            byte[] legacy = Arrays.copyOf(current, current.length - 4);
+            java.nio.ByteBuffer.wrap(legacy).putInt(3);
+            transaction.replace(legacy);
+            return null;
+        });
+        var restored = open(path, keys, fixtures.enrollment);
+        check(restored.snapshot(null, REVISION, NOW).grants().equals(List.of(fixtures.permanent)),
+                "reading a previous format keeps the existing grant");
+        var first = restored.revokeWithAudit("operation-audit-fixture", null, fixtures.permanent.statement().origin(),
+                "ipad", null, NOW * 1000, null);
+        var reopened = open(path, keys, fixtures.enrollment);
+        var repeated = reopened.revokeWithAudit("operation-audit-fixture", null, fixtures.permanent.statement().origin(),
+                "ipad", SESSION, (NOW + 60) * 1000, "read-only");
+        check(first.equals(repeated) && repeated.statements().equals(List.of(fixtures.permanent.statement()))
+                        && repeated.sessionId() == null && repeated.installedLevel() == null
+                        && repeated.auditTimeMillis() == NOW * 1000,
+                "operation replay retains the original context and full claims after restart");
+        expect(IllegalStateException.class, () -> reopened.revokeWithAudit("operation-audit-fixture", null,
+                "https://different.fixture.invalid", "ipad", null, NOW * 1000, null));
+        check(reopened.pendingRevocationAudits().equals(List.of(first)), "a changed selector cannot rewrite the intent");
+        reopened.acknowledgeRevocationAudit(first);
+        check(open(path, keys, fixtures.enrollment).pendingRevocationAudits().isEmpty(), "journal acknowledgment is durable");
     }
 
     private static Fixtures canonicalVectors(Path path) throws Exception {

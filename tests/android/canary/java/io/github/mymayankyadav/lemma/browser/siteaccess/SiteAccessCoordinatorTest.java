@@ -56,6 +56,8 @@ public final class SiteAccessCoordinatorTest {
             observesPhoneAndDeviceInstalledRevokes(new Fixture(temp.resolve("installed")));
             revokesInstalledOriginAcrossDifferentPhoneDefaults(temp.resolve("two-phone-revoke"));
             retriesOriginRevokeAfterWriteFailure(new Fixture(temp.resolve("origin-revoke-retry")));
+            recoversOriginRevokeAuditAfterRestart(new Fixture(temp.resolve("origin-revoke-audit")));
+            recoversRevokeAuditAfterJournalCommit(new Fixture(temp.resolve("revoke-audit-committed")));
             queuedPhoneRevokeDoesNotCreateAnotherOperation(new Fixture(temp.resolve("phone-command")));
             revokesFromIdleSettings(new Fixture(temp.resolve("idle")));
             expiresSessionGrants(new Fixture(temp.resolve("end")));
@@ -284,6 +286,53 @@ public final class SiteAccessCoordinatorTest {
         var recovered = f.openStore().snapshot(null, REVISION, NOW.getEpochSecond());
         check(retry.join().revoked() && recovered.grants().isEmpty() && recovered.revokedGrantIds().contains(saved.grantId()),
                 "retry acknowledges after committing the tombstone");
+    }
+
+    private static void recoversOriginRevokeAuditAfterRestart(Fixture f) {
+        var approved = grant(f, "audit-origin-grant", ORIGIN, EVERYDAY_PERMANENT);
+        var selector = new Revocation(null, ORIGIN);
+        f.failRevocationAudit = true;
+        var first = f.settings().revokeFromCommand(selector, Source.IPAD, null);
+        f.worker.drain();
+        check(first.isCompletedExceptionally()
+                        && f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).revokedGrantIds()
+                                .contains(approved.grantId()),
+                "a failed journal write must withhold acknowledgment after the local tombstone commits");
+        f.failRevocationAudit = false;
+        var restarted = SiteAccessCoordinator.forSettings(OWNER, f.enrollment.phoneId(), f.policy, f.openStore(),
+                f.gateway, f.journal, Clock.fixed(NOW.plusSeconds(60), ZoneOffset.UTC), f.worker);
+        var retry = restarted.revokeFromCommand(selector, Source.IPAD, null);
+        f.worker.drain();
+        var rows = f.audit.stream().filter(row -> row.event() == Event.REVOCATION).toList();
+        check(retry.join().revoked() && rows.size() == 1 && rows.get(0).origin().equals(ORIGIN)
+                        && rows.get(0).level() == Level.EVERYDAY && rows.get(0).duration() == Duration.UNTIL_REVOKED
+                        && rows.get(0).time().equals(NOW) && rows.get(0).source() == Source.IPAD,
+                "restart and retry recover the original revoke audit level, duration, time and provenance");
+    }
+
+    private static void recoversRevokeAuditAfterJournalCommit(Fixture f) {
+        var approved = grant(f, "audit-commit-grant", ORIGIN, EVERYDAY_PERMANENT);
+        var selector = new Revocation(null, ORIGIN);
+        String operation = "revoke-audit-operation";
+        f.failAfterRevocationAudit = true;
+        var first = f.settings().revokeFromCommand(operation, selector, Source.WEB, null);
+        f.worker.drain();
+        check(first.isCompletedExceptionally() && f.openStore().pendingRevocationAudits().size() == 1,
+                "a crash after the journal commit retains the sealed recovery intent");
+        f.failAfterRevocationAudit = false;
+        var restarted = f.settings();
+        var recovered = restarted.synchronize(null);
+        f.worker.drain();
+        recovered.join();
+        var replay = restarted.revokeFromCommand(operation, selector, Source.WEB, null);
+        f.worker.drain();
+        var rows = f.audit.stream().filter(row -> row.event() == Event.REVOCATION).toList();
+        check(replay.join().revoked() && rows.size() == 1 && rows.get(0).level() == Level.EVERYDAY
+                        && rows.get(0).duration() == Duration.UNTIL_REVOKED
+                        && f.openStore().pendingRevocationAudits().isEmpty()
+                        && f.openStore().snapshot(null, REVISION, NOW.getEpochSecond()).revokedGrantIds()
+                                .contains(approved.grantId()),
+                "idle recovery and repeated operation neither duplicate the audit nor lose its metadata");
     }
 
     private static void expiresSessionGrants(Fixture f) {
@@ -530,16 +579,30 @@ public final class SiteAccessCoordinatorTest {
         int signatures;
         SiteGrant lastSigned;
         boolean failGrantAudit;
+        boolean failRevocationAudit;
+        boolean failAfterRevocationAudit;
         boolean failActivation;
         boolean crashBeforeAudit;
         boolean invalidProof;
         final HashSet<String> auditedGrants = new HashSet<>();
+        final HashSet<String> auditedRevocations = new HashSet<>();
         final Audit journal = new Audit() {
-            public void record(AuditRow row) { audit.add(row); }
+            public void record(AuditRow row) {
+                if (failRevocationAudit && row.event() == Event.REVOCATION)
+                    throw new IllegalStateException("revoke audit write failed");
+                audit.add(row);
+            }
             public void recordGrantOnce(String id, AuditRow row) {
                 if (crashBeforeAudit) throw new ProcessExit();
                 if (failGrantAudit) throw new IllegalStateException("audit write failed");
                 if (auditedGrants.add(id)) audit.add(row);
+            }
+            public void recordRevocationOnce(String operation, String entry, AuditRow row) {
+                if (failRevocationAudit) throw new IllegalStateException("revoke audit write failed");
+                if (auditedRevocations.add(operation + ":" + entry)) {
+                    audit.add(row);
+                    if (failAfterRevocationAudit) throw new IllegalStateException("lost journal commit reply");
+                }
             }
         };
 

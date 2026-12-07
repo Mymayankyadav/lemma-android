@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.siteaccess;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -100,6 +101,10 @@ public final class SiteAccessCoordinator {
     public interface Approval {
         CompletableFuture<ApprovalResult> show(String origin, String reason, BooleanSupplier current,
                 Function<Selection, CompletableFuture<SignedSiteGrant>> sign);
+        default CompletableFuture<ApprovalResult> show(String origin, String reason, Instant answerBy,
+                BooleanSupplier current, Function<Selection, CompletableFuture<SignedSiteGrant>> sign) {
+            return show(origin, reason, current, sign);
+        }
         void dismiss();
     }
 
@@ -125,6 +130,7 @@ public final class SiteAccessCoordinator {
     public interface Audit {
         void record(AuditRow row);
         default void recordGrantOnce(String grantId, AuditRow row) { record(row); }
+        default void recordRevocationOnce(String operationId, String entryId, AuditRow row) { record(row); }
     }
 
     private record RequestKey(String session, String id) {}
@@ -147,16 +153,18 @@ public final class SiteAccessCoordinator {
         final Level level;
         final Source source;
         final Session session;
+        final Instant answerBy;
         final CompletableFuture<Result> result = new CompletableFuture<>();
         SiteGrant statement;
         boolean canceled;
 
-        Pending(RequestKey key, Request request, Session session) {
+        Pending(RequestKey key, Request request, Session session, Instant answerBy) {
             this.key = key;
             origin = request.origin;
             level = request.level;
             source = request.source;
             this.session = session;
+            this.answerBy = answerBy;
         }
     }
 
@@ -209,7 +217,11 @@ public final class SiteAccessCoordinator {
     }
 
     /** Repeated IDs share their result and never trigger another sheet. */
-    public synchronized CompletableFuture<Result> request(Request request, Session session) {
+    public CompletableFuture<Result> request(Request request, Session session) {
+        return request(request, session, null);
+    }
+
+    public synchronized CompletableFuture<Result> request(Request request, Session session, Instant answerBy) {
         Objects.requireNonNull(request);
         String origin = SiteGrant.isCanonicalOrigin(request.origin) ? request.origin : null;
         String sessionId = session == null ? null : session.id;
@@ -231,7 +243,10 @@ public final class SiteAccessCoordinator {
                     || revokingOrigins.contains(origin) || hasGrant(origin, session)) {
                 return rememberRefusal(key, request, session, Refusal.INVALID);
             }
-            var pending = new Pending(key, request, session);
+            if (answerBy != null && !clock.instant().isBefore(answerBy)) {
+                return rememberRefusal(key, request, session, Refusal.TIMEOUT);
+            }
+            var pending = new Pending(key, request, session, answerBy);
             requests.put(key, pending);
             visible = pending;
             try {
@@ -247,7 +262,7 @@ public final class SiteAccessCoordinator {
 
     private CompletableFuture<Result> rememberRefusal(RequestKey key, Request request, Session session, Refusal reason) {
         if (session == null) return refused(null, request.origin, request.level, request.source, reason);
-        var pending = new Pending(key, request, session);
+        var pending = new Pending(key, request, session, null);
         record(Event.REFUSAL, session.id, request.origin, request.level, Duration.SESSION, request.source, reason);
         pending.result.complete(new Result(null, null, reason));
         requests.put(key, pending);
@@ -265,7 +280,8 @@ public final class SiteAccessCoordinator {
             return;
         }
         try {
-            approvalWindow.approval.show(pending.origin, reason, () -> live(pending), selection -> sign(pending, selection))
+            approvalWindow.approval.show(pending.origin, reason, pending.answerBy, () -> live(pending),
+                    selection -> sign(pending, selection))
                     .whenComplete((answer, failure) -> {
                         if (failure != null || answer == null) {
                             refuse(pending, null, Refusal.INVALID);
@@ -359,6 +375,7 @@ public final class SiteAccessCoordinator {
     }
 
     private void deliverPending(Session session, boolean fullInventory) throws Exception {
+        recoverRevocationAudits();
         var deliveries = store.pendingDeliveries();
         var reconciled = new ArrayList<SiteGrantStore.Delivery>();
         for (var delivery : deliveries) {
@@ -515,17 +532,29 @@ public final class SiteAccessCoordinator {
 
     /** Establish the local fence at receipt, before handing off the durable write or gateway work. */
     public CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session) {
-        return revoke(selector, source, session, false);
+        return revoke(localRevocationId(selector, source), selector, source, session, false);
     }
 
     /** Core already tightened this authenticated operation; the command receiver sends its signed acknowledgment. */
     public CompletableFuture<RevokeResult> revokeFromCommand(Revocation selector, Source source, Session session) {
-        return revoke(selector, source, session, true);
+        return revokeFromCommand(localRevocationId(selector, source), selector, source, session);
     }
 
-    private CompletableFuture<RevokeResult> revoke(Revocation selector, Source source, Session session, boolean fromCommand) {
+    public CompletableFuture<RevokeResult> revokeFromCommand(String operationId, Revocation selector, Source source,
+            Session session) {
+        return revoke(operationId, selector, source, session, true);
+    }
+
+    private static String localRevocationId(Revocation selector, Source source) {
         Objects.requireNonNull(selector);
-        if ((source != Source.PHONE && source != Source.WEB && source != Source.IPAD)
+        return UUID.nameUUIDFromBytes((source + "\n" + selector.grantId() + "\n" + selector.installedOrigin())
+                .getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    private CompletableFuture<RevokeResult> revoke(String operationId, Revocation selector, Source source, Session session,
+            boolean fromCommand) {
+        Objects.requireNonNull(selector);
+        if (!SiteGrant.validId(operationId) || (source != Source.PHONE && source != Source.WEB && source != Source.IPAD)
                 || (selector.grantId == null) == (selector.installedOrigin == null)
                 || (selector.grantId != null && !SiteGrant.validId(selector.grantId))
                 || (selector.installedOrigin != null && (!SiteGrant.isCanonicalOrigin(selector.installedOrigin)
@@ -539,7 +568,7 @@ public final class SiteAccessCoordinator {
         var result = new CompletableFuture<RevokeResult>();
         try {
             worker.execute(() -> {
-                synchronized (deliveryLock) { applyRevoke(selector, source, session, fromCommand, result); }
+                synchronized (deliveryLock) { applyRevoke(operationId, selector, source, session, fromCommand, result); }
             });
         } catch (RuntimeException unavailable) {
             result.completeExceptionally(unavailable);
@@ -547,56 +576,80 @@ public final class SiteAccessCoordinator {
         return result;
     }
 
-    private void applyRevoke(Revocation selector, Source source, Session session, boolean fromCommand,
+    private void applyRevoke(String operationId, Revocation selector, Source source, Session session, boolean fromCommand,
             CompletableFuture<RevokeResult> result) {
         try {
+            SiteGrantStore.RevocationIntent intent;
             synchronized (this) {
-                String sessionId = session == null ? null : session.id;
-                if (selector.grantId != null) {
-                    var receipt = store.revokeWithReceipt(selector.grantId);
-                    if (!receipt.accepted()) throw new IllegalStateException("Cannot save site revocation");
-                    var saved = receipt.statement();
-                    if (saved != null) {
-                        revokingGrants.put(selector.grantId, saved);
-                        recordGrantRevocation(saved, sessionId, source);
-                    } else {
-                        record(Event.REVOCATION, sessionId, null, null, null, source, null);
-                    }
-                } else {
-                    applyOriginRevoke(selector.installedOrigin, sessionId, source, fromCommand);
-                }
+                var site = installed.get(selector.installedOrigin);
+                intent = store.revokeWithAudit(operationId, selector.grantId, selector.installedOrigin, source.wireName,
+                        session == null ? null : session.id, clock.instant().toEpochMilli(),
+                        site == null ? null : site.level.wireName);
+                fenceRevocation(intent);
+                projectRevocationAudit(intent);
             }
             if (!fromCommand) gateway.mirrorRevocation(selector, source);
-            synchronized (this) {
-                if (selector.grantId != null) {
-                    revokingIds.remove(selector.grantId);
-                    revokingGrants.remove(selector.grantId);
-                } else {
-                    revokingOrigins.remove(selector.installedOrigin);
-                }
-            }
+            synchronized (this) { clearRevocationFence(intent); }
             result.complete(new RevokeResult(true, selector));
         } catch (Exception unavailable) {
             result.completeExceptionally(unavailable);
         }
     }
 
-    private void applyOriginRevoke(String origin, String sessionId, Source source, boolean fromCommand) {
-        var site = installed.get(origin);
-        if (site != null) gateway.blockInstalledSite(origin);
-        // Core sends this selector to every enrolled phone, regardless of its defaults or local grants.
-        List<SiteGrant> revoked = fromCommand ? store.revokeOrigin(origin) : Collections.emptyList();
-        if (site != null) {
-            record(Event.REVOCATION, sessionId, origin, site.level, Duration.INSTALLED, source, null);
-        } else if (revoked.isEmpty()) {
-            record(Event.REVOCATION, sessionId, origin, null, null, source, null);
+    private void recoverRevocationAudits() {
+        for (var intent : store.pendingRevocationAudits()) {
+            synchronized (this) {
+                fenceRevocation(intent);
+                projectRevocationAudit(intent);
+                clearRevocationFence(intent);
+            }
         }
-        for (var grant : revoked) recordGrantRevocation(grant, sessionId, source);
     }
 
-    private void recordGrantRevocation(SiteGrant grant, String sessionId, Source source) {
-        var entry = entry(grant, SiteStatus.REVOKING);
-        record(Event.REVOCATION, sessionId, entry.origin, entry.level, entry.duration, source, null);
+    private void fenceRevocation(SiteGrantStore.RevocationIntent intent) {
+        if (intent.origin() != null) revokingOrigins.add(intent.origin());
+        if (intent.grantId() != null) revokingIds.add(intent.grantId());
+        for (var grant : intent.statements()) {
+            revokingIds.add(grant.grantId());
+            revokingGrants.put(grant.grantId(), grant);
+        }
+    }
+
+    private void clearRevocationFence(SiteGrantStore.RevocationIntent intent) {
+        if (intent.origin() != null) revokingOrigins.remove(intent.origin());
+        if (intent.grantId() != null) revokingIds.remove(intent.grantId());
+        for (var grant : intent.statements()) {
+            revokingIds.remove(grant.grantId());
+            revokingGrants.remove(grant.grantId());
+        }
+    }
+
+    private void projectRevocationAudit(SiteGrantStore.RevocationIntent intent) {
+        if (intent.origin() != null && installed.containsKey(intent.origin())) gateway.blockInstalledSite(intent.origin());
+        Source source = Source.valueOf(intent.source().toUpperCase(java.util.Locale.ROOT));
+        Instant at = Instant.ofEpochMilli(intent.auditTimeMillis());
+        if (intent.installedLevel() != null) {
+            Level level = switch (intent.installedLevel()) {
+                case "read-only" -> Level.READ_ONLY;
+                case "everyday" -> Level.EVERYDAY;
+                case "transaction" -> Level.TRANSACTION;
+                default -> throw new IllegalStateException("Invalid installed audit level");
+            };
+            audit.recordRevocationOnce(intent.operationId(), "installed", new AuditRow(Event.REVOCATION,
+                    intent.sessionId(), intent.origin(), level, Duration.INSTALLED, at, source, null));
+        } else if (intent.statements().isEmpty()) {
+            audit.recordRevocationOnce(intent.operationId(), "empty", new AuditRow(Event.REVOCATION,
+                    intent.sessionId(), intent.origin(), null, null, at, source, null));
+        }
+        for (var grant : intent.statements()) {
+            var entry = entry(grant, SiteStatus.REVOKING);
+            audit.recordRevocationOnce(intent.operationId(), "grant:" + grant.grantId(), new AuditRow(Event.REVOCATION,
+                    intent.sessionId(), entry.origin, entry.level, entry.duration, at, source, null));
+        }
+        try { store.acknowledgeRevocationAudit(intent); }
+        catch (RuntimeException unavailable) {
+            // The journal is durable. Retaining this intent is safe because projection is idempotent by operation.
+        }
     }
 
     public synchronized void cancelPending() {

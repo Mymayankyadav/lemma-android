@@ -47,6 +47,15 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
         insert(row, "grant:" + grantId);
     }
 
+    @Override public synchronized void recordRevocationOnce(String operationId, String entryId,
+            SiteAccessCoordinator.AuditRow row) {
+        boolean validEntry = "installed".equals(entryId) || "empty".equals(entryId)
+                || (entryId != null && entryId.startsWith("grant:") && SiteGrant.validId(entryId.substring(6)));
+        if (!SiteGrant.validId(operationId) || !validEntry || row.event() != SiteAccessCoordinator.Event.REVOCATION)
+            throw new IllegalArgumentException("Invalid revoke audit identity");
+        insert(row, "revoke:" + operationId + ":" + entryId);
+    }
+
     private void insert(SiteAccessCoordinator.AuditRow row, String key) {
         Objects.requireNonNull(row);
         Objects.requireNonNull(row.event());
@@ -67,7 +76,7 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
         values.put("event_key", key);
         if (key == null) getWritableDatabase().insertOrThrow("site_access_audit", null, values);
         else {
-            // A crash after this commit but before delivery cleanup must not duplicate the grant event.
+            // A crash after this commit but before delivery cleanup must not duplicate the audit event.
             var db = getWritableDatabase();
             db.beginTransaction();
             try (Cursor existing = db.query("site_access_audit", new String[] {"id"}, "event_key = ?",
@@ -78,13 +87,24 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
         }
     }
 
-    /** The dependency adapter publishes these exact rows through the authenticated gateway. */
+    /** Local journal outbox. Core projects remote audit rows from verified command results. */
     public synchronized List<PendingRow> pendingRows(int limit) {
+        return readRows("delivered = 0", null, "id ASC", limit);
+    }
+
+    /** Owner-visible native history includes delivered records; the last ID is a stable page cursor. */
+    public synchronized List<PendingRow> historyRows(int limit, long beforeId) {
+        if (beforeId < 0) throw new IllegalArgumentException("Invalid audit history cursor");
+        return readRows(beforeId == 0 ? null : "id < ?", beforeId == 0 ? null : new String[] {Long.toString(beforeId)},
+                "id DESC", limit);
+    }
+
+    private List<PendingRow> readRows(String selection, String[] arguments, String order, int limit) {
         if (limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid audit batch size");
         var result = new ArrayList<PendingRow>();
         try (Cursor cursor = getReadableDatabase().query("site_access_audit", new String[] {
                 "id", "event", "session_id", "origin", "level", "duration", "timestamp_ms", "source", "refusal"
-        }, "delivered = 0", null, null, null, "id ASC", Integer.toString(limit))) {
+        }, selection, arguments, null, null, order, Integer.toString(limit))) {
             while (cursor.moveToNext()) {
                 var row = new SiteAccessCoordinator.AuditRow(
                         SiteAccessCoordinator.Event.valueOf(cursor.getString(1)), nullable(cursor, 2), nullable(cursor, 3),
