@@ -54,8 +54,8 @@ class GeckoKitSeat(
 
     fun onPictureInPictureModeChanged(active: Boolean) = seat.onPictureInPictureModeChanged(active)
 
-    internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit) =
-        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume)
+    internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit, stop: () -> Unit) =
+        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume, stop)
 
     internal fun pauseRetainingPage() = InstalledDriveRuntime.pauseSeat(seat)
     internal fun resumeRetainedPage(): Boolean = InstalledDriveRuntime.resumeSeat(seat)

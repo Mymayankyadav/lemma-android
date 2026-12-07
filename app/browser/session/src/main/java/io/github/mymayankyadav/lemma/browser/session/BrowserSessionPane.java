@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -145,6 +146,11 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     public void stopSession() {
         dismissSetup();
         host.stop();
+    }
+
+    public void sessionEnded() {
+        dismissSetup();
+        host.pause(Pause.EXPIRED);
     }
 
     public void setNotificationsAvailable(boolean available) {
@@ -302,7 +308,11 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         buttons.addView(button("Open Claude", () -> {
             if (!host.mayShare(line)) return;
             try {
-                activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(line.claudeLink().toASCIIString())));
+                var link = new Intent(Intent.ACTION_VIEW, Uri.parse(line.claudeLink().toASCIIString()))
+                        .addCategory(Intent.CATEGORY_BROWSABLE);
+                var ownBrowser = new ComponentName(activity, activity.getClass());
+                activity.startActivity(Intent.createChooser(link, null)
+                        .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[] {ownBrowser}));
             } catch (ActivityNotFoundException unavailable) {
                 status.setText("Claude could not be opened. Copy the line to paste it into a chat.");
             }

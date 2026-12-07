@@ -2,12 +2,14 @@ package io.github.mymayankyadav.lemma.browser.session.fixture;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Attach;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Gateway;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Pause;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup;
@@ -40,6 +42,7 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
             activity = (FixtureActivity) startActivitySync(new Intent(getTargetContext(), FixtureActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             verifyPresetSelection(activity);
+            verifyOpenClaudeHandoff(activity);
             result.putString("stream", "A8_BROWSER_PRESET_PASS");
             status = Activity.RESULT_OK;
         } catch (RuntimeException | AssertionError failed) {
@@ -82,6 +85,36 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
         });
     }
 
+    private void verifyOpenClaudeHandoff(FixtureActivity activity) {
+        waitForIdleSync();
+        var now = Instant.now();
+        var line = new Attach("LMA-123", "fixture-attach", now.plusSeconds(250));
+        runOnMainSync(() -> {
+            activity.nextStart = new Started(new Permit(Mode.WATCH, UUID.randomUUID(), null, null, 7,
+                    now.plusSeconds(850)), line);
+            click(activity.pane, "Watch with Claude");
+            var task = findLabel(activity.pane, "");
+            check(task instanceof android.widget.EditText, "The manual setup task field was not shown");
+            ((android.widget.EditText) task).setText("Read the fixture page");
+            click(activity.pane, "Start");
+        });
+        waitForIdleSync();
+        runOnMainSync(() -> {
+            click(activity.pane, "Open Claude");
+            Intent chooser = activity.launched;
+            check(chooser != null && Intent.ACTION_CHOOSER.equals(chooser.getAction()),
+                    "Open Claude must choose a handler outside the session browser");
+            Intent link = chooser.getParcelableExtra(Intent.EXTRA_INTENT);
+            var excluded = chooser.getParcelableArrayExtra(Intent.EXTRA_EXCLUDE_COMPONENTS);
+            check(link != null && Intent.ACTION_VIEW.equals(link.getAction())
+                            && line.claudeLink().toASCIIString().equals(link.getDataString()),
+                    "The external handler must get the same attach link");
+            check(excluded != null && java.util.Arrays.asList(excluded).contains(
+                            new ComponentName(activity, FixtureActivity.class)),
+                    "The session browser was still an eligible handler");
+        });
+    }
+
     private static void click(View root, String label) {
         View target = findLabel(root, label);
         check(target != null, "Could not find " + label + " in the focused browser");
@@ -106,6 +139,8 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
     public static final class FixtureActivity extends Activity implements Gateway {
         private BrowserSessionPane pane;
         private Setup submitted;
+        private Started nextStart;
+        private Intent launched;
 
         @Override protected void onCreate(Bundle saved) {
             super.onCreate(saved);
@@ -130,15 +165,23 @@ public final class BrowserSessionPresetInstrumentation extends Instrumentation {
 
         @Override public void onTopResumedActivityChanged(boolean top) { pane.setTopResumed(top); }
 
+        @Override public void startActivity(Intent intent) { launched = intent; }
+
         @Override public CompletableFuture<Started> start(Setup selection) {
             submitted = selection;
-            return CompletableFuture.completedFuture(null);
+            return CompletableFuture.completedFuture(nextStart);
         }
         @Override public CompletableFuture<Started> resume(Started paused) { throw new AssertionError("Unexpected resume"); }
         @Override public CompletableFuture<UUID> approveAttach(UUID session, String reference, UUID request, UUID client) {
             throw new AssertionError("Unexpected attach");
         }
-        @Override public Lease connect(Permit permit, Recipient kit) { throw new AssertionError("Unexpected connection"); }
+        @Override public Lease connect(Permit permit, Recipient kit) {
+            check(nextStart != null && nextStart.permit().equals(permit), "Unexpected connection");
+            return new Lease() {
+                @Override public void pause() {}
+                @Override public void close() {}
+            };
+        }
         @Override public void pause(UUID session, Pause reason) {}
         @Override public void stop() {}
     }
