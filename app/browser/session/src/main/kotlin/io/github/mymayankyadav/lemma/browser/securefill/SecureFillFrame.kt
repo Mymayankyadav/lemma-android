@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.securefill
 
 import org.json.JSONObject
+import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.securefill.FillKind
 import java.net.URI
@@ -11,6 +12,9 @@ internal class SecureFillFrame private constructor(
     val bytes: ByteArray,
     val origin: Origin,
     val kind: FillKind,
+    val session: UUID,
+    val field: ElementRef,
+    val tabId: String,
     val issuedAtMillis: Long,
     val expiresAtMillis: Long,
 ) {
@@ -23,8 +27,6 @@ internal class SecureFillFrame private constructor(
     companion object {
         private const val APPROVAL_LIFETIME = 60_000L
         private const val CODE_LIFETIME = 600_000L
-        private val ref = Regex("e[1-9][0-9]{0,10}")
-        private val snapshot = Regex("[0-9-]{5,40}:[1-9][0-9]{0,10}")
         private val tab = Regex("[a-zA-Z0-9_-]{1,64}")
         private val target = Regex("[0-9]{1,19}/[0-9]{1,19}/[0-9]{1,10}")
 
@@ -42,8 +44,9 @@ internal class SecureFillFrame private constructor(
                 require(json.get("session") == session.toString())
                 val step = json.get("step") as String
                 require(UUID.fromString(step).toString() == step)
-                require(ref.matches(json.get("field") as String) && snapshot.matches(json.get("snapshot") as String))
-                require(tab.matches(json.get("tab") as String) && target.matches(json.get("target") as String))
+                val field = ElementRef(json.get("snapshot") as String, json.get("field") as String)
+                val tabId = json.get("tab") as String
+                require(tab.matches(tabId) && target.matches(json.get("target") as String))
                 require(number(json.get("version")) == 1L)
 
                 var deadline = expiration
@@ -64,7 +67,7 @@ internal class SecureFillFrame private constructor(
                     "\"$key\":" + if (value is String) quote(value) else value.toString()
                 }
                 require(copy.contentEquals(canonical.toByteArray(Charsets.UTF_8)))
-                SecureFillFrame(copy, origin, kind, expiration - APPROVAL_LIFETIME, deadline)
+                SecureFillFrame(copy, origin, kind, session, field, tabId, expiration - APPROVAL_LIFETIME, deadline)
             }.getOrNull()
         }
 

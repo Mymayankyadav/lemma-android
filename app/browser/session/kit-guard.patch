@@ -1,5 +1,5 @@
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index 504edf8..1093e9e 100644
+index 504edf8..ac37c8b 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 @@ -55,7 +55,18 @@ function normalizePolicy(message) {
@@ -70,19 +70,85 @@ index 504edf8..1093e9e 100644
      if (decision === 'allow' || decision === 'block') return finish(decision === 'allow', value);
      const ruleEvent = decision === 'hold' ? event : { ...event, initiator: null };
      return hold(connection.port, scope, ruleEvent, value, started).then(([allow, reason]) =>
+@@ -328,7 +361,23 @@ export function installGuard(api, {
+         ? finish(false, 'unattributed') : finish(allow, reason));
+   }
+
+-  api.webRequest.onBeforeRequest.addListener(beforeRequest, { urls: ['<all_urls>'] }, ['blocking']);
++  function observeDriveRequest(details) {
++    const scope = active?.scope;
++    const response = beforeRequest(details);
++    if (scope?.mode !== 'drive' || !scope.strictGet) return response;
++    const decision = Promise.resolve(response).then(outcome => {
++      if (outcome.cancel) scope.requestDenials += 1;
++      return outcome;
++    }, () => {
++      scope.requestDenials += 1;
++      return CANCEL;
++    });
++    scope.requestDecisions.add(decision);
++    void decision.then(() => scope.requestDecisions.delete(decision));
++    return decision;
++  }
++
++  api.webRequest.onBeforeRequest.addListener(observeDriveRequest, { urls: ['<all_urls>'] }, ['blocking']);
+   api.webRequest.onHeadersReceived.addListener(details => {
+     const request = documents.get(details.requestId);
+     if (!request) return undefined;
+@@ -382,6 +431,17 @@ export function installGuard(api, {
+         return;
+       }
+       if (!connection.registered) return;
++      if (message.type === 'check-drive-requests') {
++        const scope = connection.scope;
++        if (scope.mode !== 'drive' || !scope.strictGet || message.epoch !== scope.epoch ||
++            message.auditRoute !== scope.auditRoute || typeof message.id !== 'string' || !/^[0-9]{1,15}$/.test(message.id)) return;
++        void Promise.all(scope.requestDecisions).then(() => {
++          if (active !== connection || connection.scope !== scope || scope.abort.signal.aborted) return;
++          send({ type: 'drive-requests', id: message.id, epoch: scope.epoch, auditRoute: scope.auditRoute,
++            denials: scope.requestDecisions.size === 0 ? String(scope.requestDenials) : null });
++        });
++        return;
++      }
+       if (message.type === 'payment-owner') {
+         const scope = connection.scope;
+         if (message.epoch === scope.epoch && ['drive', 'watch-payment'].includes(scope.mode)) {
+@@ -394,7 +454,7 @@ export function installGuard(api, {
+         if (!policy || policy.epoch !== message.epoch) return;
+         connection.prepared = undefined;
+         lastAuditRoute = policy.auditRoute;
+-        connection.scope = { ...policy, abort: new AbortController() };
++        connection.scope = { ...policy, abort: new AbortController(), requestDecisions: new Set(), requestDenials: 0 };
+         send({ type: 'configured', epoch: policy.epoch });
+         void drainAudits();
+         return;
+diff --git a/guard-extension/guard/src/main/assets/lemma-guard/manifest.json b/guard-extension/guard/src/main/assets/lemma-guard/manifest.json
+index eaf4c90..6298b68 100644
+--- a/guard-extension/guard/src/main/assets/lemma-guard/manifest.json
++++ b/guard-extension/guard/src/main/assets/lemma-guard/manifest.json
+@@ -1,7 +1,7 @@
+ {
+   "manifest_version": 2,
+   "name": "Lemma network guard",
+-  "version": "1.0",
++  "version": "1.1",
+   "browser_specific_settings": {"gecko": {"id": "network-guard@lemma.invalid"}},
+   "background": {"page": "background.html", "persistent": true},
+   "content_scripts": [{
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index 4e4f4e4..0830889 100644
+index 4e4f4e4..f70ed27 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-@@ -8,6 +8,7 @@ import java.net.URI
+@@ -8,6 +8,8 @@ import java.net.URI
  import java.util.Locale
  import java.util.UUID
  import java.util.WeakHashMap
++import java.util.concurrent.CompletableFuture
 +import java.util.concurrent.atomic.AtomicBoolean
  import org.json.JSONArray
  import org.json.JSONObject
  import org.lemma.browser.rules.Decision
-@@ -47,6 +48,12 @@ internal class DriveScope(
+@@ -47,6 +49,14 @@ internal class DriveScope(
      val evaluate: (String?, String?, String?) -> GeckoResult<Decision>,
  )
 
@@ -92,18 +158,121 @@ index 4e4f4e4..0830889 100644
 +    fun claim(): Boolean = claimed.compareAndSet(false, true)
 +}
 +
++internal data class DriveRequestCheckpoint(val revision: String, val webDenials: Long, val nativeDenials: Long)
++
  /**
   * Guard for a runtime owned by the AI/browser host. The runtime must have no unguarded
   * sessions when guard installation begins. Use this API on the Android main thread.
-@@ -131,6 +138,7 @@ internal class NetworkGuard private constructor(
+@@ -69,6 +79,12 @@ internal class NetworkGuard private constructor(
+     private val auditChannels = linkedMapOf(initialAudit.route to initialAudit)
+     private var configuration = JSONObject()
+     private var pending: GeckoResult<Unit>? = null
++    private class RequestCheck(val id: String) {
++        val reply = CompletableFuture<DriveRequestCheckpoint?>()
++    }
++    private var nextRequestCheck = 0L
++    private var requestCheck: RequestCheck? = null
++    private var nativeDenials = 0L
+     private var onGuardFailure: (() -> Unit)? = null
+     private var onPaymentRequest: ((Int, String?, Boolean) -> Unit)? = null
+     private var onOwnerPayment: ((Int, String, String?) -> Any?)? = null
+@@ -131,6 +147,32 @@ internal class NetworkGuard private constructor(
      }
 
      val auditRevision: String get() = epoch.toString()
 +    internal val ownerPaymentParked: Boolean get() = mode == "drive" && configuration.opt("ownerPaymentParked") == true
++
++    /** Check the current extension's settled request decisions before publishing a secure edit. */
++    internal fun driveRequestCheckpoint(): CompletableFuture<DriveRequestCheckpoint?> {
++        uiThread()
++        val current = port ?: return CompletableFuture.completedFuture(null)
++        if (!registered || acknowledged != epoch || mode != "drive" || configuration.opt("strictGet") != true || requestCheck != null) {
++            return CompletableFuture.completedFuture(null)
++        }
++        val check = RequestCheck((++nextRequestCheck).toString())
++        requestCheck = check
++        val timeout = Runnable {
++            if (requestCheck === check) completeRequestCheck(null)
++        }
++        check.reply.whenComplete { _, _ -> handler.removeCallbacks(timeout) }
++        handler.postDelayed(timeout, DRIVE_REQUEST_CHECK_MS)
++        postControl(current, JSONObject().put("type", "check-drive-requests").put("id", check.id)
++            .put("epoch", auditRevision).put("auditRoute", audit.route))
++        return check.reply
++    }
++
++    private fun completeRequestCheck(checkpoint: DriveRequestCheckpoint?) {
++        val check = requestCheck ?: return
++        requestCheck = null
++        check.reply.complete(checkpoint)
++    }
 
      internal fun reportNavigationDenial(sink: AuditChannel, reason: String, revision: String = auditRevision) {
          enqueueNativeAudit(sink, navigationDenial(revision, reason))
-@@ -258,7 +266,8 @@ internal class NetworkGuard private constructor(
+@@ -141,6 +183,7 @@ internal class NetworkGuard private constructor(
+         uiThread()
+         val route = audit.route
+         val decision = navigationDenial(auditRevision, reason)
++        nativeDenials += 1
+         try {
+             journal.append(route, decision)
+         } catch (_: RuntimeException) {
+@@ -155,6 +198,9 @@ internal class NetworkGuard private constructor(
+
+     internal fun enqueueNativeAudit(sink: AuditChannel, decision: NetworkDecision) {
+         uiThread()
++        if (decision.phase == NetworkAuditPhase.DENIAL && decision.epoch == auditRevision && sink.route == audit.route) {
++            nativeDenials += 1
++        }
+         try {
+             journal.append(sink.route, decision)
+         } catch (_: RuntimeException) {
+@@ -172,6 +218,8 @@ internal class NetworkGuard private constructor(
+         uiThread()
+         val old = pending
+         val oldDocument = documentAudit
++        val oldRequestCheck = requestCheck
++        requestCheck = null
+         documentAudit = null
+         val result = GeckoResult<Unit>()
+         pending = result
+@@ -188,6 +236,7 @@ internal class NetworkGuard private constructor(
+         old?.completeExceptionally(IllegalStateException("Guard configuration replaced"))
+         oldDocument?.completeExceptionally(IllegalStateException("Guard document changed"))
+         sendConfiguration()
++        oldRequestCheck?.reply?.complete(null)
+         return result
+     }
+
+@@ -221,6 +270,14 @@ internal class NetworkGuard private constructor(
+                 if (paymentOwnerTabId == null || sendPaymentOwner()) result.complete(Unit)
+                 else result.completeExceptionally(IllegalStateException("Could not restore payment ownership"))
+             }
++            "drive-requests" -> {
++                val check = requestCheck ?: return
++                if (raw.string("id") != check.id || raw.string("epoch") != auditRevision || raw.string("auditRoute") != audit.route ||
++                    acknowledged != epoch || mode != "drive"
++                ) return
++                val denied = raw.string("denials")?.toLongOrNull()?.takeIf { it >= 0 }
++                completeRequestCheck(denied?.let { DriveRequestCheckpoint(auditRevision, it, nativeDenials) })
++            }
+             "payment-request" -> {
+                 if (acknowledged == epoch && raw.opt("epoch") == epoch.toString() && watchesPayments) onPaymentRequest?.let { request ->
+                     val tabId = raw.optInt("tabId", -2)
+@@ -242,9 +299,12 @@ internal class NetworkGuard private constructor(
+         epoch += 1
+         val reading = documentAudit
+         documentAudit = null
++        val checkingRequests = requestCheck
++        requestCheck = null
+         reading?.completeExceptionally(IllegalStateException("Guard disconnected"))
+         failPending("Guard disconnected")
+         onGuardFailure?.invoke()
++        checkingRequests?.reply?.complete(null)
+     }
+
+     override fun onMessage(nativeApp: String, raw: Any, sender: WebExtension.MessageSender): GeckoResult<Any>? {
+@@ -258,7 +318,8 @@ internal class NetworkGuard private constructor(
          if (phase != null) {
              if (phase == NetworkAuditPhase.PRE_RELEASE) {
                  if (!current) return null
@@ -113,7 +282,7 @@ index 4e4f4e4..0830889 100644
                      val rawTab = (raw.opt("paymentTabId") as? Number)?.toDouble() ?: return null
                      val tab = rawTab.toInt()
                      if (tab < 0 || tab.toDouble() != rawTab || raw.string("source") != "tab") return null
-@@ -266,6 +275,9 @@ internal class NetworkGuard private constructor(
+@@ -266,6 +327,9 @@ internal class NetworkGuard private constructor(
                      val from = raw.string("paymentFrom")
                      fun owner() = if (watchesPayments && paymentOwnerTabId == tab) onOwnerPayment?.invoke(tab, url, from) else null
                      val checkout = owner() ?: return null
@@ -123,7 +292,7 @@ index 4e4f4e4..0830889 100644
                      return record(raw, revision, id, phase, audit) {
                          acknowledged == epoch && revision == epoch.toString() && route == audit.route && owner() === checkout
                      }
-@@ -347,7 +359,7 @@ internal class NetworkGuard private constructor(
+@@ -347,7 +411,7 @@ internal class NetworkGuard private constructor(
          val elapsed = (raw.opt("elapsedMs") as? Number)?.toLong()?.takeIf { it >= 0L } ?: return null
          val reason = raw.string("reason")?.takeIf { REASON.matches(it) } ?: return null
          val auditId = raw.string("auditId")?.takeIf(AUDIT_ID::matches) ?: return null
@@ -132,7 +301,11 @@ index 4e4f4e4..0830889 100644
          val decision = NetworkDecision(
              revision, auditId, if (payment) null else raw.string("method")?.takeIf(METHOD::matches), source,
              if (payment) null else raw.string("initiator")?.let { networkOrigin(it, AUDIT_SCHEMES) },
-@@ -435,6 +447,7 @@ internal class NetworkGuard private constructor(
+@@ -432,9 +496,11 @@ internal class NetworkGuard private constructor(
+         private const val EXTENSION_ID = "network-guard@lemma.invalid"
+         private const val ASSET_ROOT = "resource://android/assets/lemma-guard/"
+         private const val CONFIGURATION_MS = 5_000L
++        private const val DRIVE_REQUEST_CHECK_MS = 2_000L
          private const val NATIVE_AUDIT_RETRY_MS = 250L
          private const val PAYMENT_AUDIT_ROUTE = "lemma-payment"
          private const val OWNER_PAYMENT_GATEWAY = "owner-payment-gateway"

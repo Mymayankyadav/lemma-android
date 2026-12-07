@@ -23,9 +23,11 @@ import org.mozilla.geckoview.GeckoView;
 /** Checks the host request boundary on a real Gecko password field without a selected vault. */
 public final class PasswordFillInstrumentation extends Instrumentation {
     private static final String TEST_PACKAGE = "io.github.mymayankyadav.lemma.browser.test";
+    private boolean checkInstalledGuard;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        checkInstalledGuard = arguments != null && "postcheck".equals(arguments.getString("mode"));
         start();
     }
 
@@ -40,10 +42,15 @@ public final class PasswordFillInstrumentation extends Instrumentation {
             }
             activity = startActivitySync(new Intent(target, BrowserSessionPresetInstrumentation.FixtureActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            verify(activity);
-            result.putString("stream", "A19_PASSWORD_MANAGER_UNAVAILABLE_AND_STALE_TARGET_PASS");
+            if (checkInstalledGuard) {
+                InstalledGuardPostCheck.verify(this, activity);
+                result.putString("stream", "A19_INSTALLED_SECURE_FILL_NETWORK_POSTCHECK_PASS");
+            } else {
+                verify(activity);
+                result.putString("stream", "A19_PASSWORD_MANAGER_UNAVAILABLE_AND_STALE_TARGET_PASS");
+            }
             status = Activity.RESULT_OK;
-        } catch (RuntimeException | AssertionError failed) {
+        } catch (Exception | AssertionError failed) {
             result.putString("stream", failed.toString());
         } finally {
             if (activity != null) runOnMainSync(activity::finish);

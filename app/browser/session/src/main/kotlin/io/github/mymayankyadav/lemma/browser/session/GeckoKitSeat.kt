@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.browser.session
 import android.app.Activity
 import android.os.SystemClock
 import io.github.mymayankyadav.lemma.browser.securefill.AndroidPasswordFill
+import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserPorts
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.lemma.browser.agent.DriveAudit
@@ -29,6 +30,7 @@ import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebResponse
 import java.net.URI
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.BooleanSupplier
 
 /** Configures the real Kit seat so command authority reaches its rule and input checks. */
@@ -50,6 +52,7 @@ class GeckoKitSeat(
     expectedScriptWrite: (StepContext) -> RequestEndpoint? = { null },
 ) : AutoCloseable {
     private val fence = CommandRuleFence()
+    private val actReceipt = AtomicReference<BrowserActReceipt?>()
     private val tabs = mutableMapOf<String, GeckoSession>()
     private var closed = false
     private var paymentBinding = BrowserSecureFillBinding.current(activity)
@@ -71,7 +74,11 @@ class GeckoKitSeat(
             passkeyEnabled = supervised, classifyTarget = guarded.classifyTarget)
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
             policy = if (supervised) policy.withSecureFill(BrowserPorts.secureFill { ports }) else policy,
-            guard = guard, audit = audit, allowsUri = allowsUri, receiveDownload = receiveDownload,
+            guard = guard, audit = DriveAudit { event ->
+                val performedAt = System.currentTimeMillis()
+                audit.record(event)
+                actReceipt.get()?.record(event, performedAt)
+            }, allowsUri = allowsUri, receiveDownload = receiveDownload,
             onTabSession = { id, session ->
                 tabs.entries.removeAll { !it.value.isOpen }
                 tabs[id] = session
@@ -155,12 +162,14 @@ class GeckoKitSeat(
     private fun openPorts(binding: BrowserSecureFillBinding): BrowserPorts {
         val passwordFill = AndroidPasswordFill(activity, ::autofillView, tabs::get)
         val settings = BrowserSafetySettings(activity, binding) { ports?.cancel() }
-        return BrowserPorts.create(activity, binding, passwordFill, fence::active, settings)
+        return BrowserPorts.create(activity, binding, passwordFill, fence::active, settings,
+            retainVerifiedFill = { actReceipt.get()?.retain(it) == true })
     }
 
     private fun autofillView() = InstalledDriveRuntime.autofillView(seat)
 
     private fun closePorts() {
+        actReceipt.getAndSet(null)?.close()
         val retiring = ports
         ports = null
         retiring?.close()
@@ -170,7 +179,26 @@ class GeckoKitSeat(
 
     internal fun listTabs(work: Work) = fence.run(work) { seat.listTabs() }
 
-    internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work, steps) { seat.run(steps) }
+    internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work, steps) {
+        val capture = BrowserActReceipt(work, steps)
+        check(actReceipt.compareAndSet(null, capture))
+        fun release() {
+            actReceipt.compareAndSet(capture, null)
+            capture.close()
+        }
+        try {
+            val running = seat.run(steps)
+            val reply = running.thenApply(capture::outcome)
+            reply.whenComplete { _, _ ->
+                release()
+                if (reply.isCancelled) running.cancel(false)
+            }
+            reply
+        } catch (failure: Throwable) {
+            release()
+            throw failure
+        }
+    }
 
     override fun close() {
         if (closed) return

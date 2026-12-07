@@ -11,8 +11,6 @@ import org.json.JSONObject
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.ScrollDirection
-import org.lemma.browser.agent.StepOutcome
-import org.lemma.browser.agent.StepResult
 import org.lemma.browser.securefill.FillKind
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -195,36 +193,8 @@ class GeckoKitCommands(
             }
         }
         snapshot = null
-        return if (work.active().asBoolean) seat.run(work, typed).thenApply { results -> stepResult(results, typed.size) }
+        return if (work.active().asBoolean) seat.run(work, typed)
             else completed(Outcome.refused("owner_required"))
-    }
-
-    private fun stepResult(results: List<StepResult>, count: Int): Outcome {
-        val rows = JSONArray()
-        var status: String? = null
-        results.forEachIndexed { index, step ->
-            val row = JSONObject().put("step_index", index)
-            when (step.outcome) {
-                StepOutcome.APPLIED, StepOutcome.FILLED -> row.put("outcome", "applied")
-                StepOutcome.BLOCKED, StepOutcome.DECLINED -> row.put("outcome", "refused").put("code", "denied")
-                StepOutcome.FAILED -> row.put("outcome", "refused").put("code", "offline")
-                StepOutcome.EXPIRED -> row.put("outcome", "refused").put("code", "expired")
-                StepOutcome.PAUSED -> {
-                    status = "paused"
-                    row.put("outcome", "paused").put("reason", "owner_required")
-                }
-                StepOutcome.YOUR_TURN -> {
-                    status = "handed_over"
-                    row.put("outcome", "paused").put("reason", "owner_required")
-                }
-            }
-            rows.put(row)
-        }
-        val interrupted = status
-        if (interrupted != null || results.size < count) {
-            return Outcome(interrupted ?: "paused", JSONObject().put("reason", "owner_required").put("results", rows))
-        }
-        return Outcome.done(JSONObject().put("kind", "steps").put("results", rows))
     }
 
     private fun list(kind: String, key: String, items: List<Pair<String, String>>): Outcome {

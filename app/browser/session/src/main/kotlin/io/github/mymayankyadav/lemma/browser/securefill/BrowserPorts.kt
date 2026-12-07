@@ -31,6 +31,7 @@ internal class BrowserPorts private constructor(
     private val passwords: AndroidPasswordFill,
     private val commandActive: () -> Boolean,
     private val settings: BrowserSafetySettings,
+    private val retainVerifiedFill: (VerifiedSecureFill) -> Boolean,
     private val trustedApprovalPlan: (CommandRuleFence.ApprovalTarget) -> DriveApprovalMetadata?,
 ) : AutoCloseable {
     private val sms = lazy(LazyThreadSafetyMode.NONE) { SmsCodeSource(activity) }
@@ -71,8 +72,11 @@ internal class BrowserPorts private constructor(
     }
 
     private val fillVerifier = FillApprovalVerifier { ownerId, phoneId, bytes, signature ->
-        val frame = fillFrame(bytes)
-        frame != null && allowsFill(frame.origin, frame.kind) && approval.verifies(ownerId, phoneId, frame.bytes, signature)
+        val frame = fillFrame(bytes) ?: return@FillApprovalVerifier false
+        val proof = if (allowsFill(frame.origin, frame.kind)) approval.verifyFill(ownerId, phoneId, frame, signature) else null
+        val accepted = proof != null && retainVerifiedFill(proof)
+        if (!accepted) frame.bytes.fill(0)
+        accepted
     }
 
     fun approvalMetadata(target: CommandRuleFence.ApprovalTarget): DriveApprovalMetadata? {
@@ -143,8 +147,10 @@ internal class BrowserPorts private constructor(
             passwordFill: AndroidPasswordFill,
             commandActive: () -> Boolean,
             settings: BrowserSafetySettings,
+            retainVerifiedFill: (VerifiedSecureFill) -> Boolean,
             trustedApprovalPlan: (CommandRuleFence.ApprovalTarget) -> DriveApprovalMetadata? = { null },
-        ): BrowserPorts = BrowserPorts(activity, binding, passwordFill, commandActive, settings, trustedApprovalPlan).also {
+        ): BrowserPorts = BrowserPorts(activity, binding, passwordFill, commandActive, settings, retainVerifiedFill,
+            trustedApprovalPlan).also {
             it.approval.prepareEnrollment()
         }
 

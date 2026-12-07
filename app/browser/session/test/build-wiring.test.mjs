@@ -85,6 +85,12 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         assert.match(chrome, /button\("Stop", "Cancel payment handover and stop Drive", danger = true, press = stop\)/);
         assert.match(seat, /else resumeToDrive\(\)\s*\}, ::stopFromOwner, \{ id, choice -> runner\.decide/);
         assert.match(seat, /network\.observePayments\(boundary::gatewayRequest, boundary::ownerGateway, runner::stop\)/);
+        assert.match(seat, /internal val hasOwnerPaymentPrompt: Boolean get\(\) = payment\?\.prompt != null/);
+        const installed = read(`${session}/src/kit/kotlin/org/lemma/browser/core/InstalledDriveRuntime.kt`);
+        assert.match(installed, /val hasPrompt = \{ seat\.hasOwnerPaymentPrompt \}\s+seat\.hostPaymentCurrent = current\s+installed\.ownerPaymentPrompt = hasPrompt/);
+        assert.match(installed, /val keepCheckout = ownerPaymentPrompt\(\)/);
+        const payment = readFileSync(join(checkout, 'agent/payment/DrivePaymentBoundary.kt'), 'utf8');
+        assert.match(payment, /tab != null && ownerWindowCurrent\(\) && publishedCheckout\(\)\?\.tab === tab/);
         const coreBuild = readFileSync(join(checkout, 'browser-core/build.gradle'), 'utf8');
         assert.match(coreBuild, /apply from: new File\(projectDir\.parentFile, 'secure-fill\/build.gradle'\)/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');

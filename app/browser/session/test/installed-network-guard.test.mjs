@@ -199,7 +199,7 @@ test('installed network guard', async t => {
     }
   });
 
-  await t.test('parked checkout uses current owner gateway proof and rejects stale ownership after Stop', async () => {
+  await t.test('parked checkout preserves trusted reads while payment proof is pending and revokes ownership after Stop', async () => {
     const gateway = 'https://secure.paypal.com/pay';
     let approved = false;
     const guard = bridge(unexpectedHold, {
@@ -210,12 +210,15 @@ test('installed network guard', async t => {
         return { ...receipt(event), audited: currentProof };
       },
     });
-    await drive(guard, { ownerPaymentParked: true });
+    await drive(guard, { ownerPaymentParked: true, safe: [route(catalogue)] });
     const checkout = request(gateway);
+    await expectDecision(guard, request(catalogue), true, 'trusted-get');
+    await expectDecision(guard, request(cart, { method: 'POST' }), false, 'owner-payment-parked');
     await expectDecision(guard, checkout, false, 'payment-gateway');
     guard.paymentOwner(1);
     await expectDecision(guard, checkout, false, 'payment-gateway');
     await expectDecision(guard, { ...checkout, tabId: 2 }, false, 'payment-gateway');
+    await expectDecision(guard, request(catalogue), true, 'trusted-get');
     approved = true;
     await expectDecision(guard, checkout, true, 'owner-payment-gateway');
     const oldEpoch = guard.audits().at(-1).epoch;

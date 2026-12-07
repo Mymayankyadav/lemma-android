@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveState
+import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.GuardLease
 import org.lemma.browser.agent.PageMapper
 import org.lemma.browser.approvals.GeckoDriveSeat
@@ -118,11 +119,11 @@ object InstalledDriveRuntime {
     fun bindOwnerPayment(seat: GeckoDriveSeat, runtime: GeckoRuntime, current: () -> Boolean): AutoCloseable {
         mainThread()
         val installed = checkNotNull(active?.takeIf { it.runtime === runtime })
-        val hasPayment = { seat.hasOwnerPayment }
+        val hasPrompt = { seat.hasOwnerPaymentPrompt }
         seat.hostPaymentCurrent = current
-        installed.ownerPayment = hasPayment
+        installed.ownerPaymentPrompt = hasPrompt
         return AutoCloseable {
-            if (installed.ownerPayment === hasPayment) installed.ownerPayment = { false }
+            if (installed.ownerPaymentPrompt === hasPrompt) installed.ownerPaymentPrompt = { false }
             seat.hostPaymentCurrent = { false }
         }
     }
@@ -142,11 +143,12 @@ object InstalledDriveRuntime {
         private var generation = 0L
         private var paymentParked = false
         private var watching = true
-        internal var ownerPayment: () -> Boolean = { false }
+        internal var ownerPaymentPrompt: () -> Boolean = { false }
 
-        val driveGuard = DriveGuard {
+        val driveGuard = DriveGuard { context ->
             mainThread()
             if (closed || paused) CompletableFuture.completedFuture(null)
+            else if (context.step is DriveStep.SecureFill) armSecureFillGuard()
             else {
                 val revision = network.auditRevision
                 val rejected = denied.get()
@@ -162,11 +164,28 @@ object InstalledDriveRuntime {
             }
         }
 
+        private fun armSecureFillGuard(): CompletableFuture<GuardLease?> = network.driveRequestCheckpoint().thenApply { start ->
+            if (start == null || closed || paused || start.revision != network.auditRevision) return@thenApply null
+            object : GuardLease {
+                private var canceled = false
+
+                private fun current() = !canceled && !closed && !paused && start.revision == network.auditRevision
+
+                override fun finish(): CompletableFuture<Boolean> {
+                    if (!current()) return CompletableFuture.completedFuture(false)
+                    return network.driveRequestCheckpoint().thenApply { end -> current() && end == start }
+                }
+
+                override fun cancel() { canceled = true }
+            }
+        }
+
         /** Park authority and network holds while preserving the owner's live Gecko document. */
         fun pause() {
             mainThread()
             if (closed) return
-            val keepCheckout = ownerPayment()
+            // A mounted prompt needs its parked scope even while payment proof is pending.
+            val keepCheckout = ownerPaymentPrompt()
             if (paymentParked && keepCheckout) return
             val attempt = ++generation
             paused = true

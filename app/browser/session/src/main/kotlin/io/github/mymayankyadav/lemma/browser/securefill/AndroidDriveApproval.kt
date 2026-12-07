@@ -126,13 +126,16 @@ internal class AndroidDriveApproval(
 
     fun enrolledPublicKey(): PublicKey? = enrolled()?.takeIf { available() }?.publicKey
 
-    fun verifies(ownerId: String, phoneId: String, bytes: ByteArray, signature: ByteArray): Boolean {
-        val enrollment = enrolled()?.takeIf { available() } ?: return false
-        return ownerId == enrollment.registration.accountId().toString() &&
-            phoneId == enrollment.registration.deviceId().toString() &&
-            signature.size in 8..72 &&
-            BrowserFillApprovalPrompt.verifies(enrollment.registration, bytes, signature) &&
-            enrolled() === enrollment && available()
+    fun verifyFill(ownerId: String, phoneId: String, frame: SecureFillFrame, signature: ByteArray): VerifiedSecureFill? {
+        val enrollment = enrolled()?.takeIf { available() } ?: return null
+        val registration = enrollment.registration
+        if (ownerId != registration.accountId().toString() || phoneId != registration.deviceId().toString() ||
+            !enrollment.time.accepts(frame.issuedAtMillis) || signature.size !in 8..72 ||
+            !BrowserFillApprovalPrompt.verifies(registration, frame.bytes, signature) ||
+            enrolled() !== enrollment || !available()
+        ) return null
+        return VerifiedSecureFill(frame, registration.accountId(), registration.deviceId(),
+            registration.approvalRegistrationId(), registration.keyId(), signature)
     }
 
     fun trustedPromptHasFocus(): Boolean {

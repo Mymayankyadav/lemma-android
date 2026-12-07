@@ -166,7 +166,7 @@ index a2199bb..248ee47 100644
          power.isInteractive && !keyguard.isKeyguardLocked &&
          !activity.isFinishing && !activity.isDestroyed && !activity.isInPictureInPictureMode && view.isShown
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index ed5edc5..ae51205 100644
+index ed5edc5..7c13c3b 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -74,7 +74,7 @@ class GeckoDriveSeat(
@@ -225,7 +225,7 @@ index ed5edc5..ae51205 100644
 +    internal var hostResumeRequest: (() -> Unit)? = null
 +    internal var hostStopRequest: (() -> Unit)? = null
 +    internal var hostPaymentCurrent: () -> Boolean = { true }
-+    internal val hasOwnerPayment: Boolean get() = payment?.prompt != null && hostPaymentCurrent()
++    internal val hasOwnerPaymentPrompt: Boolean get() = payment?.prompt != null
 +    internal val autofillView: DriveGeckoView get() = gecko
 +    private var hostPaused = false
      private val hadKeepScreenOn = activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
