@@ -37,6 +37,7 @@ public final class BrowserSessionHostTest {
     public static void main(String[] args) throws Exception {
         backgroundPausesAndRequiresOwnerResume();
         repeatedResumeDoesNotDuplicateTheRequest();
+        receiptExpiringDuringActivationIsRefused();
         attachFlowAgainstFakeGateway();
         lateStartDoesNotConnect();
         commandExpiryStopsTheKit();
@@ -75,6 +76,18 @@ public final class BrowserSessionHostTest {
             check(fake.resumeCalls == 1 && !fake.connected, "repeated taps issued parallel resume requests");
             fake.resumeReply.complete(STARTED);
             check(fake.connected && fake.keepOn, "the single accepted resume did not activate Drive");
+        }
+    }
+
+    private static void receiptExpiringDuringActivationIsRefused() {
+        try (var fake = new Fixture()) {
+            fake.expectsUnavailable = true;
+            fake.host.start(SELECTION);
+            var reads = new java.util.concurrent.atomic.AtomicInteger();
+            fake.clock.clockReads = () -> reads.getAndIncrement() == 0 ? NOW : STARTED.permit().ends();
+            fake.started.complete(STARTED);
+            check(fake.sawUnavailable && !fake.connected && !fake.keepOn,
+                    "a receipt expiring during activation was not handled");
         }
     }
 
@@ -238,7 +251,7 @@ public final class BrowserSessionHostTest {
             }
             @Override public void pause() { kitStopped = true; }
         }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> () -> {});
-        boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped;
+        boolean connected, keepOn, markedPaused, idle, kitStarted, kitStopped, expectsUnavailable, sawUnavailable;
         boolean visible = true;
         int resumeCalls;
         Pause paused;
@@ -264,16 +277,20 @@ public final class BrowserSessionHostTest {
         public void attach(Attach line) { this.line = line; }
         public void paused(Pause reason) { paused = reason; }
         public void idle() { idle = true; }
-        public void unavailable() { throw new AssertionError("unexpected host error"); }
+        public void unavailable() {
+            check(expectsUnavailable, "unexpected host error");
+            sawUnavailable = true;
+        }
         public void close() { host.close(); }
     }
 
     private static final class FakeClock extends Clock {
         Instant now = NOW;
+        java.util.function.Supplier<Instant> clockReads = () -> now;
 
         public ZoneId getZone() { return ZoneOffset.UTC; }
         public Clock withZone(ZoneId zone) { return Clock.fixed(now, zone); }
-        public Instant instant() { return now; }
+        public Instant instant() { return clockReads.get(); }
     }
 
     private static void check(boolean passed, String what) {

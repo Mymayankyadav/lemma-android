@@ -158,8 +158,8 @@ public final class BrowserSessionHost implements AutoCloseable {
     private void activate(Started started) {
         running = started;
         Permit permit = started.permit();
-        approvals.save(permit);
         try {
+            approvals.save(permit);
             subscription = gateway.connect(permit, new CommandGateway.Recipient() {
                 @Override public CompletableFuture<Outcome> run(Work work) {
                     var result = new CompletableFuture<Outcome>();
