@@ -59,6 +59,7 @@ internal class MiniBrowserKitAdapter private constructor(
                 invalidateSelectionOnPageChange(nextId, args[1])
                 selectedPageId = nextId
                 page = args[1]
+                watch.pageChanged()
                 publish()
             }
             "onMiniTabEvicted" -> Unit // B39 has already returned it to the ordinary full view.
@@ -86,7 +87,8 @@ internal class MiniBrowserKitAdapter private constructor(
     }, { request ->
         @Suppress("UNCHECKED_CAST")
         val close = B39.call(request, "getClose") as () -> Unit
-        watch.companion(tabId(checkNotNull(B39.call(request, "getTab"))), close)
+        val id = tabId(checkNotNull(B39.call(request, "getTab")))
+        watch.companion(id, { companionAddress(id) }, close)
     })
     private val controller = checkNotNull(B39.call(kit, "getController"))
     private val subscription: AutoCloseable
@@ -97,7 +99,7 @@ internal class MiniBrowserKitAdapter private constructor(
     init {
         call("setAppVisible", false)
         tabs.setMiniHooks(::removeMiniMember, ::hasMiniBadge)
-        PersonalBrowserSession.register(this)
+        PersonalBrowserSession.register(this, activity)
         subscription = B39.observe(controller) { snapshot ->
             val lastMode = mode()
             selectedSnapshot = snapshot
@@ -192,6 +194,7 @@ internal class MiniBrowserKitAdapter private constructor(
         return try { show(Mode.FULL, null) } finally { adjacent = false }
     }
 
+    override fun watchPageVisible() = watchVisible()
     override fun attachWatchFromOwner() = watch.start(currentMiniId())
     override fun resumeWatchFromOwner() = watch.resume()
     override fun requestWatchAttachment(request: UUID) = watch.requestAttachment(request)
@@ -209,8 +212,10 @@ internal class MiniBrowserKitAdapter private constructor(
     override fun setObscured(obscured: Boolean) {
         this.obscured = obscured
         call("setObscured", obscured)
-        if (obscured) watch.pause()
-        else watch.visibilityChanged()
+        if (obscured) {
+            drive.cancelPending()
+            watch.pause()
+        } else watch.visibilityChanged()
     }
 
     override fun setWorkspaceKeyboardVisible(visible: Boolean) { call("setWorkspaceKeyboardVisible", visible) }
@@ -346,6 +351,13 @@ internal class MiniBrowserKitAdapter private constructor(
     private fun mode() = selectedSnapshot?.let { Mode.valueOf((B39.call(it, "getState") as Enum<*>).name) } ?: Mode.BUBBLE
 
     private fun selectedAddress(): String? = currentMiniId()?.let { tabs.knownPage(it)?.address }
+
+    private fun companionAddress(id: String): String? {
+        if (currentMiniId() != id || selectedPageId != id) return null
+        val presentation = page ?: return null
+        if (B39.call(presentation, "getLoading") == true) return null
+        return B39.call(presentation, "getAddress") as? String
+    }
     private fun watchWorkspacePresent(): Boolean = !closed && visible && !locked && !obscured && fullId == null &&
         !activity.isFinishing && !activity.isDestroyed && activity.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true
 

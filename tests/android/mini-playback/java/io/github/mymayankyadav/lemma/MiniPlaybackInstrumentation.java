@@ -35,6 +35,7 @@ import org.json.JSONObject;
 /** Actual Canary MainActivity, Home, Gecko and B9 media notification. */
 public final class MiniPlaybackInstrumentation extends Instrumentation {
     private static final String VIDEO_TITLE = "A24 inline video playing";
+    private static final String EMBEDDED_TITLE = "A24 embedded video playing";
     private static final String AUDIO_TITLE = "A24 audio playing";
     private static final String BASE_PAGE = "https://localhost/lemma/a24-playback";
 
@@ -54,8 +55,9 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
             }
             check(getTargetContext().getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE),
                 "Use a device with system picture-in-picture support");
-            runPlayback(geckoView);
-            result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_PASS inline video Home PiP, same tab, and audio notification without PiP");
+            runPlayback(geckoView, false);
+            runPlayback(geckoView, true);
+            result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_PASS inline and embedded video Home PiP, same tab, and audio notification without PiP");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_FAIL " + Log.getStackTraceString(failure));
@@ -63,10 +65,11 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
         }
     }
 
-    private void runPlayback(Class<?> geckoType) throws Exception {
+    private void runPlayback(Class<?> geckoType, boolean embedded) throws Exception {
         var intent = new Intent(getTargetContext(), MainActivity.class).setAction(Intent.ACTION_MAIN)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         var activity = (MainActivity) startActivitySync(intent);
+        var videoController = new AtomicReference<MediaController>();
         try (var fixture = new PlaybackServer()) {
             var layer = await("Canary mini browser did not attach to MainActivity", () -> MiniBrowserLayer.find(activity));
             var state = new AtomicReference<JSONObject>();
@@ -76,40 +79,53 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 layer.setStateListener(state::set);
                 return null;
             });
-            var audio = open(activity, layer, state, geckoType, fixture.address("audio"));
-            tap(audio.view());
-            var audioController = await("Audio did not reach the existing B9 playback notification", () -> playing(AUDIO_TITLE));
-            home();
-            await("Home did not leave the audio tab as a retained bubble", () -> state.get() != null
-                && "bubble".equals(state.get().optString("mode")) && !activity.hasWindowFocus() ? true : null);
-            ui(() -> {
-                check(!activity.isInPictureInPictureMode(), "Audio-only playback opened PiP");
-                check(session(geckoType, audio.view()) == audio.session(), "Home replaced the playing audio session");
-                check(playing(AUDIO_TITLE) != null, "Audio stopped when MainActivity left the foreground");
-                return null;
-            });
-            getTargetContext().startActivity(intent);
-            await("MainActivity did not return after audio Home", () -> activity.hasWindowFocus() ? true : null);
-            ui(() -> { audioController.getTransportControls().stop(); return null; });
+            if (!embedded) verifyAudioWithoutPip(activity, fixture, geckoType, layer, state, intent);
 
-            var video = open(activity, layer, state, geckoType, fixture.address("video"));
+            var video = open(activity, layer, state, geckoType, fixture.address(embedded ? "embedded" : "video"));
             tap(video.view());
-            await("Inline video never reported playback", () -> state.get() != null && VIDEO_TITLE.equals(state.get().optString("title"))
-                && playing(VIDEO_TITLE) != null ? true : null);
+            String title = embedded ? EMBEDDED_TITLE : VIDEO_TITLE;
+            videoController.set(await(title + " never reached the media session", () -> state.get() != null && title.equals(state.get().optString("title"))
+                ? playing(embedded ? null : VIDEO_TITLE) : null));
             ui(() -> {
                 check(!activity.isInPictureInPictureMode(), "The video must start inline");
                 return null;
             });
             home();
-            await("Home did not enter PiP for ordinary inline video", () -> activity.isInPictureInPictureMode() ? true : null);
+            await("Home did not enter PiP for " + title, () -> activity.isInPictureInPictureMode() ? true : null);
             ui(() -> {
                 check(session(geckoType, video.view()) == video.session(), "PiP replaced the playing Personal session");
                 check(video.id().equals(state.get().optString("tabId")), "PiP selected a different Personal tab");
                 return null;
             });
         } finally {
-            ui(() -> { activity.finish(); return null; });
+            ui(() -> {
+                MediaController controller = videoController.get();
+                if (controller != null) controller.getTransportControls().stop();
+                activity.finish();
+                return null;
+            });
+            await("The finished playback fixture Activity stayed alive", () -> activity.isDestroyed() ? true : null);
         }
+    }
+
+    private void verifyAudioWithoutPip(MainActivity activity, PlaybackServer fixture, Class<?> geckoType,
+            MiniBrowserLayer layer, AtomicReference<JSONObject> state, Intent intent) throws Exception {
+        var audio = open(activity, layer, state, geckoType, fixture.address("audio"));
+        tap(audio.view());
+        var controller = await("Audio did not reach the existing B9 playback notification", () -> playing(AUDIO_TITLE));
+        home();
+        await("Home did not leave the audio tab as a retained bubble", () -> state.get() != null
+            && "bubble".equals(state.get().optString("mode")) && !activity.hasWindowFocus() ? true : null);
+        ui(() -> {
+            check(!activity.isInPictureInPictureMode(), "Audio-only playback opened PiP");
+            check(session(geckoType, audio.view()) == audio.session(), "Home replaced the playing audio session");
+            check(playing(AUDIO_TITLE) != null, "Audio stopped when MainActivity left the foreground");
+            return null;
+        });
+        getTargetContext().startActivity(intent);
+        await("MainActivity did not return after audio Home", () -> activity.hasWindowFocus() ? true : null);
+        ui(() -> { controller.getTransportControls().stop(); return null; });
+        await("The audio fixture did not stop", () -> playing(AUDIO_TITLE) == null ? true : null);
     }
 
     private ActiveTab open(MainActivity activity, MiniBrowserLayer layer, AtomicReference<JSONObject> state, Class<?> gecko, String address)
@@ -158,7 +174,7 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
             var media = new MediaController(getTargetContext(), token);
             var metadata = media.getMetadata();
             var state = media.getPlaybackState();
-            if (metadata != null && title.equals(metadata.getString(MediaMetadata.METADATA_KEY_TITLE))
+            if ((title == null || metadata != null && title.equals(metadata.getString(MediaMetadata.METADATA_KEY_TITLE)))
                     && state != null && state.getState() == PlaybackState.STATE_PLAYING) return media;
         }
         return null;
@@ -210,6 +226,7 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
 
     private final class PlaybackServer implements AutoCloseable {
         private final ServerSocket socket;
+        private final ServerSocket child;
         private final byte[] video;
         private final byte[] tone = wav();
 
@@ -218,15 +235,21 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 video = Base64.decode(fixture.readAllBytes(), Base64.DEFAULT);
             }
             socket = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
-            Thread server = new Thread(this::serve, "a24-media-fixture");
+            child = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+            start(socket);
+            start(child);
+        }
+
+        private void start(ServerSocket listener) {
+            Thread server = new Thread(() -> serve(listener), "a24-media-fixture");
             server.setDaemon(true);
             server.start();
         }
 
         String address(String kind) { return "http://127.0.0.1:" + socket.getLocalPort() + "/" + kind; }
 
-        private void serve() {
-            while (!socket.isClosed()) try (var request = socket.accept()) {
+        private void serve(ServerSocket listener) {
+            while (!listener.isClosed()) try (var request = listener.accept()) {
                 request.setSoTimeout(1_000);
                 var reader = new java.io.BufferedReader(new java.io.InputStreamReader(request.getInputStream(), StandardCharsets.US_ASCII));
                 String line = reader.readLine();
@@ -237,7 +260,8 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 byte[] content;
                 if (path.equals("/media.webm")) { type = "video/webm"; content = video; }
                 else if (path.equals("/tone.wav")) { type = "audio/wav"; content = tone; }
-                else content = page(path.equals("/video")).getBytes(StandardCharsets.UTF_8);
+                else if (path.equals("/embedded")) content = embeddedPage().getBytes(StandardCharsets.UTF_8);
+                else content = page(path.equals("/video") || path.equals("/player"), path.equals("/player")).getBytes(StandardCharsets.UTF_8);
                 var output = request.getOutputStream();
                 output.write(("HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\nContent-Length: " + content.length
                         + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
@@ -245,9 +269,25 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
             } catch (java.io.IOException ignored) { /* socket shutdown or tab navigation */ }
         }
 
-        private String page(boolean video) {
+        private String embeddedPage() {
+            String origin = "http://127.0.0.1:" + child.getLocalPort();
+            return """
+                <!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
+                <title>A24 playback ready</title>
+                <style>html,body,iframe { width:100%%;height:100%%;margin:0;border:0 }</style>
+                <iframe title="Embedded lecture" src="%s/player" allow="autoplay"></iframe>
+                <script>
+                  window.addEventListener('message', event => {
+                    if (event.origin === '%s' && event.source === document.querySelector('iframe').contentWindow &&
+                        event.data === 'a24-fixture-playing') document.title = '%s';
+                  });
+                </script>
+                """.formatted(origin, origin, EMBEDDED_TITLE);
+        }
+
+        private String page(boolean video, boolean embedded) {
             String media = video ? "<video playsinline loop src=/media.webm></video>" : "<audio loop src=/tone.wav></audio>";
-            String title = video ? VIDEO_TITLE : AUDIO_TITLE;
+            String title = embedded ? EMBEDDED_TITLE : video ? VIDEO_TITLE : AUDIO_TITLE;
             return """
                 <!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
                 <title>A24 playback ready</title>
@@ -257,16 +297,19 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 <script>
                   const media = document.querySelector('video,audio');
                   document.querySelector('button').onclick = async event => {
-                    navigator.mediaSession.metadata = new MediaMetadata({title:'%s'});
+                    if (navigator.mediaSession) navigator.mediaSession.metadata = new MediaMetadata({title:'%s'});
                     await media.play();
                     event.target.remove();
                     document.title = '%s';
+                    if (window !== window.top) window.parent.postMessage('a24-fixture-playing', '%s');
                   };
                 </script>
-                """.formatted(media, title, title);
+                """.formatted(media, title, title, "http://127.0.0.1:" + socket.getLocalPort());
         }
 
-        @Override public void close() throws java.io.IOException { socket.close(); }
+        @Override public void close() throws java.io.IOException {
+            try { socket.close(); } finally { child.close(); }
+        }
 
         private static byte[] wav() {
             int samples = 8_000;

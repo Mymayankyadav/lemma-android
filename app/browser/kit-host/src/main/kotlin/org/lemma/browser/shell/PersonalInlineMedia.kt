@@ -18,6 +18,11 @@ internal class PersonalInlineMedia(runtime: GeckoRuntime) {
     private var extension: WebExtension? = null
     val ready = CompletableFuture<Unit>()
 
+    private class Frame {
+        var topLevel: WebExtension.Port? = null
+        var video = false
+    }
+
     init {
         val timeout = Runnable { ready.complete(Unit) }
         ui.postDelayed(timeout, 5_000)
@@ -58,6 +63,8 @@ internal class PersonalInlineMedia(runtime: GeckoRuntime) {
         private var started = false
         private var candidate: WebExtension.Port? = null
         private var port: WebExtension.Port? = null
+        private var topLevelVideo: Boolean? = null
+        private val frames = IdentityHashMap<WebExtension.Port, Frame>()
         private var installed: WebExtension? = null
 
         fun install(addon: WebExtension) {
@@ -93,12 +100,21 @@ internal class PersonalInlineMedia(runtime: GeckoRuntime) {
             val sender = candidate.sender
             if (active[session] !== this || sender.session !== session || !session.isOpen ||
                 session.settings.contextId != "personal" || session.settings.usePrivateMode || sender.webExtension.id != ID ||
-                !sender.isTopLevel || sender.environmentType != WebExtension.MessageSender.ENV_TYPE_CONTENT_SCRIPT ||
-                checkedAddress(sender.url) == null || (committed && checkedAddress(sender.url) != address)) {
+                sender.environmentType != WebExtension.MessageSender.ENV_TYPE_CONTENT_SCRIPT || checkedAddress(sender.url) == null) {
                 closePeer(candidate)
                 return
             }
-            if (port != null) {
+            if (!sender.isTopLevel) {
+                if (frames.size >= MAX_FRAMES) closePeer(candidate)
+                else {
+                    val frame = Frame()
+                    frames[candidate] = frame
+                    candidate.setDelegate(this)
+                    port?.let { parent -> observeFrame(candidate, frame, parent) }
+                }
+                return
+            }
+            if (port != null || (committed && checkedAddress(sender.url) != address)) {
                 closePeer(candidate)
                 return
             }
@@ -117,24 +133,49 @@ internal class PersonalInlineMedia(runtime: GeckoRuntime) {
                 return
             }
             port = waiting
-            runCatching { waiting.postMessage(JSONObject().put("type", "observe")) }.onFailure { onDisconnect(waiting) }
+            if (sendObserve(waiting)) frames.toList().forEach { (source, frame) -> observeFrame(source, frame, waiting) }
+        }
+
+        private fun observeFrame(source: WebExtension.Port, frame: Frame, parent: WebExtension.Port) {
+            // A frame is admitted only underneath the accepted top-level port for this load.
+            if (!committed || port !== parent || frames[source] !== frame) return
+            frame.topLevel = parent
+            sendObserve(source)
+        }
+
+        private fun sendObserve(source: WebExtension.Port): Boolean =
+            runCatching { source.postMessage(JSONObject().put("type", "observe")) }.onFailure { onDisconnect(source) }.isSuccess
+
+        private fun publishVideo() {
+            val parent = port
+            report(if (parent != null && frames.values.any { it.topLevel === parent && it.video }) true else topLevelVideo)
         }
 
         override fun onPortMessage(message: Any, source: WebExtension.Port) {
-            // Same-document history changes keep the admitted top-level port. A document load retires it above.
-            if (active[session] !== this || port !== source || !committed ||
-                origin(checkedAddress(source.sender.url)) != origin(address)) return
-            when (message) {
-                "1" -> report(true)
-                "0" -> report(false)
+            val parent = port ?: return
+            if (active[session] !== this || !committed || origin(checkedAddress(parent.sender.url)) != origin(address)) return
+            val playing = when (message) {
+                "1" -> true
+                "0" -> false
+                else -> return
             }
+            if (source === parent) topLevelVideo = playing
+            else {
+                val frame = frames[source]?.takeIf { it.topLevel === parent } ?: return
+                frame.video = playing
+            }
+            publishVideo()
         }
 
         override fun onDisconnect(source: WebExtension.Port) {
             if (candidate === source) candidate = null
             if (port === source) {
                 port = null
+                topLevelVideo = null
+                closeFrames()
                 report(null)
+            } else if (frames.remove(source) != null) {
+                publishVideo()
             }
         }
 
@@ -151,9 +192,17 @@ internal class PersonalInlineMedia(runtime: GeckoRuntime) {
             val waiting = candidate
             port = null
             candidate = null
+            topLevelVideo = null
             closePeer(current)
             closePeer(waiting)
+            closeFrames()
             report(null)
+        }
+
+        private fun closeFrames() {
+            val stale = frames.keys.toList()
+            frames.clear()
+            stale.forEach { closePeer(it) }
         }
     }
 
@@ -161,6 +210,7 @@ internal class PersonalInlineMedia(runtime: GeckoRuntime) {
         const val ASSET = "resource://android/assets/lemma-personal-media/"
         const val ID = "personal-playback@lemma.invalid"
         const val APP = "lemma.personal_playback"
+        const val MAX_FRAMES = 64
 
         fun checkedAddress(raw: String?): String? = raw?.let { geckoWebAddress(it) }?.toASCIIString()?.substringBefore('#')
 

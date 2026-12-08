@@ -62,4 +62,21 @@ final class MiniBrowserHostLayout {
         Frame beside = preferred.at(capture.left() - preferred.width() - gap, preferred.top());
         return beside.fits(width, height) ? beside : null;
     }
+
+    static Frame floatingOptions(Frame card, Frame capture, int width, int height, int size, int gap) {
+        var target = new Frame(0, 0, size, size);
+        int rightInside = card.right() - size;
+        // If edge space is scarce, place Options above the kit's bottom-right resize grip.
+        int aboveResize = card.bottom() - 2 * size - gap;
+        for (Frame candidate : new Frame[]{
+                target.at(rightInside, card.top() - size - gap),
+                target.at(rightInside, card.bottom() + gap),
+                target.at(card.right() + gap, card.top()),
+                target.at(card.left() - size - gap, card.top()),
+                target.at(rightInside, aboveResize),
+                target.at(card.left(), aboveResize)}) {
+            if (candidate.fits(width, height) && (capture == null || !candidate.intersects(capture))) return candidate;
+        }
+        return null;
+    }
 }

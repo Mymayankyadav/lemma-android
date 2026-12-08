@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.R
@@ -16,6 +17,7 @@ internal object PersonalBrowserSession {
     private var registry: SharedPersonalTabs? = null
     private var launch: Ticket? = null
     private var returning: String? = null
+    private var workspace: ComponentName? = null
     @Volatile private var mini: MiniBrowserKitAdapter? = null
 
     fun enabled(activity: Activity) = activity.resources.getBoolean(R.bool.lemma_mini_browser_enabled) && MiniBrowserKitAdapter.available()
@@ -24,12 +26,16 @@ internal object PersonalBrowserSession {
         activity, "about:blank", runtime = InstalledDriveRuntime.personalRuntime(activity),
     ).also { registry = it }
 
-    fun register(adapter: MiniBrowserKitAdapter) { mini = adapter }
+    fun register(adapter: MiniBrowserKitAdapter, activity: Activity) {
+        workspace = activity.componentName
+        mini = adapter
+    }
     fun ownsWatchSession(session: UUID?) = mini?.ownsMiniWatchSession(session) == true
     fun unregister(adapter: MiniBrowserKitAdapter): Boolean {
         if (mini !== adapter) return false
         mini = null
         launch = null
+        workspace = null
         return true
     }
 
@@ -61,8 +67,9 @@ internal object PersonalBrowserSession {
         val previous = returning
         returning = tabId
         return try {
-            // MainActivity is the existing singleTask workspace; its WebView and mini layer remain alive.
-            activity.startActivity(Intent(Intent.ACTION_MAIN).setClassName(activity.packageName, WORKSPACE))
+            val owner = workspace ?: ComponentName(activity.packageName, WORKSPACE)
+            activity.startActivity(Intent(Intent.ACTION_MAIN).setComponent(owner)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
             true
         } catch (_: RuntimeException) {
             returning = previous

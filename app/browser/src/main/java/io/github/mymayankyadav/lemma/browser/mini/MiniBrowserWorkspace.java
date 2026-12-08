@@ -196,20 +196,24 @@ final class MiniBrowserWorkspace extends ViewGroup {
         }
         int size = dp(48);
         int gap = dp(4);
-        int x = Math.max(0, dp(card.left() + card.width()) - size);
-        int y = dp(card.top()) - size - gap;
-        if (snapshot.mode() == MiniBrowserKit.Mode.DOCK_SIDE) {
-            x = dp(card.left()) - size - gap;
-            y = dp(card.top()) + gap;
-        } else if (y < 0) {
-            y = dp(card.top() + card.height()) + gap;
-        }
-        var preferred = new MiniBrowserHostLayout.Frame(x, y, x + size, y + size);
         var captureBounds = protectedCapture.isEmpty() ? null : new MiniBrowserHostLayout.Frame(
                 protectedCapture.left, protectedCapture.top, protectedCapture.right, protectedCapture.bottom);
-        var dock = MiniBrowserHostLayout.dockFor(snapshot, true);
-        var placement = MiniBrowserHostLayout.optionsFrame(preferred, captureBounds, browserBounds.width(),
-                browserBounds.height(), dock, gap);
+        int left = dp(card.left()), top = dp(card.top());
+        int right = left + dp(card.width()), bottom = top + dp(card.height());
+        MiniBrowserHostLayout.Frame placement;
+        if (snapshot.mode() == MiniBrowserKit.Mode.FLOAT) {
+            var cardBounds = new MiniBrowserHostLayout.Frame(left, top, right, bottom);
+            placement = MiniBrowserHostLayout.floatingOptions(cardBounds, captureBounds, browserBounds.width(),
+                    browserBounds.height(), size, gap);
+        } else {
+            var dock = MiniBrowserHostLayout.dockFor(snapshot, true);
+            int x = dock == MiniBrowserHostLayout.Dock.SIDE ? left - size - gap : Math.max(0, right - size);
+            int y = dock == MiniBrowserHostLayout.Dock.SIDE ? top + gap : top - size - gap;
+            if (dock == MiniBrowserHostLayout.Dock.BOTTOM && y < 0) y = bottom + gap;
+            var preferred = new MiniBrowserHostLayout.Frame(x, y, x + size, y + size);
+            placement = MiniBrowserHostLayout.optionsFrame(preferred, captureBounds, browserBounds.width(),
+                    browserBounds.height(), dock, gap);
+        }
         if (placement == null) {
             options.setVisibility(GONE);
             return;

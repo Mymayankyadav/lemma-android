@@ -31,6 +31,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     static final String SETTINGS = "lemma.mini_browser";
     private static final String RESTORE = "restore";
     private static final String MEMBERSHIP = "membership";
+    private static final long OPTIONS_TAP_TIMEOUT_MS = 1_000;
     private static final WeakHashMap<Activity, WeakReference<MiniBrowserLayer>> INSTALLED = new WeakHashMap<>();
 
     private final Activity activity;
@@ -41,6 +42,9 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     private final MiniBrowserWorkspace workspace;
     private final WorkspaceBrowserSafety safety;
     private final MiniBrowserHostState hostState = new MiniBrowserHostState();
+    private final MiniOwnerActionGate ownerAction = new MiniOwnerActionGate();
+    private final Runnable dispatchPendingAction = this::performPendingAction;
+    private final Runnable expirePendingAction = this::cancelPendingAction;
     private final ViewTreeObserver.OnPreDrawListener verifyDocument;
     private final BroadcastReceiver screenChanges = new BroadcastReceiver() {
         @Override
@@ -67,8 +71,9 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
 
     private record MenuContext(MiniBrowserHostState.Page page, String selection) {}
 
-    private record PendingAction(int action, String tabId, String workspaceUrl, long document,
-                                 MenuContext context, long deadline) {}
+    private record ActionTarget(String tabId, String pageUrl, String workspaceUrl, long workspaceDocument) {}
+
+    private record PendingAction(int action, ActionTarget target, MenuContext context) {}
 
     public static MiniBrowserLayer install(Activity activity, WebView webView, boolean enabled) {
         return install(activity, webView, enabled, WorkspaceBrowserSafety::isWorkspaceUrl);
@@ -105,7 +110,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
             public void onWorkspaceGeometry(boolean keyboard, boolean wide) { updateWorkspaceGeometry(keyboard, wide); }
 
             @Override
-            public void onOwnerInput() { if (kit != null && !closed) kit.onOwnerInput(); }
+            public void onOwnerInput() { MiniBrowserLayer.this.onOwnerInput(); }
         });
         safety = new WorkspaceBrowserSafety(webView, trustedWorkspaceUrl, status -> {
             hostState.setWorkspaceSheet(status.obscured());
@@ -167,7 +172,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     public void onPause() {
         if (closed) return;
         hostState.setResumed(false);
-        pendingAction = null;
+        cancelPendingAction();
         dismissOptions();
         kit.setOwnerFocused(false);
         kit.setAppVisible(false);
@@ -187,12 +192,14 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         kit.setOwnerFocused(focused && hostState.isResumed() && !hostState.isLocked());
         if (!focused) {
             // The Options popup can take window focus and hide Gecko's selection toolbar.
-            if (options == null) clearContextConsent();
-            else hostState.clearConsent();
+            if (options == null) {
+                clearContextConsent();
+                cancelPendingAction();
+            } else hostState.clearConsent();
         } else {
             setPhoneLocked(phoneIsLocked());
             if (hostState.isResumed()) {
-                performPendingAction();
+                schedulePendingAction();
                 emitState(true);
             }
         }
@@ -201,7 +208,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     public void onUserLeaveHint() {
         if (closed) return;
         clearContextConsent();
-        pendingAction = null;
+        cancelPendingAction();
         kit.onHostUserLeaveHint();
     }
 
@@ -214,8 +221,14 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     public boolean handleKeyEvent(KeyEvent event) {
         if (closed || !hostState.canUseOwnerActions()) return false;
         if (kit.handleKeyEvent(event)) return true;
-        if (event.getAction() == KeyEvent.ACTION_DOWN) kit.onOwnerInput();
+        if (event.getAction() == KeyEvent.ACTION_DOWN) onOwnerInput();
         return false;
+    }
+
+    private void onOwnerInput() {
+        if (kit == null || closed) return;
+        if (options == null && pendingAction != null && isWatchAction(pendingAction.action())) cancelPendingAction();
+        kit.onOwnerInput();
     }
 
     private boolean phoneIsLocked() {
@@ -229,7 +242,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         hostState.setLocked(locked);
         kit.setPhoneLocked(locked);
         if (locked) {
-            pendingAction = null;
+            cancelPendingAction();
             dismissOptions();
             kit.setOwnerFocused(false);
             safety.close();
@@ -258,7 +271,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     public void clearContextConsent() {
         hostState.clearConsent();
         if (optionsContext != null) dismissOptions();
-        if (pendingAction != null && pendingAction.context() != null) pendingAction = null;
+        if (pendingAction != null && pendingAction.context() != null) cancelPendingAction();
     }
 
     public void setContextReadyListener(Consumer<String> listener) { contextReadyListener = listener; }
@@ -302,6 +315,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     public void closeBrowser(Consumer<JSONObject> reply) {
         if (!closed) {
             clearContextConsent();
+            cancelPendingAction();
             kit.closeBrowser();
         }
         reply.accept(json("ok", true));
@@ -325,8 +339,12 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         snapshot = next;
         var page = shareablePage();
         hostState.pageChanged(page);
-        if (pendingAction != null && (!Objects.equals(pendingAction.tabId(), next.tabId())
-                || pendingAction.context() != null && !pendingAction.context().page().equals(page))) pendingAction = null;
+        if (pendingAction != null) {
+            if (!pendingAction.target().equals(actionTarget(pendingAction.action()))
+                    || pendingAction.context() != null && !pendingAction.context().page().equals(page)) {
+                cancelPendingAction();
+            } else if (isWatchAction(pendingAction.action())) schedulePendingAction();
+        }
         if (optionsContext != null && !optionsContext.page().equals(page)) dismissOptions();
         if (kit == null) return;
         workspace.render(next, hostState.isObscured(), hostState.isPictureInPicture());
@@ -368,7 +386,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         if (closed || hostState.isPictureInPicture() == enabled) return;
         hostState.setPictureInPicture(enabled);
         if (enabled) {
-            pendingAction = null;
+            cancelPendingAction();
             dismissOptions();
         }
         applyObscuration();
@@ -394,7 +412,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         if (closed || kit == null) return;
         boolean obscured = hostState.isObscured();
         if (obscured) {
-            pendingAction = null;
+            cancelPendingAction();
             dismissOptions();
         }
         kit.setObscured(obscured);
@@ -414,24 +432,27 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         }
         menu.getMenu().add(0, R.string.mini_host_open_adjacent, 2, R.string.mini_host_open_adjacent);
         int watch = snapshot.watchAttached() ? R.string.mini_host_resume_watch : R.string.mini_host_start_watch;
-        menu.getMenu().add(0, watch, 3, watch);
+        menu.getMenu().add(0, watch, 3, watch).setEnabled(actionTarget(watch) != null);
         menu.setOnMenuItemClickListener(item -> {
-            if (!canUseWindowActions()) return false;
             int action = item.getItemId();
+            ActionTarget target = actionTarget(action);
+            if (target == null) return false;
             MenuContext context = null;
             if (action == R.string.mini_host_send_tutor || action == R.string.mini_host_send_notes) {
                 context = optionsContext;
                 if (context == null || !context.page().equals(shareablePage())) return false;
             }
-            pendingAction = new PendingAction(action, snapshot.tabId(), webView.getUrl(), safety.documentEpoch(),
-                    context, SystemClock.elapsedRealtime() + 1_000);
+            cancelPendingAction();
+            pendingAction = new PendingAction(action, target, context);
+            ownerAction.arm(target, SystemClock.elapsedRealtime(), OPTIONS_TAP_TIMEOUT_MS);
+            workspace.postDelayed(expirePendingAction, OPTIONS_TAP_TIMEOUT_MS);
             return true;
         });
         menu.setOnDismissListener(dismissed -> {
             if (options == dismissed) {
                 options = null;
                 optionsContext = null;
-                workspace.post(this::performPendingAction);
+                schedulePendingAction();
             }
         });
         options = menu;
@@ -452,14 +473,40 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
                 snapshot.url(), webView.getUrl(), safety.documentEpoch());
     }
 
+    private static boolean isWatchAction(int action) {
+        return action == R.string.mini_host_start_watch || action == R.string.mini_host_resume_watch;
+    }
+
+    private ActionTarget actionTarget(int action) {
+        if (!canUseWindowActions() || !safety.ready()) return null;
+        String address = isWatchAction(action) ? snapshot.url() : null;
+        // A Watch tap belongs to the current document, including when it reloads at the same address.
+        if (isWatchAction(action) && (snapshot.loading() || address == null || address.isEmpty())) return null;
+        return new ActionTarget(snapshot.tabId(), address, webView.getUrl(), safety.documentEpoch());
+    }
+
+    private void schedulePendingAction() {
+        if (pendingAction == null) return;
+        workspace.removeCallbacks(dispatchPendingAction);
+        workspace.post(dispatchPendingAction);
+    }
+
+    private void cancelPendingAction() {
+        pendingAction = null;
+        ownerAction.cancel();
+        workspace.removeCallbacks(dispatchPendingAction);
+        workspace.removeCallbacks(expirePendingAction);
+    }
+
     private void performPendingAction() {
         PendingAction pending = pendingAction;
-        if (pending == null || options != null || !activity.hasWindowFocus()) return;
-        pendingAction = null;
-        if (!canUseWindowActions() || !safety.ready() || pending.deadline() < SystemClock.elapsedRealtime()
-                || !pending.tabId().equals(snapshot.tabId()) || !Objects.equals(pending.workspaceUrl(), webView.getUrl())
-                || pending.document() != safety.documentEpoch()) return;
+        if (pending == null) return;
         int action = pending.action();
+        var decision = ownerAction.poll(actionTarget(action), options == null && activity.hasWindowFocus(),
+                !isWatchAction(action) || kit.watchPageVisible(), SystemClock.elapsedRealtime());
+        if (decision == MiniOwnerActionGate.Decision.WAIT) return;
+        cancelPendingAction();
+        if (decision != MiniOwnerActionGate.Decision.RUN) return;
         if (action == R.string.mini_host_send_tutor) authorizeContext("tutor", pending.context());
         else if (action == R.string.mini_host_send_notes) authorizeContext("notes", pending.context());
         else if (action == R.string.mini_host_open_adjacent) kit.openInSeparateWindow();
@@ -530,7 +577,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         closed = true;
         INSTALLED.remove(activity);
         clearContextConsent();
-        pendingAction = null;
+        cancelPendingAction();
         dismissOptions();
         safety.close();
         activity.unregisterReceiver(screenChanges);

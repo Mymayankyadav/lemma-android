@@ -35,6 +35,7 @@ public interface MiniBrowserKit extends AutoCloseable {
     boolean select(String tabId);
     boolean takeReturnedTab();
     boolean openInSeparateWindow();
+    default boolean watchPageVisible() { return false; }
     boolean attachWatchFromOwner();
     boolean resumeWatchFromOwner();
     void setObscured(boolean obscured);

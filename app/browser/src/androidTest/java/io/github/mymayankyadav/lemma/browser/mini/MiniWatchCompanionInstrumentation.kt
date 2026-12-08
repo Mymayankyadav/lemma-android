@@ -15,6 +15,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Attach
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
@@ -43,6 +44,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 /** Replaces only the Core transport and Watch test URL; Android, B39, Gecko, audit, and lease routing run normally. */
 internal object MiniWatchCompanionInstrumentation {
@@ -98,7 +100,7 @@ internal object MiniWatchCompanionInstrumentation {
                 tap(instrumentation, title)
                 expectRefusalSoon(::read, "owner input")
                 await(instrumentation, "Watch page did not regain focus after the owner's touch") { visible(activity, controller) }
-                ui(instrumentation) { check(adapter.resumeWatchFromOwner()) }
+                tapOwnerOptions(instrumentation, activity, controller, R.string.mini_host_resume_watch)
                 awaitRead(instrumentation, ::read, audits)
                 for ((event, suspend) in listOf<Pair<String, () -> Unit>>(
                     "bubble" to { check(adapter.show(Mode.BUBBLE, null)) },
@@ -121,6 +123,7 @@ internal object MiniWatchCompanionInstrumentation {
                     ui(instrumentation) { check(adapter.resumeWatchFromOwner()) }
                     awaitRead(instrumentation, ::read, audits)
                 }
+                assertShortFloatOptionsStart(instrumentation, activity, adapter, controller, fixture, gateway, live, audits)
             } finally {
                 ui(instrumentation) {
                     fixture.close()
@@ -128,6 +131,52 @@ internal object MiniWatchCompanionInstrumentation {
                 }
                 gecko(instrumentation) { runtime.webExtensionController.uninstall(extension) }
             }
+        }
+    }
+
+    private fun assertShortFloatOptionsStart(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
+        fixture: MiniWatchConnection, gateway: FixtureGateway, live: AtomicReference<Any>, audits: MutableList<Int>) {
+        val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
+        val savedHeight = ui(instrumentation) { workspace.layoutParams.height }
+        val previous = live.get()
+        val density = activity.resources.displayMetrics.density
+        try {
+            ui(instrumentation) {
+                fixture.end()
+                // Exercise a short native viewport without rotating the test Activity or replacing its session.
+                workspace.layoutParams = workspace.layoutParams.apply { height = minOf(workspace.height, (385 * density).roundToInt()) }
+                check(adapter.show(Mode.FLOAT, Size.LARGE))
+            }
+            await(instrumentation, "The short Floating Large page did not settle") {
+                visible(activity, controller) && !fixture.ownsSession(gateway.permit.session()) &&
+                    B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getWatchAttached") == false
+            }
+            ui(instrumentation) {
+                val viewport = screenBounds(adapter.view())
+                val card = screenBounds(field(adapter.view(), "card") as View)
+                val anchor = workspace.options()
+                val bounds = screenBounds(anchor)
+                val space = (48 * density).roundToInt() + (4 * density).roundToInt()
+                check(card.top - viewport.top < space && viewport.bottom - card.bottom < space) {
+                    "The fixture did not constrain the above-card and below-card Options placements"
+                }
+                check(anchor.isShown && bounds.width() >= (48 * density).roundToInt() &&
+                    bounds.height() >= (48 * density).roundToInt() && viewport.contains(bounds)) {
+                    "Options has no usable touch target in the short Floating Large viewport"
+                }
+            }
+            val before = ui(instrumentation) { audits.size }
+            tapOwnerOptions(instrumentation, activity, controller, R.string.mini_host_start_watch)
+            await(instrumentation, "The short-window Options Watch tap never started its authorized session") {
+                fixture.ownsSession(gateway.permit.session()) && live.get() !== previous
+            }
+            val read = ui(instrumentation) { B39.readWatch(checkNotNull(live.get())) }.get(5, TimeUnit.SECONDS).getJSONArray("items")
+            val names = (0 until read.length()).map { read.getJSONObject(it).optString("name") }
+            check(names.containsAll(listOf("Fixture heading", "Fixture link")))
+            ui(instrumentation) { check(audits.size > before && audits.last() == 2) }
+        } finally {
+            ui(instrumentation) { workspace.layoutParams = workspace.layoutParams.apply { height = savedHeight } }
         }
     }
 
@@ -352,6 +401,32 @@ internal object MiniWatchCompanionInstrumentation {
         tap(instrumentation, button)
     }
 
+    private fun tapOwnerOptions(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                controller: Any, label: Int) {
+        val anchor = awaitValue(instrumentation, "The native Options button was absent") {
+            (activity.web.parent as MiniBrowserWorkspace).options().takeIf { it.isShown && it.width > 0 }
+        }
+        tap(instrumentation, anchor)
+        await(instrumentation, "The Options popup did not withdraw B39 page visibility") {
+            !activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == false
+        }
+        val text = activity.getString(label)
+        val automation = instrumentation.uiAutomation
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val node = automation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
+                ?.firstOrNull { it.text?.toString() == text && it.isEnabled }
+            val bounds = Rect()
+            node?.getBoundsInScreen(bounds)
+            if (!bounds.isEmpty) {
+                tap(instrumentation, bounds)
+                return
+            }
+            SystemClock.sleep(50)
+        }
+        error("The real native Options popup did not show $text")
+    }
+
     private fun View.findButtons(label: String): List<Button> = when {
         this is Button && text.toString() == label -> listOf(this)
         this is ViewGroup -> (0 until childCount).flatMap { getChildAt(it).findButtons(label) }
@@ -367,6 +442,16 @@ internal object MiniWatchCompanionInstrumentation {
                 area.offset(position[0], position[1])
             }
         }
+        tap(instrumentation, rect)
+    }
+
+    private fun screenBounds(view: View): Rect {
+        val position = IntArray(2)
+        view.getLocationOnScreen(position)
+        return Rect(position[0], position[1], position[0] + view.width, position[1] + view.height)
+    }
+
+    private fun tap(instrumentation: Instrumentation, rect: Rect) {
         val started = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(started, SystemClock.uptimeMillis(), action, rect.exactCenterX(), rect.exactCenterY(), 0)

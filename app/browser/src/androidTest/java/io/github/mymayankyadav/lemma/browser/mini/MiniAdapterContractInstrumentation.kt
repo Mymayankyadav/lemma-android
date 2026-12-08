@@ -4,11 +4,15 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
 import android.os.SystemClock
+import android.view.KeyEvent
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import org.json.JSONObject
+import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.ManualTabView
 import org.mozilla.geckoview.GeckoView
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /** Exercises the bridge's native entry and observable state against the actual B39 adapter. */
@@ -18,6 +22,7 @@ internal object MiniAdapterContractInstrumentation {
         await(instrumentation, "The workspace did not become available for bridge calls") { activity.hasWindowFocus() }
         opensInternationalizedAddress(instrumentation, activity, adapter)
         closesOneTabFullWindow(instrumentation, activity, adapter, controller)
+        backReturnsTheAcceptedTabBeforeFullShellMount(instrumentation, activity, adapter, controller)
     }
 
     private fun opensInternationalizedAddress(instrumentation: Instrumentation,
@@ -86,6 +91,50 @@ internal object MiniAdapterContractInstrumentation {
             instrumentation.waitForIdleSync()
         }
         await(instrumentation, "The workspace did not regain focus after the full-browser fixture") { activity.hasWindowFocus() }
+    }
+
+    private fun backReturnsTheAcceptedTabBeforeFullShellMount(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any) {
+        val transition = InstalledDriveRuntime::class.java.getDeclaredField("transition").apply { isAccessible = true }
+        val existing = ui(instrumentation) { transition.get(InstalledDriveRuntime) as CompletableFuture<*> }
+        existing.get(10, TimeUnit.SECONDS)
+        val held = CompletableFuture<Unit>()
+        val id = ui(instrumentation) {
+            B39.call(controller, "returnTabsToFull")
+            checkNotNull(adapter.open("https://example.invalid/a24-pending-full-back", Mode.FLOAT))
+        }
+        val miniView = ui(instrumentation) { B39.call(adapter.view(), "getGeckoView") as GeckoView }
+        val original = ui(instrumentation) { checkNotNull(miniView.session) }
+        val originalFullView = ui(instrumentation) { checkNotNull(PersonalBrowserSession.registry(activity).knownPage(id)).fullView }
+        val monitor = instrumentation.addMonitor(BrowserActivity::class.java.name, null, false)
+        var receiver: Activity? = null
+        try {
+            ui(instrumentation) {
+                check((transition.get(InstalledDriveRuntime) as CompletableFuture<*>).isDone)
+                transition.set(InstalledDriveRuntime, held)
+                check(adapter.show(Mode.FULL, null)) { "The Personal tab was not handed to the full browser" }
+            }
+            val full = checkNotNull(instrumentation.waitForMonitorWithTimeout(monitor, 10_000)) {
+                "The receiving BrowserActivity did not launch"
+            }
+            receiver = full
+            val shell = full.javaClass.getDeclaredField("browser").apply { isAccessible = true }
+            val incoming = full.javaClass.getDeclaredField("incomingPersonalTab").apply { isAccessible = true }
+            await(instrumentation, "The receiving Activity never accepted the handoff with its shell pending") {
+                full.hasWindowFocus() && incoming.get(full) == id && shell.get(full) == null && originalFullView.session === original
+            }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            await(instrumentation, "Back did not return the original Personal tab before the full shell was available") {
+                val snapshot = checkNotNull(B39.call(controller, "getSnapshot"))
+                activity.hasWindowFocus() && B39.call(snapshot, "getSelectedTabId") == id && miniView.session === original &&
+                    originalFullView.session == null && shell.get(full) == null && !held.isDone
+            }
+        } finally {
+            held.complete(Unit)
+            receiver?.let { full -> ui(instrumentation, full::finish) }
+            instrumentation.removeMonitor(monitor)
+            instrumentation.waitForIdleSync()
+        }
     }
 
     private fun await(instrumentation: Instrumentation, failure: String, predicate: () -> Boolean) {

@@ -1,8 +1,6 @@
 'use strict';
 (() => {
-  if (window !== window.top) return;
-
-  // The native host admits this exact Personal session and document before reading media state.
+  // The native host admits this frame under the current top-level Personal document before reading media state.
   const events = ['playing', 'pause', 'ended', 'loadeddata', 'loadedmetadata', 'resize', 'emptied', 'waiting', 'seeking', 'seeked'];
   let port;
   let observing = false;

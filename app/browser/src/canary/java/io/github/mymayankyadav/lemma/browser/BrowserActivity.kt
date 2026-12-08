@@ -108,8 +108,8 @@ class BrowserActivity : Activity() {
         val transferred = PersonalBrowserSession.takeFull(intent)
         if (transferred != null || PersonalBrowserSession.enabled(this)) {
             personalTabs = PersonalBrowserSession.registry(this)
-            incomingPersonalTab = transferred
-            if (savedInstanceState?.getBoolean(RETURN_TO_MINI) == true) setFromMini(true)
+            incomingPersonalTab = transferred ?: savedInstanceState?.getString(MINI_RETURN_TAB)
+            if (incomingPersonalTab != null || savedInstanceState?.getBoolean(RETURN_TO_MINI) == true) enableMiniBack()
             PersonalBrowserSession.parksMiniForFull()
         }
 
@@ -163,9 +163,10 @@ class BrowserActivity : Activity() {
         if (personalTabs != null) {
             val incoming = PersonalBrowserSession.takeFull(intent)
             if (incoming != null) {
+                incomingPersonalTab = incoming
+                enableMiniBack()
                 PersonalBrowserSession.parksMiniForFull()
                 pane.ownerTookOver()
-                incomingPersonalTab = incoming
                 openIncomingTab()
             }
         }
@@ -233,13 +234,14 @@ class BrowserActivity : Activity() {
             return true
         }
         if (!fromMini || openingGuard || guarded != null) return false
-        val id = browser?.selectedOrdinaryTabId() ?: return false
+        val id = incomingPersonalTab ?: browser?.selectedOrdinaryTabId() ?: return false
         return returnToMini(id)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(RETURN_TO_MINI, fromMini)
+        if (fromMini) outState.putString(MINI_RETURN_TAB, incomingPersonalTab ?: browser?.selectedOrdinaryTabId())
     }
 
     override fun onDestroy() {
@@ -309,13 +311,12 @@ class BrowserActivity : Activity() {
         if (openingGuard || mounting != null || parkedBrowser != null) return
         val id = incomingPersonalTab ?: return
         val shell = browser ?: return
-        incomingPersonalTab = null
-        if (shell.selectSharedTab(id)) setFromMini(true)
+        if (shell.selectSharedTab(id)) incomingPersonalTab = null
     }
 
-    private fun setFromMini(value: Boolean) {
-        fromMini = value
-        if (value && miniBack == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun enableMiniBack() {
+        fromMini = true
+        if (miniBack == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val dispatcher = onBackInvokedDispatcher
             val callback = android.window.OnBackInvokedCallback { if (!handleBrowserBack()) finish() }
             dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
@@ -324,13 +325,15 @@ class BrowserActivity : Activity() {
     }
 
     private fun returnToMini(id: String): Boolean {
-        if (destroyed || openingGuard || guarded != null) return false
-        val shell = browser ?: return false
-        shell.prepareMiniTransfer(id)
+        if (destroyed || isFinishing || openingGuard || guarded != null) return false
+        val shell = browser
+        if (shell == null && incomingPersonalTab != id) return false
+        shell?.prepareMiniTransfer(id)
         if (!PersonalBrowserSession.returnWorkspace(this, id)) {
-            shell.refreshSharedTabs()
+            shell?.refreshSharedTabs()
             return false
         }
+        incomingPersonalTab = null
         finish()
         return true
     }
@@ -559,6 +562,7 @@ class BrowserActivity : Activity() {
     companion object {
         private const val START_PAGE = "about:blank"
         private const val RETURN_TO_MINI = "return-to-mini"
+        private const val MINI_RETURN_TAB = "mini-return-tab"
 
         @JvmStatic
         fun isAvailable(context: Context): Boolean = BrowserEntry.isAvailable(context)

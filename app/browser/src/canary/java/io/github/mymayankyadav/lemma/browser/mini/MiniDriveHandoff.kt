@@ -75,6 +75,7 @@ internal class MiniDriveHandoff(
         if (closed || taskId.isBlank() || taskId != selectedTab() || prompt != null || requestInFlight || drive != null ||
             Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val startAddress = SessionPage.selected(address())?.toASCIIString() ?: return
+        if (MiniDriveAddress.forGuardedEntry(startAddress) == null) return
         val target = target() ?: return
         // PopupWindow dismisses synchronously; Activity focus and B39's pre-draw state return later.
         afterOwnerFocus(target) { showPrompt(target, startAddress) }
@@ -171,7 +172,10 @@ internal class MiniDriveHandoff(
                     lease = grant.connect()
                     check(grant.current() && ownerPresent() && expectedTarget == target())
                     ui.postDelayed(expire, Duration.between(Instant.now(), grant.expires).toMillis().coerceAtLeast(0))
-                    drive = GuardedDriveEntry.open(activity, startAddress, grant.policy, grant.audit) {
+                    // Keep authorization and stale-page checks bound to the exact selected page,
+                    // but pass the fragment-free canonical network URL required by the guard.
+                    val networkAddress = checkNotNull(MiniDriveAddress.forGuardedEntry(startAddress))
+                    drive = GuardedDriveEntry.open(activity, networkAddress, grant.policy, grant.audit) {
                         if (approved === grant) stop()
                     }
                 } catch (_: RuntimeException) {

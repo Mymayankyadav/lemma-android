@@ -144,6 +144,17 @@ public final class MiniBrowserHostStateTest {
     }
 
     @Test
+    public void shortFloatingLargeWindowKeepsOptionsInBoundsAndClearOfCapture() {
+        // The Large kit card has 16px margins and is 268px high in a 300px usable window.
+        var card = new MiniBrowserHostLayout.Frame(16, 16, 524, 284);
+        var capture = new MiniBrowserHostLayout.Frame(475, 176, 523, 224);
+        var placement = MiniBrowserHostLayout.floatingOptions(card, capture, 540, 300, 48, 4);
+        assertEquals(new MiniBrowserHostLayout.Frame(16, 184, 64, 232), placement);
+        assertTrue(placement.fits(540, 300));
+        assertFalse(placement.intersects(capture));
+    }
+
+    @Test
     public void pictureInPictureRemovesTheWorkspaceAndInsetClampNeverUsesNegativeSizes() {
         var browser = MiniBrowserHostLayout.browser(320, 160, 8, 24, 8, 24, 56, true);
         assertEquals(new MiniBrowserHostLayout.Frame(0, 0, 320, 160), browser);

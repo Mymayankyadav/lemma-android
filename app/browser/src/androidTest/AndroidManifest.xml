@@ -5,6 +5,7 @@
         <activity
             android:name="io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation$FixtureActivity"
             android:exported="false"
+            android:launchMode="singleTask"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <activity
             android:name="io.github.mymayankyadav.lemma.browser.session.fixture.BrowserSessionPresetInstrumentation$FixtureActivity"

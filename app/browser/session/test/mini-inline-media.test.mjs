@@ -58,10 +58,9 @@ function mediaDocument({ topLevel = true } = {}) {
 const inline = () => ({ paused: false, ended: false, seeking: false, readyState: 3, videoWidth: 96,
   videoHeight: 54, getClientRects: () => [{}] });
 
-test('the observer excludes private tabs and subframes and waits for a native document grant', () => {
+test('the observer excludes private tabs and waits for a native document grant in each frame', () => {
   assert.equal(manifest.incognito, 'not_allowed');
-  assert.ok(manifest.content_scripts.every(entry => entry.all_frames === false));
-  assert.equal(mediaDocument({ topLevel: false }).ports.length, 0);
+  assert.ok(manifest.content_scripts.every(entry => entry.all_frames === true));
   const page = mediaDocument();
   assert.equal(page.ports.length, 1);
   page.videos([inline()]);
@@ -69,6 +68,23 @@ test('the observer excludes private tabs and subframes and waits for a native do
   assert.equal(page.samples(), 0);
   page.ports[0].receive({ type: 'observe' });
   assert.deepEqual(page.ports[0].out, ['1']);
+});
+
+test('an embedded frame reports its own decoded playback only until its native port retires', () => {
+  const frame = mediaDocument({ topLevel: false });
+  const [port] = frame.ports;
+  const video = inline();
+  frame.videos([video]);
+  frame.document.dispatchEvent(new Event('playing'));
+  assert.equal(frame.samples(), 0);
+  assert.deepEqual(port.out, []);
+  port.receive({ type: 'observe' });
+  assert.deepEqual(port.out, ['1']);
+  port.receive({ type: 'close' });
+  video.paused = true;
+  frame.document.dispatchEvent(new Event('pause'));
+  assert.deepEqual(port.out, ['1']);
+  assert.equal(frame.samples(), 1);
 });
 
 test('the only message is a changed boolean for current, displayed video with decoded frames', () => {

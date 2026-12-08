@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.PopupWindow
 import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
+import org.json.JSONArray
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.guard.AuditDestination
 import org.lemma.browser.guard.DrivePolicy
@@ -62,6 +63,7 @@ object MiniKitInstrumentation {
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+            MiniCompanionDraftInstrumentation.run(instrumentation, activity, adapter, controller)
             MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
         } finally {
             ui(instrumentation, activity::finish)
@@ -157,7 +159,7 @@ object MiniKitInstrumentation {
         val requests = AtomicInteger()
         val wasSecure = ui(instrumentation) { activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0 }
         ui(instrumentation) { activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
-        val target = "https://example.invalid/a24-drive"
+        val target = "https://example.invalid:443/a24-drive?source=mini#reference"
         val tab = ui(instrumentation) { checkNotNull(adapter.open(target, Mode.FLOAT)) }
         val originalSession = ui(instrumentation) { checkNotNull((B39.call(adapter.view(), "getGeckoView") as GeckoView).session) }
         try {
@@ -172,28 +174,16 @@ object MiniKitInstrumentation {
                 authorizer.set(handoff, MiniDriveHandoff.Authorizer { task ->
                     check(task == "Find the public fixture")
                     requests.incrementAndGet()
-                    CompletableFuture.completedFuture(MiniDriveHandoff.Approved(target, Instant.now().plusSeconds(60),
+                    val selected = checkNotNull(PersonalBrowserSession.registry(activity).knownPage(tab)?.address)
+                    check(selected.endsWith("#reference")) { "The Drive regression lost its selected page fragment" }
+                    CompletableFuture.completedFuture(MiniDriveHandoff.Approved(selected, Instant.now().plusSeconds(60),
                         policy, AuditDestination("fixture-mini-drive", NetworkAudit {}), authorized::get,
                         { AutoCloseable {} }, { authorized.set(false) }))
                 })
             }
-            await(instrumentation, "The mini page never became interactive before its Drive menu") {
-                true.takeIf { activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true }
-            }
-            tapDriveView(instrumentation, ui(instrumentation) { declared(adapter.view(), "menu") as View })
-            val item = await(instrumentation, "The shipped Let Claude drive menu item did not appear") {
-                val menu = declared(adapter.view(), "menus") ?: return@await null
-                val popup = declared(menu, "popup") as? PopupWindow ?: return@await null
-                val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
-                check(label != 0)
-                findDriveView(popup.contentView) { it is TextView && it.text.toString() == activity.getString(label) }
-            }
-            ui(instrumentation) { item.requestRectangleOnScreen(Rect(0, 0, item.width, item.height), true) }
-            instrumentation.waitForIdleSync()
-            tapDriveView(instrumentation, item)
-            val dialog = await(instrumentation, "The real menu tap was lost before the owner Drive prompt") {
-                (declared(handoff, "prompt") as? AlertDialog)?.takeIf { it.isShowing }
-            }
+            val obscuredPrompt = openDrivePrompt(instrumentation, activity, adapter, controller, handoff)
+            drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
+            val dialog = openDrivePrompt(instrumentation, activity, adapter, controller, handoff)
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
                 check(dialog.window!!.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0) {
@@ -232,6 +222,56 @@ object MiniKitInstrumentation {
         }
     }
 
+    private fun openDrivePrompt(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
+        handoff: MiniDriveHandoff): AlertDialog {
+        await(instrumentation, "The mini page never became interactive before its Drive menu") {
+            true.takeIf { activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true }
+        }
+        tapDriveView(instrumentation, ui(instrumentation) { declared(adapter.view(), "menu") as View })
+        val item = await(instrumentation, "The shipped Let Claude drive menu item did not appear") {
+            val menu = declared(adapter.view(), "menus") ?: return@await null
+            val popup = declared(menu, "popup") as? PopupWindow ?: return@await null
+            val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
+            check(label != 0)
+            findDriveView(popup.contentView) { it is TextView && it.text.toString() == activity.getString(label) }
+        }
+        ui(instrumentation) { item.requestRectangleOnScreen(Rect(0, 0, item.width, item.height), true) }
+        instrumentation.waitForIdleSync()
+        tapDriveView(instrumentation, item)
+        return await(instrumentation, "The real menu tap was lost before the owner Drive prompt") {
+            (declared(handoff, "prompt") as? AlertDialog)?.takeIf { it.isShowing }
+        }
+    }
+
+    private fun drivePromptYieldsToWorkspaceSheet(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, handoff: MiniDriveHandoff, prompt: AlertDialog) {
+        workspaceScript(instrumentation, activity, "document.getElementById('approval').showModal()")
+        await(instrumentation, "The mini Drive prompt covered a newly opened workspace approval") {
+            true.takeIf { !prompt.isShowing }
+        }
+        ui(instrumentation) { check(declared(handoff, "pendingAction") == null) { "Obscuration left a deferred Drive tap armed" } }
+        check(workspaceScript(instrumentation, activity, "document.getElementById('approval').open") == "true")
+        val fractions = JSONArray(workspaceScript(instrumentation, activity,
+            "(() => { const r=document.getElementById('approve').getBoundingClientRect(); return [(r.left+r.width/2)/innerWidth,(r.top+r.height/2)/innerHeight]; })()"))
+        val point = ui(instrumentation) {
+            val screen = IntArray(2).also(activity.web::getLocationOnScreen)
+            floatArrayOf(screen[0] + (fractions.getDouble(0) * activity.web.width).toFloat(),
+                screen[1] + (fractions.getDouble(1) * activity.web.height).toFloat())
+        }
+        tapDrivePoint(instrumentation, point)
+        await(instrumentation, "The real approval button did not receive input after the mini prompt yielded") {
+            true.takeIf { activity.web.title == "Approval tapped" }
+        }
+    }
+
+    private fun workspaceScript(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, script: String): String {
+        val reply = CompletableFuture<String>()
+        ui(instrumentation) { activity.web.evaluateJavascript(script, reply::complete) }
+        return reply.get(5, TimeUnit.SECONDS)
+    }
+
     private fun findDriveView(root: View, predicate: (View) -> Boolean): View? {
         if (predicate(root)) return root
         if (root is ViewGroup) for (index in 0 until root.childCount) {
@@ -248,6 +288,10 @@ object MiniKitInstrumentation {
             val screen = IntArray(2).also(view::getLocationOnScreen)
             floatArrayOf(screen[0] + view.width / 2f, screen[1] + view.height / 2f)
         }
+        tapDrivePoint(instrumentation, point)
+    }
+
+    private fun tapDrivePoint(instrumentation: Instrumentation, point: FloatArray) {
         val down = SystemClock.uptimeMillis()
         listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
             val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, point[0], point[1], 0)
