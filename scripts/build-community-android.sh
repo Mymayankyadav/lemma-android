@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: bash scripts/build-community-android.sh <output.apk> [--canary] [--checks]" >&2
+  echo "Usage: bash scripts/build-community-android.sh <output.apk> [--canary | --release] [--checks]" >&2
   exit 2
 }
 
@@ -10,10 +10,12 @@ usage() {
 output_arg=$1
 shift
 canary=false
+release=false
 checks=false
 for option in "$@"; do
   case "$option" in
-    --canary) [[ $canary == false ]] || usage; canary=true ;;
+    --canary) [[ $canary == false && $release == false ]] || usage; canary=true ;;
+    --release) [[ $canary == false && $release == false ]] || usage; release=true ;;
     --checks) [[ $checks == false ]] || usage; checks=true ;;
     *) usage ;;
   esac
@@ -22,23 +24,62 @@ done
 variant=CommunityDebug
 reports_variant=communityDebug
 apk_path=community/debug/app-community-debug.apk
+signing_target=
+production_digest=fcd9af06d1e48061346f73a6009f6ef8f127c46a667e0e8f80414e38236b5196
 if [[ $canary == true ]]; then
+  variant=CanaryRelease
+  reports_variant=canaryRelease
+  apk_path=canary/release/app-canary-release.apk
+  signing_target=Canary
+elif [[ $release == true ]]; then
+  variant=CommunityRelease
+  reports_variant=communityRelease
+  apk_path=community/release/app-community-release.apk
+  signing_target='Community release'
+fi
+
+if [[ -n $signing_target ]]; then
   missing=()
   for name in ANDROID_KEYSTORE_FILE ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
     [[ -n ${!name:-} ]] || missing+=("$name")
   done
   if ((${#missing[@]})); then
-    printf 'Canary signing requires %s\n' "${missing[@]}" >&2
+    for name in "${missing[@]}"; do
+      printf '%s signing requires %s\n' "$signing_target" "$name" >&2
+    done
     exit 2
   fi
   if [[ ! ${GITHUB_RUN_NUMBER:-} =~ ^0*[1-9][0-9]*$ ]]; then
-    echo 'GITHUB_RUN_NUMBER must be a positive integer for canary builds' >&2
+    printf 'GITHUB_RUN_NUMBER must be a positive integer for %s builds\n' "${signing_target,,}" >&2
     exit 2
   fi
   if [[ ! -f $ANDROID_KEYSTORE_FILE || ! -r $ANDROID_KEYSTORE_FILE ]]; then
     echo 'ANDROID_KEYSTORE_FILE must be a readable keystore file' >&2
     exit 2
   fi
+  signing_file=$(realpath -e -- "$ANDROID_KEYSTORE_FILE")
+  signing_store_password=$ANDROID_KEYSTORE_PASSWORD
+  signing_alias=$ANDROID_KEY_ALIAS
+  signing_key_password=$ANDROID_KEY_PASSWORD
+fi
+# Pass signing credentials only to tools that need them. The debug checks assemble an unsigned release.
+unset ANDROID_KEYSTORE_FILE ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+
+if [[ -n $signing_target ]]; then
+  if ! expected_digest=$(
+    ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
+      "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -exportcert -keystore "$signing_file" \
+      -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$signing_alias" | sha256sum
+  ); then
+    printf 'Could not read the requested %s signing certificate\n' "${signing_target,,}" >&2
+    exit 1
+  fi
+  expected_digest=${expected_digest%% *}
+  if [[ $release == true && $expected_digest != "$production_digest" ]]; then
+    echo 'Community release signing certificate does not match the pinned production certificate' >&2
+    exit 1
+  fi
+
   sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
   apksigner=
   if [[ -n $sdk ]]; then
@@ -50,29 +91,9 @@ if [[ $canary == true ]]; then
     done < <(printf '%s\0' "$sdk"/build-tools/*/apksigner | sort -zVr)
   fi
   if [[ -z $apksigner ]] && ! apksigner=$(command -v apksigner); then
-    echo 'Canary verification requires apksigner from the Android SDK build-tools' >&2
+    printf '%s verification requires apksigner from the Android SDK build-tools\n' "$signing_target" >&2
     exit 2
   fi
-
-  signing_file=$(realpath -e -- "$ANDROID_KEYSTORE_FILE")
-  signing_store_password=$ANDROID_KEYSTORE_PASSWORD
-  signing_alias=$ANDROID_KEY_ALIAS
-  signing_key_password=$ANDROID_KEY_PASSWORD
-  # Pass signing credentials only to tools that need them.
-  unset ANDROID_KEYSTORE_FILE ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
-  if ! expected_digest=$(
-    ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
-      "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -exportcert -keystore "$signing_file" \
-      -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$signing_alias" | sha256sum
-  ); then
-    echo 'Could not read the requested canary signing certificate' >&2
-    exit 1
-  fi
-  expected_digest=${expected_digest%% *}
-
-  variant=CanaryRelease
-  reports_variant=canaryRelease
-  apk_path=canary/release/app-canary-release.apk
 fi
 
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
@@ -123,9 +144,12 @@ fi
     fi
     tasks+=(:health:testDebugUnitTest :health:lintDebug :usage:testDebugUnitTest :usage:lintDebug
       :mail:testDebugUnitTest :mail:lintDebug)
+    if [[ -z $signing_target ]]; then
+      tasks+=(:app:assembleCommunityRelease)
+    fi
   fi
   tasks+=(":app:assemble${variant}")
-  if [[ $canary == true ]]; then
+  if [[ -n $signing_target ]]; then
     ANDROID_KEYSTORE_FILE="$signing_file" ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
       ANDROID_KEY_ALIAS="$signing_alias" ANDROID_KEY_PASSWORD="$signing_key_password" \
       GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" ./gradlew --no-daemon "${tasks[@]}"
@@ -135,11 +159,23 @@ fi
 )
 
 apk="$stage/android/app/build/outputs/apk/$apk_path"
-if [[ $canary == true ]]; then
+if [[ -n $signing_target ]]; then
   if ! verification=$("$apksigner" verify --print-certs "$apk"); then
-    echo 'Canary APK signature verification failed' >&2
+    printf '%s APK signature verification failed\n' "$signing_target" >&2
     exit 1
   fi
+fi
+if [[ $release == true ]]; then
+  # Keep one entry per APK signer. A source stamp certificate is separate from APK signing.
+  mapfile -t signer_digests < <(
+    sed -nE '/^Source Stamp Signer[: ]/d; s/^.+ certificate SHA-256 digest: (.*)$/\1/p' <<< "$verification"
+  )
+  if [[ ${#signer_digests[@]} != 1 || ${signer_digests[0],,} != "$production_digest" ]]; then
+    echo 'Community release APK must have exactly one signer with the pinned production certificate' >&2
+    exit 1
+  fi
+  printf 'Signer #1 certificate SHA-256 digest: %s\n' "$production_digest"
+elif [[ $canary == true ]]; then
   # apksigner prints each signing certificate as "<signer> certificate DN: …" and "<signer> certificate SHA-256 digest: …".
   # Build-tools 36 and earlier name the signer "Signer #1"; build-tools 37 names it by scheme ("V3.0 Signer:",
   # "V2 Signer #2:", "V3.1 Signer …"). Read every signer line in either form: the APK passes only when no signer is a
