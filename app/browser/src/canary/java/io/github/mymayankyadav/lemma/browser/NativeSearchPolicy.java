@@ -16,13 +16,14 @@ final class NativeSearchPolicy {
     private static final Pattern NUMERIC_CODE = Pattern.compile("\\s*(?:\\p{Nd}" + DIGIT_SEPARATOR + "){4,}\\s*");
     private static final Pattern GROUPED_NUMBER = Pattern.compile("(?:\\p{Nd}" + DIGIT_SEPARATOR + "){4}");
     private static final String SECRET_LABEL =
-            "\\b(?:otp|pin|passcode|cv[cv]|2fa|mfa|one[ -]time(?: code| password)?|"
-                    + "(?:verification|security|auth(?:entication)?|log[ -]?in|sign[ -]?in)\\s+code|"
+            "\\b(?:otp|pin|pass[ _-]?code|cv[cv]|2fa|mfa|one[ -]time(?: code| password)?|"
+                    + "(?:verification|security|auth(?:entication|orization)?|sms|log[ -]?in|sign[ -]?in)[\\s_-]+code|"
                     + "(?:credit|debit) card|card number)(?!\\p{L})";
     // Explicit code labels are withheld even when the value is alphabetic, rather than requiring a digit.
     private static final Pattern LABELED_CODE = Pattern.compile(SECRET_LABEL, Pattern.CASE_INSENSITIVE);
     private static final Pattern CREDENTIAL = Pattern.compile(
-            "(?:\\b(?:password|passphrase|token|api[ _-]?key)\\s*[:=]\\s*\\S+|"
+            "(?:\\b(?:password|passphrase|(?:access[ _-]|refresh[ _-]|id[ _-]|session[ _-])?token|"
+                    + "api[ _-]?key)\\s*[:=]\\s*\\S+|"
                     + "(?:https?:)?//[^/\\s?]+@)", Pattern.CASE_INSENSITIVE);
 
     private NativeSearchPolicy() {}

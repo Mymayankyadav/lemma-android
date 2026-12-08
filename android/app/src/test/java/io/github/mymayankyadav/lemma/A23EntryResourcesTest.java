@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
@@ -109,7 +110,8 @@ public final class A23EntryResourcesTest {
     }
 
     private JSONObject contract() throws Exception {
-        return new JSONObject(Files.readString(checkout.resolve("bridge/contract/a23-search.json")));
+        byte[] fixture = Files.readAllBytes(checkout.resolve("bridge/contract/a23-search.json"));
+        return new JSONObject(new String(fixture, StandardCharsets.UTF_8));
     }
 
     private Document xml(String relativePath) throws Exception {

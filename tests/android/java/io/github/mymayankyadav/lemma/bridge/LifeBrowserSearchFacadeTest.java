@@ -11,6 +11,7 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -30,8 +31,9 @@ import org.junit.Test;
 
 public final class LifeBrowserSearchFacadeTest {
     @Test public void executesEveryA23WireFixtureThroughTheInstalledPromiseMethods() throws Exception {
-        JSONObject contract = new JSONObject(Files.readString(Path.of(System.getProperty("lemma.checkout"),
-            "bridge", "contract", "a23-search.json")));
+        byte[] fixtureBytes = Files.readAllBytes(Path.of(System.getProperty("lemma.checkout"),
+            "bridge", "contract", "a23-search.json"));
+        JSONObject contract = new JSONObject(new String(fixtureBytes, StandardCharsets.UTF_8));
         assertEquals(contract.getString("plugin"), LifeBridgeFacade.class.getAnnotation(CapacitorPlugin.class).name());
         assertEquals(contract.getInt("bridgeVersion"), LifeBridgeFacade.BRIDGE_VERSION);
         Set<String> covered = new HashSet<>();

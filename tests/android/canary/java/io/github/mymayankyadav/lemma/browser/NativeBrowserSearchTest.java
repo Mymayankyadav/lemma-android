@@ -72,9 +72,20 @@ public class NativeBrowserSearchTest {
     @Test
     public void explicitlyLabeledAlphabeticCodesCannotConstructARequest() {
         for (String secret : new String[] {"OTP: KQZMND", "Your OTP is KQZMND", "KQZMND is your OTP",
-                "Verification code:\nKQZMND", "PIN=QKZ", "passcode: ALPHABET"}) {
+                "Verification code:\nKQZMND", "PIN=QKZ", "passcode: ALPHABET", "Verification-code: KQZMND",
+                "Your SMS code is QKZ", "pass code: ALPHABET", "Authorization code: QKZ"}) {
             assertNull(secret, NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", secret));
         }
+    }
+
+    @Test
+    public void pastedTokenParametersCannotConstructARequest() {
+        for (String query : new String[] {"https://example.test/callback#access_token=fixtureword",
+                "https://example.test/callback?id_token=fixtureid", "refresh_token=fixturerefresh",
+                "session-token: fixturesession"}) {
+            assertNull(query, NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", query));
+        }
+        assertNotNull(NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", "how verification codes work"));
     }
 
     @Test

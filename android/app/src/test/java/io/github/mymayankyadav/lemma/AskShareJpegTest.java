@@ -1,27 +1,21 @@
 package io.github.mymayankyadav.lemma;
 
 import static org.junit.Assert.assertArrayEquals;
-import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import javax.imageio.ImageIO;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import org.junit.Test;
 
 public final class AskShareJpegTest {
     @Test public void removesFullExifAndGpsSegmentsWithoutChangingTheEncodedImage() throws Exception {
-        BufferedImage pixels = new BufferedImage(64, 48, BufferedImage.TYPE_INT_RGB);
-        pixels.setRGB(5, 9, 0xff00ff00);
-        ByteArrayOutputStream original = new ByteArrayOutputStream();
-        assertTrue(ImageIO.write(pixels, "jpeg", original));
-        byte[] baseline = original.toByteArray();
+        byte[] baseline = Files.readAllBytes(Path.of(System.getProperty("lemma.checkout"),
+            "tests", "android", "fixtures", "a23-baseline.jpg"));
 
         ByteArrayOutputStream annotated = new ByteArrayOutputStream();
         annotated.write(baseline, 0, 2);
@@ -32,9 +26,6 @@ public final class AskShareJpegTest {
         byte[] jpeg = AskShareJpeg.withoutApp1(annotated.toByteArray());
         assertArrayEquals(baseline, jpeg);
         assertSame(jpeg, AskShareJpeg.withoutApp1(jpeg));
-        BufferedImage preview = ImageIO.read(new ByteArrayInputStream(jpeg));
-        assertEquals(64, preview.getWidth());
-        assertEquals(48, preview.getHeight());
     }
 
     @Test public void rejectsTruncatedApp1BeforeImageData() {
