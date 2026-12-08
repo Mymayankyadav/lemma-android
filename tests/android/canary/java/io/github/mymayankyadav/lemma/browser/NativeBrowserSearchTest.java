@@ -30,6 +30,11 @@ public class NativeBrowserSearchTest {
         }
         assertTrue(NativeSearchPolicy.suggestionsEnabled(null));
         assertTrue(NativeSearchPolicy.suggestionsEnabled(true));
+        assertFalse(NativeSearchPolicy.suggestionsEnabled(true, false));
+        assertFalse(NativeSearchPolicy.suggestionsEnabled(false, true));
+        assertFalse(NativeSearchPolicy.suggestionsEnabled(null, false));
+        assertTrue(NativeSearchPolicy.suggestionsEnabled(true, true));
+        assertTrue(NativeSearchPolicy.suggestionsEnabled(true, null));
     }
 
     @Test
@@ -41,7 +46,7 @@ public class NativeBrowserSearchTest {
                 "123 456 7890", "1234", " "}) {
             assertNull(secret, NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", secret));
         }
-        assertNotNull(NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", "gardening in 2026"));
+        assertNotNull(NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", "gardening indoors"));
     }
 
     @Test
@@ -51,6 +56,17 @@ public class NativeBrowserSearchTest {
             assertNull(secret, NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", secret));
         }
         assertNotNull(NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", "how login codes work"));
+    }
+
+    @Test
+    public void codesBeforeLabelsAndEmbeddedDigitRunsCannotConstructARequest() {
+        for (String secret : new String[] {"1234 is your verification code", "1234 is your OTP",
+                "Use 12345 to sign in", "12 34 is your code", "١٢-٣٤ is your login code", "123 is the CVV",
+                "12 is the PIN", "plants for 2026"}) {
+            assertNull(secret, NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", secret));
+        }
+        // As in B28, four-digit years are deliberately suppressed along with possible verification codes.
+        assertNotNull(NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", "three indoor plants"));
     }
 
     @Test

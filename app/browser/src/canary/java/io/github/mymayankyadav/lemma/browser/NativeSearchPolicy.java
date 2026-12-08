@@ -11,13 +11,16 @@ import java.util.regex.Pattern;
 final class NativeSearchPolicy {
     private static final String DIGIT_SEPARATOR = "[\\s\\p{Z}\\p{Pd}._/]*+";
     private static final Pattern FORMATTING = Pattern.compile("\\p{Cf}");
-    private static final Pattern LONG_DIGITS = Pattern.compile("\\p{Nd}{6}");
+    // B28 suppresses four-digit runs anywhere in the query, including a code before its label.
+    private static final Pattern LONG_DIGITS = Pattern.compile("\\p{Nd}{4}");
     private static final Pattern NUMERIC_CODE = Pattern.compile("\\s*(?:\\p{Nd}" + DIGIT_SEPARATOR + "){4,}\\s*");
-    private static final Pattern GROUPED_NUMBER = Pattern.compile("(?:\\p{Nd}" + DIGIT_SEPARATOR + "){10}");
-    private static final Pattern LABELED_CODE = Pattern.compile(
+    private static final Pattern GROUPED_NUMBER = Pattern.compile("(?:\\p{Nd}" + DIGIT_SEPARATOR + "){4}");
+    private static final String SECRET_LABEL =
             "\\b(?:otp|pin|passcode|cv[cv]|2fa|mfa|one[ -]time(?: code| password)?|"
                     + "(?:verification|security|auth(?:entication)?|log[ -]?in|sign[ -]?in)\\s+code|"
-                    + "(?:credit|debit) card|card number)(?=[^\\p{L}])[\\s\\S]*\\p{Nd}", Pattern.CASE_INSENSITIVE);
+                    + "(?:credit|debit) card|card number)(?!\\p{L})";
+    private static final Pattern LABELED_CODE = Pattern.compile(
+            "(?:" + SECRET_LABEL + "[\\s\\S]*\\p{Nd}|\\p{Nd}[\\s\\S]*" + SECRET_LABEL + ")", Pattern.CASE_INSENSITIVE);
     private static final Pattern CREDENTIAL = Pattern.compile(
             "(?:\\b(?:password|passphrase|token|api[ _-]?key)\\s*[:=]\\s*\\S+|"
                     + "(?:https?:)?//[^/\\s?]+@)", Pattern.CASE_INSENSITIVE);
@@ -35,6 +38,11 @@ final class NativeSearchPolicy {
     static boolean suggestionsEnabled(Object value) {
         return value == null || Boolean.TRUE.equals(value) || Integer.valueOf(1).equals(value)
                 || "1".equals(value) || "on".equals(value) || "true".equals(value);
+    }
+
+    static boolean suggestionsEnabled(Object settingsValue, Object chromeValue) {
+        // B28 and B32 currently publish different storage keys. Either explicit opt-out wins.
+        return suggestionsEnabled(settingsValue) && (chromeValue == null || suggestionsEnabled(chromeValue));
     }
 
     private static boolean looksLikeSecret(String query) {

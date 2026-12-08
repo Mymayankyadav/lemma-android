@@ -15,12 +15,27 @@ import kotlin.coroutines.startCoroutine
 
 /** B28/B34 contracts used by the host while its Kit pin is on main. */
 internal object A23BrowserKitAdapter {
-    private enum class Scope { SEARCH_ENGINE }
+    // B28 PR #25 at 40b0c5a. Drop these declarations for its imports when the Kit pin moves.
+    private enum class SuggestionScope { ALL, CLIPBOARD, TABS, BOOKMARKS, HISTORY, LEMMA, MONEY, WEB, ANSWERS, ASK, COMMANDS }
 
     private interface SuggestionProvider {
         val id: String
-        val scope: Scope
-        suspend fun suggest(query: String, limit: Int): List<String>
+        val scope: SuggestionScope
+        suspend fun suggest(query: String, limit: Int): List<Suggestion>
+    }
+
+    private data class Suggestion(
+        val id: String, val title: String, val action: SuggestionAction, val subtitle: String? = null,
+        val score: Double = 0.0, val updatedAtMillis: Long? = null,
+    )
+
+    private sealed interface SuggestionAction {
+        data class Navigate(val address: String) : SuggestionAction
+        data class SwitchTab(val tabId: String, val address: String) : SuggestionAction
+        data class Search(val query: String) : SuggestionAction
+        data class Ask(val question: String) : SuggestionAction
+        data object SearchImage : SuggestionAction
+        data class Host(val open: () -> Unit) : SuggestionAction
     }
 
     // The B34 entry only opens a Hand-off draft. Its own Send control owns transport.
@@ -58,42 +73,57 @@ internal object A23BrowserKitAdapter {
     // These storage names and migrations are the B32 BrowserPreferences contract.
     private const val PREFERENCES = "browser_preferences"
     private const val PREFIX = "browser.preference."
+    private const val CHROME_PREFERENCES = "lemma.browser.chrome"
 
     fun suggestionsEnabled(context: Context): Boolean {
         val values = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).all
         val stored = values[PREFIX + "searchSuggestions"] ?: values["searchSuggestions"] ?: values["suggestionsEnabled"]
-        return NativeSearchPolicy.suggestionsEnabled(stored)
+        val chrome = context.getSharedPreferences(CHROME_PREFERENCES, Context.MODE_PRIVATE).all["search_suggestions"]
+        return NativeSearchPolicy.suggestionsEnabled(stored, chrome)
     }
 
     fun engineSuggestions(
         context: Context, query: String, limit: Int, budget: BrowserSearchBudget, reply: (Result<List<String>>) -> Unit,
     ) {
         val values = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).all
-        val stored = (values[PREFIX + "searchEngine"] ?: values["searchEngine"]) as? String
+        val chrome = context.getSharedPreferences(CHROME_PREFERENCES, Context.MODE_PRIVATE).all
+        val stored = (values[PREFIX + "searchEngine"] ?: values["searchEngine"] ?: chrome["search_engine"]) as? String
         val engine = stored?.trim()?.uppercase(Locale.ROOT) ?: "GOOGLE"
         val provider = EngineSuggestions(engine, budget) { suggestionsEnabled(context) }
-        suspend { provider.suggest(query, limit) }.startCoroutine(object : Continuation<List<String>> {
+        suspend { provider.suggest(query, limit) }.startCoroutine(object : Continuation<List<Suggestion>> {
             override val context = EmptyCoroutineContext
-            override fun resumeWith(result: Result<List<String>>) = reply(result)
+            override fun resumeWith(result: Result<List<Suggestion>>) = reply(result.map { rows ->
+                rows.mapNotNull { (it.action as? SuggestionAction.Search)?.query }
+            })
         })
     }
 
-    private class EngineSuggestions(
-        override val id: String, private val budget: BrowserSearchBudget, private val enabled: () -> Boolean,
-    ) : SuggestionProvider {
-        override val scope = Scope.SEARCH_ENGINE
+    @JvmStatic
+    fun parseSuggestions(body: String, limit: Int): List<String> {
+        val response = JSONArray(body)
+        val openSearch = response.optJSONArray(1)
+        val rows = openSearch ?: response
+        return (0 until rows.length()).asSequence()
+            .mapNotNull { index ->
+                if (openSearch != null) rows.opt(index) as? String else rows.optJSONObject(index)?.opt("phrase") as? String
+            }
+            .map { it.trim() }
+            .filter { it.length in 1..512 && it.none(Char::isISOControl) }
+            .distinct().take(limit.coerceAtLeast(0)).toList()
+    }
 
-        override suspend fun suggest(query: String, limit: Int): List<String> {
-            val address = NativeSearchPolicy.suggestionUri(true, enabled(), id, query) ?: return emptyList()
+    private class EngineSuggestions(
+        private val engine: String, private val budget: BrowserSearchBudget, private val enabled: () -> Boolean,
+    ) : SuggestionProvider {
+        override val id = "web"
+        override val scope = SuggestionScope.WEB
+
+        override suspend fun suggest(query: String, limit: Int): List<Suggestion> {
+            val address = NativeSearchPolicy.suggestionUri(true, enabled(), engine, query) ?: return emptyList()
             if (!mayFetch()) return emptyList()
             val body = request(address) ?: return emptyList()
             if (!mayFetch()) return emptyList()
-            val results = JSONArray(body).optJSONArray(1) ?: return emptyList()
-            return (0 until results.length()).asSequence()
-                .mapNotNull { results.opt(it) as? String }
-                .map { it.trim() }
-                .filter { it.length in 1..512 && it.none(Char::isISOControl) }
-                .distinct().take(limit).toList()
+            return parseSuggestions(body, limit).map { Suggestion(it, it, SuggestionAction.Search(it)) }
         }
 
         private fun mayFetch() = budget.canWork() && !Thread.currentThread().isInterrupted && enabled()
