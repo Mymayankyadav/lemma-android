@@ -23,9 +23,10 @@ public final class AskShareImageInstrumentation extends Instrumentation {
     @Override public void onStart() {
         Bundle result = new Bundle();
         try {
+            AskShareIntentInstrumentation.run();
             removesExifAndAppliesOrientation();
             boundsTheSizeOfNoisyImages();
-            result.putString(REPORT_KEY_STREAMRESULT, "A23_PASS JPEG bounds, EXIF and GPS removal\n");
+            result.putString(REPORT_KEY_STREAMRESULT, "A23_PASS Android share intents, JPEG bounds, EXIF and GPS removal\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A23_FAIL " + Log.getStackTraceString(failure));

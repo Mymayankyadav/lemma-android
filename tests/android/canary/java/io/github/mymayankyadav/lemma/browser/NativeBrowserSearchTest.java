@@ -45,6 +45,15 @@ public class NativeBrowserSearchTest {
     }
 
     @Test
+    public void shortLoginAndMultilineVerificationCodesCannotConstructARequest() {
+        for (String secret : new String[] {"Your login code is 1234", "Verification code:\n1234",
+                "Your sign-in code is 12 34", "Login\ncode:\n1234"}) {
+            assertNull(secret, NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", secret));
+        }
+        assertNotNull(NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", "how login codes work"));
+    }
+
+    @Test
     public void selectedEngineReceivesExactlyTheEncodedQuery() {
         var hosts = Map.of("GOOGLE", "www.google.com", "DUCKDUCKGO", "ac.duckduckgo.com",
                 "BING", "www.bing.com", "BRAVE", "search.brave.com", "ECOSIA", "ac.ecosia.org",

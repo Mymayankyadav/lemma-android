@@ -5,7 +5,6 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.core.InstalledDriveRuntime
@@ -139,15 +138,19 @@ object BrowserSearch {
     }
 
     @JvmStatic
-    fun openAskHandoff(context: Context, text: String?, sanitizedJpeg: ByteArray?): Boolean {
-        if (Looper.myLooper() != Looper.getMainLooper() || !isAvailable(context) || !A23BrowserKitAdapter.hasCompanion) return false
-        if ((text.isNullOrBlank() && sanitizedJpeg == null) || (text != null && text.length > 8_000)) return false
-        if (sanitizedJpeg != null && sanitizedJpeg.size !in 1..1_000_000) return false
-        val app = context.applicationContext
+    fun openAskHandoff(
+        context: Context, text: String?, sanitizedJpeg: ByteArray?, current: BooleanSupplier, delivered: Consumer<Boolean>,
+    ) {
+        if (Looper.myLooper() != Looper.getMainLooper() || !isAvailable(context) || !A23BrowserKitAdapter.hasCompanion
+            || !current.asBoolean || (text.isNullOrBlank() && sanitizedJpeg == null) || (text != null && text.length > 8_000)
+            || (sanitizedJpeg != null && sanitizedJpeg.size !in 1..1_000_000)) {
+            delivered.accept(false)
+            return
+        }
         val jpeg = sanitizedJpeg?.copyOf()
-        return stage(context, { true }, { failure ->
-            if (failure != null) Toast.makeText(app, R.string.lemma_browser_ask_handoff_unavailable, Toast.LENGTH_SHORT).show()
-        }) { shell -> A23BrowserKitAdapter.openCompanion(shell, text, jpeg) }
+        stage(context, current, { failure -> delivered.accept(failure == null) }) { shell ->
+            A23BrowserKitAdapter.openCompanion(shell, text, jpeg)
+        }
     }
 
     private data class ForegroundRequest(

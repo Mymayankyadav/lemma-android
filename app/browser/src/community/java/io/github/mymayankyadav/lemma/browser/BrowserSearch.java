@@ -30,7 +30,10 @@ public final class BrowserSearch {
         refuse(reply);
     }
 
-    static boolean openAskHandoff(Context context, String text, byte[] sanitizedJpeg) { return false; }
+    static void openAskHandoff(Context context, String text, byte[] sanitizedJpeg,
+            BooleanSupplier current, Consumer<Boolean> delivered) {
+        delivered.accept(false);
+    }
 
     private static void refuse(Consumer<JSONObject> reply) {
         try {

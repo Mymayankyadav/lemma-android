@@ -95,6 +95,19 @@ public final class A23EntryResourcesTest {
         assertEquals("/?lemmaBar=", LemmaSearchShortcut.route("x".repeat(513)));
     }
 
+    @Test public void searchShortcutReservesCapacityBeforePublishingDynamicShortcuts() throws Exception {
+        int community = xml(MAIN + SHORTCUTS).getElementsByTagName("shortcut").getLength();
+        int canary = xml(CANARY + SHORTCUTS).getElementsByTagName("shortcut").getLength();
+        assertEquals(3, community);
+        assertEquals(4, canary);
+        // With the ordinary five-shortcut launcher quota, two dynamic entries still fit in Community.
+        // Canary must publish one: publishing two alongside Search would reject the entire update.
+        assertEquals(2, Shortcuts.dynamicLimit(5, community));
+        assertEquals(1, Shortcuts.dynamicLimit(5, canary));
+        assertEquals(0, Shortcuts.dynamicLimit(canary, canary));
+        assertEquals(2, Shortcuts.dynamicLimit(8, canary));
+    }
+
     private JSONObject contract() throws Exception {
         return new JSONObject(Files.readString(checkout.resolve("bridge/contract/a23-search.json")));
     }

@@ -15,8 +15,9 @@ final class NativeSearchPolicy {
     private static final Pattern NUMERIC_CODE = Pattern.compile("\\s*(?:\\p{Nd}" + DIGIT_SEPARATOR + "){4,}\\s*");
     private static final Pattern GROUPED_NUMBER = Pattern.compile("(?:\\p{Nd}" + DIGIT_SEPARATOR + "){10}");
     private static final Pattern LABELED_CODE = Pattern.compile(
-            "\\b(?:otp|pin|passcode|cv[cv]|2fa|mfa|one[ -]time(?: code| password)?|(?:verification|security|auth(?:entication)?) code|"
-                    + "(?:credit|debit) card|card number)(?=[^\\p{L}])[^\\r\\n]*\\p{Nd}", Pattern.CASE_INSENSITIVE);
+            "\\b(?:otp|pin|passcode|cv[cv]|2fa|mfa|one[ -]time(?: code| password)?|"
+                    + "(?:verification|security|auth(?:entication)?|log[ -]?in|sign[ -]?in)\\s+code|"
+                    + "(?:credit|debit) card|card number)(?=[^\\p{L}])[\\s\\S]*\\p{Nd}", Pattern.CASE_INSENSITIVE);
     private static final Pattern CREDENTIAL = Pattern.compile(
             "(?:\\b(?:password|passphrase|token|api[ _-]?key)\\s*[:=]\\s*\\S+|"
                     + "(?:https?:)?//[^/\\s?]+@)", Pattern.CASE_INSENSITIVE);
