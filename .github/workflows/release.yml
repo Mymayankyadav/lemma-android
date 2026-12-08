@@ -1,0 +1,94 @@
+# P2 · Production release of the real app (lemma-control specs/P2.md; DECISIONS.md D10, revised 8 Dec 2026).
+# Runs only for a `release-v<n>` tag on a commit of main. Tag ruleset 29007378 lets only the Owner create or move
+# such tags. The `release` environment holds the production key and waits for the Owner's approval on every run.
+# The build (A22) checks the certificate against the production pin before and after signing. The APK goes to a
+# private release in lemma-private, never to this public repository.
+name: Release
+on:
+  push:
+    tags: ['release-v*']
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    if: github.repository == 'Mymayankyadav/lemma-android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release
+    env:
+      # D10: certificate SHA-256 of the production key (CN=Lemma), the same key as core's published android builds.
+      PRODUCTION_CERT_SHA256: fcd9af06d1e48061346f73a6009f6ef8f127c46a667e0e8f80414e38236b5196
+      PRIVATE_REPO: Mymayankyadav/lemma-private
+    steps:
+      - name: Check the tag
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^release-v[1-9][0-9]*$ ]] || { echo "::error::$GITHUB_REF_NAME is not release-v<n>"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tagged commit must be on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main"; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK 36
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools'
+      - name: Build and sign the release
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for v in KEYSTORE_B64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [[ -n ${!v} ]] || { echo "::error::The release environment has no $v secret"; exit 1; }
+          done
+          key="$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$key"
+          mkdir -p out
+          ANDROID_KEYSTORE_FILE="$key" ANDROID_KEYSTORE_PASSWORD="$STORE_PASSWORD" \
+            ANDROID_KEY_ALIAS="$KEY_ALIAS" ANDROID_KEY_PASSWORD="$KEY_PASSWORD" \
+            bash scripts/build-community-android.sh "$PWD/out/Lemma.apk" --release
+      - name: Check the package, version and signing certificate
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs out/Lemma.apk | tee out/signer.txt
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' out/signer.txt)
+          [[ $cert == "$PRODUCTION_CERT_SHA256" ]] || { echo "::error::Signed with '$cert', not the production key"; exit 1; }
+          signers=$(grep -oE '^Signer #[0-9]+ ' out/signer.txt | sort -u | wc -l)
+          [[ $signers -eq 1 ]] || { echo "::error::Expected exactly one signer, found $signers"; exit 1; }
+          "$tools/aapt2" dump badging out/Lemma.apk > out/badging.txt
+          grep -q "^package: name='io.github.mymayankyadav.lemma' versionCode='$((300000 + GITHUB_RUN_NUMBER))' " out/badging.txt \
+            || { echo '::error::The APK is not io.github.mymayankyadav.lemma at this run'"'"'s version'; head -1 out/badging.txt; exit 1; }
+          node android/scripts/check-community-apk.mjs out/Lemma.apk | tee out/apk-checks.json
+          (cd out && sha256sum Lemma.apk > SHA256SUMS)
+      - name: Publish the private release in lemma-private
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n $GH_TOKEN ]] || { echo '::error::The release environment has no PRIVATE_RELEASE_TOKEN secret'; exit 1; }
+          version=$(grep -o "versionName='[^']*'" out/badging.txt | cut -d"'" -f2)
+          notes="Lemma ${version} (${GITHUB_REF_NAME}), built from lemma-android ${GITHUB_SHA} (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. Install Lemma.apk over the current app; your data stays. Signing certificate SHA-256 ${PRODUCTION_CERT_SHA256}."
+          gh release create "$GITHUB_REF_NAME" out/Lemma.apk out/SHA256SUMS --repo "$PRIVATE_REPO" \
+            --title "Lemma ${version}" --notes "$notes"
