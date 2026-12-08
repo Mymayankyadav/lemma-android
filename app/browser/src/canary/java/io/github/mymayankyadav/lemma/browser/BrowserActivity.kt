@@ -103,9 +103,12 @@ class BrowserActivity : Activity() {
             return
         }
 
-        if (PersonalBrowserSession.enabled(this)) {
+        // A one-use handoff was minted by an already enabled live mini host. Finish that
+        // transfer even when this Activity has a different resource configuration.
+        val transferred = PersonalBrowserSession.takeFull(intent)
+        if (transferred != null || PersonalBrowserSession.enabled(this)) {
             personalTabs = PersonalBrowserSession.registry(this)
-            incomingPersonalTab = PersonalBrowserSession.takeFull(intent)
+            incomingPersonalTab = transferred
             if (savedInstanceState?.getBoolean(RETURN_TO_MINI) == true) setFromMini(true)
             PersonalBrowserSession.parksMiniForFull()
         }
@@ -268,7 +271,9 @@ class BrowserActivity : Activity() {
     private fun restoreBrowser() {
         if (destroyed || isFinishing || browser != null || restoringManual || openingGuard || guarded != null) return
         restoringManual = true
-        InstalledDriveRuntime.enableManualBrowsing(this).whenComplete { _, failure ->
+        InstalledDriveRuntime.enableManualBrowsing(this).thenCompose {
+            personalTabs?.mediaReady ?: CompletableFuture.completedFuture(Unit)
+        }.whenComplete { _, failure ->
             main.post {
                 restoringManual = false
                 if (destroyed || isFinishing) return@post

@@ -1,0 +1,283 @@
+package io.github.mymayankyadav.lemma;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Rect;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.util.Log;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import org.json.JSONObject;
+
+/** Actual Canary MainActivity, Home, Gecko and B9 media notification. */
+public final class MiniPlaybackInstrumentation extends Instrumentation {
+    private static final String VIDEO_TITLE = "A24 inline video playing";
+    private static final String AUDIO_TITLE = "A24 audio playing";
+    private static final String BASE_PAGE = "https://localhost/lemma/a24-playback";
+
+    @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
+
+    @Override public void onStart() {
+        var result = new Bundle();
+        try {
+            Class<?> geckoView;
+            try {
+                Class.forName("org.lemma.browser.shell.mini.MiniBrowserView");
+                geckoView = Class.forName("org.mozilla.geckoview.GeckoView");
+            } catch (ClassNotFoundException pinnedBeforeB39) {
+                result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_SKIPPED pinned Kit predates B39");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
+            check(getTargetContext().getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE),
+                "Use a device with system picture-in-picture support");
+            runPlayback(geckoView);
+            result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_PASS inline video Home PiP, same tab, and audio notification without PiP");
+            finish(Activity.RESULT_OK, result);
+        } catch (Exception | AssertionError failure) {
+            result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_FAIL " + Log.getStackTraceString(failure));
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void runPlayback(Class<?> geckoType) throws Exception {
+        var intent = new Intent(getTargetContext(), MainActivity.class).setAction(Intent.ACTION_MAIN)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var activity = (MainActivity) startActivitySync(intent);
+        try (var fixture = new PlaybackServer()) {
+            var layer = await("Canary mini browser did not attach to MainActivity", () -> MiniBrowserLayer.find(activity));
+            var state = new AtomicReference<JSONObject>();
+            ui(() -> {
+                activity.getBridge().getWebView().loadDataWithBaseURL(BASE_PAGE, "<!doctype html><title>Media fixture workspace</title>",
+                    "text/html", "UTF-8", BASE_PAGE);
+                layer.setStateListener(state::set);
+                return null;
+            });
+            var audio = open(activity, layer, state, geckoType, fixture.address("audio"));
+            tap(audio.view());
+            var audioController = await("Audio did not reach the existing B9 playback notification", () -> playing(AUDIO_TITLE));
+            home();
+            await("Home did not leave the audio tab as a retained bubble", () -> state.get() != null
+                && "bubble".equals(state.get().optString("mode")) && !activity.hasWindowFocus() ? true : null);
+            ui(() -> {
+                check(!activity.isInPictureInPictureMode(), "Audio-only playback opened PiP");
+                check(session(geckoType, audio.view()) == audio.session(), "Home replaced the playing audio session");
+                check(playing(AUDIO_TITLE) != null, "Audio stopped when MainActivity left the foreground");
+                return null;
+            });
+            getTargetContext().startActivity(intent);
+            await("MainActivity did not return after audio Home", () -> activity.hasWindowFocus() ? true : null);
+            ui(() -> { audioController.getTransportControls().stop(); return null; });
+
+            var video = open(activity, layer, state, geckoType, fixture.address("video"));
+            tap(video.view());
+            await("Inline video never reported playback", () -> state.get() != null && VIDEO_TITLE.equals(state.get().optString("title"))
+                && playing(VIDEO_TITLE) != null ? true : null);
+            ui(() -> {
+                check(!activity.isInPictureInPictureMode(), "The video must start inline");
+                return null;
+            });
+            home();
+            await("Home did not enter PiP for ordinary inline video", () -> activity.isInPictureInPictureMode() ? true : null);
+            ui(() -> {
+                check(session(geckoType, video.view()) == video.session(), "PiP replaced the playing Personal session");
+                check(video.id().equals(state.get().optString("tabId")), "PiP selected a different Personal tab");
+                return null;
+            });
+        } finally {
+            ui(() -> { activity.finish(); return null; });
+        }
+    }
+
+    private ActiveTab open(MainActivity activity, MiniBrowserLayer layer, AtomicReference<JSONObject> state, Class<?> gecko, String address)
+            throws Exception {
+        var request = new JSONObject().put("url", address).put("mode", "float").put("from", "other");
+        await("The workspace could not open a real Personal page", () -> {
+            if (!activity.hasWindowFocus()) return null;
+            var opened = new AtomicReference<JSONObject>();
+            layer.peek(request, opened::set);
+            return opened.get() != null && opened.get().optBoolean("shown") ? true : null;
+        });
+        return await("The inline media page did not render in Gecko", () -> {
+            var page = state.get();
+            View view = find(gecko, activity.getWindow().getDecorView());
+            if (page == null || view == null || !address.equals(page.optString("url")) || page.optBoolean("loading")
+                    || !"A24 playback ready".equals(page.optString("title"))) return null;
+            Object session = session(gecko, view);
+            return session == null ? null : new ActiveTab(page.optString("tabId"), view, session);
+        });
+    }
+
+    private record ActiveTab(String id, View view, Object session) {}
+
+    private static View find(Class<?> type, View view) {
+        if (view.isShown() && view.getWidth() > 0 && type.isInstance(view)) return view;
+        if (view instanceof ViewGroup group) for (int i = 0; i < group.getChildCount(); i++) {
+            var match = find(type, group.getChildAt(i));
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    private static Object session(Class<?> type, View view) {
+        try { return type.getMethod("getSession").invoke(view); }
+        catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+    }
+
+    @SuppressWarnings("deprecation")
+    private MediaController playing(String title) {
+        NotificationManager notifications = getTargetContext().getSystemService(NotificationManager.class);
+        for (var posted : notifications.getActiveNotifications()) {
+            Notification notification = posted.getNotification();
+            if (!"lemma_browser_media".equals(notification.getChannelId())) continue;
+            MediaSession.Token token = notification.extras.getParcelable(Notification.EXTRA_MEDIA_SESSION);
+            if (token == null) continue;
+            var media = new MediaController(getTargetContext(), token);
+            var metadata = media.getMetadata();
+            var state = media.getPlaybackState();
+            if (metadata != null && title.equals(metadata.getString(MediaMetadata.METADATA_KEY_TITLE))
+                    && state != null && state.getState() == PlaybackState.STATE_PLAYING) return media;
+        }
+        return null;
+    }
+
+    private void home() throws Exception {
+        try (var stream = new ParcelFileDescriptor.AutoCloseInputStream(
+            getUiAutomation().executeShellCommand("input keyevent KEYCODE_HOME"))) {
+            stream.readAllBytes();
+        }
+    }
+
+    private void tap(View view) {
+        Rect target = ui(() -> {
+            var bounds = new Rect();
+            check(view.getGlobalVisibleRect(bounds) && !bounds.isEmpty(), "The media control is outside the visible Gecko page");
+            int[] position = new int[2];
+            view.getLocationOnScreen(position);
+            return new Rect(position[0], position[1], position[0] + view.getWidth(), position[1] + view.getHeight());
+        });
+        long down = SystemClock.uptimeMillis();
+        for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+            MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, target.exactCenterX(), target.exactCenterY(), 0);
+            event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try { sendPointerSync(event); } finally { event.recycle(); }
+        }
+    }
+
+    private <T> T await(String failure, Supplier<T> action) {
+        long deadline = SystemClock.uptimeMillis() + 12_000;
+        while (SystemClock.uptimeMillis() < deadline) {
+            T value = ui(action);
+            if (value != null) return value;
+            SystemClock.sleep(50);
+        }
+        throw new AssertionError(failure);
+    }
+
+    private <T> T ui(Supplier<T> action) {
+        var reply = new CompletableFuture<T>();
+        runOnMainSync(() -> {
+            try { reply.complete(action.get()); }
+            catch (RuntimeException | AssertionError failure) { reply.completeExceptionally(failure); }
+        });
+        return reply.join();
+    }
+
+    private static void check(boolean condition, String failure) { if (!condition) throw new AssertionError(failure); }
+
+    private final class PlaybackServer implements AutoCloseable {
+        private final ServerSocket socket;
+        private final byte[] video;
+        private final byte[] tone = wav();
+
+        PlaybackServer() throws Exception {
+            try (InputStream fixture = getContext().getAssets().open("a24-media/inline-video.webm.b64")) {
+                video = Base64.decode(fixture.readAllBytes(), Base64.DEFAULT);
+            }
+            socket = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+            Thread server = new Thread(this::serve, "a24-media-fixture");
+            server.setDaemon(true);
+            server.start();
+        }
+
+        String address(String kind) { return "http://127.0.0.1:" + socket.getLocalPort() + "/" + kind; }
+
+        private void serve() {
+            while (!socket.isClosed()) try (var request = socket.accept()) {
+                request.setSoTimeout(1_000);
+                var reader = new java.io.BufferedReader(new java.io.InputStreamReader(request.getInputStream(), StandardCharsets.US_ASCII));
+                String line = reader.readLine();
+                if (line == null) continue;
+                String path = line.split(" ")[1];
+                while ((line = reader.readLine()) != null && !line.isEmpty()) { /* finish HTTP headers */ }
+                String type = "text/html";
+                byte[] content;
+                if (path.equals("/media.webm")) { type = "video/webm"; content = video; }
+                else if (path.equals("/tone.wav")) { type = "audio/wav"; content = tone; }
+                else content = page(path.equals("/video")).getBytes(StandardCharsets.UTF_8);
+                var output = request.getOutputStream();
+                output.write(("HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\nContent-Length: " + content.length
+                        + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                output.write(content);
+            } catch (java.io.IOException ignored) { /* socket shutdown or tab navigation */ }
+        }
+
+        private String page(boolean video) {
+            String media = video ? "<video playsinline loop src=/media.webm></video>" : "<audio loop src=/tone.wav></audio>";
+            String title = video ? VIDEO_TITLE : AUDIO_TITLE;
+            return """
+                <!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
+                <title>A24 playback ready</title>
+                <style>html,body { height:100%;margin:0 } button { position:absolute;inset:0;width:100%%;height:100%%;z-index:1 }
+                video { width:100%%;height:100%%;object-fit:contain }</style>
+                %s<button>Play fixture media</button>
+                <script>
+                  const media = document.querySelector('video,audio');
+                  document.querySelector('button').onclick = async event => {
+                    navigator.mediaSession.metadata = new MediaMetadata({title:'%s'});
+                    await media.play();
+                    event.target.remove();
+                    document.title = '%s';
+                  };
+                </script>
+                """.formatted(media, title, title);
+        }
+
+        @Override public void close() throws java.io.IOException { socket.close(); }
+
+        private static byte[] wav() {
+            int samples = 8_000;
+            int bytes = samples * 2;
+            var pcm = ByteBuffer.allocate(44 + bytes).order(ByteOrder.LITTLE_ENDIAN);
+            pcm.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36 + bytes);
+            pcm.put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16).putShort((short) 1).putShort((short) 1);
+            pcm.putInt(samples).putInt(samples * 2).putShort((short) 2).putShort((short) 16);
+            pcm.put("data".getBytes(StandardCharsets.US_ASCII)).putInt(bytes);
+            for (int sample = 0; sample < samples; sample++) pcm.putShort((short) (4_096 * Math.sin(sample * 2 * Math.PI * 440 / samples)));
+            return pcm.array();
+        }
+    }
+}

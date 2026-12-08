@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.KeyguardManager
 import android.view.KeyEvent
 import android.view.View
+import io.github.mymayankyadav.lemma.browser.BrowserEntry
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Frame
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
@@ -89,6 +90,9 @@ internal class MiniBrowserKitAdapter private constructor(
     })
     private val controller = checkNotNull(B39.call(kit, "getController"))
     private val subscription: AutoCloseable
+    private val playbackSubscription = tabs.observePlayback { page ->
+        if (!closed) B39.updatePlayback(kit, page.id, page.media, page.playing, page.video)
+    }
 
     init {
         call("setAppVisible", false)
@@ -112,6 +116,8 @@ internal class MiniBrowserKitAdapter private constructor(
     override fun view() = kit
 
     override fun open(address: String, mode: Mode): String? {
+        // The bridge accepts IDNA addresses; B39 requires an already canonical ASCII URI.
+        val target = BrowserEntry.canonicalWebAddress(address) ?: return null
         fullLaunchOk = false
         if (mode != Mode.FULL) {
             fullId = null
@@ -120,7 +126,7 @@ internal class MiniBrowserKitAdapter private constructor(
         } else {
             rememberReturnMode()
         }
-        val id = B39.personalId(call("openLink", address, B39.mode(mode), B39.origin())) ?: return null
+        val id = B39.personalId(call("openLink", target, B39.mode(mode), B39.origin())) ?: return null
         return id.takeIf { mode != Mode.FULL || fullLaunchOk }
     }
 
@@ -146,8 +152,17 @@ internal class MiniBrowserKitAdapter private constructor(
         drive.cancelPending()
         fullId = null
         membershipBeforeFull = null
-        parked = null
-        B39.call(controller, "perform", B39.action("CLOSE"))
+        if (mode() == Mode.FULL) {
+            // B39's CLOSE only applies to a local window. Reset its Full state without
+            // reacquiring the session that is already displayed in the ordinary browser.
+            val ids = parked?.ids ?: members()
+            val active = (parked?.active ?: currentMiniId())?.takeIf { it in ids } ?: ids.lastOrNull()
+            parked = ids.takeIf { it.isNotEmpty() }?.let { Parked(it, active, closed = true) }
+            B39.call(controller, "returnTabsToFull")
+        } else {
+            parked = parked?.copy(closed = true)
+            B39.call(controller, "perform", B39.action("CLOSE"))
+        }
         watch.end()
         publish()
     }
@@ -252,6 +267,7 @@ internal class MiniBrowserKitAdapter private constructor(
             drive.close()
             watch.close()
         } finally {
+            playbackSubscription.close()
             subscription.close()
             call("close")
         }
@@ -397,7 +413,10 @@ internal class MiniBrowserKitAdapter private constructor(
         @JvmStatic fun prepare(activity: Activity, ready: Runnable) {
             if (!PersonalBrowserSession.enabled(activity)) return
             InstalledDriveRuntime.enableManualBrowsing(activity).whenComplete { _, failure ->
-                if (failure == null) activity.runOnUiThread(ready)
+                if (failure == null) activity.runOnUiThread {
+                    if (!activity.isFinishing && !activity.isDestroyed) PersonalBrowserSession.registry(activity).mediaReady
+                        .whenComplete { _, _ -> activity.runOnUiThread(ready) }
+                }
             }
         }
 

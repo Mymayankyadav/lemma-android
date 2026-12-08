@@ -17,6 +17,7 @@ import android.view.WindowManager;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.BrowserActivity;
 import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation;
 import io.github.mymayankyadav.lemma.browser.R;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet;
@@ -30,6 +31,7 @@ import java.util.function.Supplier;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.mozilla.geckoview.BasicSelectionActionDelegate;
+import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoView;
 
 /** Runs the real native layer and B39 against a local, no-network workspace document. */
@@ -46,12 +48,15 @@ public final class MiniBrowserHostInstrumentation {
             <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
             <title>A24 workspace</title>
             <style>
-              .v7-pinned-dock { position: fixed; inset: auto 0 0; }
-              .v7-dock-row { min-height: 68px; display: flex; align-items: center; justify-content: space-evenly; }
-              .v7-capture { min-height: 56px; }
+              :root { --v7-safe-bottom: 16px; }
+              .v7-pinned-dock { position: fixed; inset: auto 12px calc(12px + var(--v7-safe-bottom));
+                                border: 1px solid transparent; }
+              .v7-dock-row { height: 64px; display: flex; align-items: center; padding-inline: 4px; }
+              .v7-tabbar { flex: 1; min-width: 0; }
+              .v7-capture { box-sizing: border-box; flex: none; width: 48px; height: 48px; }
               dialog { position: fixed; inset: 0; box-sizing: border-box; margin: 0; width: 100%; height: 100%;
                        max-width: none; max-height: none; }
-              dialog button { position: absolute; top: 72%; left: 50%; transform: translate(-50%, -50%); min-height: 48px; }
+              dialog button { position: absolute; top: 68%; left: 50%; transform: translate(-50%, -50%); min-height: 48px; }
             </style>
             <div class="v7-dock-fade" aria-hidden="true"></div>
             <div class="v7-pinned-dock v7-dock" data-surface-role="S1" data-v7-layer="overlay"
@@ -113,7 +118,7 @@ public final class MiniBrowserHostInstrumentation {
             assertOwnerContext(instrumentation, fixture, state, pageUrl);
             assertCaptureAndWebSheets(instrumentation, fixture, state, tabId);
             assertNativeSheet(instrumentation, fixture);
-            assertRealWebViewDocking(instrumentation, fixture);
+            assertRealWebViewDocking(instrumentation, fixture, state, tabId);
             require(tabId.equals(state.get().optString("tabId")), "The workspace layout changed the active Personal tab");
         } finally {
             instrumentation.runOnMainSync(fixture::finish);
@@ -248,19 +253,106 @@ public final class MiniBrowserHostInstrumentation {
         await(instrumentation, () -> miniCard(fixture) != null, "The mini browser did not reappear after the native approval");
     }
 
-    private static void assertRealWebViewDocking(Instrumentation instrumentation, FixtureActivity fixture) throws Exception {
+    private static void assertRealWebViewDocking(Instrumentation instrumentation, FixtureActivity fixture,
+                                                AtomicReference<JSONObject> state, String tabId) throws Exception {
         int fullWidth = ui(instrumentation, fixture.web::getWidth);
         int fullHeight = ui(instrumentation, fixture.web::getHeight);
         var request = new JSONObject().put("mode", "dock").put("size", "medium");
+        dock(instrumentation, fixture, request, fullWidth, fullHeight);
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_ESCAPE);
+        await(instrumentation, () -> "bubble".equals(state.get().optString("mode")) && fixture.web.getWidth() == fullWidth
+                && fixture.web.getHeight() == fullHeight, "Escape did not restore the workspace allocation");
+
+        dock(instrumentation, fixture, request, fullWidth, fullHeight);
+        assertDockedControls(instrumentation, fixture, state, tabId);
+    }
+
+    private static void dock(Instrumentation instrumentation, FixtureActivity fixture, JSONObject request,
+                             int fullWidth, int fullHeight) {
         instrumentation.runOnMainSync(() -> fixture.layer.set(request, result -> require(result.optBoolean("ok"), "Docking failed")));
         await(instrumentation, () -> {
             if ("dock-bottom".equals(fixture.layer.workspaceLayout())) return fixture.web.getHeight() < fullHeight;
             if ("dock-side".equals(fixture.layer.workspaceLayout())) return fixture.web.getWidth() < fullWidth;
             return false;
         }, "Docking did not resize the native WebView frame");
-        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_ESCAPE);
-        await(instrumentation, () -> "none".equals(fixture.layer.workspaceLayout()) && fixture.web.getWidth() == fullWidth
-                && fixture.web.getHeight() == fullHeight, "Escape did not restore the workspace allocation");
+    }
+
+    private static void assertDockedControls(Instrumentation instrumentation, FixtureActivity fixture,
+                                             AtomicReference<JSONObject> state, String tabId) throws Exception {
+        String layout = ui(instrumentation, fixture.layer::workspaceLayout);
+        Rect capture = buttonBounds(instrumentation, fixture, "capture");
+        await(instrumentation, () -> {
+            var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
+            return options.isShown() && options.getWidth() > 0 && visibleGecko(fixture.content) != null
+                    && !Rect.intersects(screenBounds(options), capture);
+        }, "The docked Options button did not move clear of Capture");
+        if ("dock-bottom".equals(layout)) {
+            Rect card = ui(instrumentation, () -> screenBounds(miniCard(fixture)));
+            float density = ui(instrumentation, () -> fixture.getResources().getDisplayMetrics().density);
+            int target = Math.round(48 * density);
+            int gap = Math.round(4 * density);
+            var preferred = new Rect(card.right - target, card.top - gap - target, card.right, card.top - gap);
+            require(Rect.intersects(preferred, capture), "The phone fixture did not reproduce the Core Capture overlap");
+        }
+
+        Rect allocation = ui(instrumentation, () -> screenBounds(fixture.web));
+        GeckoSession original = ui(instrumentation, () -> visibleGecko(fixture.content).getSession());
+        require(original != null && original.isOpen(), "The docked browser has no live Gecko session");
+        String pageUrl = state.get().optString("url");
+        var destination = new AtomicReference<String>();
+        instrumentation.runOnMainSync(() -> fixture.layer.setContextReadyListener(destination::set));
+        for (String target : new String[]{"tutor", "notes"}) {
+            sendContext(instrumentation, fixture, destination, "Send to " + target, target);
+            JSONObject shared = context(instrumentation, fixture);
+            require(shared.optBoolean("ok") && pageUrl.equals(shared.optString("url")), "Docked Send to " + target + " lost the active page");
+            require(ui(instrumentation, () -> layout.equals(fixture.layer.workspaceLayout()) && allocation.equals(screenBounds(fixture.web))),
+                    "Docked Send to " + target + " changed the workspace allocation");
+        }
+
+        tap(instrumentation, capture.centerX(), capture.centerY());
+        await(instrumentation, () -> miniCard(fixture) == null, "The docked Capture tap did not open its approval sheet");
+        require("true".equals(js(instrumentation, fixture, "document.getElementById('approval').open")),
+                "The docked Options button intercepted the Capture tap");
+        Rect approve = buttonBounds(instrumentation, fixture, "approve");
+        tap(instrumentation, approve.centerX(), approve.centerY());
+        await(instrumentation, () -> {
+            GeckoView returned = visibleGecko(fixture.content);
+            return returned != null && returned.getSession() == original && layout.equals(fixture.layer.workspaceLayout())
+                    && allocation.equals(screenBounds(fixture.web)) && tabId.equals(state.get().optString("tabId"));
+        }, "Dismissing the Capture sheet did not restore the same docked session and workspace allocation");
+        openDockedInSeparateWindow(instrumentation, fixture, state, tabId, original);
+    }
+
+    private static void openDockedInSeparateWindow(Instrumentation instrumentation, FixtureActivity fixture,
+                                                    AtomicReference<JSONObject> state, String tabId, GeckoSession original) {
+        await(instrumentation, () -> {
+            var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
+            return options.isShown() && options.getWidth() > 0;
+        }, "Docked Options did not reappear after Capture");
+        var monitor = instrumentation.addMonitor(BrowserActivity.class.getName(), null, false);
+        Activity launched = null;
+        try {
+            openOwnerOptions(instrumentation, fixture);
+            Rect action = awaitMenuItem(instrumentation, "Open in a separate window");
+            tap(instrumentation, action.centerX(), action.centerY());
+            launched = monitor.waitForActivityWithTimeout(12_000);
+            require(launched instanceof BrowserActivity, "The separate-window action did not launch the full BrowserActivity");
+            Activity full = launched;
+            int flags = ui(instrumentation, () -> fixture.browserLaunch == null ? 0 : fixture.browserLaunch.getFlags());
+            int required = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT;
+            require((flags & required) == required, "The docked separate-window action omitted Android's adjacent launch flags");
+            await(instrumentation, () -> {
+                View content = full.findViewById(android.R.id.content);
+                if (content == null) return false;
+                GeckoView gecko = visibleGecko(content);
+                JSONObject selected = state.get();
+                return gecko != null && gecko.getSession() == original && original.isOpen()
+                        && "full".equals(selected.optString("mode")) && tabId.equals(selected.optString("tabId"));
+            }, "The full browser did not render the same live session transferred from the dock");
+        } finally {
+            instrumentation.removeMonitor(monitor);
+            if (launched != null) instrumentation.runOnMainSync(launched::finish);
+        }
     }
 
     private static View miniCard(FixtureActivity fixture) { return find(fixture.content, "Mini browser"); }
@@ -292,11 +384,18 @@ public final class MiniBrowserHostInstrumentation {
     }
 
     private static int[] buttonCenter(Instrumentation instrumentation, FixtureActivity fixture, String id) throws Exception {
+        Rect bounds = buttonBounds(instrumentation, fixture, id);
+        return new int[]{bounds.centerX(), bounds.centerY()};
+    }
+
+    private static Rect buttonBounds(Instrumentation instrumentation, FixtureActivity fixture, String id) throws Exception {
         var position = new JSONArray(js(instrumentation, fixture, "(() => { const r=document.getElementById('" + id
-                + "').getBoundingClientRect(); return [(r.left+r.right)/(2*innerWidth),(r.top+r.bottom)/(2*innerHeight)]; })()"));
-        double x = position.getDouble(0), y = position.getDouble(1);
+                + "').getBoundingClientRect(); return [r.left/innerWidth,r.top/innerHeight,r.right/innerWidth,r.bottom/innerHeight]; })()"));
         Rect workspace = ui(instrumentation, () -> screenBounds(fixture.web));
-        return new int[]{workspace.left + (int) (x * workspace.width()), workspace.top + (int) (y * workspace.height())};
+        return new Rect(workspace.left + (int) Math.floor(position.getDouble(0) * workspace.width()),
+                workspace.top + (int) Math.floor(position.getDouble(1) * workspace.height()),
+                workspace.left + (int) Math.ceil(position.getDouble(2) * workspace.width()),
+                workspace.top + (int) Math.ceil(position.getDouble(3) * workspace.height()));
     }
 
     private static Rect awaitMenuItem(Instrumentation instrumentation, String label) {
@@ -359,6 +458,7 @@ public final class MiniBrowserHostInstrumentation {
         FrameLayout content;
         WebView web;
         MiniBrowserLayer layer;
+        Intent browserLaunch;
         boolean resumed;
 
         @Override
@@ -416,6 +516,14 @@ public final class MiniBrowserHostInstrumentation {
         @Override
         public boolean dispatchKeyEvent(KeyEvent event) {
             return layer != null && layer.handleKeyEvent(event) || super.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public void startActivity(Intent intent) {
+            if (intent.getComponent() != null && BrowserActivity.class.getName().equals(intent.getComponent().getClassName())) {
+                browserLaunch = new Intent(intent);
+            }
+            super.startActivity(intent);
         }
 
         @Override

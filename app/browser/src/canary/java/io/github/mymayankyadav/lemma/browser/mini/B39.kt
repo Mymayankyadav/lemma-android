@@ -70,11 +70,16 @@ internal object B39 {
         .newInstance(title, url, null, loading, if (loading) 0 else 100, null)
 
     fun playback(media: MediaSession?, playing: Boolean, video: Boolean?): Any {
-        val stateType = type(MINI + "MiniPlaybackState")
-        val state = stateType.getConstructor(Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType)
-            .newInstance(playing, video)
-        return type(MINI + "MiniTabPlayback").getConstructor(MediaSession::class.java, stateType).newInstance(media, state)
+        return type(MINI + "MiniTabPlayback").getConstructor(MediaSession::class.java, type(MINI + "MiniPlaybackState"))
+            .newInstance(media, playbackState(playing, video))
     }
+
+    fun updatePlayback(view: View, tabId: String, media: MediaSession?, playing: Boolean, video: Boolean?) {
+        call(view, "updateTabPlayback", tabId, media, playbackState(playing, video))
+    }
+
+    private fun playbackState(playing: Boolean, video: Boolean?) = type(MINI + "MiniPlaybackState")
+        .getConstructor(Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType).newInstance(playing, video)
 
     fun observe(controller: Any, listener: (Any) -> Unit) = call(controller, "observe", listener) as AutoCloseable
 

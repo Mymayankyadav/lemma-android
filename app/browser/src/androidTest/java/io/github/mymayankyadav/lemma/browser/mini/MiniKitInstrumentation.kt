@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.graphics.Rect
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -56,6 +57,7 @@ object MiniKitInstrumentation {
                 MiniBrowserLayer.find(activity)?.let { declared(it, "kit") as MiniBrowserKit }
             }
             val controller = ui(instrumentation) { checkNotNull(B39.call(adapter.view(), "getController")) }
+            MiniAdapterContractInstrumentation.run(instrumentation, activity, adapter, controller)
             personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
@@ -211,6 +213,10 @@ object MiniKitInstrumentation {
                         val mini = (B39.call(adapter.view(), "getGeckoView") as GeckoView).session
                         val full = PersonalBrowserSession.registry(activity).knownPage(tab)?.fullView?.session
                         check(mini === originalSession || full === originalSession) { "Drive replaced the Personal session" }
+                    }
+                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    await(instrumentation, "The guarded Drive fixture did not return to the workspace") {
+                        true.takeIf { activity.hasWindowFocus() }
                     }
                     return
                 }

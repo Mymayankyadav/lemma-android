@@ -18,7 +18,12 @@ public final class BrowserEntry {
     }
 
     public static boolean isWebAddress(String url) {
-        return BrowserIntent.webAddress(url) != null;
+        return canonicalWebAddress(url) != null;
+    }
+
+    /** The same IDNA and path encoding used by the ordinary browser's public entry point. */
+    public static String canonicalWebAddress(String url) {
+        return BrowserIntent.webAddress(url);
     }
 
     /** Open a request for review. The Activity resolves it against the signed-in owner's requests. */

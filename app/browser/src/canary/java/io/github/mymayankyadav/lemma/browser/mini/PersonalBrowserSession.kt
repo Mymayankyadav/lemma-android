@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.R
+import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.SharedPersonalTabs
 import java.util.UUID
 
@@ -19,13 +20,16 @@ internal object PersonalBrowserSession {
 
     fun enabled(activity: Activity) = activity.resources.getBoolean(R.bool.lemma_mini_browser_enabled) && MiniBrowserKitAdapter.available()
 
-    fun registry(activity: Activity): SharedPersonalTabs = registry ?: SharedPersonalTabs(activity, "about:blank").also { registry = it }
+    fun registry(activity: Activity): SharedPersonalTabs = registry ?: SharedPersonalTabs(
+        activity, "about:blank", runtime = InstalledDriveRuntime.personalRuntime(activity),
+    ).also { registry = it }
 
     fun register(adapter: MiniBrowserKitAdapter) { mini = adapter }
     fun ownsWatchSession(session: UUID?) = mini?.ownsMiniWatchSession(session) == true
     fun unregister(adapter: MiniBrowserKitAdapter): Boolean {
         if (mini !== adapter) return false
         mini = null
+        launch = null
         return true
     }
 
@@ -45,6 +49,7 @@ internal object PersonalBrowserSession {
     }
 
     fun takeFull(intent: Intent): String? {
+        if (mini == null) return null
         val ticket = launch ?: return null
         if (intent.action != Intent.ACTION_MAIN || intent.data != null || intent.getStringExtra(HANDOFF) != ticket.nonce) return null
         launch = null

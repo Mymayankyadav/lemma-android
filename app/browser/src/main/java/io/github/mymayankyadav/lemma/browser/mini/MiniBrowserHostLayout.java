@@ -5,6 +5,14 @@ final class MiniBrowserHostLayout {
     record Frame(int left, int top, int right, int bottom) {
         int width() { return right - left; }
         int height() { return bottom - top; }
+
+        Frame at(int x, int y) { return new Frame(x, y, x + width(), y + height()); }
+
+        boolean fits(int width, int height) { return left >= 0 && top >= 0 && right <= width && bottom <= height; }
+
+        boolean intersects(Frame other) {
+            return left < other.right && other.left < right && top < other.bottom && other.top < bottom;
+        }
     }
 
     enum Dock {
@@ -40,5 +48,18 @@ final class MiniBrowserHostLayout {
             case BOTTOM -> new Frame(0, 0, width, Math.min(height, browser.top() + kitHeight));
             case SIDE -> new Frame(0, 0, Math.min(width, browser.left() + kitWidth), height);
         };
+    }
+
+    static Frame optionsFrame(Frame preferred, Frame capture, int width, int height, Dock dock, int gap) {
+        if (!preferred.fits(width, height)) return null;
+        if (capture == null || !preferred.intersects(capture)) return preferred;
+        if (dock != Dock.BOTTOM) return null;
+
+        // Keep the right-edge anchor above Core's Capture control when there is room in the workspace.
+        Frame above = preferred.at(preferred.left(), capture.top() - preferred.height() - gap);
+        if (above.fits(width, height)) return above;
+
+        Frame beside = preferred.at(capture.left() - preferred.width() - gap, preferred.top());
+        return beside.fits(width, height) ? beside : null;
     }
 }

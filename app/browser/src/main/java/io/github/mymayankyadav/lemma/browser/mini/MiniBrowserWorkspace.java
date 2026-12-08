@@ -30,7 +30,6 @@ final class MiniBrowserWorkspace extends ViewGroup {
     private final int[] windowLocation = new int[2];
     private final Rect visibleDisplay = new Rect();
     private final Rect protectedCapture = new Rect();
-    private final Rect optionsBounds = new Rect();
     private final Runnable reportGeometry = this::reportGeometry;
     private final android.view.ViewTreeObserver.OnGlobalFocusChangeListener focusChanged =
             (oldFocus, newFocus) -> scheduleGeometry();
@@ -205,9 +204,13 @@ final class MiniBrowserWorkspace extends ViewGroup {
         } else if (y < 0) {
             y = dp(card.top() + card.height()) + gap;
         }
-        optionsBounds.set(x, y, x + size, y + size);
-        if (x < 0 || y < 0 || optionsBounds.right > browserBounds.width()
-                || optionsBounds.bottom > browserBounds.height() || Rect.intersects(optionsBounds, protectedCapture)) {
+        var preferred = new MiniBrowserHostLayout.Frame(x, y, x + size, y + size);
+        var captureBounds = protectedCapture.isEmpty() ? null : new MiniBrowserHostLayout.Frame(
+                protectedCapture.left, protectedCapture.top, protectedCapture.right, protectedCapture.bottom);
+        var dock = MiniBrowserHostLayout.dockFor(snapshot, true);
+        var placement = MiniBrowserHostLayout.optionsFrame(preferred, captureBounds, browserBounds.width(),
+                browserBounds.height(), dock, gap);
+        if (placement == null) {
             options.setVisibility(GONE);
             return;
         }
@@ -215,8 +218,8 @@ final class MiniBrowserWorkspace extends ViewGroup {
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) options.getLayoutParams();
         params.width = size;
         params.height = size;
-        params.leftMargin = x;
-        params.topMargin = y;
+        params.leftMargin = placement.left();
+        params.topMargin = placement.top();
     }
 
     @Override

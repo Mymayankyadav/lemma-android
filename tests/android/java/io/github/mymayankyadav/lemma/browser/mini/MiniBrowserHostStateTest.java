@@ -119,6 +119,31 @@ public final class MiniBrowserHostStateTest {
     }
 
     @Test
+    public void phoneDockKeepsOptionsAboveTheRightAlignedCaptureControl() {
+        // Core S1 puts a 48px Capture target 17px from the right and 21px plus the safe inset from the bottom.
+        var capture = new MiniBrowserHostLayout.Frame(335, 265, 383, 313);
+        var preferred = new MiniBrowserHostLayout.Frame(352, 298, 400, 346);
+        assertTrue(preferred.intersects(capture));
+
+        var placement = MiniBrowserHostLayout.optionsFrame(preferred, capture, 400, 700,
+                MiniBrowserHostLayout.Dock.BOTTOM, 4);
+        assertEquals(new MiniBrowserHostLayout.Frame(352, 213, 400, 261), placement);
+        assertFalse(placement.intersects(capture));
+        assertEquals(48, placement.width());
+        assertEquals(48, placement.height());
+    }
+
+    @Test
+    public void shortPhoneWorkspacePlacesOptionsBesideCaptureWhenTheRowAboveDoesNotFit() {
+        var capture = new MiniBrowserHostLayout.Frame(255, 10, 303, 58);
+        var preferred = new MiniBrowserHostLayout.Frame(272, 20, 320, 68);
+        assertEquals(new MiniBrowserHostLayout.Frame(203, 20, 251, 68),
+                MiniBrowserHostLayout.optionsFrame(preferred, capture, 320, 300, MiniBrowserHostLayout.Dock.BOTTOM, 4));
+        assertEquals(preferred,
+                MiniBrowserHostLayout.optionsFrame(preferred, null, 320, 300, MiniBrowserHostLayout.Dock.BOTTOM, 4));
+    }
+
+    @Test
     public void pictureInPictureRemovesTheWorkspaceAndInsetClampNeverUsesNegativeSizes() {
         var browser = MiniBrowserHostLayout.browser(320, 160, 8, 24, 8, 24, 56, true);
         assertEquals(new MiniBrowserHostLayout.Frame(0, 0, 320, 160), browser);

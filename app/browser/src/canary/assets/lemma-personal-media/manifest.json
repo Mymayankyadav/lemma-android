@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "Lemma Personal playback",
+  "version": "1.0",
+  "incognito": "not_allowed",
+  "browser_specific_settings": { "gecko": { "id": "personal-playback@lemma.invalid" } },
+  "permissions": ["geckoViewAddons", "nativeMessaging", "nativeMessagingFromContent"],
+  "content_scripts": [{
+    "matches": ["http://*/*", "https://*/*"],
+    "all_frames": false,
+    "run_at": "document_start",
+    "js": ["inline-video.js"]
+  }]
+}

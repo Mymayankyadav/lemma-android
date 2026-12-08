@@ -11,6 +11,7 @@ import org.lemma.browser.shell.features.BrowserMedia
 import org.lemma.browser.shell.features.geckoWebAddress
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.history.HistoryVisits
+import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.MediaSession
@@ -23,12 +24,16 @@ import java.util.concurrent.CompletableFuture
 class SharedPersonalTabs(
     context: Context, private val startPage: String,
     storage: File = File(context.applicationContext.noBackupFilesDir, "manual-personal-tabs.v1"),
+    runtime: GeckoRuntime? = null,
 ) {
     private val application = context.applicationContext
     private val profiles = ProfileManager(application)
     private val store = PersonalTabStore(storage, startPage)
     private val history = HistoryStore.personal(application)
+    private val inlineMedia = runtime?.let(::PersonalInlineMedia)
+    val mediaReady: CompletableFuture<Unit> = inlineMedia?.ready ?: CompletableFuture.completedFuture(Unit)
     private val pages = mutableMapOf<String, Page>()
+    private val playbackListeners = linkedSetOf<(Page) -> Unit>()
     private var suspensionOwner: Any? = null
     internal val diskReadFailed: Boolean
     internal val tabs: ManualTabs
@@ -44,6 +49,11 @@ class SharedPersonalTabs(
     val canDisplay get() = suspensionOwner == null
 
     fun knownPage(id: String): Page? = pages[id]
+
+    fun observePlayback(listener: (Page) -> Unit): AutoCloseable {
+        playbackListeners += listener
+        return AutoCloseable { playbackListeners -= listener }
+    }
 
     fun setMiniHooks(beforeClose: (String) -> Unit, windowBadge: (String) -> Boolean) {
         this.beforeClose = beforeClose
@@ -103,7 +113,8 @@ class SharedPersonalTabs(
     inner class Page internal constructor(val id: String, private val initialAddress: String) : BrowserPage.Events {
         private val renderingContext = MutableContextWrapper(application)
         private val visits = HistoryVisits(history) {}
-        private val playback = PersonalPlayback(application)
+        private val playback = PersonalPlayback(application) { playbackListeners.toList().forEach { it(this) } }
+        private var inlineDocument: PersonalInlineMedia.Document? = null
         private var ownEvents: BrowserPage.Events? = null
         private var restoration: GeckoSession.SessionState? = null
         internal var browser: BrowserPage? = null
@@ -127,9 +138,13 @@ class SharedPersonalTabs(
             if (browser != null) return
             val opened = profiles.openPersonal(renderingContext, if (restoration == null) initialAddress else "about:blank", this)
             try {
-                AndroidPasswordFilling.configure(opened.view as GeckoView, personal = true)
+                val gecko = opened.view as GeckoView
+                AndroidPasswordFilling.configure(gecko, personal = true)
+                inlineDocument = inlineMedia?.observe(checkNotNull(gecko.session), initialAddress, playback::inlineVideo)
                 restoration?.let(opened::restoreState)
             } catch (failure: RuntimeException) {
+                inlineDocument?.close()
+                inlineDocument = null
                 opened.close()
                 throw failure
             }
@@ -170,6 +185,8 @@ class SharedPersonalTabs(
         }
 
         internal fun close() {
+            inlineDocument?.close()
+            inlineDocument = null
             playback.close()
             browser?.close()
             browser = null
@@ -186,6 +203,7 @@ class SharedPersonalTabs(
         override fun onLocation(location: String) {
             if (location != startPage) reusableStart = false
             address = geckoWebAddress(location)?.toASCIIString()
+            inlineDocument?.locationChanged(address)
             visits.onLocation(location)
             if (location != "about:blank") runCatching { tabs.remember(id, store.addressFor(location)) }
             ownEvents?.onLocation(location)
@@ -194,12 +212,14 @@ class SharedPersonalTabs(
         override fun onPageStart(location: String) {
             loading = true
             playback.newDocument()
+            inlineDocument?.navigationStarted(location)
             visits.onPageStart(location)
             ownEvents?.onPageStart(location)
         }
 
         override fun onPageStop(success: Boolean) {
             loading = false
+            inlineDocument?.pageStopped(address, success)
             visits.onPageStop(success)
             ownEvents?.onPageStop(success)
         }
@@ -213,42 +233,64 @@ class SharedPersonalTabs(
 }
 
 /** Observe the same tab from creation and reuse B9 for its notification. */
-private class PersonalPlayback(context: Context) : MediaSession.Delegate {
+private class PersonalPlayback(context: Context, private val changed: () -> Unit) : MediaSession.Delegate {
     private val notification = BrowserMedia(context)
     var media: MediaSession? = null
         private set
     var playing = false
         private set
-    var video: Boolean? = null
-        private set
+    private var inlineVideo: Boolean? = null
+    private var fullscreenVideo = false
+    val video: Boolean? get() = if (fullscreenVideo) true else inlineVideo
 
     override fun onActivated(session: GeckoSession, mediaSession: MediaSession) {
         media = mediaSession
         notification.onActivated(session, mediaSession)
+        changed()
     }
     override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
         media = mediaSession
         playing = true
         notification.onPlay(session, mediaSession)
+        changed()
     }
     override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
         playing = false
         notification.onPause(session, mediaSession)
+        changed()
     }
     override fun onMetadata(session: GeckoSession, mediaSession: MediaSession, meta: MediaSession.Metadata) =
         notification.onMetadata(session, mediaSession, meta)
 
     override fun onFullscreen(session: GeckoSession, mediaSession: MediaSession, enabled: Boolean, meta: MediaSession.ElementMetadata?) {
-        if (enabled && meta != null && (meta.videoTrackCount > 0 || meta.width > 0 && meta.height > 0)) video = true
+        fullscreenVideo = enabled && meta != null && (meta.videoTrackCount > 0 || meta.width > 0 && meta.height > 0)
+        changed()
     }
 
-    override fun onStop(session: GeckoSession, mediaSession: MediaSession) = close()
-    override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) = close()
-    fun newDocument() { video = null }
+    override fun onStop(session: GeckoSession, mediaSession: MediaSession) = clearMedia()
+    override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) = clearMedia()
+    fun inlineVideo(video: Boolean?) {
+        if (video == inlineVideo) return
+        inlineVideo = video
+        changed()
+    }
+
+    fun newDocument() {
+        inlineVideo = null
+        fullscreenVideo = false
+        changed()
+    }
+
     fun close() {
+        inlineVideo = null
+        clearMedia()
+    }
+
+    private fun clearMedia() {
         notification.close()
         media = null
         playing = false
-        video = null
+        fullscreenVideo = false
+        changed()
     }
 }
