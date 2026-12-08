@@ -70,6 +70,14 @@ public class NativeBrowserSearchTest {
     }
 
     @Test
+    public void explicitlyLabeledAlphabeticCodesCannotConstructARequest() {
+        for (String secret : new String[] {"OTP: KQZMND", "Your OTP is KQZMND", "KQZMND is your OTP",
+                "Verification code:\nKQZMND", "PIN=QKZ", "passcode: ALPHABET"}) {
+            assertNull(secret, NativeSearchPolicy.suggestionUri(true, true, "GOOGLE", secret));
+        }
+    }
+
+    @Test
     public void selectedEngineReceivesExactlyTheEncodedQuery() {
         var hosts = Map.of("GOOGLE", "www.google.com", "DUCKDUCKGO", "ac.duckduckgo.com",
                 "BING", "www.bing.com", "BRAVE", "search.brave.com", "ECOSIA", "ac.ecosia.org",

@@ -19,8 +19,8 @@ final class NativeSearchPolicy {
             "\\b(?:otp|pin|passcode|cv[cv]|2fa|mfa|one[ -]time(?: code| password)?|"
                     + "(?:verification|security|auth(?:entication)?|log[ -]?in|sign[ -]?in)\\s+code|"
                     + "(?:credit|debit) card|card number)(?!\\p{L})";
-    private static final Pattern LABELED_CODE = Pattern.compile(
-            "(?:" + SECRET_LABEL + "[\\s\\S]*\\p{Nd}|\\p{Nd}[\\s\\S]*" + SECRET_LABEL + ")", Pattern.CASE_INSENSITIVE);
+    // Explicit code labels are withheld even when the value is alphabetic, rather than requiring a digit.
+    private static final Pattern LABELED_CODE = Pattern.compile(SECRET_LABEL, Pattern.CASE_INSENSITIVE);
     private static final Pattern CREDENTIAL = Pattern.compile(
             "(?:\\b(?:password|passphrase|token|api[ _-]?key)\\s*[:=]\\s*\\S+|"
                     + "(?:https?:)?//[^/\\s?]+@)", Pattern.CASE_INSENSITIVE);
