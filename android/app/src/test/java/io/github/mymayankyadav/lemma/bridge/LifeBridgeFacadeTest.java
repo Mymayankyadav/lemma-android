@@ -38,7 +38,7 @@ public class LifeBridgeFacadeTest {
                 JSONObject reply = response.body;
                 assertEquals(4, reply.length());
                 assertTrue(reply.getBoolean("ok"));
-                assertEquals(3, reply.getInt("bridgeVersion"));
+                assertEquals(4, reply.getInt("bridgeVersion"));
                 assertEquals(lifeEnabled || browserEnabled, reply.getBoolean("enabled"));
                 JSONObject capabilities = reply.getJSONObject("capabilities");
                 assertEquals(names.size(), capabilities.length());

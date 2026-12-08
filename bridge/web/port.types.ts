@@ -16,11 +16,19 @@ const rulesResult: Promise<LifeResult<'rulesSet'>> = port.life.rulesSet({
 });
 const secureWindowResult: Promise<{readonly ok: boolean}> = port.life.setSecureWindow({enabled: true});
 const appLockResult: Promise<{readonly authenticated: boolean}> = port.life.confirmAppLock();
+const searchResult: Promise<LifeResult<'browserSearchLocal'>> = port.life.browserSearchLocal({q: 'garden', limit: 5});
+const suggestions: Promise<LifeResult<'browserSuggest'>> = port.life.browserSuggest({q: 'garden'});
+const browserSettingsResult: Promise<LifeResult<'browserSettingsOpen'>> = port.life.browserSettingsOpen();
+const browserTabResult: Promise<LifeResult<'browserOpenTab'>> = port.life.browserOpenTab({url: 'https://fixture.example'});
 
 void legacyPort;
 void rulesResult;
 void secureWindowResult;
 void appLockResult;
+void searchResult;
+void suggestions;
+void browserSettingsResult;
+void browserTabResult;
 
 // @ts-expect-error Activation requires a local owner session binding.
 void extendPlatformPort(core, {enabled: () => true});
@@ -44,3 +52,9 @@ void port.life.confirmAppLock({reason: 'fixture'});
 void port.life.setSecureWindow({enabled: false}).then(result => result.error);
 // @ts-expect-error App-lock confirmation returns authentication status alone.
 void port.life.confirmAppLock().then(result => result.ok);
+// @ts-expect-error Browser search cannot request a Private profile.
+void port.life.browserSearchLocal({q: 'garden', limit: 5, private: true});
+// @ts-expect-error Browser settings has no arguments.
+void port.life.browserSettingsOpen({section: 'browser'});
+// @ts-expect-error The background option requires a boolean.
+void port.life.browserOpenTab({url: 'https://fixture.example', background: 'true'});

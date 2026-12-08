@@ -1,0 +1,188 @@
+package io.github.mymayankyadav.lemma.browser;
+
+import android.app.Instrumentation;
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.SystemClock;
+import android.view.accessibility.AccessibilityNodeInfo;
+import androidx.room.Room;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import org.json.JSONObject;
+import org.lemma.browser.shell.ManualTabView;
+import org.lemma.browser.shell.PrivateTabsActivity;
+import org.lemma.browser.shell.history.Bookmark;
+import org.lemma.browser.shell.history.HistoryDatabase;
+import org.lemma.browser.shell.history.HistoryEntry;
+
+/** Probes the actual installed B7 tab snapshot, B8 Room DAO and Strict private activity. */
+final class A23SearchInstrumentation {
+    private static final String PRIVATE_TITLE = "A23 Private search fixture";
+
+    private A23SearchInstrumentation() {}
+
+    static void run(Instrumentation instrumentation) throws Exception {
+        Context context = instrumentation.getTargetContext();
+        var snapshot = context.getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1");
+        Files.deleteIfExists(snapshot);
+        try (var server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            var fixture = new Thread(() -> serve(server), "a23-search-fixture");
+            fixture.setDaemon(true);
+            fixture.start();
+            String origin = "http://127.0.0.1:" + server.getLocalPort();
+            String query = "garden-" + UUID.randomUUID();
+            String selected = origin + "/" + query + "-selected";
+            String cold = origin + "/" + query + "-cold";
+            String background = origin + "/" + query + "-background?part=tree#plot";
+            String bookmark = origin + "/bookmark";
+            String history = origin + "/history";
+            String privatePage = origin + "/" + query + "-private";
+            seedPersonalRoom(context, query, bookmark, history);
+
+            openBackground(context, cold);
+            var previous = Files.readAllLines(snapshot, StandardCharsets.UTF_8);
+            require(previous.size() == 3 && previous.get(2).endsWith("\t" + cold), "Cold open did not add a B7 tab");
+            String originalSelection = previous.get(0).split("\t")[2];
+            require(previous.get(1).startsWith(originalSelection + "\t"), "Cold background open selected itself");
+
+            var launch = new Intent(context, BrowserActivity.class).setAction(Intent.ACTION_VIEW).setData(Uri.parse(selected))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            var activity = (BrowserActivity) instrumentation.startActivitySync(launch);
+            try {
+                await(() -> selected.equals(selectedAddress(instrumentation, activity)), "The Personal page did not open");
+                openBackground(context, background);
+                require(selected.equals(selectedAddress(instrumentation, activity)), "Warm background open changed the visible tab");
+                var saved = Files.readAllLines(snapshot, StandardCharsets.UTF_8);
+                require(saved.size() == 4 && originalSelection.equals(saved.get(0).split("\t")[2]),
+                        "Warm background open changed selection or did not append a tab");
+                require(saved.stream().noneMatch(row -> row.contains("part=tree") || row.contains("#plot")),
+                        "A23 persisted the background address query or fragment");
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    instrumentation.runOnMainSync(() -> PrivateTabsActivity.Companion.open(activity, privatePage));
+                    await(() -> visibleNode(instrumentation, PRIVATE_TITLE) != null, "The Strict private page did not load");
+                }
+                Set<String> expected = new HashSet<>(Arrays.asList("tab " + selected, "tab " + cold, "tab " + background,
+                        "bookmark " + bookmark, "history " + history));
+                await(() -> {
+                    Set<String> matches = search(context, query);
+                    require(matches.stream().noneMatch(row -> row.endsWith(privatePage)), "A Private tab or visit reached the bridge");
+                    return matches.containsAll(expected);
+                }, "Native search did not read the Personal tabs, bookmark and visit");
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    var done = visibleNode(instrumentation, "Done");
+                    require(done != null && done.performAction(AccessibilityNodeInfo.ACTION_CLICK), "The Private fixture did not close");
+                }
+            } finally {
+                instrumentation.runOnMainSync(activity::finish);
+                instrumentation.waitForIdleSync();
+            }
+        } finally {
+            Files.deleteIfExists(snapshot);
+        }
+    }
+
+    private static void seedPersonalRoom(Context context, String query, String bookmark, String history) {
+        String file = context.getNoBackupFilesDir().toPath().resolve("lemma-browsing.db").toString();
+        HistoryDatabase database = Room.databaseBuilder(context, HistoryDatabase.class, file).build();
+        try {
+            long now = System.currentTimeMillis();
+            database.history().bookmark(new Bookmark(bookmark, query + " saved", now));
+            database.history().visit(new HistoryEntry(UUID.randomUUID().toString(), history, query + " visited", now));
+        } finally {
+            database.close();
+        }
+    }
+
+    private static String selectedAddress(Instrumentation instrumentation, BrowserActivity activity) {
+        var answer = new AtomicReference<String>();
+        instrumentation.runOnMainSync(() -> {
+            var shell = BrowserEntryInstrumentation.find(activity.findViewById(android.R.id.content),
+                    ManualTabView.class, view -> true);
+            var selected = shell == null ? null : shell.selectedPersonalTab();
+            if (selected != null) answer.set(selected.getAddress());
+        });
+        return answer.get();
+    }
+
+    private static void openBackground(Context context, String address) throws Exception {
+        var reply = new CompletableFuture<JSONObject>();
+        BrowserSearch.openTab(context, address, true, () -> true, reply::complete);
+        require(reply.get(2, TimeUnit.SECONDS).getBoolean("ok"), "Browser rejected the background tab");
+    }
+
+    private static Set<String> search(Context context, String query) {
+        var reply = new CompletableFuture<JSONObject>();
+        BrowserSearch.searchLocal(context, query, 20, () -> true, reply::complete);
+        try {
+            var rows = reply.get(2, TimeUnit.SECONDS).getJSONArray("results");
+            var result = new HashSet<String>();
+            for (int index = 0; index < rows.length(); index++) {
+                var row = rows.getJSONObject(index);
+                result.add(row.getString("kind") + " " + row.getString("url"));
+            }
+            return result;
+        } catch (Exception failure) {
+            throw new AssertionError("Native search could not return its reply", failure);
+        }
+    }
+
+    private static AccessibilityNodeInfo visibleNode(Instrumentation instrumentation, String text) {
+        var root = instrumentation.getUiAutomation().getRootInActiveWindow();
+        if (root == null || !instrumentation.getTargetContext().getPackageName().equals(String.valueOf(root.getPackageName()))) return null;
+        for (var node : root.findAccessibilityNodeInfosByText(text)) {
+            if (node.isVisibleToUser() && text.equals(String.valueOf(node.getText()))) return node;
+        }
+        return null;
+    }
+
+    private static void await(BooleanSupplier predicate, String failure) {
+        long deadline = SystemClock.uptimeMillis() + 20_000;
+        do {
+            if (predicate.getAsBoolean()) return;
+            SystemClock.sleep(100);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError(failure);
+    }
+
+    private static void serve(ServerSocket server) {
+        while (!server.isClosed()) {
+            try (Socket socket = server.accept()) {
+                socket.setSoTimeout(2_000);
+                var reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                String request = reader.readLine();
+                if (request == null) continue;
+                for (String line = reader.readLine(); line != null && !line.isEmpty(); line = reader.readLine()) {
+                    // Consume request headers before responding.
+                }
+                String title = request.contains("-private ") ? PRIVATE_TITLE : "A23 Personal search fixture";
+                String response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                        + "<!doctype html><title>" + title + "</title>";
+                socket.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
+            } catch (IOException stopped) {
+                if (server.isClosed()) return;
+            }
+        }
+    }
+
+    private static void require(boolean value, String failure) {
+        if (!value) throw new AssertionError(failure);
+    }
+}

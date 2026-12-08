@@ -50,6 +50,7 @@ import org.lemma.browser.rules.Origin
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.history.HistoryStore
+import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
 import java.time.Instant
@@ -85,6 +86,7 @@ class BrowserActivity : Activity() {
     private var restoringManual = false
     private var destroyed = false
     private var incomingAddress: String? = null
+    private val hostRequests = linkedSetOf<String>()
     private lateinit var accessDelivery: NotificationRequestDelivery<InstalledBrowserGateway.PendingRequest?>
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -134,6 +136,9 @@ class BrowserActivity : Activity() {
             incomingAddress = launch.address()
             accessDelivery.request(BrowserEntry.accessRequest(intent))
         }
+        savedInstanceState?.getStringArrayList(STATE_HOST_REQUESTS)?.let { hostRequests.addAll(it) }
+        BrowserSearch.requestId(intent)?.let { hostRequests.add(it) }
+        activeBrowser = WeakReference(this)
         restoreBrowser()
     }
 
@@ -147,8 +152,13 @@ class BrowserActivity : Activity() {
             incomingAddress = launch.address()
             openIncomingAddress()
         }
+        BrowserSearch.requestId(intent)?.let {
+            pane.ownerTookOver()
+            hostRequests.add(it)
+        }
         accessDelivery.request(BrowserEntry.accessRequest(intent))
         deliverAccessRequest()
+        deliverHostRequests()
     }
 
     override fun onResume() {
@@ -156,7 +166,13 @@ class BrowserActivity : Activity() {
         if (::pane.isInitialized) {
             pane.setResumed(true)
             deliverAccessRequest()
+            deliverHostRequests()
         }
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        if (hostRequests.isNotEmpty()) state.putStringArrayList(STATE_HOST_REQUESTS, ArrayList(hostRequests))
     }
 
     override fun onPause() {
@@ -168,13 +184,19 @@ class BrowserActivity : Activity() {
         super.onTopResumedActivityChanged(isTopResumedActivity)
         if (::pane.isInitialized) {
             pane.setTopResumed(isTopResumedActivity)
-            if (isTopResumedActivity) deliverAccessRequest()
+            if (isTopResumedActivity) {
+                deliverAccessRequest()
+                deliverHostRequests()
+            }
         }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ::pane.isInitialized) main.post { deliverAccessRequest() }
+        if (hasFocus && ::pane.isInitialized) main.post {
+            deliverAccessRequest()
+            deliverHostRequests()
+        }
     }
 
     override fun onPictureInPictureModeChanged(inPictureInPicture: Boolean, configuration: Configuration) {
@@ -200,7 +222,10 @@ class BrowserActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
+        if (activeBrowser.get() === this) activeBrowser.clear()
         try {
+            if (!isChangingConfigurations) hostRequests.forEach(BrowserSearch::abandon)
+            hostRequests.clear()
             if (::accessDelivery.isInitialized) accessDelivery.close()
             if (::pane.isInitialized) pane.close()
             cancelGuarded()
@@ -222,6 +247,16 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun deliverHostRequests() {
+        if (destroyed || openingGuard || mounting != null || parkedBrowser != null) return
+        val shell = browser ?: return
+        while (hostRequests.isNotEmpty() && pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage()) {
+            val id = hostRequests.first()
+            hostRequests.remove(id)
+            BrowserSearch.deliver(id, shell)
+        }
+    }
+
     private fun restoreBrowser() {
         if (destroyed || isFinishing || browser != null || restoringManual || openingGuard || guarded != null) return
         restoringManual = true
@@ -231,6 +266,8 @@ class BrowserActivity : Activity() {
                 if (destroyed || isFinishing) return@post
                 if (failure != null) {
                     page.addView(TextView(this).apply { text = "The browser could not open" })
+                    hostRequests.forEach(BrowserSearch::abandon)
+                    hostRequests.clear()
                     return@post
                 }
                 val controls = if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
@@ -249,6 +286,7 @@ class BrowserActivity : Activity() {
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 shell.onPictureInPictureModeChanged(isInPictureInPictureMode)
                 openIncomingAddress()
+                deliverHostRequests()
             }
         }
     }
@@ -318,6 +356,7 @@ class BrowserActivity : Activity() {
                         if (mounting === reply) mounting = null
                         reply.completeExceptionally(captureFailure)
                         openIncomingAddress()
+                        deliverHostRequests()
                     } else {
                         browser = null
                         parkedBrowser = manual
@@ -475,6 +514,13 @@ class BrowserActivity : Activity() {
 
     companion object {
         private const val START_PAGE = "about:blank"
+        private const val STATE_HOST_REQUESTS = "lemma.browser.hostRequests"
+        private var activeBrowser = WeakReference<BrowserActivity>(null)
+
+        internal fun personalShell(): ManualTabView? {
+            val activity = activeBrowser.get()?.takeUnless { it.destroyed || it.isFinishing } ?: return null
+            return activity.browser ?: activity.parkedBrowser
+        }
 
         @JvmStatic
         fun isAvailable(context: Context): Boolean = BrowserEntry.isAvailable(context)
