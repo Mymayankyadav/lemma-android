@@ -65,7 +65,8 @@ public final class SecureWindowInstrumentation extends Instrumentation {
             PluginHandle life = awaitLifeBridge(activity);
             JSObject capabilities = invokeLife(activity, life, "lifeCapabilities", new JSObject()).body();
             require(Boolean.TRUE.equals(capabilities.opt("ok")) && Boolean.TRUE.equals(capabilities.opt("enabled"))
-                    && capabilities.optInt("bridgeVersion") == 3, "The installed Life bridge must report enabled version 3");
+                    && capabilities.optInt("bridgeVersion") == LifeBridgeFacade.BRIDGE_VERSION,
+                "The installed Life bridge must report the current version when enabled");
             JSObject invalid = invokeLife(activity, life, "confirmAppLock", new JSObject().put("authenticated", true)).body();
             require(invalid.length() == 1 && Boolean.FALSE.equals(invalid.opt("authenticated")),
                 "The installed app-lock method must refuse malformed requests");

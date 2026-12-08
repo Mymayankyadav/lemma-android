@@ -221,7 +221,7 @@ public final class LifeBridge {
             : "not-needed";
 
         JSONObject capabilities = new JSONObject();
-        for (String name : Arrays.asList("browser", "browserWatch", "browserDrive", "lookups", "health",
+        for (String name : Arrays.asList("browser", "miniBrowser", "browserWatch", "browserDrive", "lookups", "health",
                 "usage", "imap", "memorySignals", "approvals", "deviceRevocation")) {
             capabilities.put(name, capability(false, "not-needed"));
         }

@@ -12,6 +12,21 @@ ANDROID = '{http://schemas.android.com/apk/res/android}'
 BROWSER = 'io.github.mymayankyadav.lemma.browser.BrowserActivity'
 SOURCE = Path(__file__).resolve().parents[1] / 'src/main'
 APP_ID = 'io.github.mymayankyadav.lemma'
+# A24: the permission set on the task's base (ab4a68e). Mini browsing adds none.
+BASE_APP_PERMISSIONS = {
+    'android.permission.INTERNET',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.POST_PROMOTED_NOTIFICATIONS',
+    'android.permission.SCHEDULE_EXACT_ALARM',
+    'android.permission.RECEIVE_BOOT_COMPLETED',
+    'android.permission.VIBRATE',
+    'android.permission.ACCESS_NOTIFICATION_POLICY',
+    'android.permission.READ_CALENDAR',
+    'android.permission.WRITE_CALENDAR',
+    'android.permission.RECEIVE_SMS',
+    'android.permission.READ_SMS',
+    'android.permission.USE_BIOMETRIC',
+}
 
 
 def attributes(element, child, attribute='name'):
@@ -155,6 +170,61 @@ class BrowserManifestTest(unittest.TestCase):
         self.application = self.manifest.find('application')
         self.activity = self.application.find(f'activity[@{ANDROID}name="{BROWSER}"]')
         self.launcher = self.application.find('activity-alias')
+
+    def test_mini_browser_keeps_the_exact_existing_permission_list(self):
+        checkout = Path(__file__).resolve().parents[3]
+        manifests = sorted((checkout / 'android/app/src').glob('*/AndroidManifest.xml'))
+        manifests += sorted((checkout / 'app/browser/src').glob('*/AndroidManifest.xml'))
+        production = [file for file in manifests if 'test' not in file.parent.name.lower()]
+        self.assertTrue(production)
+        for file in production:
+            with self.subTest(manifest=str(file.relative_to(checkout))):
+                root = ElementTree.parse(file).getroot()
+                permissions = [entry.attrib[ANDROID + 'name'] for entry in root
+                               if entry.tag.startswith('uses-permission')]
+                expected = BASE_APP_PERMISSIONS if file == checkout / 'android/app/src/main/AndroidManifest.xml' else set()
+                self.assertEqual(expected, set(permissions))
+                self.assertEqual(len(permissions), len(set(permissions)), 'Duplicate permission declaration')
+                self.assertNotIn('android.permission.SYSTEM_ALERT_WINDOW', permissions)
+
+    def test_mini_browser_adds_no_accessibility_service(self):
+        checkout = Path(__file__).resolve().parents[3]
+        for source in (checkout / 'android/app/src', checkout / 'app/browser/src'):
+            for file in source.glob('*/AndroidManifest.xml'):
+                if 'test' in file.parent.name.lower():
+                    continue
+                with self.subTest(manifest=str(file.relative_to(checkout))):
+                    root = ElementTree.parse(file).getroot()
+                    for service in root.findall('.//service'):
+                        self.assertNotEqual('android.permission.BIND_ACCESSIBILITY_SERVICE',
+                                            service.get(ANDROID + 'permission'))
+                        self.assertNotIn('android.accessibilityservice.AccessibilityService',
+                                         {item.get(ANDROID + 'name') for item in service.findall('.//action')})
+
+    def test_mini_browser_is_enabled_only_by_the_canary_resource(self):
+        checkout = Path(__file__).resolve().parents[3]
+        defaults = ElementTree.parse(SOURCE / 'res/values/mini_browser.xml')
+        self.assertEqual('false', defaults.findtext('bool[@name="lemma_mini_browser_enabled"]'))
+        overrides = {}
+        for source in (checkout / 'android/app/src', checkout / 'app/browser/src'):
+            for file in source.glob('*/res/values*/*.xml'):
+                value = ElementTree.parse(file).findtext('bool[@name="lemma_mini_browser_enabled"]')
+                if value is not None and file != SOURCE / 'res/values/mini_browser.xml':
+                    overrides[str(file.relative_to(checkout))] = value
+        self.assertEqual({'android/app/src/canary/res/values/mini_browser.xml': 'true'}, overrides)
+
+    def test_workspace_picture_in_picture_is_canary_only(self):
+        app = Path(__file__).resolve().parents[3] / 'android/app/src'
+        declarations = {}
+        for file in app.glob('*/AndroidManifest.xml'):
+            if 'test' in file.parent.name.lower():
+                continue
+            for activity in ElementTree.parse(file).findall('.//activity'):
+                if activity.get(ANDROID + 'name') in ('.MainActivity', 'io.github.mymayankyadav.lemma.MainActivity'):
+                    value = activity.get(ANDROID + 'supportsPictureInPicture')
+                    if value is not None:
+                        declarations[file.parent.name] = value
+        self.assertEqual({'canary': 'true'}, declarations)
 
     def test_browser_retains_its_own_resizable_pip_task(self):
         for attribute, value in {

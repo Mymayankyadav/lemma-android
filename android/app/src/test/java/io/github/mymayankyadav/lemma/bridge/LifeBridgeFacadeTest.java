@@ -27,7 +27,7 @@ import org.junit.Test;
 
 public class LifeBridgeFacadeTest {
     @Test public void advertisesOnlyTheBrowserWhenItsOwnFlagIsEnabled() throws Exception {
-        List<String> names = List.of("browser", "browserWatch", "browserDrive", "lookups", "health", "usage", "imap",
+        List<String> names = List.of("browser", "miniBrowser", "browserWatch", "browserDrive", "lookups", "health", "usage", "imap",
             "memorySignals", "approvals", "deviceRevocation", "rulesSigning", "activityIntake", "moneyIntake");
         for (boolean lifeEnabled : new boolean[] {false, true}) {
             for (boolean browserEnabled : new boolean[] {false, true}) {
@@ -38,7 +38,7 @@ public class LifeBridgeFacadeTest {
                 JSONObject reply = response.body;
                 assertEquals(4, reply.length());
                 assertTrue(reply.getBoolean("ok"));
-                assertEquals(3, reply.getInt("bridgeVersion"));
+                assertEquals(LifeBridgeFacade.BRIDGE_VERSION, reply.getInt("bridgeVersion"));
                 assertEquals(lifeEnabled || browserEnabled, reply.getBoolean("enabled"));
                 JSONObject capabilities = reply.getJSONObject("capabilities");
                 assertEquals(names.size(), capabilities.length());
@@ -102,6 +102,32 @@ public class LifeBridgeFacadeTest {
         assertEquals(2, browser.body.length());
         assertEquals(Boolean.FALSE, browser.body.get("ok"));
         assertEquals("unsupported", browser.body.getString("error"));
+    }
+
+    @Test public void miniBrowserPromisesValidateBeforeUseAndRequireTheWorkspaceGate() throws Exception {
+        var gated = new LifeBridgeFacade() {
+            @Override void withWorkspace(Bridge bridge, BiConsumer<Activity, BooleanSupplier> operation,
+                    Consumer<String> refuse) {
+                refuse.accept("state_changed");
+            }
+        };
+        var open = new Reply("browserPeek", new JSObject().put("url", "https://example.invalid/reference")
+                .put("mode", "dock").put("from", "tutor"));
+        var mode = new Reply("browserPeekSet", new JSObject().put("mode", "float").put("size", "medium"));
+        var close = new Reply("browserPeekClose", new JSObject());
+        var context = new Reply("browserPeekContext", new JSObject());
+        var spoofedContext = new Reply("browserPeekContext", new JSObject().put("consented", true));
+        gated.browserPeek(open);
+        gated.browserPeekSet(mode);
+        gated.browserPeekClose(close);
+        gated.browserPeekContext(context);
+        gated.browserPeekContext(spoofedContext);
+        for (Reply reply : List.of(open, mode, close, context, spoofedContext)) {
+            assertEquals(1, reply.count);
+            assertEquals(2, reply.body.length());
+            assertEquals(Boolean.FALSE, reply.body.get("ok"));
+            assertEquals(reply == spoofedContext ? "invalid_request" : "state_changed", reply.body.getString("error"));
+        }
     }
 
     @Test public void siteAccessSettingsIsOffWhenOnlyTheBrowserIsEnabled() {

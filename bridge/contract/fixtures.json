@@ -6,10 +6,11 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 3,
+        "bridgeVersion": 4,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
+          "miniBrowser": {"available":false,"permission":"not-needed"},
           "browserWatch": {"available":false,"permission":"not-needed"},
           "browserDrive": {"available":false,"permission":"not-needed"},
           "lookups": {"available":false,"permission":"not-needed"},
@@ -31,10 +32,11 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 3,
+        "bridgeVersion": 4,
         "enabled": false,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
+          "miniBrowser": {"available":false,"permission":"not-needed"},
           "browserWatch": {"available":false,"permission":"not-needed"},
           "browserDrive": {"available":false,"permission":"not-needed"},
           "lookups": {"available":false,"permission":"not-needed"},
@@ -57,10 +59,11 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 3,
+        "bridgeVersion": 4,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
+          "miniBrowser": {"available":false,"permission":"not-needed"},
           "browserWatch": {"available":false,"permission":"not-needed"},
           "browserDrive": {"available":false,"permission":"not-needed"},
           "lookups": {"available":false,"permission":"not-needed"},
@@ -426,5 +429,158 @@
       "request": {"url":"https://example.invalid","code":"invalid-fixture"},
       "result": {"ok":false,"error":"invalid_request"}
     }
-  ]
+  ],
+  "miniBrowser": {
+    "bridgeVersion": 4,
+    "capability": "miniBrowser",
+    "discovery": "await platformPort.life.supports('browserPeek')",
+    "modes": ["float", "dock", "bubble", "full"],
+    "sources": ["tutor", "reader", "money", "search", "today", "other"],
+    "sizes": ["small", "medium", "large"],
+    "events": {
+      "browserPeekState": {
+        "target": "window",
+        "delivery": "CustomEvent",
+        "navigation": "The workspace main frame receives the current state again after a document load. In-document navigation retains the event target and CSS value.",
+        "css": {
+          "target": "document.documentElement",
+          "property": "--lemma-peek",
+          "values": ["none", "dock-bottom", "dock-side"],
+          "appliedBeforeEvent": true
+        },
+        "cases": [
+          {
+            "name": "dock below the workspace",
+            "detail": {"mode":"dock","tabId":"tab-fixture","title":"A \"quoted\" title","url":"https://example.invalid/reference","loading":false,"claude":"watch"},
+            "layout": "dock-bottom"
+          },
+          {
+            "name": "dock beside the workspace",
+            "detail": {"mode":"dock","tabId":"tab-fixture","title":"A \"quoted\" title","url":"https://example.invalid/reference","loading":false,"claude":"watch"},
+            "layout": "dock-side"
+          },
+          {
+            "name": "minimized tab clears workspace docking",
+            "detail": {"mode":"bubble","tabId":"tab-fixture","title":"A \"quoted\" title","url":"https://example.invalid/reference","loading":false,"claude":"none"},
+            "layout": "none"
+          },
+          {
+            "name": "closed tab clears page metadata and workspace docking",
+            "detail": {"mode":null,"tabId":null,"title":null,"url":null,"loading":false,"claude":"none"},
+            "layout": "none"
+          }
+        ]
+      },
+      "browserPeekContextReady": {
+        "target": "window",
+        "delivery": "CustomEvent",
+        "consent": "A native Send to tutor or Send to notes tap grants one browserPeekContext call for the currently displayed page. Listen for this event to request a draft for review.",
+        "cases": [
+          {"name":"send to tutor","detail":{"destination":"tutor"}},
+          {"name":"send to notes","detail":{"destination":"notes"}}
+        ]
+      }
+    },
+    "cases": [
+      {
+        "name": "a tutor link opens in the dock",
+        "method": "browserPeek",
+        "request": {"url":"https://example.invalid/reference","mode":"dock","from":"tutor"},
+        "result": {"ok":true,"shown":true,"tabId":"tab-fixture"}
+      },
+      {
+        "name": "Community cannot show a mini browser",
+        "method": "browserPeek",
+        "request": {"url":"https://example.invalid/reference","mode":"dock","from":"tutor"},
+        "result": {"ok":false,"error":"unsupported"},
+        "scenario": "mini_browser_disabled"
+      },
+      {
+        "name": "the floating window uses a named size",
+        "method": "browserPeekSet",
+        "request": {"mode":"float","size":"large"},
+        "result": {"ok":true}
+      },
+      {
+        "name": "a mode change need not change the size",
+        "method": "browserPeekSet",
+        "request": {"mode":"bubble"},
+        "result": {"ok":true}
+      },
+      {
+        "name": "close is an empty request",
+        "method": "browserPeekClose",
+        "request": {},
+        "result": {"ok":true}
+      },
+      {
+        "name": "context requires a new native tap",
+        "method": "browserPeekContext",
+        "request": {},
+        "result": {"ok":false,"error":"consent_required"}
+      },
+      {
+        "name": "consented context for review includes available selection",
+        "method": "browserPeekContext",
+        "request": {},
+        "result": {"ok":true,"title":"A quoted title","url":"https://example.invalid/reference","selection":"Reference excerpt"},
+        "scenario": "owner_consented"
+      },
+      {
+        "name": "consented context without selection",
+        "method": "browserPeekContext",
+        "request": {},
+        "result": {"ok":true,"title":"A quoted title","url":"https://example.invalid/reference"},
+        "scenario": "owner_consented"
+      },
+      {
+        "name": "the mini browser rejects non-web schemes",
+        "method": "browserPeek",
+        "request": {"url":"file:///independent-fixture.html","mode":"float","from":"other"},
+        "result": {"ok":false,"error":"invalid_request"}
+      },
+      {
+        "name": "the mini browser rejects URLs containing credentials",
+        "method": "browserPeek",
+        "request": {"url":"https://fixture@example.invalid/","mode":"float","from":"other"},
+        "result": {"ok":false,"error":"invalid_request"}
+      },
+      {
+        "name": "the mini browser does not accept a Private profile",
+        "method": "browserPeek",
+        "request": {"url":"https://example.invalid/","mode":"float","from":"other","profile":"private"},
+        "result": {"ok":false,"error":"invalid_request"}
+      },
+      {
+        "name": "the mini browser does not accept a Drive mode",
+        "method": "browserPeekSet",
+        "request": {"mode":"drive"},
+        "result": {"ok":false,"error":"invalid_request"}
+      },
+      {
+        "name": "the mini browser rejects unknown sources",
+        "method": "browserPeek",
+        "request": {"url":"https://example.invalid/","mode":"float","from":"private"},
+        "result": {"ok":false,"error":"invalid_request"}
+      },
+      {
+        "name": "the mini browser rejects unsupported sizes",
+        "method": "browserPeekSet",
+        "request": {"mode":"float","size":"huge"},
+        "result": {"ok":false,"error":"invalid_request"}
+      },
+      {
+        "name": "a workspace request cannot claim Owner consent",
+        "method": "browserPeekContext",
+        "request": {"consented":true},
+        "result": {"ok":false,"error":"invalid_request"}
+      },
+      {
+        "name": "close cannot address another tab",
+        "method": "browserPeekClose",
+        "request": {"tabId":"tab-fixture"},
+        "result": {"ok":false,"error":"invalid_request"}
+      }
+    ]
+  }
 }

@@ -40,6 +40,9 @@ object InstalledDriveRuntime {
     private var active: SeatRuntime? = null
     private var transition = CompletableFuture.completedFuture(Unit)
 
+    /** The supervised Personal view installs its Watch extension on the already-owned runtime. */
+    fun personalRuntime(activity: Activity): GeckoRuntime = BrowserRuntime.engine(activity, BrowserProfile.Personal)
+
     /** Restore ordinary tabs only after the previous guarded sessions have been closed. */
     fun enableManualBrowsing(activity: Activity): CompletableFuture<Unit> = transition {
         check(active == null)

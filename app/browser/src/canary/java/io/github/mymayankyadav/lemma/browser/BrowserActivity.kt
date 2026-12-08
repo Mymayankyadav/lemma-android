@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +20,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedDispatcher
+import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPolicy
@@ -49,6 +52,7 @@ import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.PrivateTabsActivity
+import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.history.HistoryStore
 import java.net.URI
 import java.time.Duration
@@ -85,6 +89,10 @@ class BrowserActivity : Activity() {
     private var restoringManual = false
     private var destroyed = false
     private var incomingAddress: String? = null
+    private var personalTabs: SharedPersonalTabs? = null
+    private var incomingPersonalTab: String? = null
+    private var fromMini = false
+    private var miniBack: AutoCloseable? = null
     private lateinit var accessDelivery: NotificationRequestDelivery<InstalledBrowserGateway.PendingRequest?>
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,6 +101,13 @@ class BrowserActivity : Activity() {
         if (launch == null || !BrowserEntry.isAvailable(this)) {
             finish()
             return
+        }
+
+        if (PersonalBrowserSession.enabled(this)) {
+            personalTabs = PersonalBrowserSession.registry(this)
+            incomingPersonalTab = PersonalBrowserSession.takeFull(intent)
+            if (savedInstanceState?.getBoolean(RETURN_TO_MINI) == true) setFromMini(true)
+            PersonalBrowserSession.parksMiniForFull()
         }
 
         page = FrameLayout(this)
@@ -142,6 +157,15 @@ class BrowserActivity : Activity() {
         if (!::pane.isInitialized) return
         val launch = BrowserIntent.parse(intent.action, intent.dataString) ?: return
         setIntent(intent)
+        if (personalTabs != null) {
+            val incoming = PersonalBrowserSession.takeFull(intent)
+            if (incoming != null) {
+                PersonalBrowserSession.parksMiniForFull()
+                pane.ownerTookOver()
+                incomingPersonalTab = incoming
+                openIncomingTab()
+            }
+        }
         if (launch.address() != null) {
             pane.ownerTookOver()
             incomingAddress = launch.address()
@@ -153,6 +177,11 @@ class BrowserActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (personalTabs != null) {
+            PersonalBrowserSession.parksMiniForFull()
+            browser?.refreshSharedTabs()
+            openIncomingTab()
+        }
         if (::pane.isInitialized) {
             pane.setResumed(true)
             deliverAccessRequest()
@@ -187,20 +216,34 @@ class BrowserActivity : Activity() {
 
     @Deprecated("Use Android's back dispatcher where available")
     override fun onBackPressed() {
+        if (handleBrowserBack()) return
+        super.onBackPressed()
+    }
+
+    private fun handleBrowserBack(): Boolean {
         if (::ownerLink.isInitialized && ownerLink.visibility == View.VISIBLE) {
             dismissOwnerLink()
-            return
+            return true
         }
         if (guarded?.seat?.view?.dismissSheet() == true) {
             if (mounting != null) pane.ownerTookOver()
-            return
+            return true
         }
-        super.onBackPressed()
+        if (!fromMini || openingGuard || guarded != null) return false
+        val id = browser?.selectedOrdinaryTabId() ?: return false
+        return returnToMini(id)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(RETURN_TO_MINI, fromMini)
     }
 
     override fun onDestroy() {
         destroyed = true
         try {
+            miniBack?.close()
+            miniBack = null
             if (::accessDelivery.isInitialized) accessDelivery.close()
             if (::pane.isInitialized) pane.close()
             cancelGuarded()
@@ -243,14 +286,48 @@ class BrowserActivity : Activity() {
                 val shell = parkedBrowser?.also {
                     it.resumeAfterSession()
                     parkedBrowser = null
+                } ?: personalTabs?.let { registry ->
+                    ManualTabView.sharedPersonal(this, START_PAGE, registry, { PrivateTabsActivity.open(this, START_PAGE) },
+                        controls, ::returnToMini)
                 } ?: ManualTabView.personal(this, START_PAGE, { PrivateTabsActivity.open(this, START_PAGE) }, controls)
                 browser = shell
                 page.removeAllViews()
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 shell.onPictureInPictureModeChanged(isInPictureInPictureMode)
+                openIncomingTab()
                 openIncomingAddress()
             }
         }
+    }
+
+    private fun openIncomingTab() {
+        if (openingGuard || mounting != null || parkedBrowser != null) return
+        val id = incomingPersonalTab ?: return
+        val shell = browser ?: return
+        incomingPersonalTab = null
+        if (shell.selectSharedTab(id)) setFromMini(true)
+    }
+
+    private fun setFromMini(value: Boolean) {
+        fromMini = value
+        if (value && miniBack == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val dispatcher = onBackInvokedDispatcher
+            val callback = android.window.OnBackInvokedCallback { if (!handleBrowserBack()) finish() }
+            dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            miniBack = AutoCloseable { dispatcher.unregisterOnBackInvokedCallback(callback) }
+        }
+    }
+
+    private fun returnToMini(id: String): Boolean {
+        if (destroyed || openingGuard || guarded != null) return false
+        val shell = browser ?: return false
+        shell.prepareMiniTransfer(id)
+        if (!PersonalBrowserSession.returnWorkspace(this, id)) {
+            shell.refreshSharedTabs()
+            return false
+        }
+        finish()
+        return true
     }
 
     private fun openIncomingAddress() {
@@ -312,6 +389,7 @@ class BrowserActivity : Activity() {
             reply.whenComplete { _, _ -> main.removeCallbacks(expire) }
             val stillMounting = { mounting === reply && !reply.isDone && mayMount(current) }
             try {
+                if (personalTabs != null) PersonalBrowserSession.beforeFullGuard()
                 manual.suspendForSession().whenComplete { _, captureFailure -> main.post {
                     if (captureFailure != null) {
                         openingGuard = false
@@ -475,6 +553,7 @@ class BrowserActivity : Activity() {
 
     companion object {
         private const val START_PAGE = "about:blank"
+        private const val RETURN_TO_MINI = "return-to-mini"
 
         @JvmStatic
         fun isAvailable(context: Context): Boolean = BrowserEntry.isAvailable(context)

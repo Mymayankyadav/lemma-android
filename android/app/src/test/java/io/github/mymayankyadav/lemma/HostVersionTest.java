@@ -38,7 +38,7 @@ public class HostVersionTest {
     @Test public void registersTheVersionedLifePluginWithAllPromiseMethods() {
         assertEquals(List.of(LemmaNativePlugin.class, LifeBridgeFacade.class), MainActivity.APP_PLUGINS);
         assertEquals("LemmaLife", LifeBridgeFacade.class.getAnnotation(CapacitorPlugin.class).name());
-        assertEquals(3, LifeBridgeFacade.BRIDGE_VERSION);
+        assertEquals(4, LifeBridgeFacade.BRIDGE_VERSION);
         Set<String> advertised = Arrays.stream(LifeBridgeFacade.class.getDeclaredMethods())
             .filter(method -> method.isAnnotationPresent(PluginMethod.class))
             .peek(method -> assertEquals(PluginMethod.RETURN_PROMISE, method.getAnnotation(PluginMethod.class).returnType()))
@@ -46,6 +46,7 @@ public class HostVersionTest {
             .collect(Collectors.toSet());
         assertEquals(Set.of(
             "lifeCapabilities", "browserOpen", "browserDrive", "browserWatch", "browserSessions", "browserStop",
+            "browserPeek", "browserPeekSet", "browserPeekClose", "browserPeekContext",
             "siteConnect", "siteForget", "siteStatus", "siteAccessList", "siteAccessRevoke",
             "rulesGet", "rulesSet", "lookupWindowStart", "lookupStop",
             "lookupStatus", "approvalsPending", "approvalDecide", "intakeSettings", "intakeSet", "openNotificationAccess",

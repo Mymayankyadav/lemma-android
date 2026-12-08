@@ -5,11 +5,14 @@ import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.KeyEvent;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.Plugin;
 import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -18,6 +21,8 @@ import java.util.List;
 public class MainActivity extends BridgeActivity {
     static final List<Class<? extends Plugin>> APP_PLUGINS = Collections.unmodifiableList(
         Arrays.asList(LemmaNativePlugin.class, LifeBridgeFacade.class));
+    private MiniBrowserLayer miniBrowser;
+    private boolean resumed;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -31,6 +36,7 @@ public class MainActivity extends BridgeActivity {
         keepRunningOnBack();
         Channels.create(this);
         ShareIntake.capture(this, getIntent());
+        prepareMiniBrowser();
     }
 
     @Override
@@ -40,9 +46,66 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        resumed = true;
+        if (miniBrowser != null) miniBrowser.onResume();
+    }
+
+    @Override
+    public void onPause() {
+        resumed = false;
+        if (miniBrowser != null) miniBrowser.onPause();
+        super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        if (miniBrowser != null) miniBrowser.onStop();
+        super.onStop();
+    }
+
+    @Override
     public void onDestroy() {
+        if (miniBrowser != null) miniBrowser.close();
+        miniBrowser = null;
         AndroidAppSecurity.cancelAppLock(this);
         super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (miniBrowser != null) miniBrowser.onWindowFocusChanged(focused);
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        if (miniBrowser != null) miniBrowser.onUserLeaveHint();
+        super.onUserLeaveHint();
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean enabled, Configuration configuration) {
+        super.onPictureInPictureModeChanged(enabled, configuration);
+        if (miniBrowser != null) miniBrowser.onPictureInPictureModeChanged(enabled);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        return miniBrowser != null && miniBrowser.handleKeyEvent(event) || super.dispatchKeyEvent(event);
+    }
+
+    private void prepareMiniBrowser() {
+        if (!getResources().getBoolean(io.github.mymayankyadav.lemma.browser.R.bool.lemma_mini_browser_enabled)) return;
+        MiniBrowserKitAdapter.prepare(this, () -> {
+            if (isFinishing() || isDestroyed() || getBridge() == null) return;
+            miniBrowser = MiniBrowserLayer.install(this, getBridge().getWebView(), true);
+            if (miniBrowser == null) return;
+            var life = getBridge().getPlugin("LemmaLife");
+            if (life != null && life.getInstance() instanceof LifeBridgeFacade facade) facade.attachMiniBrowser();
+            if (resumed) miniBrowser.onResume();
+        });
     }
 
     @Override

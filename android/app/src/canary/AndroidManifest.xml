@@ -17,7 +17,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".MainActivity" android:exported="true">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:supportsPictureInPicture="true">
             <!-- Leave shared web links and the production OAuth callback to Lemma. -->
             <intent-filter tools:node="remove">
                 <action android:name="android.intent.action.VIEW" />

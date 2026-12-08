@@ -4,17 +4,20 @@ import android.app.Activity;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Bundle;
+import android.webkit.WebView;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.WebViewListener;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import io.github.mymayankyadav.lemma.AndroidAppSecurity;
 import io.github.mymayankyadav.lemma.AppSecurityBridge;
 import io.github.mymayankyadav.lemma.SessionStore;
 import io.github.mymayankyadav.lemma.WorkspaceBridgeAccess;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
 import io.github.mymayankyadav.lemma.lifedata.PhoneDataProvider;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -33,9 +36,9 @@ import org.json.JSONObject;
 /** Installed Life bridge surface for the Android workspace. */
 @CapacitorPlugin(name = "LemmaLife")
 public class LifeBridgeFacade extends Plugin {
-    public static final int BRIDGE_VERSION = 3;
+    public static final int BRIDGE_VERSION = 4;
 
-    private static final String[] CAPABILITIES = {"browser", "browserWatch", "browserDrive", "lookups",
+    private static final String[] CAPABILITIES = {"browser", "miniBrowser", "browserWatch", "browserDrive", "lookups",
         "health", "usage", "imap", "memorySignals", "approvals", "deviceRevocation", "rulesSigning",
         "activityIntake", "moneyIntake"};
     private static final String SITE_ACCESS_LIST = "siteAccessList";
@@ -46,6 +49,24 @@ public class LifeBridgeFacade extends Plugin {
         return thread;
     });
     private volatile boolean destroyed;
+    private MiniBrowserLayer miniBrowser;
+    private volatile long miniBrowserDocument;
+    private boolean miniBrowserPageLoading;
+    private String miniBrowserStateScript;
+    private long miniBrowserConsentVersion;
+    private BooleanSupplier miniBrowserContextOwner;
+    private final WebViewListener miniBrowserNavigation = new WebViewListener() {
+        @Override public void onPageStarted(WebView webView) {
+            miniBrowserDocument++;
+            miniBrowserPageLoading = true;
+            clearMiniBrowserConsent();
+        }
+
+        @Override public void onPageLoaded(WebView webView) {
+            miniBrowserPageLoading = false;
+            emitMiniBrowserState();
+        }
+    };
 
     protected void invoke(String method, PluginCall call) {
         Bridge bridge = destroyed ? null : getBridge();
@@ -54,6 +75,8 @@ public class LifeBridgeFacade extends Plugin {
             case "confirmAppLock" -> AppSecurityBridge.confirmAppLock(bridge, call);
             case "lifeCapabilities" -> resolveCapabilities(bridge, call);
             case "browserOpen" -> resolveBrowserOpen(bridge, call);
+            case "browserPeek", "browserPeekSet", "browserPeekClose", "browserPeekContext" ->
+                    resolveMiniBrowser(bridge, method, call);
             case SITE_ACCESS_LIST, SITE_ACCESS_REVOKE -> resolveSiteAccess(bridge, method, call);
             case "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
                     "mailImapStatus", "mailImapConnect" -> resolvePhoneData(bridge, method, call);
@@ -180,7 +203,7 @@ public class LifeBridgeFacade extends Plugin {
                     }
                     // The web handshake must allow the installed phone-data calls. Native Activity intake
                     // and app security still each read the shared Life resource independently.
-                    JSObject result = capabilities(true, browserEnabled);
+                    JSObject result = capabilities(true, browserEnabled, miniBrowser != null);
                     JSONObject values = result.optJSONObject("capabilities");
                     for (String name : new String[] {"health", "usage", "imap"}) {
                         JSONObject value = data == null ? null : data.optJSONObject(name);
@@ -193,7 +216,8 @@ public class LifeBridgeFacade extends Plugin {
                 });
             } else {
                 reply.accept(!destroyed && current.getAsBoolean()
-                    ? capabilities(AndroidAppSecurity.featureEnabled(activity), browserEnabled) : failure("state_changed"));
+                    ? capabilities(AndroidAppSecurity.featureEnabled(activity), browserEnabled, miniBrowser != null)
+                    : failure("state_changed"));
             }
         }, reason -> reply.accept(failure(reason)));
     }
@@ -216,6 +240,119 @@ public class LifeBridgeFacade extends Plugin {
             if (!current.getAsBoolean()) return failure("state_changed");
             return openBrowser(activity, address) ? new JSObject().put("ok", true) : failure("unavailable");
         });
+    }
+
+    /** Called on the UI thread once the activity has installed its mini-browser layer. */
+    public void attachMiniBrowser() {
+        Bridge bridge = getBridge();
+        if (destroyed || bridge == null || miniBrowser != null) return;
+        MiniBrowserLayer layer = MiniBrowserLayer.find(bridge.getActivity());
+        if (layer == null) return;
+        miniBrowser = layer;
+        bridge.addWebViewListener(miniBrowserNavigation);
+        layer.setContextReadyListener(this::onMiniBrowserContextReady);
+        layer.setStateListener(state -> {
+            miniBrowserStateScript = MiniBrowserContract.stateScript(state, layer.workspaceLayout());
+            emitMiniBrowserState();
+        });
+    }
+
+    private boolean canEmitMiniBrowserEvent(Bridge bridge) {
+        return !destroyed && !miniBrowserPageLoading && bridge != null
+                && WorkspaceBridgeAccess.isWorkspaceActive(bridge.getActivity(), bridge);
+    }
+
+    private void emitMiniBrowserState() {
+        Bridge bridge = getBridge();
+        if (miniBrowserStateScript != null && canEmitMiniBrowserEvent(bridge)) {
+            bridge.getWebView().evaluateJavascript(miniBrowserStateScript, null);
+        }
+    }
+
+    private void clearMiniBrowserConsent() {
+        miniBrowserConsentVersion++;
+        miniBrowserContextOwner = null;
+        if (miniBrowser != null) miniBrowser.clearContextConsent();
+    }
+
+    private void onMiniBrowserContextReady(String destination) {
+        miniBrowserContextOwner = null;
+        long consent = ++miniBrowserConsentVersion;
+        String script = MiniBrowserContract.contextReadyScript(destination);
+        Bridge bridge = getBridge();
+        if (script == null || !canEmitMiniBrowserEvent(bridge)) {
+            clearMiniBrowserConsent();
+            return;
+        }
+        withWorkspace(bridge, (activity, current) -> {
+            if (consent != miniBrowserConsentVersion) return;
+            if (!canEmitMiniBrowserEvent(bridge) || !current.getAsBoolean()) {
+                clearMiniBrowserConsent();
+                return;
+            }
+            miniBrowserContextOwner = current;
+            bridge.getWebView().evaluateJavascript(script, delivered -> {
+                if (consent == miniBrowserConsentVersion && !"true".equals(delivered)) clearMiniBrowserConsent();
+            });
+        }, error -> {
+            if (consent == miniBrowserConsentVersion) clearMiniBrowserConsent();
+        });
+    }
+
+    private void resolveMiniBrowser(Bridge bridge, String method, PluginCall call) {
+        JSONObject request = call.getData();
+        if (!MiniBrowserContract.validRequest(method, request)
+                || ("browserPeek".equals(method) && !BrowserEntry.isWebAddress((String) request.opt("url")))) {
+            call.resolve(failure("invalid_request"));
+            return;
+        }
+
+        long document = miniBrowserDocument;
+        AtomicBoolean completed = new AtomicBoolean();
+        Consumer<JSObject> reply = result -> {
+            if (completed.compareAndSet(false, true)) call.resolve(result);
+        };
+        withWorkspace(bridge, (activity, current) -> {
+            MiniBrowserLayer layer = miniBrowser;
+            if (layer == null) {
+                reply.accept(failure("unsupported"));
+                return;
+            }
+            BooleanSupplier fresh = () -> !destroyed && !miniBrowserPageLoading && miniBrowser == layer
+                    && miniBrowserDocument == document && current.getAsBoolean();
+            if (!fresh.getAsBoolean()) {
+                reply.accept(failure("state_changed"));
+                return;
+            }
+            Consumer<JSONObject> settle = result -> activity.runOnUiThread(() -> {
+                if (!fresh.getAsBoolean()) {
+                    reply.accept(failure("state_changed"));
+                    return;
+                }
+                try {
+                    JSONObject checked = MiniBrowserContract.checkedReply(method, result);
+                    reply.accept(checked == null ? failure("unavailable") : JSObject.fromJSONObject(checked));
+                } catch (JSONException invalid) {
+                    reply.accept(failure("unavailable"));
+                }
+            });
+            switch (method) {
+                case "browserPeek" -> layer.peek(request, settle);
+                case "browserPeekSet" -> layer.set(request, settle);
+                case "browserPeekClose" -> layer.closeBrowser(settle);
+                case "browserPeekContext" -> {
+                    BooleanSupplier owner = miniBrowserContextOwner;
+                    miniBrowserContextOwner = null;
+                    if (owner == null) reply.accept(failure("consent_required"));
+                    else if (owner.getAsBoolean()) layer.context(settle);
+                    else {
+                        clearMiniBrowserConsent();
+                        reply.accept(failure("consent_required"));
+                    }
+                }
+                default -> reply.accept(failure("unsupported"));
+            }
+        }, error -> reply.accept(failure(error)));
     }
 
     private void resolveInWorkspace(Bridge bridge, PluginCall call,
@@ -275,13 +412,14 @@ public class LifeBridgeFacade extends Plugin {
         return activity != null && activity.getApplication() instanceof PhoneDataProvider provider ? provider : null;
     }
 
-    private static JSObject capabilities(boolean lifeEnabled, boolean browserEnabled) {
+    private static JSObject capabilities(boolean lifeEnabled, boolean browserEnabled, boolean miniBrowserEnabled) {
         JSObject capabilities = new JSObject();
         for (String name : CAPABILITIES) {
-            capabilities.put(name, new JSObject().put("available", browserEnabled && name.equals("browser"))
-                .put("permission", "not-needed"));
+            boolean available = (browserEnabled && name.equals("browser")) || (miniBrowserEnabled && name.equals("miniBrowser"));
+            capabilities.put(name, new JSObject().put("available", available).put("permission", "not-needed"));
         }
-        return new JSObject().put("ok", true).put("bridgeVersion", BRIDGE_VERSION).put("enabled", lifeEnabled || browserEnabled)
+        return new JSObject().put("ok", true).put("bridgeVersion", BRIDGE_VERSION)
+            .put("enabled", lifeEnabled || browserEnabled || miniBrowserEnabled)
             .put("capabilities", capabilities);
     }
 
@@ -316,6 +454,14 @@ public class LifeBridgeFacade extends Plugin {
         destroyed = true;
         siteSettings.shutdownNow();
         Bridge bridge = getBridge();
+        if (miniBrowser != null) {
+            clearMiniBrowserConsent();
+            miniBrowser.setContextReadyListener(null);
+            miniBrowser.setStateListener(null);
+            miniBrowserStateScript = null;
+            miniBrowser = null;
+            if (bridge != null) bridge.removeWebViewListener(miniBrowserNavigation);
+        }
         if (bridge != null) AndroidAppSecurity.cancelAppLock(bridge.getActivity());
         super.handleOnDestroy();
     }
@@ -328,6 +474,26 @@ public class LifeBridgeFacade extends Plugin {
     @PluginMethod
     public void browserOpen(PluginCall call) {
         invoke("browserOpen", call);
+    }
+
+    @PluginMethod
+    public void browserPeek(PluginCall call) {
+        invoke("browserPeek", call);
+    }
+
+    @PluginMethod
+    public void browserPeekSet(PluginCall call) {
+        invoke("browserPeekSet", call);
+    }
+
+    @PluginMethod
+    public void browserPeekClose(PluginCall call) {
+        invoke("browserPeekClose", call);
+    }
+
+    @PluginMethod
+    public void browserPeekContext(PluginCall call) {
+        invoke("browserPeekContext", call);
     }
 
     @PluginMethod

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="open_personal_tab_in_mini">Open in mini browser</string>
+    <string name="personal_tab_in_mini">%1$s, in mini browser</string>
+</resources>

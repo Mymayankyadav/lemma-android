@@ -1,0 +1,282 @@
+package io.github.mymayankyadav.lemma.browser.mini;
+
+import android.app.Activity;
+import android.content.res.Configuration;
+import android.graphics.Canvas;
+import android.graphics.Insets;
+import android.graphics.Rect;
+import android.os.Build;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.webkit.WebView;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import io.github.mymayankyadav.lemma.browser.R;
+
+/** Measures the Capacitor WebView and its native browser sibling in MainActivity's window. */
+final class MiniBrowserWorkspace extends ViewGroup {
+    interface Listener {
+        void onWorkspaceGeometry(boolean keyboard, boolean wide);
+        void onOwnerInput();
+    }
+
+    private final Activity activity;
+    private final WebView webView;
+    private final CaptureSafeFrame overlay;
+    private final ImageButton options;
+    private final Listener listener;
+    private final int[] windowLocation = new int[2];
+    private final Rect visibleDisplay = new Rect();
+    private final Rect protectedCapture = new Rect();
+    private final Rect optionsBounds = new Rect();
+    private final Runnable reportGeometry = this::reportGeometry;
+    private final android.view.ViewTreeObserver.OnGlobalFocusChangeListener focusChanged =
+            (oldFocus, newFocus) -> scheduleGeometry();
+    private final android.view.ViewTreeObserver.OnGlobalLayoutListener windowChanged = this::scheduleGeometry;
+    private MiniBrowserKit.Snapshot snapshot;
+    private WorkspaceBrowserSafety.Capture capture;
+    private MiniBrowserHostLayout.Frame webBounds = new MiniBrowserHostLayout.Frame(0, 0, 0, 0);
+    private MiniBrowserHostLayout.Frame browserBounds = webBounds;
+    private boolean obscured = true;
+    private boolean pictureInPicture;
+
+    MiniBrowserWorkspace(Activity activity, WebView webView, Listener listener) {
+        super(activity);
+        this.activity = activity;
+        this.webView = webView;
+        this.listener = listener;
+        setClipChildren(true);
+        overlay = new CaptureSafeFrame();
+        options = new ImageButton(activity);
+        options.setImageResource(android.R.drawable.ic_menu_more);
+        options.setContentDescription(activity.getText(R.string.mini_host_options));
+        options.setFilterTouchesWhenObscured(true);
+        options.setVisibility(GONE);
+        options.setElevation(dp(8));
+        setOnApplyWindowInsetsListener((view, insets) -> {
+            requestLayout();
+            scheduleGeometry();
+            return insets;
+        });
+    }
+
+    void mount(View browser) {
+        addView(webView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        overlay.addView(browser, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        overlay.addView(options, new FrameLayout.LayoutParams(0, 0));
+        addView(overlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+    }
+
+    ImageButton options() { return options; }
+
+    void render(MiniBrowserKit.Snapshot next, boolean covered, boolean pip) {
+        MiniBrowserKit.Layout previous = snapshot == null ? null : snapshot.layout();
+        MiniBrowserKit.Layout layout = next == null ? null : next.layout();
+        boolean changed = !java.util.Objects.equals(previous, layout) || obscured != covered
+                || pictureInPicture != pip || (snapshot == null ? next != null : next == null || snapshot.mode() != next.mode());
+        snapshot = next;
+        obscured = covered;
+        pictureInPicture = pip;
+        overlay.setVisibility(covered ? INVISIBLE : VISIBLE);
+        webView.setVisibility(pip ? INVISIBLE : VISIBLE);
+        if (changed) requestLayout();
+    }
+
+    void setCapture(WorkspaceBrowserSafety.Capture next) {
+        if (java.util.Objects.equals(capture, next)) return;
+        capture = next;
+        requestLayout();
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        getViewTreeObserver().addOnGlobalFocusChangeListener(focusChanged);
+        getViewTreeObserver().addOnGlobalLayoutListener(windowChanged);
+        requestApplyInsets();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(reportGeometry);
+        getViewTreeObserver().removeOnGlobalFocusChangeListener(focusChanged);
+        getViewTreeObserver().removeOnGlobalLayoutListener(windowChanged);
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onMeasure(int widthSpec, int heightSpec) {
+        int width = MeasureSpec.getSize(widthSpec);
+        int height = MeasureSpec.getSize(heightSpec);
+        setMeasuredDimension(width, height);
+        calculateFrames(width, height);
+        webView.measure(exact(webBounds.width()), exact(webBounds.height()));
+        configureOptions();
+        overlay.measure(exact(browserBounds.width()), exact(browserBounds.height()));
+    }
+
+    private void calculateFrames(int width, int height) {
+        Rect insets = localInsets(width, height);
+        MiniBrowserHostLayout.Dock dock = MiniBrowserHostLayout.dockFor(snapshot, !obscured && !pictureInPicture);
+        int captureHeight = 0;
+        if (dock == MiniBrowserHostLayout.Dock.NONE) {
+            captureHeight = dp(56);
+            if (capture != null) {
+                int captureSpace = (int) Math.ceil(height * (1f - capture.top()));
+                captureHeight = Math.max(captureHeight, captureSpace - insets.bottom);
+            }
+        }
+        browserBounds = MiniBrowserHostLayout.browser(width, height, insets.left, insets.top, insets.right,
+                insets.bottom, captureHeight, pictureInPicture);
+        MiniBrowserKit.Frame workspace = snapshot == null || snapshot.layout() == null ? null : snapshot.layout().workspace();
+        webBounds = MiniBrowserHostLayout.workspace(width, height, browserBounds, dock,
+                workspace == null ? width : dp(workspace.width()), workspace == null ? height : dp(workspace.height()),
+                pictureInPicture);
+
+        if (capture == null || pictureInPicture) {
+            protectedCapture.setEmpty();
+        } else {
+            protectedCapture.set(
+                    (int) Math.floor(webBounds.width() * capture.left()) - browserBounds.left(),
+                    (int) Math.floor(webBounds.height() * capture.top()) - browserBounds.top(),
+                    (int) Math.ceil(webBounds.width() * capture.right()) - browserBounds.left(),
+                    (int) Math.ceil(webBounds.height() * capture.bottom()) - browserBounds.top());
+        }
+    }
+
+    private Rect localInsets(int width, int height) {
+        WindowInsets current = getRootWindowInsets();
+        if (current == null) return new Rect();
+        int left, top, right, bottom;
+        Rect window;
+        getLocationOnScreen(windowLocation);
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets bars = current.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            left = bars.left;
+            top = bars.top;
+            right = bars.right;
+            bottom = Math.max(bars.bottom, current.getInsets(WindowInsets.Type.ime()).bottom);
+            window = activity.getWindowManager().getCurrentWindowMetrics().getBounds();
+        } else {
+            left = current.getStableInsetLeft();
+            top = current.getStableInsetTop();
+            right = current.getStableInsetRight();
+            bottom = current.getStableInsetBottom();
+            if (Build.VERSION.SDK_INT >= 28 && current.getDisplayCutout() != null) {
+                var cutout = current.getDisplayCutout();
+                left = Math.max(left, cutout.getSafeInsetLeft());
+                top = Math.max(top, cutout.getSafeInsetTop());
+                right = Math.max(right, cutout.getSafeInsetRight());
+                bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+            }
+            View decor = activity.getWindow().getDecorView();
+            int[] decorLocation = new int[2];
+            decor.getLocationOnScreen(decorLocation);
+            window = new Rect(decorLocation[0], decorLocation[1], decorLocation[0] + decor.getWidth(),
+                    decorLocation[1] + decor.getHeight());
+            getWindowVisibleDisplayFrame(visibleDisplay);
+            if (visibleDisplay.bottom > window.top && visibleDisplay.bottom < window.bottom) {
+                bottom = Math.max(bottom, window.bottom - visibleDisplay.bottom);
+            }
+        }
+        return new Rect(Math.max(0, window.left + left - windowLocation[0]),
+                Math.max(0, window.top + top - windowLocation[1]),
+                Math.max(0, windowLocation[0] + width - (window.right - right)),
+                Math.max(0, windowLocation[1] + height - (window.bottom - bottom)));
+    }
+
+    private void configureOptions() {
+        MiniBrowserKit.Layout layout = snapshot == null ? null : snapshot.layout();
+        MiniBrowserKit.Frame card = layout == null ? null : layout.browser();
+        if (pictureInPicture || obscured || card == null || layout.omniboxOverWorkspace() || layout.dockCollapsed()
+                || snapshot.mode() == MiniBrowserKit.Mode.BUBBLE || snapshot.mode() == MiniBrowserKit.Mode.FULL) {
+            options.setVisibility(GONE);
+            return;
+        }
+        int size = dp(48);
+        int gap = dp(4);
+        int x = Math.max(0, dp(card.left() + card.width()) - size);
+        int y = dp(card.top()) - size - gap;
+        if (snapshot.mode() == MiniBrowserKit.Mode.DOCK_SIDE) {
+            x = dp(card.left()) - size - gap;
+            y = dp(card.top()) + gap;
+        } else if (y < 0) {
+            y = dp(card.top() + card.height()) + gap;
+        }
+        optionsBounds.set(x, y, x + size, y + size);
+        if (x < 0 || y < 0 || optionsBounds.right > browserBounds.width()
+                || optionsBounds.bottom > browserBounds.height() || Rect.intersects(optionsBounds, protectedCapture)) {
+            options.setVisibility(GONE);
+            return;
+        }
+        options.setVisibility(VISIBLE);
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) options.getLayoutParams();
+        params.width = size;
+        params.height = size;
+        params.leftMargin = x;
+        params.topMargin = y;
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        applyFrame(webView, webBounds);
+        applyFrame(overlay, browserBounds);
+        scheduleGeometry();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) listener.onOwnerInput();
+        return super.dispatchTouchEvent(event);
+    }
+
+    private void scheduleGeometry() {
+        removeCallbacks(reportGeometry);
+        post(reportGeometry);
+    }
+
+    private void reportGeometry() {
+        if (!isAttachedToWindow()) return;
+        WindowInsets insets = getRootWindowInsets();
+        boolean imeVisible;
+        if (Build.VERSION.SDK_INT >= 30 && insets != null) {
+            imeVisible = insets.isVisible(WindowInsets.Type.ime());
+        } else {
+            getWindowVisibleDisplayFrame(visibleDisplay);
+            int difference = getRootView().getHeight() - visibleDisplay.height();
+            imeVisible = difference > dp(96);
+        }
+        Configuration config = getResources().getConfiguration();
+        boolean wide = getWidth() >= dp(600) || config.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        listener.onWorkspaceGeometry(imeVisible && webView.hasFocus(), wide);
+    }
+
+    private int dp(float size) { return Math.round(size * getResources().getDisplayMetrics().density); }
+
+    private static int exact(int dimension) { return MeasureSpec.makeMeasureSpec(dimension, MeasureSpec.EXACTLY); }
+
+    private static void applyFrame(View view, MiniBrowserHostLayout.Frame frame) {
+        view.layout(frame.left(), frame.top(), frame.right(), frame.bottom());
+    }
+
+    private final class CaptureSafeFrame extends FrameLayout {
+        CaptureSafeFrame() { super(MiniBrowserWorkspace.this.activity); }
+
+        @Override
+        protected void dispatchDraw(Canvas canvas) {
+            int save = canvas.save();
+            if (!protectedCapture.isEmpty()) canvas.clipOutRect(protectedCapture);
+            super.dispatchDraw(canvas);
+            canvas.restoreToCount(save);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && protectedCapture.contains(
+                    (int) event.getX(), (int) event.getY())) return false;
+            return super.dispatchTouchEvent(event);
+        }
+    }
+}

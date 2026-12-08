@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mini_watch_task">Watch the selected Personal tab</string>
+    <string name="mini_watch_ready">Watch is ready to start</string>
+    <string name="mini_watch_starting">Starting Watch…</string>
+    <string name="mini_watch_live">Watch is on</string>
+    <string name="mini_watch_paused">Watch is paused</string>
+    <string name="mini_watch_unavailable">Watch could not start</string>
+    <string name="mini_watch_no_items">No Watch items on the visible page</string>
+    <string name="mini_watch_start">Start Watch</string>
+    <string name="mini_watch_resume">Resume Watch</string>
+    <string name="mini_watch_copy">Copy chat attachment</string>
+    <string name="mini_watch_attach">Lemma Watch attachment</string>
+    <string name="mini_watch_open_claude">Open Claude</string>
+    <string name="mini_drive_open">Let Claude drive</string>
+    <string name="mini_drive_task">Describe the task</string>
+    <string name="mini_drive_continue">Open full Drive</string>
+    <string name="mini_drive_unavailable">The guarded Drive window could not open</string>
+</resources>

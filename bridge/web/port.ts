@@ -1,4 +1,5 @@
 import {
+  BROWSER_PEEK_METHODS,
   LIFE_BRIDGE_VERSION,
   LIFE_CAPABILITIES,
   LIFE_ERRORS,
@@ -8,6 +9,7 @@ import {
   RULE_DECISIONS,
   RULE_SCOPES,
   type AppliedRuleChange,
+  type BrowserPeekMethod,
   type LifeBridge,
   type LifeCapabilities,
   type LifeFailure,
@@ -16,7 +18,7 @@ import {
   type LifeSecurityMethod,
   type RuleProof,
 } from './contract.ts';
-import {LIFE_METHODS, readLifeRequest, type WireObject} from './requests.ts';
+import {isBrowserPeekAddress, LIFE_METHODS, readLifeRequest, type WireObject} from './requests.ts';
 
 type CoreCapabilities =
   | {readonly kind: 'unsupported'; readonly methods: readonly []}
@@ -48,7 +50,11 @@ type LifeCapacitor = {
   readonly nativePromise?: NativePromise;
 };
 type LifeWindow = Window & {
-  readonly androidBridge?: {readonly postMessage?: unknown};
+  readonly androidBridge?: {
+    readonly postMessage?: unknown;
+    readonly addEventListener?: unknown;
+    readonly removeEventListener?: unknown;
+  };
   readonly Capacitor?: LifeCapacitor;
 };
 type Transport = {
@@ -74,6 +80,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isSecurityMethod(method: LifeMethod): method is LifeSecurityMethod {
   return Object.hasOwn(securityResponseFields, method);
+}
+
+function isBrowserPeekMethod(method: LifeMethod): method is BrowserPeekMethod {
+  return BROWSER_PEEK_METHODS.some(candidate => candidate === method);
 }
 
 function securityResult(method: LifeSecurityMethod, success: boolean): LifeResult<LifeSecurityMethod> {
@@ -108,6 +118,8 @@ function getTransport(
     if (typeof host.androidBridge?.postMessage !== 'function' || typeof capacitor?.nativePromise !== 'function'
       || capacitor.isNativePlatform?.() !== true || capacitor.getPlatform?.() !== 'android'
       || !advertised(capacitor, method)) return undefined;
+    if (isBrowserPeekMethod(method) && (typeof host.androidBridge.addEventListener !== 'function'
+      || typeof host.androidBridge.removeEventListener !== 'function')) return undefined;
     const ownerSession = options.ownerSession();
     if (ownerSession !== null && (typeof ownerSession !== 'string' || ownerSession.length === 0)) return undefined;
     return {host, capacitor, send: capacitor.nativePromise, ownerSession};
@@ -173,6 +185,27 @@ function readAppliedChanges(response: Record<string, unknown>, request: WireObje
   return {ok: true, applied, changes: accepted};
 }
 
+function readBrowserPeekReply(method: BrowserPeekMethod, response: Record<string, unknown>): WireSuccess | LifeFailure {
+  const size = Object.keys(response).length;
+  switch (method) {
+    case 'browserPeek': {
+      const {shown, tabId} = response;
+      const hasTab = shown === true && typeof tabId === 'string' && tabId.length > 0;
+      const noTab = shown === false && tabId === null;
+      return size === 3 && (hasTab || noTab) ? {ok: true, shown, tabId} : unavailable;
+    }
+    case 'browserPeekContext': {
+      const {title, url, selection} = response;
+      if (typeof title !== 'string' || !isBrowserPeekAddress(url)) return unavailable;
+      if (selection === undefined && size === 3) return {ok: true, title, url};
+      return typeof selection === 'string' && size === 4 ? {ok: true, title, url, selection} : unavailable;
+    }
+    case 'browserPeekSet':
+    case 'browserPeekClose':
+      return size === 1 ? {ok: true} : unavailable;
+  }
+}
+
 async function dispatch(
   transport: Transport,
   method: Exclude<LifeMethod, LifeSecurityMethod>,
@@ -181,9 +214,14 @@ async function dispatch(
   try {
     const response = await transport.send.call(transport.capacitor, LIFE_PLUGIN_NAME, method, body);
     if (!isRecord(response)) return unavailable;
-    if (response.ok === true) return method === 'rulesSet' ? readAppliedChanges(response, body) : {...response, ok: true};
+    if (response.ok === true) {
+      if (method === 'rulesSet') return readAppliedChanges(response, body);
+      if (isBrowserPeekMethod(method)) return readBrowserPeekReply(method, response);
+      return {...response, ok: true};
+    }
     const error = LIFE_ERRORS.find(candidate => candidate === response.error);
-    return response.ok === false && error ? {ok: false, error} : unavailable;
+    return response.ok === false && error && (error !== 'consent_required' || method === 'browserPeekContext')
+      ? {ok: false, error} : unavailable;
   } catch {
     return unavailable;
   }
@@ -244,7 +282,9 @@ export function extendPlatformPort<Native extends object, Capabilities extends C
     if (!sameTransport(current, transport)) return methodFailure(method, unsupported);
     if (current.ownerSession !== transport.ownerSession) return methodFailure(method, stateChanged);
     if (method === 'lifeCapabilities') return status;
-    if (!status.enabled) return methodFailure(method, unsupported);
+    if (!status.enabled || (isBrowserPeekMethod(method) && !status.capabilities.miniBrowser.available)) {
+      return methodFailure(method, unsupported);
+    }
     // The matching contract version determines each method's success payload.
     const result = isSecurityMethod(method)
       ? await dispatchSecurity(current, method, argumentsOnWire)
@@ -254,16 +294,26 @@ export function extendPlatformPort<Native extends object, Capabilities extends C
     return settled.ownerSession === current.ownerSession ? result : methodFailure(method, stateChanged);
   }
 
+  async function supports(method: BrowserPeekMethod): Promise<boolean> {
+    if (!isBrowserPeekMethod(method)) return false;
+    const transport = getTransport(core, options, 'lifeCapabilities');
+    if (!transport || !sameTransport(getTransport(core, options, method), transport)) return false;
+    const status = await capabilities(transport);
+    const current = getTransport(core, options, method);
+    return status.ok && status.enabled && status.capabilities.miniBrowser.available
+      && sameTransport(current, transport) && current.ownerSession === transport.ownerSession;
+  }
+
   const life = Object.fromEntries(LIFE_METHODS.map(method => [
     method,
     isSecurityMethod(method)
       ? (input?: unknown) => invoke(method, input).catch(() => securityResult(method, false))
       : (input?: unknown) => invoke(method, input),
-  ])) as LifeBridge;
+  ])) as Omit<LifeBridge, 'supports'>;
   return {
     version: core.version,
     discover: () => core.discover(),
     native: () => core.native(),
-    life: Object.freeze(life),
+    life: Object.freeze(Object.assign(life, {supports})),
   };
 }

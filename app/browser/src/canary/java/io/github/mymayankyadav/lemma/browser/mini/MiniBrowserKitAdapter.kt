@@ -1,0 +1,357 @@
+package io.github.mymayankyadav.lemma.browser.mini
+
+import android.app.Activity
+import android.view.KeyEvent
+import android.view.View
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Frame
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Snapshot
+import org.lemma.browser.core.InstalledDriveRuntime
+import org.lemma.browser.shell.PersonalAddressOverlay
+import org.lemma.browser.shell.PrivateTabsActivity
+import org.lemma.browser.shell.SharedPersonalTabs
+import org.mozilla.geckoview.GeckoView
+import java.lang.reflect.InvocationHandler
+
+/** The Android host owns the tab list, the Activity transitions, and the authorized Watch attachment. */
+internal class MiniBrowserKitAdapter private constructor(
+    private val activity: Activity,
+    private val host: MiniBrowserKit.Host,
+) : MiniBrowserKit {
+    private val tabs = PersonalBrowserSession.registry(activity)
+    private var selectedPageId: String? = null
+    private var page: Any? = null
+    private var selectedSnapshot: Any? = null
+    private var fullId: String? = null
+    private var returnMode = Mode.DOCK_BOTTOM
+    private var adjacent = false
+    private var fullLaunchOk = false
+    private var visible = false
+    private var focused = false
+    private var locked = false
+    private var obscured = false
+    private var closed = false
+    private var rebuilding = false
+    private data class Parked(val ids: List<String>, val active: String?, val closed: Boolean)
+    private var parked: Parked? = null
+    private var membershipBeforeFull: List<String>? = null
+    private var previousMembers = emptyList<String>()
+    private val watch = MiniWatchConnection(activity, ::watchVisible, ::selectedAddress, ::bindWatch, ::resumeKitWatch, ::pauseKitWatch, ::detachKitWatch)
+    private val drive = MiniDriveHandoff(activity, ::selectedAddress, ::watchVisible)
+    private val kitHost = InvocationHandler { proxy, method, raw ->
+        val args = raw ?: emptyArray()
+        when (method.name) {
+            "equals" -> proxy === args.firstOrNull()
+            "hashCode" -> System.identityHashCode(proxy)
+            "toString" -> "Android Personal browser host"
+            "createPersonalTab" -> tabs.create(args[0] as String)?.let(::handle)
+            "openPrivateLink" -> PrivateTabsActivity.open(activity, args[0] as String)
+            "openInFull" -> openFull(tabId(args[0]))
+            "onMiniPageChanged" -> {
+                selectedPageId = args[0] as String?
+                page = args[1]
+                publish()
+            }
+            "onMiniTabEvicted" -> Unit // B39 has already returned it to the ordinary full view.
+            "onMiniLayoutChanged" -> Unit // The controller snapshot includes the same layout.
+            "onMiniPictureInPictureChanged" -> host.onPictureInPictureChanged(args[0] as Boolean)
+            "focusWorkspace" -> host.focusWorkspace()
+            "presentationFor" -> presentation(tabs.page(tabId(args[0])))
+            "playbackFor" -> playback(tabs.page(tabId(args[0])))
+            "getAskTutor" -> if (host.canFocusTutor()) ({ host.focusTutor() }) else null
+            "getOpenFullDrive" -> { handoff: Any -> drive.open(B39.call(handoff, "getTaskId") as String) }
+            "driveTaskFor" -> tabs.page(tabId(args[0]))?.let { entry ->
+                entry.id.takeIf { entry.address?.startsWith("https://") == true }
+            }
+            else -> error("Unknown B39 host callback ${method.name}")
+        }
+    }
+    private val kit = B39.view(activity, kitHost, { parent, request ->
+        B39.sharedOmnibox(activity, parent, request) {
+            members().mapNotNull { id -> tabs.knownPage(id)?.let { B39.OmniboxTab(id, it.address.orEmpty(), it.title) } }
+        } ?: run {
+            @Suppress("UNCHECKED_CAST")
+            val navigate = B39.call(request, "getNavigate") as (String) -> Boolean
+            PersonalAddressOverlay.open(activity, parent, B39.call(request, "getAddress") as String, navigate)
+        }
+    }, { request ->
+        @Suppress("UNCHECKED_CAST")
+        val close = B39.call(request, "getClose") as () -> Unit
+        watch.companion(tabId(checkNotNull(B39.call(request, "getTab"))), close)
+    })
+    private val controller = checkNotNull(B39.call(kit, "getController"))
+    private val subscription: AutoCloseable
+
+    init {
+        call("setAppVisible", false)
+        tabs.setMiniHooks(::removeMiniMember, ::hasMiniBadge)
+        PersonalBrowserSession.register(this)
+        subscription = B39.observe(controller) { snapshot ->
+            val lastMode = mode()
+            selectedSnapshot = snapshot
+            if (!rebuilding && lastMode != Mode.FULL && mode() == Mode.FULL) membershipBeforeFull = previousMembers
+            if (!rebuilding && (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE)) rememberReturnMode()
+            previousMembers = members()
+            watch.tabChanged(currentMiniId())
+            if (mode() == Mode.BUBBLE || mode() == Mode.FULL) watch.pause()
+            publish()
+        }
+    }
+
+    override fun view() = kit
+
+    override fun open(address: String, mode: Mode): String? {
+        fullLaunchOk = false
+        if (mode != Mode.FULL) {
+            fullId = null
+            membershipBeforeFull = null
+            if (!restoreParkedMembers()) return null
+        } else {
+            rememberReturnMode()
+        }
+        val id = B39.personalId(call("openLink", address, B39.mode(mode), B39.origin())) ?: return null
+        return id.takeIf { mode != Mode.FULL || fullLaunchOk }
+    }
+
+    override fun show(mode: Mode, size: Size?): Boolean {
+        if (mode == Mode.FULL) {
+            fullLaunchOk = false
+            if (fullId != null) return true
+            rememberReturnMode()
+            call("show", B39.mode(mode))
+            return fullLaunchOk
+        }
+        if (!restoreParkedMembers()) return false
+        val returned = fullId
+        fullId = null
+        membershipBeforeFull = null
+        if (returned == null) call("show", B39.mode(mode))
+        else if (!mount(returned, mode)) call("show", B39.mode(mode))
+        if (size != null) B39.call(controller, "perform", B39.action("SIZE_${size.name}"))
+        return currentMiniId() != null
+    }
+
+    override fun closeBrowser() {
+        fullId = null
+        membershipBeforeFull = null
+        parked = null
+        B39.call(controller, "perform", B39.action("CLOSE"))
+        watch.end()
+        publish()
+    }
+
+    override fun restore(tabId: String) = mount(tabId, Mode.BUBBLE)
+    override fun select(tabId: String) = B39.call(controller, "selectTab", tabId) == true
+
+    override fun takeReturnedTab(): Boolean {
+        if (!tabs.canDisplay) return false
+        val id = PersonalBrowserSession.takeReturned()
+        if (id == null) {
+            if (fullId == null) restoreParkedMembers()
+            return false
+        }
+        if (!restoreParkedMembers()) return false
+        val previous = fullId
+        fullId = null
+        membershipBeforeFull = null
+        val opened = mount(id, returnMode)
+        if (!opened) fullId = previous
+        return opened
+    }
+
+    override fun openInSeparateWindow(): Boolean {
+        if (currentMiniId() == null) return false
+        adjacent = true
+        return try { show(Mode.FULL, null) } finally { adjacent = false }
+    }
+
+    override fun attachWatchFromOwner() = watch.start(currentMiniId())
+    override fun resumeWatchFromOwner() = watch.resume()
+
+    override fun setObscured(obscured: Boolean) {
+        this.obscured = obscured
+        call("setObscured", obscured)
+        if (obscured) watch.pause()
+    }
+
+    override fun setWorkspaceKeyboardVisible(visible: Boolean) { call("setWorkspaceKeyboardVisible", visible) }
+
+    override fun setAppVisible(visible: Boolean) {
+        this.visible = visible
+        call("setAppVisible", visible)
+        if (!visible) watch.pause()
+    }
+
+    override fun setPhoneLocked(locked: Boolean) {
+        this.locked = locked
+        call("setPhoneLocked", locked)
+        if (locked) watch.pause(locked = true)
+    }
+
+    override fun setOwnerFocused(focused: Boolean) {
+        this.focused = focused
+        if (!focused) watch.pause()
+    }
+
+    override fun setWideLayout(wide: Boolean) { call("setWideLayout", wide) }
+    override fun onOwnerInput() { B39.call(controller, "onOwnerInput"); watch.pause() }
+    override fun onHostUserLeaveHint() { call("onHostUserLeaveHint"); watch.pause() }
+    override fun onPictureInPictureModeChanged(enabled: Boolean) { call("onPictureInPictureModeChanged", enabled) }
+    override fun handleKeyEvent(event: KeyEvent): Boolean = call("handleKeyEvent", event) == true
+
+    /** Ordinary launcher/start routes also park the selected mini surface before attaching a full view. */
+    fun parkForOrdinaryBrowser() {
+        if (parked == null && members().isNotEmpty()) {
+            parked = Parked(members(), currentMiniId(), selectedSnapshot?.let { B39.call(it, "getClosed") == true } ?: true)
+            B39.call(controller, "returnTabsToFull")
+        }
+        watch.pause()
+    }
+
+    fun releaseForFullGuard() = parkForOrdinaryBrowser()
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        if (PersonalBrowserSession.unregister(this)) tabs.setMiniHooks({}, { false })
+        try {
+            drive.close()
+            watch.close()
+        } finally {
+            subscription.close()
+            call("close")
+        }
+    }
+
+    private fun rememberReturnMode() {
+        returnMode = when (mode()) {
+            Mode.FLOAT -> Mode.FLOAT
+            Mode.DOCK_SIDE -> Mode.DOCK_SIDE
+            else -> Mode.DOCK_BOTTOM
+        }
+    }
+
+    private fun openFull(id: String) {
+        watch.pause()
+        if (fullId == null && mode() != Mode.FULL) rememberReturnMode()
+        fullLaunchOk = PersonalBrowserSession.openFull(activity, id, adjacent)
+        if (fullLaunchOk) {
+            fullId = id
+            publish()
+        } else if (mode() == Mode.FULL) mount(id, returnMode)
+    }
+
+    private fun mount(id: String, mode: Mode): Boolean {
+        val tab = tabs.page(id) ?: return false
+        return B39.miniOpened(call("openTab", handle(tab), B39.mode(mode)))
+    }
+
+    private fun handle(tab: SharedPersonalTabs.Page): Any {
+        val member = kitMembers().firstOrNull { tabId(it) == tab.id }
+        return member ?: B39.tab(tab.id, tab.browserPage)
+    }
+
+    private fun restoreParkedMembers(): Boolean {
+        if (!tabs.canDisplay) return false
+        val restore = parked ?: return true
+        parked = null
+        rebuildMembership(restore.ids, restore.active, opened = !restore.closed)
+        return true
+    }
+
+    private fun removeMiniMember(id: String) {
+        parked = parked?.let { previous -> previous.copy(ids = previous.ids - id, active = previous.active?.takeUnless { it == id }) }
+        membershipBeforeFull = membershipBeforeFull?.minus(id)
+        val current = members()
+        if (id !in current) {
+            if (fullId == id) fullId = null
+            return
+        }
+        rebuildMembership(current - id, currentMiniId()?.takeUnless { it == id }, opened = fullId == null)
+    }
+
+    private fun rebuildMembership(ids: List<String>, active: String?, opened: Boolean) {
+        rebuilding = true
+        try {
+            B39.call(controller, "returnTabsToFull")
+            ids.forEach { mount(it, Mode.BUBBLE) }
+            if (active != null) select(active)
+            if (!opened) B39.call(controller, "perform", B39.action("CLOSE"))
+        } finally {
+            rebuilding = false
+            publish()
+        }
+    }
+
+    private fun hasMiniBadge(id: String) = id in (parked?.ids ?: members())
+    private fun members() = kitMembers().map(::tabId)
+
+    private fun kitMembers(): List<Any> {
+        @Suppress("UNCHECKED_CAST")
+        return B39.call(controller, "getMiniTabs") as List<Any>
+    }
+
+    private fun tabId(tab: Any) = B39.call(tab, "getId") as String
+    private fun currentMiniId() = selectedSnapshot?.let { B39.call(it, "getSelectedTabId") as String? }
+    private fun mode() = selectedSnapshot?.let { Mode.valueOf((B39.call(it, "getState") as Enum<*>).name) } ?: Mode.BUBBLE
+
+    private fun selectedAddress(): String? = currentMiniId()?.let { tabs.knownPage(it)?.address }
+    private fun watchVisible(): Boolean = !closed && visible && focused && activity.hasWindowFocus() && !locked && !obscured &&
+        fullId == null && (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE) &&
+        selectedSnapshot?.let { B39.call(it, "getPageVisible") == true } == true
+
+    private fun bindWatch(binding: MiniWatchConnection.Binding): Any {
+        val view = B39.call(kit, "getGeckoView") as GeckoView
+        return B39.attachWatch(controller, view, binding.extension, binding.audit, binding.policy, ::watchVisible)
+    }
+
+    private fun pauseKitWatch() { B39.call(controller, "pauseWatch") }
+    private fun resumeKitWatch() = B39.call(controller, "resumeWatchFromOwner") == true
+    private fun detachKitWatch() { B39.call(controller, "detachWatch") }
+
+    private fun publish() {
+        val state = selectedSnapshot ?: return
+        if (closed || rebuilding) return
+        val layout = checkNotNull(B39.call(state, "getLayout"))
+        val id = fullId ?: currentMiniId() ?: parked?.active
+        val info = if (id != null && id == selectedPageId) page else null
+        val known = id?.let(tabs::knownPage)
+        val tabIds = if (fullId != null) membershipBeforeFull ?: parked?.ids ?: members() else parked?.ids ?: members()
+        host.onSnapshot(Snapshot(fullId?.let { Mode.FULL } ?: mode(),
+            fullId == null && (parked?.closed ?: (B39.call(state, "getClosed") == true)), id,
+            info?.let { B39.call(it, "getTitle") as String } ?: known?.title.orEmpty(),
+            info?.let { B39.call(it, "getAddress") as String } ?: known?.address.orEmpty(),
+            info?.let { B39.call(it, "getLoading") == true } ?: known?.loading ?: false,
+            B39.call(state, "getWatchAttached") == true, tabIds, Layout(
+                frame(B39.call(layout, "getBounds")), frame(B39.call(layout, "getWorkspaceBounds")),
+                B39.call(layout, "getDockCollapsed") == true, B39.call(layout, "getOmniboxOverWorkspace") == true,
+            )))
+    }
+
+    private fun frame(bounds: Any?): Frame? = bounds?.let { Frame(
+        B39.call(it, "getLeft") as Float, B39.call(it, "getTop") as Float,
+        B39.call(it, "getWidth") as Float, B39.call(it, "getHeight") as Float,
+    ) }
+
+    private fun presentation(tab: SharedPersonalTabs.Page?) = B39.presentation(tab?.title.orEmpty(), tab?.address.orEmpty(), tab?.loading ?: false)
+    private fun playback(tab: SharedPersonalTabs.Page?) = B39.playback(tab?.media, tab?.playing ?: false, tab?.video)
+    private fun call(name: String, vararg args: Any?) = B39.call(kit, name, *args)
+
+    companion object {
+        internal fun available() = B39.available()
+
+        @JvmStatic fun prepare(activity: Activity, ready: Runnable) {
+            if (!PersonalBrowserSession.enabled(activity)) return
+            InstalledDriveRuntime.enableManualBrowsing(activity).whenComplete { _, failure ->
+                if (failure == null) activity.runOnUiThread(ready)
+            }
+        }
+
+        @JvmStatic fun create(activity: Activity, host: MiniBrowserKit.Host): MiniBrowserKit? {
+            if (!PersonalBrowserSession.enabled(activity)) return null
+            return MiniBrowserKitAdapter(activity, host)
+        }
+    }
+}

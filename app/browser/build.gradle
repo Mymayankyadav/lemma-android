@@ -30,6 +30,25 @@ kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
 }
 
+def browserShell = project(':browser-shell')
+def androidShellSources = file('kit-host/src/main')
+browserShell.plugins.withId('com.android.library') {
+    browserShell.android.sourceSets.main {
+        java.srcDir new File(androidShellSources, 'kotlin')
+        res.srcDir new File(androidShellSources, 'res')
+    }
+}
+
+def miniKitHook = browserShell.file('mini/mini.gradle')
+if (miniKitHook.isFile()) {
+    // B39's source hook works with the versioned Kit cache used by this build.
+    browserShell.apply from: miniKitHook
+    def browserCore = project(':browser-core')
+    browserCore.plugins.withId('com.android.library') {
+        browserCore.android.sourceSets.main.assets.srcDir browserCore.file('../guard-extension/view')
+    }
+}
+
 androidComponents {
     beforeVariants(selector().withFlavor('distribution', 'community')) { variant ->
         variant.enableAndroidTest = false
