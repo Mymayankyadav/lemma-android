@@ -4,7 +4,7 @@ import groovy.xml.XmlSlurper
 apply plugin: 'com.android.application'
 apply from: rootProject.file('gradle/artifacts.gradle.kts')
 
-// N123 · Keep versionCode above every earlier TWA build. Release signing uses the key supplied by private CI.
+// N123 · Keep versionCode above every earlier TWA build. CI supplies the signing key for a signed release.
 def signingEnvironment = [
     'ANDROID_KEYSTORE_FILE',
     'ANDROID_KEYSTORE_PASSWORD',
@@ -131,7 +131,7 @@ def validateCanarySigning = tasks.register('validateCanaryReleaseSigning') {
 
 def checkDistributionManifests = tasks.register('checkDistributionManifests') {
     group = 'verification'
-    description = 'Checks the merged community debug and canary release manifests.'
+    description = 'Checks the merged community debug, community release and canary release manifests.'
 }
 
 tasks.configureEach {
@@ -166,7 +166,14 @@ androidComponents {
         variant.enable = false
     }
     onVariants(selector().all()) { variant ->
-        if (!(variant.name in ['communityDebug', 'canaryRelease'])) return
+        if (!(variant.name in ['communityDebug', 'communityRelease', 'canaryRelease'])) return
+
+        if (variant.name == 'communityRelease') {
+            variant.outputs.each { output ->
+                output.versionCode.set(300000 + runNumber)
+                output.versionName.set('3.0.' + runNumber)
+            }
+        }
 
         def mergedManifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST.INSTANCE)
         def canary = variant.name == 'canaryRelease'

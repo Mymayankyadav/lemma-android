@@ -10,6 +10,7 @@ const script = resolve('scripts/build-community-android.sh')
 const androidRevision = 'a'.repeat(40)
 const signingCertificate = 'fixture certificate bytes'
 const signingDigest = createHash('sha256').update(signingCertificate).digest('hex')
+const productionDigest = 'fcd9af06d1e48061346f73a6009f6ef8f127c46a667e0e8f80414e38236b5196'
 const fixtures: string[] = []
 
 afterEach(() => {
@@ -87,7 +88,7 @@ ${withoutSigning}
 [[ $# == 3 && $1 == --apk && -f $2 && ! -e $FIXTURE_OUTPUT ]]
 case "$(cat "$2")" in
   CanaryRelease) [[ $3 == --expect-enabled ]] ;;
-  CommunityDebug) [[ $3 == --expect-disabled ]] ;;
+  CommunityDebug|CommunityRelease) [[ $3 == --expect-disabled ]] ;;
   *) exit 2 ;;
 esac
 echo "check-browser-apk $3" >> "$FIXTURE_TRACE"`)
@@ -111,10 +112,16 @@ case "\${@: -1}" in
     apk=canary/release/app-canary-release.apk ;;
   :app:assembleCommunityDebug)
     ${withoutSigning}
-    [[ -f app/firebase.properties ]]
+    [[ $(< app/firebase.properties) == applicationId=community-fixture ]]
     variant=CommunityDebug
     report=communityDebug
     apk=community/debug/app-community-debug.apk ;;
+  :app:assembleCommunityRelease)
+    [[ $(< app/firebase.properties) == applicationId=community-fixture && $ANDROID_KEYSTORE_FILE == "$FIXTURE_KEYSTORE" ]]
+    [[ $ANDROID_KEYSTORE_PASSWORD == fixture-store-password && $ANDROID_KEY_ALIAS == fixture-alias && $ANDROID_KEY_PASSWORD == fixture-key-password ]]
+    variant=CommunityRelease
+    report=communityRelease
+    apk=community/release/app-community-release.apk ;;
   *) exit 2 ;;
 esac
 if [[ \${FIXTURE_FAILURE:-} == gradle ]]; then
@@ -177,8 +184,20 @@ if [[ -n \${FIXTURE_SECOND_SIGNER:-} ]]; then printf '%s\\n' "$FIXTURE_SECOND_SI
     })
   }
 
+  function runPinnedRelease(flags: string[], overrides: NodeJS.ProcessEnv = {}) {
+    // Stand in for the production certificate hash to reach APK verification without the production key.
+    command(join(bin, 'sha256sum'), `
+if [[ $# == 0 ]]; then
+  [[ $(cat) == "$FIXTURE_CERTIFICATE" ]]
+  printf '%s  -\\n' '${productionDigest}'
+else
+  exec /usr/bin/sha256sum "$@"
+fi`)
+    return run([output, '--release', ...flags], { FIXTURE_SIGNER_DIGEST: productionDigest, ...overrides })
+  }
+
   return {
-    output, run, signing,
+    root, output, run, runPinnedRelease, signing,
     trace: () => readFileSync(trace, 'utf8'),
     outputExists: () => [output, `${output}.sources.json`, `${output}.reports`].some(existsSync),
   }
@@ -288,12 +307,13 @@ it.each([
 
 it('keeps the community debug command, run number and reports without signing', () => {
   const f = fixture()
-  const result = f.run([f.output, '--checks'], {}, {})
+  const result = f.run([f.output, '--checks'])
   expect(result.status, result.stderr).toBe(0)
   expect(f.trace()).toMatch(/prepare-browser-kit\n(?:git [^\n]+\n)*npm ci\n/)
   expect(f.trace()).toContain('gradlew 0 --no-daemon :app:testCommunityDebugUnitTest :app:lintCommunityDebug :app:checkDistributionManifests ' +
     ':app:testCanaryReleaseUnitTest :app:lintCanaryRelease :health:testDebugUnitTest :health:lintDebug ' +
-    ':usage:testDebugUnitTest :usage:lintDebug :mail:testDebugUnitTest :mail:lintDebug :app:assembleCommunityDebug')
+    ':usage:testDebugUnitTest :usage:lintDebug :mail:testDebugUnitTest :mail:lintDebug ' +
+    ':app:assembleCommunityRelease :app:assembleCommunityDebug')
   expect(f.trace()).toContain('check-browser-apk --expect-disabled')
   expect(f.trace()).not.toMatch(/keytool|apksigner/)
   expect(readFileSync(f.output, 'utf8').trim()).toBe('CommunityDebug')
@@ -303,4 +323,88 @@ it('keeps the community debug command, run number and reports without signing', 
     expect(existsSync(`${f.output}.reports/${module}/junit/TEST-Fixture.xml`)).toBe(true)
     expect(existsSync(`${f.output}.reports/${module}/lint-results-debug.html`)).toBe(true)
   }
+})
+
+it('rejects conflicting or repeated release options before staging', () => {
+  const f = fixture()
+  for (const flags of [['--release', '--canary'], ['--canary', '--release'], ['--release', '--release']]) {
+    const result = f.run([f.output, ...flags])
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('Usage:')
+  }
+  expect(f.trace()).toBe('')
+  expect(f.outputExists()).toBe(false)
+})
+
+it('requires all community release signing variables before staging', () => {
+  const f = fixture()
+  for (const name of Object.keys(f.signing) as (keyof typeof f.signing)[]) {
+    const unset: Partial<typeof f.signing> = { ...f.signing }
+    delete unset[name]
+    for (const signer of [unset, { ...f.signing, [name]: '' }]) {
+      const result = f.run([f.output, '--release'], {}, signer)
+      expect(result.status).toBe(2)
+      expect(result.stderr).toContain(`Community release signing requires ${name}`)
+    }
+  }
+  expect(f.trace()).toBe('')
+  expect(f.outputExists()).toBe(false)
+})
+
+it('rejects missing and non-positive community release run numbers before staging', () => {
+  const f = fixture()
+  for (const runNumber of [undefined, '', '0', '000', '-1', '1.5']) {
+    const result = f.run([f.output, '--release'], { GITHUB_RUN_NUMBER: runNumber })
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('GITHUB_RUN_NUMBER must be a positive integer')
+  }
+  expect(f.trace()).toBe('')
+  expect(f.outputExists()).toBe(false)
+})
+
+it('rejects a generated CN=Lemma keystore at the production certificate pin', () => {
+  const f = fixture()
+  const keystore = join(f.root, 'throwaway.p12')
+  const keytool = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', 'keytool') : 'keytool'
+  const generated = spawnSync(keytool, [
+    '-genkeypair', '-storetype', 'PKCS12', '-keystore', keystore, '-alias', 'throwaway',
+    '-keyalg', 'RSA', '-dname', 'CN=Lemma', '-storepass', 'fixture-password', '-validity', '1',
+  ], { encoding: 'utf8' })
+  expect(generated.status, generated.stderr).toBe(0)
+  const result = f.run([f.output, '--release'], { JAVA_HOME: process.env.JAVA_HOME }, {
+    ANDROID_KEYSTORE_FILE: keystore,
+    ANDROID_KEYSTORE_PASSWORD: 'fixture-password',
+    ANDROID_KEY_ALIAS: 'throwaway',
+    ANDROID_KEY_PASSWORD: 'fixture-password',
+  })
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('Community release signing certificate does not match the pinned production certificate')
+  expect(f.trace()).toBe('')
+  expect(f.outputExists()).toBe(false)
+})
+
+it.each(['Signer #1', 'V3.0 Signer:'])('builds community release with a single pinned APK signer (%s)', (signer) => {
+  const f = fixture()
+  const result = f.runPinnedRelease(['--checks'], { FIXTURE_SIGNER: signer })
+  expect(result.status, result.stderr).toBe(0)
+  expect(f.trace()).toMatch(/^keytool\ngit /)
+  expect(f.trace()).toMatch(/gradlew 73 .* :app:assembleCommunityRelease\n/)
+  expect(f.trace()).toContain('apksigner verify --print-certs')
+  expect(f.trace()).toContain('check-browser-apk --expect-disabled')
+  expect(result.stdout).toContain(`Signer #1 certificate SHA-256 digest: ${productionDigest}`)
+  expect(readFileSync(f.output, 'utf8').trim()).toBe('CommunityRelease')
+})
+
+it.each([
+  ['a different certificate', { FIXTURE_SIGNER_DIGEST: signingDigest }],
+  ['no certificate digest', { FIXTURE_SIGNER_DIGEST: '' }],
+  ['a second signer with the same certificate', { FIXTURE_SECOND_SIGNER: `Signer #2 certificate SHA-256 digest: ${productionDigest}` }],
+  ['a second signer with a different certificate', { FIXTURE_SECOND_SIGNER: `Signer #2 certificate SHA-256 digest: ${signingDigest}` }],
+])('publishes no community release APK with %s', (_, overrides) => {
+  const f = fixture()
+  const result = f.runPinnedRelease([], overrides)
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('Community release APK must have exactly one signer with the pinned production certificate')
+  expect(f.trace()).toContain('apksigner verify --print-certs')
+  expect(f.outputExists()).toBe(false)
 })
