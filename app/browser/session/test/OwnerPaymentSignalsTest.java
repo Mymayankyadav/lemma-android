@@ -1,6 +1,8 @@
 package io.github.mymayankyadav.lemma.browser.session;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -9,6 +11,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class OwnerPaymentSignalsTest {
     public static void main(String[] args) throws Exception {
         stopsOnlyTheCurrentSeat();
+        stopsSessionWhenPaymentCleanupFails();
         expiresAgainstBothClocksAndCannotReopen();
         stopRevokesAnOtherwiseCurrentParkedPayment();
         System.out.println("OwnerPaymentSignalsTest passed");
@@ -25,14 +28,29 @@ public final class OwnerPaymentSignalsTest {
         try (var current = OwnerPaymentSignals.register(activity, stopped::incrementAndGet);
                 var other = OwnerPaymentSignals.register(otherActivity, otherStopped::incrementAndGet)) {
             old.close();
-            OwnerPaymentSignals.stop(activity);
-            OwnerPaymentSignals.stop(activity);
+            OwnerPaymentSignals.stop(activity, () -> {});
+            OwnerPaymentSignals.stop(activity, () -> {});
             if (closed.get() != 0 || stopped.get() != 1 || otherStopped.get() != 0) {
                 throw new AssertionError("Stop must use only the current activity and retire its signal once");
             }
         }
-        OwnerPaymentSignals.stop(otherActivity);
+        OwnerPaymentSignals.stop(otherActivity, () -> {});
         if (otherStopped.get() != 0) throw new AssertionError("A retired seat cannot report an owner cancellation");
+    }
+
+    private static void stopsSessionWhenPaymentCleanupFails() throws Exception {
+        var activity = new Object();
+        var calls = new ArrayList<String>();
+        try (var payment = OwnerPaymentSignals.register(activity, () -> {
+            calls.add("payment");
+            throw new IllegalStateException("Fixture: payment cleanup failed");
+        })) {
+            OwnerPaymentSignals.stop(activity, () -> calls.add("session"));
+            OwnerPaymentSignals.stop(activity, () -> calls.add("session"));
+        }
+        if (!calls.equals(List.of("payment", "session", "session"))) {
+            throw new AssertionError("Payment cleanup failure skipped Stop or left the payment signal active");
+        }
     }
 
     private static void expiresAgainstBothClocksAndCannotReopen() {

@@ -100,10 +100,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         addView(share);
         LinearLayout actions = new LinearLayout(activity);
         resume = button("Give back to Claude", host::resume);
-        stop = button("Stop", () -> {
-            OwnerPaymentSignals.stop(activity);
-            host.stop();
-        });
+        stop = button("Stop", () -> OwnerPaymentSignals.stop(activity, host::stop));
         actions.addView(resume);
         actions.addView(stop);
         addView(actions);

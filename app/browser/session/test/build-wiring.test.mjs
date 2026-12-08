@@ -98,6 +98,11 @@ test('Drive calls the gateway for current A18 enrollment in both modes', () => {
     assert.doesNotMatch(approval, /connection\.binding\(\)/);
 });
 
+test('the pane routes physical Stop through payment cleanup and the session Stop', () => {
+    const pane = read(`${session}/src/main/java/io/github/mymayankyadav/lemma/browser/session/BrowserSessionPane.java`);
+    assert.match(pane, /stop = button\("Stop", \(\) -> OwnerPaymentSignals\.stop\(activity, host::stop\)\)/);
+});
+
 test('the actual staging archive includes the three installed AF1 members', () => {
     const command = source.match(/git -C "\$repo" archive "\$android_source" ([\s\S]*?)\| tar -xf/);
     assert.ok(command, 'the shipping archive command must remain inspectable');
@@ -157,6 +162,7 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         }
         const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
         assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
+        assert.match(seat, /class GeckoDriveSeat\([\s\S]*?^    policy: DrivePolicy,$/m);
         const chrome = readFileSync(join(checkout, 'approvals-ui/DriveChrome.kt'), 'utf8');
         assert.match(chrome, /button\("Stop", "Cancel payment handover and stop Drive", danger = true, press = stop\)/);
         assert.match(seat, /else resumeToDrive\(\)\s*\}, ::stopFromOwner, \{ id, choice -> runner\.decide/);

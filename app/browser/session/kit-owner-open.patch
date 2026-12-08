@@ -183,9 +183,18 @@ index ef9f2f685265fbb370e5c918f4489dfa8b8c3e06..9f892734e33b35db1f43eed2faad7e6e
      internal fun crop(view: GeckoView, target: ElementRef, rect: TargetRect, request: RequestApprovalLease? = null): CompletableFuture<Bitmap?> {
          val active = port ?: return CompletableFuture.completedFuture(null)
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 4dd0dda03a48c9c2045ec2f37c7234f2da99943e..b7116153e56e777e9536e63d857e918e1458144d 100644
+index 4dd0dda03a48c9c2045ec2f37c7234f2da99943e..b548eeef84ba4bb1f50411370b25096afdf0b87e 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
+@@ -76,7 +76,7 @@ class GeckoDriveSeat(
+     extension: WebExtension,
+     private val initialPage: URI,
+     theme: LemmaColors,
+-    policy: DriveRulePolicy,
++    policy: DrivePolicy,
+     private val guard: DriveGuard,
+     private val audit: DriveAudit,
+     allowsUri: (URI) -> Boolean,
 @@ -89,4 +89,5 @@ class GeckoDriveSeat(
      private val supervisedAutofill: Boolean = false,
      onBlockedDestination: (URI) -> Unit = {},

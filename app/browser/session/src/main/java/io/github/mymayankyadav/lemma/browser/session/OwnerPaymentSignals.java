@@ -36,11 +36,17 @@ final class OwnerPaymentSignals {
         callbacks.remove(activity, stop);
     }
 
-    static void stop(Object activity) {
+    static void stop(Object activity, Runnable stopSession) {
         Runnable current;
         synchronized (OwnerPaymentSignals.class) {
             current = callbacks.remove(activity);
         }
-        if (current != null) current.run();
+        try {
+            if (current != null) current.run();
+        } catch (RuntimeException unavailable) {
+            // The signal is retired. A failed payment cleanup must still let the owner stop Life.
+        } finally {
+            stopSession.run();
+        }
     }
 }

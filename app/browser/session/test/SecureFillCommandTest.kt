@@ -115,8 +115,9 @@ internal object SecureFillCommandTest {
             DriveRuleInputs(RuleRequest(work.command().owner().toString(), work.command().device().toString(),
                 work.permit().session().toString(), defaults.revision, site, action, Preset.STANDARD))
         }, classifyTarget = ::classifyBrowserTarget)
-        val policy = DriveRulePolicy(inputs.engine, inputs.rules, inputs.expectedScriptWrite, inputs.classifyTarget)
-            .withSecureFill(host)
+        val policy = inputs.explainUnverifiedClicks(
+            DriveRulePolicy(inputs.engine, inputs.rules, inputs.expectedScriptWrite, inputs.classifyTarget).withSecureFill(host),
+        ) { error("Secure fill showed the ordinary unverified-click notice") }
         val browser = object : DriveBrowser {
             override fun isAvailable() = true
             override fun tabs(): List<DriveTab> = emptyList()
