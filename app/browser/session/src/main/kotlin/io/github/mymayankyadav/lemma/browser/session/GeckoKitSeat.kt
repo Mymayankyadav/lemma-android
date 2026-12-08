@@ -1,16 +1,23 @@
 package io.github.mymayankyadav.lemma.browser.session
 
 import android.app.Activity
+import android.os.SystemClock
+import android.widget.Toast
+import io.github.mymayankyadav.lemma.browser.securefill.AndroidPasswordFill
+import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
+import io.github.mymayankyadav.lemma.browser.securefill.BrowserPorts
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRuleInputs
+import org.lemma.browser.agent.DriveRulePolicy
 import org.lemma.browser.agent.DriveState
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.GeckoDriveBrowser
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.agent.payment.PaymentHandover
 import org.lemma.browser.approvals.DriveSetupRequest
 import org.lemma.browser.approvals.DriveSetupSelection
 import org.lemma.browser.approvals.GeckoDriveSeat
@@ -18,19 +25,22 @@ import org.lemma.browser.approvals.LemmaColors
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
+import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.rules.RuleEngine
-import org.lemma.browser.rules.Decision
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebResponse
 import java.net.URI
+import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicReference
+import java.util.function.BooleanSupplier
 
 /** Configures the real Kit seat so command authority reaches its rule and input checks. */
 class GeckoKitSeat(
-    activity: Activity,
+    private val activity: Activity,
     runtime: GeckoRuntime,
     extension: WebExtension,
     initialPage: URI,
@@ -48,21 +58,77 @@ class GeckoKitSeat(
     onOwnerOpen: ((GeckoDriveBrowser.OwnerOpen) -> Unit)? = null,
 ) : AutoCloseable {
     private val fence = CommandRuleFence()
+    private val actReceipt = AtomicReference<BrowserActReceipt?>()
+    private val tabs = mutableMapOf<String, GeckoSession>()
+    private var closed = false
+    private var paymentBinding = BrowserSecureFillBinding.current(activity)
+    private val paymentDeadline = paymentBinding?.let { binding ->
+        OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now, SystemClock::elapsedRealtime) { true }
+    }
+    private var ports = paymentBinding?.let(::openPorts)
     internal var ownerOpening = false
         private set
-    private val seat = GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
-        fence.policy(engine, inputs, expectedScriptWrite, classifyTarget), guard, audit,
-        { uri ->
-            if (allowsUri(uri)) true else {
-                val origin = SessionPage.origin(uri)
-                if (origin == null) false else {
-                    InstalledRuleEvaluation.evaluateOrigin(engine, origin, ActionClass.NAVIGATE) in
-                        setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+    private val seat = run {
+        val supervised = ports?.ownsDriveAutofill() == true
+        val guarded = fence.policy(engine, { origin, action ->
+            when (action) {
+                ActionClass.SECRET_FILL_CODE, ActionClass.SECRET_FILL_PASSWORD ->
+                    if (ports?.allows(origin, action) == true) inputs(origin, action) else null
+                else -> inputs(origin, action)
+            }
+        }, expectedScriptWrite, classifyTarget)
+        val policy = DriveRulePolicy(guarded.engine, guarded.rules, guarded.expectedScriptWrite,
+            approvalMetadata = { context -> guarded.approvalFrom(context) { ports?.approvalMetadata(it) } },
+            passkeyEnabled = supervised, classifyTarget = guarded.classifyTarget)
+        val installedPolicy = if (supervised) {
+            guarded.explainUnverifiedClicks(policy.withSecureFill(BrowserPorts.secureFill { ports })) { reason ->
+                if (ports?.ownsDriveAutofill() == true && activity.hasWindowFocus()) {
+                    Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
                 }
             }
-        }, receiveDownload, onTabSession, onStop, null, true,
-        { uri -> SessionPage.origin(uri)?.let { fence.requestSiteAccess(engine, it, inputs) } },
-        onOwnerOpen?.let { offer -> { link -> if (fence.active && InstalledRuleEvaluation.siteAccessEnabled(engine)) offer(link) } })
+        } else policy
+        GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
+            policy = installedPolicy,
+            guard = guard, audit = DriveAudit { event ->
+                val performedAt = System.currentTimeMillis()
+                audit.record(event)
+                actReceipt.get()?.record(event, performedAt)
+            }, allowsUri = { uri ->
+                allowsUri(uri) || SessionPage.origin(uri)?.let { origin ->
+                    InstalledRuleEvaluation.evaluateOrigin(engine, origin, ActionClass.NAVIGATE) in
+                        setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+                } == true
+            }, receiveDownload = receiveDownload,
+            onTabSession = { id, session ->
+                tabs.entries.removeAll { !it.value.isOpen }
+                tabs[id] = session
+                onTabSession(id, session)
+            },
+            approvalAuthority = if (supervised) BrowserPorts.approvalAuthority { ports } else null,
+            onStop = onStop,
+            paymentHandover = paymentBinding?.let {
+                PaymentHandover { status -> paymentBinding?.recordPayment(status.wireValue) }
+            },
+            deferOwnerPage = true, supervisedAutofill = supervised,
+            onBlockedDestination = { uri -> SessionPage.origin(uri)?.let { fence.requestSiteAccess(engine, it, inputs) } },
+            onOwnerOpen = onOwnerOpen?.let { offer ->
+                { link -> if (fence.active && InstalledRuleEvaluation.siteAccessEnabled(engine)) offer(link) }
+            })
+    }
+    private var paymentWatch = paymentBinding?.let(::watchPayments)
+    private val paymentOwnership = paymentBinding?.let {
+        try {
+            InstalledDriveRuntime.bindOwnerPayment(seat, runtime) { !closed && paymentWatch?.asBoolean == true }
+        } catch (failure: RuntimeException) {
+            paymentWatch?.close()
+            throw failure
+        }
+    }
+    private val paymentStop = paymentBinding?.let {
+        OwnerPaymentSignals.register(activity) {
+            try { InstalledDriveRuntime.cancelOwnerPayment(seat) } finally { paymentWatch?.close() }
+        }
+    }
 
     val view get() = seat.view
 
@@ -76,18 +142,93 @@ class GeckoKitSeat(
             InstalledRuleEvaluation.siteAccessAuthenticating(engine)
         }
 
-    internal fun pauseRetainingPage() = InstalledDriveRuntime.pauseSeat(seat)
-    internal fun resumeRetainedPage(): Boolean = InstalledDriveRuntime.resumeSeat(seat)
+    internal fun pauseRetainingPage() {
+        closePorts()
+        InstalledDriveRuntime.pauseSeat(seat)
+    }
+
+    internal fun resumeRetainedPage(): Boolean {
+        closePorts()
+        val binding = paymentBinding?.let { previous ->
+            val fresh = BrowserSecureFillBinding.current(activity)
+            if (fresh == null || fresh === previous || fresh.connection !== previous.connection || fresh.permit != previous.permit) {
+                return false
+            }
+            fresh
+        }
+        try {
+            ports = binding?.let(::openPorts)
+            if (!InstalledDriveRuntime.resumeSeat(seat) || closed || binding?.current() == false) {
+                closePorts()
+                return false
+            }
+            if (binding != null) {
+                // Give back retires the old checkout before a new proof can authorize payment.
+                paymentWatch?.close()
+                paymentWatch = watchPayments(binding)
+                paymentBinding = binding
+            }
+            return true
+        } catch (failure: RuntimeException) {
+            closePorts()
+            throw failure
+        }
+    }
+
+    private fun watchPayments(binding: BrowserSecureFillBinding): OwnerPaymentStopMonitor {
+        val deadline = checkNotNull(paymentDeadline)
+        val current = BooleanSupplier { deadline.asBoolean && binding.ownerPaymentCurrent() }
+        return OwnerPaymentStopMonitor({
+            current.asBoolean &&
+                binding.gateway.rules(binding.connection).policy().opt("sessionId") == binding.permit.session().toString() &&
+                current.asBoolean
+        }, current, SystemClock::elapsedRealtime)
+    }
+
+    private fun openPorts(binding: BrowserSecureFillBinding): BrowserPorts {
+        val passwordFill = AndroidPasswordFill(activity, ::autofillView, tabs::get)
+        val settings = BrowserSafetySettings(activity, binding) { ports?.cancel() }
+        return BrowserPorts.create(activity, binding, passwordFill, fence::active, settings,
+            retainVerifiedFill = { actReceipt.get()?.retain(it) == true })
+    }
+
+    private fun autofillView() = InstalledDriveRuntime.autofillView(seat)
+
+    private fun closePorts() {
+        actReceipt.getAndSet(null)?.close()
+        val retiring = ports
+        ports = null
+        retiring?.close()
+    }
 
     internal fun read(work: Work) = fence.run(work) { seat.read() }
 
     internal fun listTabs(work: Work) = fence.run(work) { seat.listTabs() }
 
-    internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work) { seat.run(steps) }
+    internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work, steps) {
+        val capture = BrowserActReceipt(work, steps)
+        check(actReceipt.compareAndSet(null, capture))
+        fun release() {
+            actReceipt.compareAndSet(capture, null)
+            capture.close()
+        }
+        try {
+            val running = seat.run(steps)
+            val reply = running.thenApply(capture::outcome)
+            reply.whenComplete { _, _ ->
+                release()
+                if (reply.isCancelled) running.cancel(false)
+            }
+            reply
+        } catch (failure: Throwable) {
+            release()
+            throw failure
+        }
+    }
 
     internal fun openOwnerLink(runtime: InstalledDriveRuntime.SeatRuntime, offer: GeckoDriveBrowser.OwnerOpen,
                                ownerPresent: () -> Boolean): CompletableFuture<Boolean> {
-        if (ownerOpening || !fence.idle || !ownerPresent()) return CompletableFuture.completedFuture(false)
+        if (closed || ownerOpening || !fence.idle || !ownerPresent()) return CompletableFuture.completedFuture(false)
         ownerOpening = true
         return try {
             runtime.openOwnerLink(offer, ownerPresent).whenComplete { _, _ -> ownerOpening = false }
@@ -97,5 +238,14 @@ class GeckoKitSeat(
         }
     }
 
-    override fun close() = seat.close()
+    override fun close() {
+        if (closed) return
+        closed = true
+        paymentWatch?.close()
+        closePorts()
+        paymentStop?.close()
+        paymentOwnership?.close()
+        tabs.clear()
+        seat.close()
+    }
 }

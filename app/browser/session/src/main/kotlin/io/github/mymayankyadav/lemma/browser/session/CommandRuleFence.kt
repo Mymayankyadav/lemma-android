@@ -1,32 +1,67 @@
 package io.github.mymayankyadav.lemma.browser.session
 
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
+import org.lemma.browser.agent.DrivePolicy
 import org.lemma.browser.agent.DriveRuleInputs
-import org.lemma.browser.agent.DriveRulePolicy
+import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
+import org.lemma.browser.agent.StepPermission
 import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.rules.RuleEngine
-import org.lemma.browser.core.InstalledRuleEvaluation
+import org.lemma.browser.rules.RuleRequest
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
 /** Makes the Kit's per-dispatch rule checks observe the gateway's current command lease. */
 internal class CommandRuleFence {
-    private val bound = AtomicReference<Work?>()
+    private class Bound(val work: Work, val steps: List<DriveStep>)
+    private val bound = AtomicReference<Bound?>()
     val idle: Boolean get() = bound.get() == null
     val active: Boolean get() = bound.get()?.let(::current) == true
 
-    fun <T> run(work: Work, execute: () -> CompletableFuture<T>): CompletableFuture<T> {
-        check(work.active().asBoolean && bound.compareAndSet(null, work)) { "The command cannot be bound to the Kit" }
+    /** Identifiers needed to look up an owner-trusted plan. No page text or form fields cross this boundary. */
+    internal data class ApprovalTarget(val command: UUID, val rule: RuleRequest, val element: ElementRef, val tabId: String)
+
+    internal class PolicyInputs(
+        val engine: RuleEngine,
+        val rules: (Origin, ActionClass) -> DriveRuleInputs?,
+        val expectedScriptWrite: (StepContext) -> RequestEndpoint?,
+        val classifyTarget: (StepTarget) -> ActionClass?,
+        private val approvalTarget: (StepContext) -> ApprovalTarget?,
+        private val unverifiedClick: (StepContext) -> Boolean,
+    ) {
+        fun <T> approvalFrom(context: StepContext, lookup: (ApprovalTarget) -> T?): T? {
+            val target = approvalTarget(context) ?: return null
+            val plan = lookup(target) ?: return null
+            return plan.takeIf { approvalTarget(context) == target }
+        }
+
+        fun explainUnverifiedClicks(policy: DrivePolicy, show: (String) -> Unit): DrivePolicy = DrivePolicy { context ->
+            val decision = policy.evaluate(context)
+            if (decision == StepPermission.Block && unverifiedClick(context)) {
+                show("Drive blocked this click because the beta could not verify the request details.")
+            }
+            decision
+        }
+    }
+
+    fun <T> run(work: Work, steps: List<DriveStep> = emptyList(), execute: () -> CompletableFuture<T>): CompletableFuture<T> {
+        val call = Bound(work, steps.toList())
+        check(work.active().asBoolean && bound.compareAndSet(null, call)) { "The command cannot be bound to the Kit" }
         try {
             val reply = execute()
-            reply.whenComplete { _, _ -> bound.compareAndSet(work, null) }
+            reply.whenComplete { _, _ -> bound.compareAndSet(call, null) }
             return reply
         } catch (failure: Throwable) {
-            bound.compareAndSet(work, null)
+            bound.compareAndSet(call, null)
             throw failure
         }
     }
@@ -36,28 +71,61 @@ internal class CommandRuleFence {
         inputs: (Origin, ActionClass) -> DriveRuleInputs?,
         expectedScriptWrite: (StepContext) -> RequestEndpoint? = { null },
         classifyTarget: (StepTarget) -> ActionClass?,
-    ): DriveRulePolicy = DriveRulePolicy(engine, { origin, action ->
-        bound.get()?.takeIf(::current)?.let { work ->
-            inputs(origin, action)?.takeIf { rule ->
-                val request = rule.request
-                request.ownerId == work.command().owner().toString() &&
-                    request.phoneId == work.command().device().toString() &&
-                    request.sessionId == work.permit().session().toString() && current(work)
-            }
+    ): PolicyInputs {
+        val rules = { origin: Origin, action: ActionClass ->
+            bound.get()?.let { boundInputs(it, origin, action, inputs) }
         }
-    }, expectedScriptWrite, classifyTarget)
+        val approvalTarget = approval@{ context: StepContext ->
+            val call = bound.get()?.takeIf(::current) ?: return@approval null
+            val work = call.work
+            if (work.command().kind() != Kind.ACT || work.permit().mode() != Mode.DRIVE) return@approval null
+            val click = context.step as? DriveStep.Click ?: return@approval null
+            val target = context.target ?: return@approval null
+            if (call.steps.none { it === click } || click.target != target.ref || target.sensitive || !target.previewComplete) {
+                return@approval null
+            }
+            val origin = SessionPage.origin(context.page) ?: return@approval null
+            if (context.displaySourceOrigin != origin.value || context.tabId.isBlank()) return@approval null
+            val action = classifyTarget(target)?.takeIf { it.requiresPasskey &&
+                it != ActionClass.SECRET_FILL_CODE && it != ActionClass.SECRET_FILL_PASSWORD } ?: return@approval null
+            val rule = boundInputs(call, origin, action, inputs)?.request ?: return@approval null
+            ApprovalTarget(work.command().id(), rule, click.target, context.tabId)
+        }
+        val unverifiedClick = click@{ context: StepContext ->
+            val call = bound.get()?.takeIf(::current) ?: return@click false
+            val step = context.step as? DriveStep.Click ?: return@click false
+            val target = context.target ?: return@click false
+            call.work.command().kind() == Kind.ACT && call.work.permit().mode() == Mode.DRIVE &&
+                call.steps.any { it === step } && step.target == target.ref && !target.sensitive &&
+                classifyTarget(target) == null && current(call)
+        }
+        return PolicyInputs(engine, rules, expectedScriptWrite, classifyTarget, approvalTarget, unverifiedClick)
+    }
 
-    private fun current(work: Work): Boolean = bound.get() === work && work.active().asBoolean
+    private fun boundInputs(
+        call: Bound,
+        origin: Origin,
+        action: ActionClass,
+        inputs: (Origin, ActionClass) -> DriveRuleInputs?,
+    ): DriveRuleInputs? {
+        if (!current(call)) return null
+        val work = call.work
+        return inputs(origin, action)?.takeIf { rule ->
+            val request = rule.request
+            request.ownerId == work.command().owner().toString() &&
+                request.phoneId == work.command().device().toString() &&
+                request.sessionId == work.permit().session().toString() && request.origin == origin &&
+                request.action == action && current(call)
+        }
+    }
+
+    private fun current(call: Bound): Boolean = bound.get() === call && call.work.active().asBoolean
 
     /** Preparation may discover a destination before DriveRulePolicy runs. Only a live command may ask. */
     fun requestSiteAccess(engine: RuleEngine, origin: Origin, inputs: (Origin, ActionClass) -> DriveRuleInputs?) {
         if (!InstalledRuleEvaluation.siteAccessEnabled(engine)) return
-        val work = bound.get()?.takeIf(::current) ?: return
-        val rule = inputs(origin, ActionClass.NAVIGATE) ?: return
-        val request = rule.request
-        if (request.origin != origin || request.action != ActionClass.NAVIGATE ||
-            request.ownerId != work.command().owner().toString() || request.phoneId != work.command().device().toString() ||
-            request.sessionId != work.permit().session().toString() || !current(work)) return
-        InstalledRuleEvaluation.evaluate(engine, request, rule.site, rule.session, rule.relaxation, forStep = true)
+        val call = bound.get() ?: return
+        val rule = boundInputs(call, origin, ActionClass.NAVIGATE, inputs) ?: return
+        InstalledRuleEvaluation.evaluate(engine, rule.request, rule.site, rule.session, rule.relaxation, forStep = true)
     }
 }

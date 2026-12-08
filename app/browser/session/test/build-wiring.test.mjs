@@ -1,13 +1,107 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, mkdtempSync, appendFileSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const source = readFileSync(join(root, 'scripts/build-community-android.sh'), 'utf8');
+const session = 'app/browser/session';
+const browserKotlin = `${session}/src/main/kotlin/io/github/mymayankyadav/lemma/browser`;
+const read = (path) => readFileSync(join(root, path), 'utf8');
+
+test('the Android 11/12 picker harness restores the previous platform Autofill service', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'a19-picker-'));
+    const adb = join(directory, 'adb');
+    const calls = join(directory, 'calls');
+    const runner = join(root, session, 'test/run-password-fill-emulator.sh');
+    const packageName = 'io.github.mymayankyadav.lemma.browser.test';
+    try {
+        writeFileSync(adb, String.raw`#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$A19_PICKER_CALLS"
+case "$*" in
+    get-serialno) echo emulator-5554 ;;
+    'install -r -t fixture.apk'|'shell wm dismiss-keyguard') ;;
+    'shell pm list instrumentation '*)
+        echo 'instrumentation:${packageName}/io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation (target=${packageName})'
+        echo 'instrumentation:${packageName}/io.github.mymayankyadav.lemma.browser.session.fixture.PasswordFillInstrumentation (target=${packageName})' ;;
+    'shell am get-current-user') echo 10 ;;
+    'shell settings --user 10 get secure autofill_service') echo "$A19_PICKER_EXISTING" ;;
+    'shell settings --user 10 put secure autofill_service '*|'shell settings --user 10 delete secure autofill_service') ;;
+    'shell am instrument -w -r -e mode picker '*)
+        if [[ $A19_PICKER_STATUS != 0 ]]; then exit "$A19_PICKER_STATUS"; fi
+        printf 'A19_PASSWORD_PICKER_PASS\nINSTRUMENTATION_CODE: -1\n' ;;
+    'shell am instrument -w -r '*)
+        printf 'A19_PASSWORD_MANAGER_UNAVAILABLE_AND_STALE_TARGET_PASS\nINSTRUMENTATION_CODE: -1\n' ;;
+    *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+        for (const [original, status, restoration] of [
+            ['other/.Vault', 0, "put secure autofill_service 'other/.Vault'"],
+            ['null', 1, 'delete secure autofill_service'],
+        ]) {
+            writeFileSync(calls, '');
+            const result = spawnSync('bash', [runner, 'fixture.apk', '--picker'], { encoding: 'utf8', env: {
+                ...process.env, ADB: adb, A19_PICKER_CALLS: calls, A19_PICKER_EXISTING: original,
+                A19_PICKER_STATUS: String(status),
+            } });
+            assert.equal(result.status, status, result.stderr);
+            const commands = readFileSync(calls, 'utf8').trimEnd().split('\n');
+            const selected = commands.findIndex(command => command.endsWith('/io.github.mymayankyadav.lemma.browser.session.fixture.FixturePasswordVault'));
+            const instrumented = commands.findIndex(command => command.includes('-e mode picker'));
+            assert.ok(selected >= 0 && instrumented > selected);
+            assert.equal(commands.at(-1), `shell settings --user 10 ${restoration}`);
+        }
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive takeover', () => {
+    const host = read(`${browserKotlin}/session/GeckoKitSeat.kt`);
+    const ports = read(`${browserKotlin}/securefill/BrowserPorts.kt`);
+    const binding = read(`${browserKotlin}/session/BrowserSecureFillBinding.kt`);
+    const patch = read(`${session}/kit-seat.patch`);
+
+    // The rollout must be on even when an authenticated Drive binding owns the seat.
+    assert.match(binding, /\{ BrowserSafetySettings\.featureEnabled\(context\) \}/);
+    assert.match(host, /val supervised = ports\?\.ownsDriveAutofill\(\) == true/);
+    assert.match(host, /deferOwnerPage = true, supervisedAutofill = supervised/);
+    assert.match(host, /guarded\.explainUnverifiedClicks\(policy\.withSecureFill\(BrowserPorts\.secureFill \{ ports \}\)\)/);
+    assert.match(host, /policy = installedPolicy/);
+    assert.match(host, /Toast\.makeText\(activity, reason, Toast\.LENGTH_LONG\)\.show\(\)/);
+    assert.match(host, /approvalAuthority = if \(supervised\) BrowserPorts\.approvalAuthority \{ ports \} else null/);
+    // Watch uses the same Gecko seat but a Watch permit cannot own Drive ports.
+    assert.match(binding, /fun current\(\): Boolean = !revoked && ownerPaymentCurrent\(\) && !siteAccessObscuresPage\(\)/);
+    assert.match(binding, /\{ prepared\.policy\.siteAccess\?\.obscuresPage\(\) == true \}/);
+    assert.match(binding, /fun ownerPaymentCurrent\(\): Boolean = enabled\(\) && permit\.mode\(\) == Mode\.DRIVE/);
+    assert.match(binding, /bindings\[context\]\?\.takeIf \{ it\.current\(\) \}/);
+    assert.match(host, /private var paymentBinding = BrowserSecureFillBinding\.current\(activity\)/);
+    assert.match(host, /private var ports = paymentBinding\?\.let\(::openPorts\)/);
+    assert.match(ports, /fun ownsDriveAutofill\(\): Boolean = !closed && binding\.current\(\)/);
+    assert.equal(existsSync(join(root, `${browserKotlin}/securefill/SecureFillKitAdapter.kt`)), false);
+
+    assert.match(patch, /private val supervisedAutofill: Boolean = false/);
+    assert.match(patch, /if \(supervisedAutofill\) setAutofillSuppressed\(true\)/);
+    assert.doesNotMatch(patch, /if \(deferOwnerPage\)[^\n]*[Aa]utofill/);
+    // Retiring the host request must precede restoring the delegate and the view's original importance.
+    assert.match(patch, /hostState\(state\)[\s\S]*?setAutofillSuppressed\(mode == DriveMode\.DRIVING \|\| mode == DriveMode\.WAITING_FOR_YOU\)/);
+    assert.match(patch, /gecko\.setAutofillEnabled\(!suppress\)/);
+    assert.match(patch, /if \(suppress\) View\.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS else ownerAutofillImportance/);
+});
+
+test('Drive calls the gateway for current A18 enrollment in both modes', () => {
+    const approval = read(`${browserKotlin}/securefill/AndroidDriveApproval.kt`);
+    assert.match(approval, /binding\.gateway\.registerDriveApprovalKey\(connection, replace, authorized\)/);
+    assert.doesNotMatch(approval, /connection\.binding\(\)/);
+});
+
+test('the pane routes physical Stop through payment cleanup and the session Stop', () => {
+    const pane = read(`${session}/src/main/java/io/github/mymayankyadav/lemma/browser/session/BrowserSessionPane.java`);
+    assert.match(pane, /stop = button\("Stop", \(\) -> OwnerPaymentSignals\.stop\(activity, host::stop\)\)/);
+});
 
 test('the actual staging archive includes the three installed AF1 members', () => {
     const command = source.match(/git -C "\$repo" archive "\$android_source" ([\s\S]*?)\| tar -xf/);
@@ -60,10 +154,27 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         const pin = readFileSync(join(root, 'app/browser/kit.sha'), 'utf8').trim();
         assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: checkout, encoding: 'utf8' }).trim(), pin);
         assert.equal(prepare().stdout.trim(), checkout);
-        for (const path of ['agent/StepRunner.kt', 'guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt',
+        for (const path of ['agent/StepRunner.kt', 'agent/approval/ApprovalFrame.kt', 'secure-fill/src/main/kotlin/SecureFill.kt',
+            'secure-fill/src/main/java/org/mozilla/geckoview/LemmaAutofillNodeIdentity.java',
+            'guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt',
             'lookups/src/main/kotlin/org/lemma/browser/lookups/RecipeRuntime.kt']) {
             assert.ok(readFileSync(join(checkout, path), 'utf8').length > 0, `${path} must be supplied by the pinned Kit`);
         }
+        const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
+        assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
+        assert.match(seat, /class GeckoDriveSeat\([\s\S]*?^    policy: DrivePolicy,$/m);
+        const chrome = readFileSync(join(checkout, 'approvals-ui/DriveChrome.kt'), 'utf8');
+        assert.match(chrome, /button\("Stop", "Cancel payment handover and stop Drive", danger = true, press = stop\)/);
+        assert.match(seat, /else resumeToDrive\(\)\s*\}, ::stopFromOwner, \{ id, choice -> runner\.decide/);
+        assert.match(seat, /network\.observePayments\(boundary::gatewayRequest, boundary::ownerGateway, runner::stop\)/);
+        assert.match(seat, /internal val hasOwnerPaymentPrompt: Boolean get\(\) = payment\?\.prompt != null/);
+        const installed = read(`${session}/src/kit/kotlin/org/lemma/browser/core/InstalledDriveRuntime.kt`);
+        assert.match(installed, /val hasPrompt = \{ seat\.hasOwnerPaymentPrompt \}\s+seat\.hostPaymentCurrent = current\s+installed\.ownerPaymentPrompt = hasPrompt/);
+        assert.match(installed, /val keepCheckout = ownerPaymentPrompt\(\)/);
+        const payment = readFileSync(join(checkout, 'agent/payment/DrivePaymentBoundary.kt'), 'utf8');
+        assert.match(payment, /tab != null && ownerWindowCurrent\(\) && publishedCheckout\(\)\?\.tab === tab/);
+        const coreBuild = readFileSync(join(checkout, 'browser-core/build.gradle'), 'utf8');
+        assert.match(coreBuild, /apply from: new File\(projectDir\.parentFile, 'secure-fill\/build.gradle'\)/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');
         const tampered = prepare();
         assert.notEqual(tampered.status, 0);

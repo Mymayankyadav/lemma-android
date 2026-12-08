@@ -156,7 +156,7 @@ object SiteAccessBinding {
         check(account.defaults.revision == defaults.revision)
         val signer = AndroidSiteGrantSigner(activity, account.pin, checkNotNull(account.approvalRegistration), worker)
         return Binding(account, sessionId, ends, localRules, task, canRequest, current, Signer(signer::sign),
-            signer::ownsPromptFocus, NativeApproval(activity, account.clock))
+            signer::ownsPromptFocus, NativeApproval(activity, account.clock), BrowserSafetySettings.featureEnabled(activity))
     }
 
     private fun enrollment(connection: Connection, approval: ApprovalKeyGateway.Registration): SiteGrantStore.Enrollment {
@@ -221,10 +221,10 @@ object SiteAccessBinding {
             settings.synchronize(null)
         }
 
-        fun engine(): RuleEngine {
+        fun engine(passkeyEnabled: Boolean = false): RuleEngine {
             val authority = checkNotNull(PhoneAuthority.fromPinnedKey(pin.ownerId(), pin.phoneId(), pin.rulesKeyId(),
                 pin.rulesSpki())?.withPinnedPasskey(pin.approvalKeyId(), pin.approvalSpki()))
-            return RuleEngine(defaults, authority)
+            return RuleEngine(defaults, authority, passkeyEnabled = passkeyEnabled)
         }
 
         fun policy(engine: RuleEngine) = object : Policy {
@@ -398,6 +398,7 @@ object SiteAccessBinding {
         signer: Signer,
         private val ownsPromptFocus: () -> Boolean,
         private val approval: NativeApproval,
+        passkeyEnabled: Boolean = false,
     ) : AutoCloseable {
         private class RequestDelivery(val command: Queued, val request: Request, @Volatile var claim: SiteAccessTransport.Claim) {
             var decision: CompletableFuture<Result>? = null
@@ -414,7 +415,7 @@ object SiteAccessBinding {
         internal val session = Session(sessionId.toString(), ends) { !ended.get() && account.current() && current() }
         private val main = Handler(Looper.getMainLooper())
         private var receiver: AutoCloseable? = null
-        val engine = account.engine()
+        val engine = account.engine(passkeyEnabled)
         internal val coordinator = SiteAccessCoordinator(account.owner.toString(), account.phone.toString(),
             account.policy(engine), account.store, signer, approval, account.mutations(localRules, this), account.audit,
             account.clock, Executor { main.post(it) }, account.worker)

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="Lemma SMS fixture" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity
+            android:name=".SmsConsentInstrumentation$FixtureActivity"
+            android:exported="false" />
+        <activity
+            android:name="io.github.mymayankyadav.lemma.browser.securefill.SmsConsentActivity"
+            android:exported="false"
+            android:persistableMode="persistNever"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+    <instrumentation
+        android:name=".SmsConsentInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.browser.securefill.fixture" />
+</manifest>

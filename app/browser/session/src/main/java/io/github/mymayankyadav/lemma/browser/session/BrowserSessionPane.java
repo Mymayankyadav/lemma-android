@@ -46,6 +46,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private final BrowserSessionHost host;
     private final Gateway gateway;
     private final BooleanSupplier hasStartPage;
+    private final Runnable unregisterPromptForeground;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable promptFocusRecheck = this::recheckPromptFocus;
     private final TextView status;
@@ -99,11 +100,12 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         addView(share);
         LinearLayout actions = new LinearLayout(activity);
         resume = button("Give back to Claude", host::resume);
-        stop = button("Stop", host::stop);
+        stop = button("Stop", () -> OwnerPaymentSignals.stop(activity, host::stop));
         actions.addView(resume);
         actions.addView(stop);
         addView(actions);
         setState("", true, false, false);
+        unregisterPromptForeground = TrustedBrowserPrompt.registerForeground(activity, this::foregroundForPicker);
         if (Build.VERSION.SDK_INT >= 33) {
             activity.registerReceiver(screen, new IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -132,7 +134,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
 
     private void recheckPromptFocus() {
         main.removeCallbacks(promptFocusRecheck);
-        if (closed || hasWindowFocus()) return;
+        if (closed || visibleAndUnlocked()) return;
         if (gateway.siteAccessAuthenticating()) {
             main.postDelayed(promptFocusRecheck, PROMPT_FOCUS_RECHECK_MS);
         } else {
@@ -156,6 +158,12 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
 
     private void leftBrowser() {
         main.removeCallbacks(promptFocusRecheck);
+        if (!closed && TrustedBrowserPrompt.ownsFocus(activity)) {
+            // This preserves the already-running step only. mayRoute, Start, Give back and
+            // attachment approval still require visibleAndUnlocked in this Activity.
+            main.postDelayed(promptFocusRecheck, PROMPT_FOCUS_RECHECK_MS);
+            return;
+        }
         if (pageSelection == null) dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
@@ -220,10 +228,14 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     @Override public boolean visibleAndUnlocked() {
+        return hasWindowFocus() && foregroundForPicker();
+    }
+
+    private boolean foregroundForPicker() {
         var keyguard = activity.getSystemService(KeyguardManager.class);
         var power = activity.getSystemService(PowerManager.class);
         return !closed && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
-                && hasWindowFocus() && isShown() && getWindowVisibility() == View.VISIBLE
+                && isShown() && isAttachedToWindow() && getWindowVisibility() == View.VISIBLE
                 && keyguard != null && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
                 && power != null && power.isInteractive();
     }
@@ -422,6 +434,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     @Override public void close() {
         if (closed) return;
         closed = true;
+        unregisterPromptForeground.run();
         main.removeCallbacks(promptFocusRecheck);
         dismissSetup();
         host.close();

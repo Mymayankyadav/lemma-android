@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.session
 
+import io.github.mymayankyadav.lemma.browser.securefill.MaskedFillTarget
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
@@ -10,8 +11,7 @@ import org.json.JSONObject
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.ScrollDirection
-import org.lemma.browser.agent.StepOutcome
-import org.lemma.browser.agent.StepResult
+import org.lemma.browser.securefill.FillKind
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
@@ -22,7 +22,7 @@ class GeckoKitCommands(
     private val history: GeckoKitHistory?,
     private val allowHistory: () -> Boolean,
 ) : BrowserSessionHost.Kit {
-    private data class Target(val kind: String, val options: Set<String>)
+    private data class Target(val kind: String, val options: Set<String>, val secureKind: String?)
     private data class Snapshot(val publicRef: String, val kitRef: String, val targets: Map<String, Target>)
     private var snapshot: Snapshot? = null
 
@@ -78,11 +78,12 @@ class GeckoKitCommands(
             if (label.isEmpty()) continue
             val ref = element.optString("ref").takeIf { it.matches(Regex("e[1-9][0-9]{0,10}")) } ?: continue
             if (element.optJSONObject("states")?.optBoolean("disabled") == true || ref in targets) continue
+            val secureKind = MaskedFillTarget.kind(element)
             val kind = when (element.optString("role")) {
                 "link" -> "link"
                 "button", "summary" -> "button"
                 "textbox", "combobox", "spinbutton", "searchbox" ->
-                    if (element.has("value") || element.optJSONObject("states")?.optBoolean("readonly") == true) continue
+                    if (element.has("value") && secureKind == null || element.optJSONObject("states")?.optBoolean("readonly") == true) continue
                     else "field"
                 else -> continue
             }
@@ -90,7 +91,7 @@ class GeckoKitCommands(
             val options = mutableSetOf<String>()
             val choices = JSONArray()
             val source = element.optJSONArray("options")
-            if (kind == "field" && source != null) {
+            if (kind == "field" && secureKind == null && source != null) {
                 for (j in 0 until source.length()) {
                     val opt = source.getJSONObject(j)
                     if (opt.optBoolean("disabled")) continue
@@ -103,7 +104,7 @@ class GeckoKitCommands(
                 }
             }
             if (kind == "field" && choices.length() > 0) target.put("choices", choices)
-            targets[ref] = Target(kind, options)
+            targets[ref] = Target(kind, options, secureKind)
             entries.put(target)
             if (entries.length() == 20) break
         }
@@ -157,6 +158,8 @@ class GeckoKitCommands(
             require(WireValues.opaque(targetRef))
             val target = current.targets[targetRef]
                 ?: return completed(Outcome("stale_ref", JSONObject().put("target_ref", targetRef)))
+            require(MaskedFillTarget.allowsCommand(target.secureKind, name,
+                step.opt("fill_kind") as? String))
             val element = ElementRef(current.kitRef, targetRef)
             val fields = step.length() - if (step.has("rule_ref") && WireValues.opaque(WireValues.text(step, "rule_ref"))) 1 else 0
             typed += when (name) {
@@ -173,6 +176,15 @@ class GeckoKitCommands(
                     require(fields == 3 && target.kind == "field" && filling.codePointCount(0, filling.length) in 1..300)
                     DriveStep.Type(element, filling)
                 }
+                "secure_fill" -> {
+                    require(step.length() == 3 && target.kind == "field")
+                    val kind = when (WireValues.text(step, "fill_kind")) {
+                        FillKind.CODE.wireName -> FillKind.CODE
+                        FillKind.PASSWORD.wireName -> FillKind.PASSWORD
+                        else -> throw IllegalArgumentException("Invalid secure fill kind")
+                    }
+                    DriveStep.SecureFill(element, kind)
+                }
                 "select" -> {
                     val option = WireValues.text(step, "option_ref")
                     require(fields == 3 && target.kind == "field" && option in target.options)
@@ -182,35 +194,8 @@ class GeckoKitCommands(
             }
         }
         snapshot = null
-        return if (work.active().asBoolean) seat.run(work, typed).thenApply { results -> stepResult(results, typed.size) }
+        return if (work.active().asBoolean) seat.run(work, typed)
             else completed(Outcome.refused("owner_required"))
-    }
-
-    private fun stepResult(results: List<StepResult>, count: Int): Outcome {
-        val rows = JSONArray()
-        var status: String? = null
-        results.forEachIndexed { index, step ->
-            val row = JSONObject().put("step_index", index)
-            when (step.outcome) {
-                StepOutcome.APPLIED -> row.put("outcome", "applied")
-                StepOutcome.BLOCKED, StepOutcome.FAILED -> row.put("outcome", "refused")
-                    .put("code", if (step.outcome == StepOutcome.BLOCKED) "denied" else "offline")
-                StepOutcome.PAUSED -> {
-                    status = "paused"
-                    row.put("outcome", "paused").put("reason", "owner_required")
-                }
-                StepOutcome.YOUR_TURN -> {
-                    status = "handed_over"
-                    row.put("outcome", "paused").put("reason", "owner_required")
-                }
-            }
-            rows.put(row)
-        }
-        val interrupted = status
-        if (interrupted != null || results.size < count) {
-            return Outcome(interrupted ?: "paused", JSONObject().put("reason", "owner_required").put("results", rows))
-        }
-        return Outcome.done(JSONObject().put("kind", "steps").put("results", rows))
     }
 
     private fun list(kind: String, key: String, items: List<Pair<String, String>>): Outcome {

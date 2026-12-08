@@ -1,13 +1,21 @@
 diff --git a/browser-core/build.gradle b/browser-core/build.gradle
-index 66af683..96f9a06 100644
+index 66af683..52d3b5e 100644
 --- a/browser-core/build.gradle
 +++ b/browser-core/build.gradle
-@@ -24,4 +24,4 @@ dependencies {
+@@ -20,8 +20,12 @@ kotlin {
+ }
+ dependencies {
+     implementation 'org.mozilla.geckoview:geckoview:145.0.20251124145406'
++    // A19's named Android host dependency; exported to browser-host's consent source.
++    // The installed host keeps strict Gradle dependency verification enabled.
++    api 'com.google.android.gms:play-services-auth-api-phone:18.2.0'
+ }
 
  apply from: 'lookup-profiles.gradle'
 
 -apply from: rootProject.file('guard-extension/guard/browser-host.gradle')
 +apply from: new File(projectDir.parentFile, 'guard-extension/guard/browser-host.gradle')
++apply from: new File(projectDir.parentFile, 'secure-fill/build.gradle')
 diff --git a/browser-core/lookup-profiles.gradle b/browser-core/lookup-profiles.gradle
 index d30cef2..aedb850 100644
 --- a/browser-core/lookup-profiles.gradle
@@ -78,3 +86,58 @@ index 16a2eb3..b08bcb8 100644
 +        dependsOn ':browser-core:connectedDebugAndroidTest'
 +    }
  }
+diff --git a/secure-fill/build.gradle b/secure-fill/build.gradle
+index 48ec146..896e9b9 100644
+--- a/secure-fill/build.gradle
++++ b/secure-fill/build.gradle
+@@ -51,25 +51,32 @@ abstract class SecureFillPageMapAssets extends DefaultTask {
+ }
+
+ def core = project
+-def browserAssets = rootProject.file('guard-extension/pagemap')
++def kit = projectDir.parentFile
++def browserAssets = new File(kit, 'guard-extension/pagemap')
++def testing = findProject(':testing')
+ def pageMapTask = tasks.register('secureFillPageMapAssets', SecureFillPageMapAssets) {
+     pageMapAssets.set(browserAssets)
+-    secureFillAssets.set(rootProject.file('secure-fill/web'))
+-    pageMapOverrides.set(rootProject.file('secure-fill/page-map-overrides.json'))
++    secureFillAssets.set(new File(kit, 'secure-fill/web'))
++    pageMapOverrides.set(new File(kit, 'secure-fill/page-map-overrides.json'))
+     outputDirectory.set(layout.buildDirectory.dir('generated/b23/assets'))
+ }
+
+ plugins.withId('com.android.library') {
+-    android.sourceSets.main.java.srcDirs(rootProject.file('secure-fill/src/main/kotlin'),
+-        rootProject.file('secure-fill/src/main/java'))
+-    android.sourceSets.debug.java.srcDir(rootProject.file('tests/secure-fill/debug'))
++    android.sourceSets.main.java.srcDirs(new File(kit, 'secure-fill/src/main/kotlin'),
++        new File(kit, 'secure-fill/src/main/java'))
++    if (testing == null) {
++        def assets = android.sourceSets.main.assets
++        assets.setSrcDirs(assets.srcDirs - browserAssets)
++    } else {
++        android.sourceSets.debug.java.srcDir(new File(kit, 'tests/secure-fill/debug'))
++    }
+     androidComponents.onVariants(androidComponents.selector().all(), { variant ->
+         variant.sources.assets.addGeneratedSourceDirectory(pageMapTask) { it.outputDirectory }
+     })
+ }
+
+ // BF2 registers its original asset directory from :testing. Bundle the same inputs once.
+-project(':testing').afterEvaluate { testing ->
++testing?.afterEvaluate {
+     def assets = core.android.sourceSets.main.assets
+     assets.setSrcDirs(assets.srcDirs - browserAssets)
+     // B24 compiles the shared runner in a filtered, Android-free source set.
+@@ -78,8 +85,8 @@ project(':testing').afterEvaluate { testing ->
+     paymentKotlin.include('DriveRulePolicy.kt', 'SecureFill.kt', 'SecureFillRun.kt', 'org/lemma/browser/rules/*.kt')
+ }
+
+-project(':sample').afterEvaluate {
+-    def sample = project(':sample').android
++findProject(':sample')?.afterEvaluate { project ->
++    def sample = project.android
+     sample.sourceSets {
+         testDebug.java.srcDir(rootProject.file('tests/secure-fill/unit'))
+         androidTest.java.srcDir(rootProject.file('tests/secure-fill/device'))
