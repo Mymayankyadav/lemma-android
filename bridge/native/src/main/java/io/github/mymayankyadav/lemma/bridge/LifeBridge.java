@@ -23,6 +23,10 @@ public final class LifeBridge {
     public enum Method {
         LIFE_CAPABILITIES("lifeCapabilities"),
         BROWSER_OPEN("browserOpen", "url", "site"),
+        BROWSER_SEARCH_LOCAL("browserSearchLocal", "q", "limit"),
+        BROWSER_SUGGEST("browserSuggest", "q"),
+        BROWSER_SETTINGS_OPEN("browserSettingsOpen"),
+        BROWSER_OPEN_TAB("browserOpenTab", "url", "background"),
         BROWSER_DRIVE("browserDrive", "task", "preset"),
         BROWSER_WATCH("browserWatch"),
         BROWSER_SESSIONS("browserSessions"),
@@ -77,6 +81,13 @@ public final class LifeBridge {
                 case SET_SECURE_WINDOW -> "ok";
                 case CONFIRM_APP_LOCK -> "authenticated";
                 default -> null;
+            };
+        }
+
+        boolean usesBrowserSearchFacade() {
+            return switch (this) {
+                case BROWSER_SEARCH_LOCAL, BROWSER_SUGGEST, BROWSER_SETTINGS_OPEN, BROWSER_OPEN_TAB -> true;
+                default -> false;
             };
         }
 

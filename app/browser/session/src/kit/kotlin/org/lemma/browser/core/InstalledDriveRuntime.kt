@@ -1,6 +1,7 @@
 package org.lemma.browser.core
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.Looper
@@ -39,6 +40,8 @@ object InstalledDriveRuntime {
     private var guard: NetworkGuard? = null
     private var active: SeatRuntime? = null
     private var transition = CompletableFuture.completedFuture(Unit)
+
+    fun isPersonalProcess(context: Context): Boolean = BrowserRuntime.isPersonalProcess(context)
 
     /** Restore ordinary tabs only after the previous guarded sessions have been closed. */
     fun enableManualBrowsing(activity: Activity): CompletableFuture<Unit> = transition {

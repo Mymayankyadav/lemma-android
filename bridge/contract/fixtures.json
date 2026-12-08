@@ -6,7 +6,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 3,
+        "bridgeVersion": 4,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -31,7 +31,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 3,
+        "bridgeVersion": 4,
         "enabled": false,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -57,7 +57,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 3,
+        "bridgeVersion": 4,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},

@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import androidx.activity.OnBackPressedCallback;
@@ -10,6 +11,7 @@ import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.Plugin;
 import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
+import io.github.mymayankyadav.lemma.browser.BrowserEntry;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -22,6 +24,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         AndroidAppSecurity.restoreSecureWindow(this);
+        setIntent(routeSearchShortcut(getIntent()));
         registerPlugins(APP_PLUGINS);
         super.onCreate(savedInstanceState);
         configureLabDebugging(getIntent());
@@ -47,9 +50,23 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        configureLabDebugging(intent);
-        ShareIntake.capture(this, intent);
+        Intent routed = routeSearchShortcut(intent);
+        super.onNewIntent(routed);
+        configureLabDebugging(routed);
+        ShareIntake.capture(this, routed);
+    }
+
+    private Intent routeSearchShortcut(Intent intent) {
+        if (intent == null || !LemmaSearchShortcut.ACTION.equals(intent.getAction())) return intent;
+        if (!BrowserEntry.isAvailable(this)) return new Intent(Intent.ACTION_MAIN);
+        String query = null;
+        try {
+            query = intent.getStringExtra(LemmaSearchShortcut.QUERY);
+        } catch (RuntimeException malformed) {
+            // An unreadable extra still opens an empty bar.
+        }
+        // Cold starts expose this URL through getLaunchUrl, and warm starts through appUrlOpen.
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(Links.ORIGIN + "#" + LemmaSearchShortcut.route(query)));
     }
 
     private void configureLabDebugging(Intent intent) {

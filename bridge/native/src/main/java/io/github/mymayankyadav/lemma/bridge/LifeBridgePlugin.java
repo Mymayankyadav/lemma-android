@@ -34,7 +34,7 @@ public final class LifeBridgePlugin extends LifeBridgeFacade {
             return;
         }
         LifeBridge.Method method = LifeBridge.Method.fromWireName(wireName);
-        if (method == null) {
+        if (method == null || method.usesBrowserSearchFacade()) {
             super.invoke(wireName, call);
             return;
         }

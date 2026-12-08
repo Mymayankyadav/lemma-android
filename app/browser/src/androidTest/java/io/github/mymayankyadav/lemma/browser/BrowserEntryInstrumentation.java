@@ -60,9 +60,11 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             missingLifeContractKeepsTheMountedBrowserManual();
             linksPreservePersonalTabs();
             BrowserStateInstrumentation.run(this);
+            A23SearchInstrumentation.run(this);
             unavailableNativeGatewayCompletesWithoutMounting();
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
-                    + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state");
+                    + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
+                    + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
@@ -304,7 +306,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         return find(root, TextView.class, view -> view.isShown() && text.contentEquals(view.getText()));
     }
 
-    private static <T extends View> T find(View root, Class<T> type, Predicate<T> matches) {
+    static <T extends View> T find(View root, Class<T> type, Predicate<T> matches) {
         if (type.isInstance(root) && matches.test(type.cast(root))) return type.cast(root);
         if (root instanceof ViewGroup group) {
             for (int index = 0; index < group.getChildCount(); index++) {

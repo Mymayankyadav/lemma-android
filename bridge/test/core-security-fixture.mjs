@@ -30,8 +30,8 @@ Object.assign(globalThis, {
 });
 await import('@capacitor/core');
 const {platformPort} = await import(pathToFileURL(join(core, 'src/platform/port.ts')).href);
-assert.equal(LIFE_BRIDGE_VERSION, 3);
-assert.equal(LIFE_METHODS.length, 31);
+assert.equal(LIFE_BRIDGE_VERSION, 4);
+assert.equal(LIFE_METHODS.length, 35);
 assert.equal(platformPort.discover().kind, 'legacy-android');
 assert.ok(platformPort.discover().methods.includes('setSecureWindow'));
 assert.ok(platformPort.discover().methods.includes('confirmAppLock'));

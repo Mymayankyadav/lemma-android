@@ -15,6 +15,7 @@ import io.github.mymayankyadav.lemma.AppSecurityBridge;
 import io.github.mymayankyadav.lemma.SessionStore;
 import io.github.mymayankyadav.lemma.WorkspaceBridgeAccess;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.BrowserSearch;
 import io.github.mymayankyadav.lemma.lifedata.PhoneDataProvider;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -33,11 +34,13 @@ import org.json.JSONObject;
 /** Installed Life bridge surface for the Android workspace. */
 @CapacitorPlugin(name = "LemmaLife")
 public class LifeBridgeFacade extends Plugin {
-    public static final int BRIDGE_VERSION = 3;
+    public static final int BRIDGE_VERSION = 4;
 
     private static final String[] CAPABILITIES = {"browser", "browserWatch", "browserDrive", "lookups",
         "health", "usage", "imap", "memorySignals", "approvals", "deviceRevocation", "rulesSigning",
         "activityIntake", "moneyIntake"};
+    private static final int MAX_BROWSER_QUERY_LENGTH = 512;
+    private static final int MAX_BROWSER_SEARCH_LIMIT = 50;
     private static final String SITE_ACCESS_LIST = "siteAccessList";
     private static final String SITE_ACCESS_REVOKE = "siteAccessRevoke";
     private final ExecutorService siteSettings = Executors.newFixedThreadPool(2, task -> {
@@ -54,6 +57,8 @@ public class LifeBridgeFacade extends Plugin {
             case "confirmAppLock" -> AppSecurityBridge.confirmAppLock(bridge, call);
             case "lifeCapabilities" -> resolveCapabilities(bridge, call);
             case "browserOpen" -> resolveBrowserOpen(bridge, call);
+            case "browserSearchLocal", "browserSuggest", "browserSettingsOpen", "browserOpenTab" ->
+                resolveBrowserSearch(bridge, method, call);
             case SITE_ACCESS_LIST, SITE_ACCESS_REVOKE -> resolveSiteAccess(bridge, method, call);
             case "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
                     "mailImapStatus", "mailImapConnect" -> resolvePhoneData(bridge, method, call);
@@ -218,6 +223,95 @@ public class LifeBridgeFacade extends Plugin {
         });
     }
 
+    @FunctionalInterface
+    private interface BrowserOperation {
+        void call(Activity activity, BooleanSupplier current, Consumer<JSONObject> reply);
+    }
+
+    private void resolveBrowserSearch(Bridge bridge, String method, PluginCall call) {
+        BrowserOperation operation = browserOperation(method, call.getData());
+        if (operation == null) {
+            call.resolve(failure("invalid_request"));
+            return;
+        }
+
+        AtomicBoolean completed = new AtomicBoolean();
+        Consumer<JSObject> reply = result -> {
+            if (completed.compareAndSet(false, true)) call.resolve(result);
+        };
+        withWorkspace(bridge, (activity, current) -> {
+            try {
+                BooleanSupplier active = () -> !destroyed && current.getAsBoolean();
+                if (!active.getAsBoolean()) {
+                    reply.accept(failure("state_changed"));
+                    return;
+                }
+                if (!browserSearchAvailable(activity, method)) {
+                    reply.accept(failure("unsupported"));
+                    return;
+                }
+                operation.call(activity, active, result -> {
+                    try {
+                        reply.accept(active.getAsBoolean() ? JSObject.fromJSONObject(result) : failure("state_changed"));
+                    } catch (JSONException | RuntimeException unavailable) {
+                        reply.accept(failure("unavailable"));
+                    }
+                });
+            } catch (RuntimeException unavailable) {
+                reply.accept(failure("unavailable"));
+            }
+        }, reason -> reply.accept(failure(reason)));
+    }
+
+    private BrowserOperation browserOperation(String method, JSONObject request) {
+        if (request == null) return null;
+        int fields = request.length();
+        String query = request.opt("q") instanceof String text && text.length() <= MAX_BROWSER_QUERY_LENGTH ? text : null;
+        return switch (method) {
+            case "browserSearchLocal" -> {
+                if (fields != 2 || query == null || !(request.opt("limit") instanceof Number number)) yield null;
+                int limit = number.intValue();
+                if (limit < 1 || limit > MAX_BROWSER_SEARCH_LIMIT || limit != number.doubleValue()) yield null;
+                yield (activity, current, reply) -> searchBrowserLocal(activity, query, limit, current, reply);
+            }
+            case "browserSuggest" -> fields == 1 && query != null
+                ? (activity, current, reply) -> suggestBrowser(activity, query, current, reply) : null;
+            case "browserSettingsOpen" -> fields == 0 ? this::openBrowserSettings : null;
+            case "browserOpenTab" -> {
+                Object background = request.opt("background");
+                if (fields != (background == null ? 1 : 2) || !(request.opt("url") instanceof String url)
+                        || (background != null && !(background instanceof Boolean)) || !BrowserEntry.isWebAddress(url)) {
+                    yield null;
+                }
+                boolean openInBackground = Boolean.TRUE.equals(background);
+                yield (activity, current, reply) -> openBrowserTab(activity, url, openInBackground, current, reply);
+            }
+            default -> null;
+        };
+    }
+
+    boolean browserSearchAvailable(Activity activity, String method) {
+        return BrowserSearch.isAvailable(activity, method);
+    }
+
+    void searchBrowserLocal(Activity activity, String query, int limit, BooleanSupplier current,
+            Consumer<JSONObject> reply) {
+        BrowserSearch.searchLocal(activity, query, limit, current, reply);
+    }
+
+    void suggestBrowser(Activity activity, String query, BooleanSupplier current, Consumer<JSONObject> reply) {
+        BrowserSearch.suggest(activity, query, current, reply);
+    }
+
+    void openBrowserSettings(Activity activity, BooleanSupplier current, Consumer<JSONObject> reply) {
+        BrowserSearch.openSettings(activity, current, reply);
+    }
+
+    void openBrowserTab(Activity activity, String url, boolean background, BooleanSupplier current,
+            Consumer<JSONObject> reply) {
+        BrowserSearch.openTab(activity, url, background, current, reply);
+    }
+
     private void resolveInWorkspace(Bridge bridge, PluginCall call,
             BiFunction<Activity, BooleanSupplier, JSObject> operation) {
         AtomicBoolean completed = new AtomicBoolean();
@@ -328,6 +422,26 @@ public class LifeBridgeFacade extends Plugin {
     @PluginMethod
     public void browserOpen(PluginCall call) {
         invoke("browserOpen", call);
+    }
+
+    @PluginMethod
+    public void browserSearchLocal(PluginCall call) {
+        invoke("browserSearchLocal", call);
+    }
+
+    @PluginMethod
+    public void browserSuggest(PluginCall call) {
+        invoke("browserSuggest", call);
+    }
+
+    @PluginMethod
+    public void browserSettingsOpen(PluginCall call) {
+        invoke("browserSettingsOpen", call);
+    }
+
+    @PluginMethod
+    public void browserOpenTab(PluginCall call) {
+        invoke("browserOpenTab", call);
     }
 
     @PluginMethod

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lemma_browser_ask_handoff_unavailable">Ask Claude could not open the draft.</string>
+</resources>

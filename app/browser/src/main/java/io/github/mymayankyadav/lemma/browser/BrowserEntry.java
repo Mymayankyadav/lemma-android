@@ -21,6 +21,11 @@ public final class BrowserEntry {
         return BrowserIntent.webAddress(url) != null;
     }
 
+    /** Request the native Companion draft. The caller has already prepared and previewed the attachment. */
+    public static boolean openAskHandoff(Context context, String text, byte[] sanitizedJpeg) {
+        return BrowserSearch.openAskHandoff(context, text, sanitizedJpeg);
+    }
+
     /** Open a request for review. The Activity resolves it against the signed-in owner's requests. */
     public static Intent accessIntent(Context context, UUID request) {
         Intent intent = new Intent(context, BrowserActivity.class).setAction(Intent.ACTION_MAIN)
