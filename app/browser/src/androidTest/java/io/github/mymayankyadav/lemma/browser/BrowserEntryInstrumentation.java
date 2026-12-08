@@ -322,8 +322,12 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     }
 
     public static void serveFixture(ServerSocket server) {
+        serveFixture(server, "<!doctype html><title>Browser entry test</title>");
+    }
+
+    public static void serveFixture(ServerSocket server, String html) {
         byte[] response = ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-            + "<!doctype html><title>Browser entry test</title>").getBytes(StandardCharsets.US_ASCII);
+            + html).getBytes(StandardCharsets.UTF_8);
         while (!server.isClosed()) {
             try (Socket request = server.accept()) {
                 request.setSoTimeout(2_000);

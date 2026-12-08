@@ -1,19 +1,26 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
 import android.app.Instrumentation
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.graphics.Rect
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.EditText
+import android.widget.PopupWindow
+import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.guard.AuditDestination
 import org.lemma.browser.guard.DrivePolicy
 import org.lemma.browser.guard.GuardedDriveActivity
-import org.lemma.browser.guard.GuardedDriveEntry
 import org.lemma.browser.guard.NetworkAudit
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
@@ -25,12 +32,13 @@ import org.lemma.browser.shell.ManualTabView
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
-import org.mozilla.geckoview.WebExtension
-import java.lang.reflect.InvocationHandler
+import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Device checks against the live Gecko Personal registry and B39 runtime. */
 object MiniKitInstrumentation {
@@ -51,8 +59,8 @@ object MiniKitInstrumentation {
             personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
-            watchPausesOnBubbleLeaveAndLock(instrumentation, activity, adapter, controller)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+            MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
         } finally {
             ui(instrumentation, activity::finish)
             instrumentation.waitForIdleSync()
@@ -135,87 +143,112 @@ object MiniKitInstrumentation {
         }
     }
 
-    private fun watchPausesOnBubbleLeaveAndLock(instrumentation: Instrumentation,
+    private fun letClaudeDriveHandsOff(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any) {
-        val installed = CompletableFuture<WebExtension>()
-        ui(instrumentation) {
-            B39.installWatch(InstalledDriveRuntime.personalRuntime(activity), NetworkAudit {}).accept(
-                { extension -> installed.complete(requireNotNull(extension)) },
-                { error -> installed.completeExceptionally(requireNotNull(error)) },
-            )
-        }
-        val extension = installed.get(15, TimeUnit.SECONDS)
-        listOf<Pair<String, () -> Unit>>(
-            "bubble" to { adapter.show(Mode.BUBBLE, null); Unit },
-            "leave" to { activity.layer.onPause() },
-            "lock" to { adapter.setPhoneLocked(true) },
-        ).forEach { (event, leave) ->
-            ui(instrumentation) {
-                adapter.setPhoneLocked(false)
-                activity.layer.onResume()
-                check(adapter.show(Mode.FLOAT, null))
-            }
-            await(instrumentation, "Watch has no visible page for $event") {
-                val state = checkNotNull(B39.call(controller, "getSnapshot"))
-                true.takeIf { activity.hasWindowFocus() && B39.call(state, "getPageVisible") == true }
-            }
-            ui(instrumentation) {
-                val gecko = B39.call(adapter.view(), "getGeckoView") as GeckoView
-                val running = B39.attachWatch(controller, gecko, extension, {}, { _, _ -> true }) { activity.hasWindowFocus() }
-                check(B39.call(controller, "resumeWatchFromOwner") == true && declared(running, "started") == true)
-                val started = SystemClock.elapsedRealtime()
-                leave()
-                check(declared(running, "started") == false && SystemClock.elapsedRealtime() - started < 1_000) {
-                    "Watch remained active after $event"
-                }
-                B39.call(controller, "detachWatch")
-            }
-        }
-        ui(instrumentation) { adapter.setPhoneLocked(false); activity.layer.onResume() }
-    }
-
-    private fun letClaudeDriveHandsOff(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity) {
-        val drive = AtomicReference<AutoCloseable>()
         val component = ComponentName(activity, GuardedDriveActivity::class.java)
         val declaration = activity.packageManager.getActivityInfo(component, 0)
         check(!declaration.exported && declaration.processName == "${activity.packageName}:lemma_drive")
+        val handoff = ui(instrumentation) { declared(adapter, "drive") as MiniDriveHandoff }
+        val authorizer = MiniDriveHandoff::class.java.getDeclaredField("authorizer").apply { isAccessible = true }
+        val originalAuthorizer = ui(instrumentation) { authorizer.get(handoff) }
+        val authorized = AtomicBoolean(true)
+        val requests = AtomicInteger()
+        val wasSecure = ui(instrumentation) { activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0 }
+        ui(instrumentation) { activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+        val target = "https://example.invalid/a24-drive"
+        val tab = ui(instrumentation) { checkNotNull(adapter.open(target, Mode.FLOAT)) }
+        val originalSession = ui(instrumentation) { checkNotNull((B39.call(adapter.view(), "getGeckoView") as GeckoView).session) }
         try {
             ui(instrumentation) {
-                check(activity.hasWindowFocus())
                 val defaults = RuleDefaults.bundled()
                 val origin = checkNotNull(Origin.parse("https://example.invalid"))
                 val rule = RuleRequest("fixture-owner", "fixture-phone", "fixture-task", defaults.revision, origin,
                     ActionClass.READ, Preset.READ_ONLY)
                 val policy = DrivePolicy(RuleEngine(defaults), rule)
-                val host = InvocationHandler { _, method, _ ->
-                    when (method.name) {
-                        "getOpenFullDrive" -> { handoff: Any ->
-                            check(B39.call(handoff, "getTaskId") == "fixture-task")
-                            drive.set(GuardedDriveEntry.open(activity, "https://example.invalid/", policy,
-                                AuditDestination("fixture-mini-drive", NetworkAudit {})))
-                        }
-                        else -> null
-                    }
-                }
-                val mini = B39.view(activity, host, { _, _ -> error("The Drive action must not open an omnibox") }, { error("Unexpected Companion") })
-                try {
-                    B39.call(mini, "letClaudeDrive", "fixture-task")
-                    check((B39.call(mini, "getGeckoView") as GeckoView).session == null) { "Drive mounted inside the mini view" }
-                } finally {
-                    B39.call(mini, "close")
-                }
+                // Only the remote authorization receipt is controlled. Every UI callback and the
+                // production MiniDriveHandoff/GuardedDriveEntry launch below remain real.
+                authorizer.set(handoff, MiniDriveHandoff.Authorizer { task ->
+                    check(task == "Find the public fixture")
+                    requests.incrementAndGet()
+                    CompletableFuture.completedFuture(MiniDriveHandoff.Approved(target, Instant.now().plusSeconds(60),
+                        policy, AuditDestination("fixture-mini-drive", NetworkAudit {}), authorized::get,
+                        { AutoCloseable {} }, { authorized.set(false) }))
+                })
             }
+            await(instrumentation, "The mini page never became interactive before its Drive menu") {
+                true.takeIf { activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true }
+            }
+            tapDriveView(instrumentation, ui(instrumentation) { declared(adapter.view(), "menu") as View })
+            val item = await(instrumentation, "The shipped Let Claude drive menu item did not appear") {
+                val menu = declared(adapter.view(), "menus") ?: return@await null
+                val popup = declared(menu, "popup") as? PopupWindow ?: return@await null
+                val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
+                check(label != 0)
+                findDriveView(popup.contentView) { it is TextView && it.text.toString() == activity.getString(label) }
+            }
+            ui(instrumentation) { item.requestRectangleOnScreen(Rect(0, 0, item.width, item.height), true) }
+            instrumentation.waitForIdleSync()
+            tapDriveView(instrumentation, item)
+            val dialog = await(instrumentation, "The real menu tap was lost before the owner Drive prompt") {
+                (declared(handoff, "prompt") as? AlertDialog)?.takeIf { it.isShowing }
+            }
+            check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
+            ui(instrumentation) {
+                check(dialog.window!!.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0) {
+                    "The native Drive prompt lost the workspace's screen protection"
+                }
+                val field = findDriveView(dialog.window!!.decorView) { it is EditText } as? EditText
+                checkNotNull(field).setText("Find the public fixture")
+            }
+            tapDriveView(instrumentation, ui(instrumentation) { dialog.getButton(AlertDialog.BUTTON_POSITIVE) })
             val deadline = SystemClock.elapsedRealtime() + 8_000
             while (SystemClock.elapsedRealtime() < deadline) {
                 val stack = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("dumpsys activity activities"))
                     .bufferedReader().use { it.readText() }
-                if (stack.lineSequence().any { "topResumedActivity" in it && "GuardedDriveActivity" in it }) return
+                if (stack.lineSequence().any { "topResumedActivity" in it && "GuardedDriveActivity" in it }) {
+                    check(requests.get() == 1)
+                    ui(instrumentation) {
+                        val mini = (B39.call(adapter.view(), "getGeckoView") as GeckoView).session
+                        val full = PersonalBrowserSession.registry(activity).knownPage(tab)?.fullView?.session
+                        check(mini === originalSession || full === originalSession) { "Drive replaced the Personal session" }
+                    }
+                    return
+                }
                 SystemClock.sleep(100)
             }
             error("Let Claude drive did not open the dedicated guarded Activity")
         } finally {
-            ui(instrumentation) { drive.getAndSet(null)?.close() }
+            ui(instrumentation) {
+                handoff.close()
+                authorizer.set(handoff, originalAuthorizer)
+                if (!wasSecure) activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
         }
+    }
+
+    private fun findDriveView(root: View, predicate: (View) -> Boolean): View? {
+        if (predicate(root)) return root
+        if (root is ViewGroup) for (index in 0 until root.childCount) {
+            findDriveView(root.getChildAt(index), predicate)?.let { return it }
+        }
+        return null
+    }
+
+    private fun tapDriveView(instrumentation: Instrumentation, view: View) {
+        val point = ui(instrumentation) {
+            check(view.isShown && view.width > 0 && view.height > 0)
+            val bounds = Rect()
+            check(view.getGlobalVisibleRect(bounds) && !bounds.isEmpty)
+            val screen = IntArray(2).also(view::getLocationOnScreen)
+            floatArrayOf(screen[0] + view.width / 2f, screen[1] + view.height / 2f)
+        }
+        val down = SystemClock.uptimeMillis()
+        listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, point[0], point[1], 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+        }
+        instrumentation.waitForIdleSync()
     }
 
     private fun declared(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name).let {

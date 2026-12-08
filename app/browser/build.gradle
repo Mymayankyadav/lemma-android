@@ -43,9 +43,40 @@ def miniKitHook = browserShell.file('mini/mini.gradle')
 if (miniKitHook.isFile()) {
     // B39's source hook works with the versioned Kit cache used by this build.
     browserShell.apply from: miniKitHook
-    def browserCore = project(':browser-core')
-    browserCore.plugins.withId('com.android.library') {
-        browserCore.android.sourceSets.main.assets.srcDir browserCore.file('../guard-extension/view')
+
+    // Gecko loads the assembled extension from resource://android/assets/lemma-view/.
+    def guardExtension = browserShell.file('../guard-extension')
+    def watchAssetStager = file('session/stage-mini-watch-assets.sh')
+    def watchAssets = layout.buildDirectory.dir('generated/mini-watch-assets')
+    def stageWatchAssets = tasks.register('stageMiniWatchAssets', Exec) {
+        inputs.dir(guardExtension)
+        inputs.file(watchAssetStager)
+        outputs.dir(watchAssets)
+        commandLine 'bash', watchAssetStager, guardExtension, watchAssets.get().asFile
+    }
+    android.sourceSets.canary.assets.srcDir(watchAssets)
+    tasks.matching { it.name == 'preCanaryDebugBuild' || it.name == 'preCanaryReleaseBuild' }.configureEach {
+        dependsOn(stageWatchAssets)
+    }
+
+    // The loopback manifest and start script belong to the instrumentation APK.
+    def watchTestAssets = layout.buildDirectory.dir('generated/mini-watch-test-assets')
+    def stageWatchTestAssets = tasks.register('stageMiniWatchTestAssets', Sync) {
+        dependsOn(stageWatchAssets)
+        into(watchTestAssets)
+        into('lemma-view-fixture') {
+            from(watchAssets.map { it.dir('lemma-view') }) {
+                exclude 'manifest.json', 'start.js'
+            }
+            from(browserShell.file('../testing/watch/fixture-extension'))
+        }
+        into('a24-fixture') {
+            from(browserShell.file('../testing/fixtures/bf4-watch.html'))
+        }
+    }
+    android.sourceSets.androidTestCanary.assets.srcDir(watchTestAssets)
+    tasks.matching { it.name == 'preCanaryDebugAndroidTestBuild' }.configureEach {
+        dependsOn(stageWatchTestAssets)
     }
 }
 

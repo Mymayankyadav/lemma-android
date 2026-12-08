@@ -35,8 +35,9 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
                     style.visibility !== 'hidden' && style.visibility !== 'collapse';
               };
               const report = (heartbeat = false) => {
+                // The permanent S1 dock is also on the overlay layer; modal surfaces carry their own roles.
                 const list = document.querySelectorAll('dialog[open],[role="alertdialog"],' +
-                    '[role="dialog"][aria-modal="true"],[data-v7-layer="overlay"]');
+                    '[role="dialog"][aria-modal="true"],[data-surface-role="S3"],[data-surface-role="S5"]');
                 const obscured = Array.from(list).some(node => node.tagName === 'DIALOG' ? node.open : visible(node));
                 const capture = document.querySelector('.v7-capture');
                 const rect = capture && visible(capture) && capture.getBoundingClientRect();
@@ -62,7 +63,7 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
                 observer = new MutationObserver(() => report());
                 observer.observe(document.documentElement, {subtree: true, childList: true,
                   attributes: true, attributeFilter: ['open','class','style','hidden','role',
-                    'aria-modal','aria-hidden','data-v7-layer']});
+                    'aria-modal','aria-hidden','data-surface-role']});
                 window.addEventListener('resize', changed);
                 document.addEventListener('scroll', changed, true);
                 if (window.visualViewport) {

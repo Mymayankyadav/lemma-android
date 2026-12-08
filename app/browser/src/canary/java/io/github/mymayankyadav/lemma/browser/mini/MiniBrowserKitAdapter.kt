@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.view.KeyEvent
 import android.view.View
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Frame
@@ -14,6 +15,7 @@ import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.mozilla.geckoview.GeckoView
 import java.lang.reflect.InvocationHandler
+import java.util.UUID
 
 /** The Android host owns the tab list, the Activity transitions, and the authorized Watch attachment. */
 internal class MiniBrowserKitAdapter private constructor(
@@ -38,8 +40,10 @@ internal class MiniBrowserKitAdapter private constructor(
     private var parked: Parked? = null
     private var membershipBeforeFull: List<String>? = null
     private var previousMembers = emptyList<String>()
-    private val watch = MiniWatchConnection(activity, ::watchVisible, ::selectedAddress, ::bindWatch, ::resumeKitWatch, ::pauseKitWatch, ::detachKitWatch)
-    private val drive = MiniDriveHandoff(activity, ::selectedAddress, ::watchVisible)
+    private val selectionReader = MiniSelection()
+    private val watch = MiniWatchConnection(activity, ::watchWorkspacePresent, ::watchVisible, ::selectedAddress,
+        ::bindWatch, ::resumeKitWatch, ::pauseKitWatch, ::detachKitWatch)
+    private val drive = MiniDriveHandoff(activity, ::selectedAddress, ::watchVisible, ::currentMiniId)
     private val kitHost = InvocationHandler { proxy, method, raw ->
         val args = raw ?: emptyArray()
         when (method.name) {
@@ -50,7 +54,9 @@ internal class MiniBrowserKitAdapter private constructor(
             "openPrivateLink" -> PrivateTabsActivity.open(activity, args[0] as String)
             "openInFull" -> openFull(tabId(args[0]))
             "onMiniPageChanged" -> {
-                selectedPageId = args[0] as String?
+                val nextId = args[0] as String?
+                invalidateSelectionOnPageChange(nextId, args[1])
+                selectedPageId = nextId
                 page = args[1]
                 publish()
             }
@@ -95,7 +101,10 @@ internal class MiniBrowserKitAdapter private constructor(
             if (!rebuilding && (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE)) rememberReturnMode()
             previousMembers = members()
             watch.tabChanged(currentMiniId())
-            if (mode() == Mode.BUBBLE || mode() == Mode.FULL) watch.pause()
+            if (mode() == Mode.BUBBLE || mode() == Mode.FULL) {
+                drive.cancelPending()
+                watch.pause()
+            }
             publish()
         }
     }
@@ -134,6 +143,7 @@ internal class MiniBrowserKitAdapter private constructor(
     }
 
     override fun closeBrowser() {
+        drive.cancelPending()
         fullId = null
         membershipBeforeFull = null
         parked = null
@@ -169,35 +179,57 @@ internal class MiniBrowserKitAdapter private constructor(
 
     override fun attachWatchFromOwner() = watch.start(currentMiniId())
     override fun resumeWatchFromOwner() = watch.resume()
+    override fun requestWatchAttachment(request: UUID) = watch.requestAttachment(request)
+
+    internal fun ownsMiniWatchSession(session: UUID?) = watch.ownsSession(session)
+
+    override fun selection(tabId: String): String? {
+        if (!watchVisible()) return null
+        val tab = B39.call(controller, "getSelectedTab") ?: return null
+        val session = geckoView().session ?: return null
+        if (this.tabId(tab) != tabId || B39.call(tab, "getSession") !== session) return null
+        return selectionReader.read(session)
+    }
 
     override fun setObscured(obscured: Boolean) {
         this.obscured = obscured
         call("setObscured", obscured)
         if (obscured) watch.pause()
+        else watch.visibilityChanged()
     }
 
     override fun setWorkspaceKeyboardVisible(visible: Boolean) { call("setWorkspaceKeyboardVisible", visible) }
 
     override fun setAppVisible(visible: Boolean) {
         this.visible = visible
+        if (!visible) selectionReader.invalidate(geckoView().session)
+        if (!visible) drive.cancelPending()
         call("setAppVisible", visible)
         if (!visible) watch.pause()
+        else watch.visibilityChanged()
     }
 
     override fun setPhoneLocked(locked: Boolean) {
         this.locked = locked
+        if (locked) selectionReader.invalidate(geckoView().session)
+        if (locked) drive.cancelPending()
         call("setPhoneLocked", locked)
         if (locked) watch.pause(locked = true)
+        else watch.visibilityChanged()
     }
 
     override fun setOwnerFocused(focused: Boolean) {
         this.focused = focused
-        if (!focused) watch.pause()
+        watch.ownerFocusChanged(focused)
     }
 
     override fun setWideLayout(wide: Boolean) { call("setWideLayout", wide) }
-    override fun onOwnerInput() { B39.call(controller, "onOwnerInput"); watch.pause() }
-    override fun onHostUserLeaveHint() { call("onHostUserLeaveHint"); watch.pause() }
+    override fun onOwnerInput() { watch.ownerInput() }
+    override fun onHostUserLeaveHint() {
+        selectionReader.invalidate(geckoView().session)
+        call("onHostUserLeaveHint")
+        watch.pause()
+    }
     override fun onPictureInPictureModeChanged(enabled: Boolean) { call("onPictureInPictureModeChanged", enabled) }
     override fun handleKeyEvent(event: KeyEvent): Boolean = call("handleKeyEvent", event) == true
 
@@ -298,13 +330,31 @@ internal class MiniBrowserKitAdapter private constructor(
     private fun mode() = selectedSnapshot?.let { Mode.valueOf((B39.call(it, "getState") as Enum<*>).name) } ?: Mode.BUBBLE
 
     private fun selectedAddress(): String? = currentMiniId()?.let { tabs.knownPage(it)?.address }
-    private fun watchVisible(): Boolean = !closed && visible && focused && activity.hasWindowFocus() && !locked && !obscured &&
-        fullId == null && (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE) &&
+    private fun watchWorkspacePresent(): Boolean = !closed && visible && !locked && !obscured && fullId == null &&
+        !activity.isFinishing && !activity.isDestroyed && activity.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true
+
+    private fun watchVisible(): Boolean = watchWorkspacePresent() && focused && activity.hasWindowFocus() &&
+        (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE) &&
         selectedSnapshot?.let { B39.call(it, "getPageVisible") == true } == true
 
     private fun bindWatch(binding: MiniWatchConnection.Binding): Any {
-        val view = B39.call(kit, "getGeckoView") as GeckoView
-        return B39.attachWatch(controller, view, binding.extension, binding.audit, binding.policy, ::watchVisible)
+        return B39.attachWatch(controller, geckoView(), binding.extension, binding.audit, binding.policy, ::watchVisible)
+    }
+
+    private fun geckoView() = B39.call(kit, "getGeckoView") as GeckoView
+
+    private fun invalidateSelectionOnPageChange(tabId: String?, next: Any?) {
+        if (selectedSnapshot == null) return
+        if (tabId != selectedPageId) {
+            selectionReader.invalidate(geckoView().session)
+            return
+        }
+        val previous = page ?: return
+        if (next == null) return
+        val loadingStarted = B39.call(next, "getLoading") == true && B39.call(previous, "getLoading") != true
+        if (loadingStarted || B39.call(next, "getAddress") != B39.call(previous, "getAddress")) {
+            selectionReader.invalidate(geckoView().session)
+        }
     }
 
     private fun pauseKitWatch() { B39.call(controller, "pauseWatch") }
@@ -341,6 +391,8 @@ internal class MiniBrowserKitAdapter private constructor(
 
     companion object {
         internal fun available() = B39.available()
+
+        @JvmStatic fun ownsWatchSession(session: UUID?) = PersonalBrowserSession.ownsWatchSession(session)
 
         @JvmStatic fun prepare(activity: Activity, ready: Runnable) {
             if (!PersonalBrowserSession.enabled(activity)) return

@@ -11,6 +11,8 @@ import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
 import com.google.firebase.messaging.FirebaseMessaging;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
+import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
@@ -126,8 +128,11 @@ public final class CanaryLifeRuntime {
             var manager = manager();
             long remaining = Duration.between(Instant.now(), request.expires()).toMillis();
             if (manager == null || remaining <= 0 || !BrowserEntry.isAvailable(app)) return;
-            var review = PendingIntent.getActivity(app, 0, BrowserEntry.accessIntent(app, request.id()),
-                    PendingIntent.FLAG_IMMUTABLE);
+            boolean mini = request.mode() == Mode.WATCH && "attach".equals(request.flow())
+                    && MiniBrowserKitAdapter.ownsWatchSession(request.session());
+            var target = mini ? MiniWatchNotice.intent(app, MainActivity.class, request.id())
+                    : BrowserEntry.accessIntent(app, request.id());
+            var review = PendingIntent.getActivity(app, 0, target, PendingIntent.FLAG_IMMUTABLE);
             try {
                 manager.notify(request.id().toString(), BROWSER_REQUEST, notice("Claude requests browser access")
                         .setContentText("Review the request in Lemma")

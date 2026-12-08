@@ -1,0 +1,408 @@
+package io.github.mymayankyadav.lemma.browser.mini
+
+import android.app.AlertDialog
+import android.app.Instrumentation
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import io.github.mymayankyadav.lemma.browser.R
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Attach
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Started
+import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway.PendingRequest
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest
+import io.github.mymayankyadav.lemma.gateway.CommandGateway
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import org.json.JSONObject
+import org.lemma.browser.core.InstalledDriveRuntime
+import org.lemma.browser.guard.NetworkAudit
+import org.lemma.browser.rules.Origin
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebExtension
+import java.io.Closeable
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URI
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+
+/** Replaces only the Core transport and Watch test URL; Android, B39, Gecko, audit, and lease routing run normally. */
+internal object MiniWatchCompanionInstrumentation {
+    fun run(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+            adapter: MiniBrowserKit, controller: Any) {
+        val fixtureDocument = activity.assets.open("a24-fixture/bf4-watch.html").use { it.readBytes() }
+        Loopback(fixtureDocument).use { loopback ->
+            val runtime = ui(instrumentation) { InstalledDriveRuntime.personalRuntime(activity) }
+            val installed = gecko(instrumentation) { runtime.webExtensionController.list() }
+            installed.firstOrNull { it.id == "watch-view@lemma.invalid" }?.let { existing ->
+                gecko(instrumentation) { runtime.webExtensionController.uninstall(existing) }
+            }
+            val extension = gecko(instrumentation) { installLoopbackWatch(runtime) }
+            val gateway = FixtureGateway()
+            val audits = mutableListOf<Int>()
+            val live = AtomicReference<Any>()
+            val fixture = MiniWatchConnection(activity, { !activity.isFinishing }, { visible(activity, controller) },
+                { loopback.address.toString() }, { binding ->
+                    attachLoopbackWatch(controller, adapter.view(), binding, loopback.address) { visible(activity, controller) }
+                        .also(live::set)
+                }, { B39.call(controller, "resumeWatchFromOwner") == true }, { B39.call(controller, "pauseWatch") },
+                { B39.call(controller, "detachWatch") }, gateway)
+            val bind = {
+                fixture.mountAuthorizedWatch(MiniWatchConnection.Binding(extension, { event ->
+                    check(B39.call(event, "getApplied") == true)
+                    audits += B39.call(event, "getCount") as Int
+                }, { origin, action -> origin.value == FIXTURE_ORIGIN && action == "READ" }))
+            }
+            gateway.mount = bind
+            val savedWatch = ui(instrumentation) {
+                val field = adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }
+                val previous = field.get(adapter) as MiniWatchConnection
+                field.set(adapter, fixture)
+                previous
+            }
+            try {
+                ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.FLOAT)) }
+                await(instrumentation, "The loopback Watch results did not paint") {
+                    visible(activity, controller) && pageTitle(activity, controller) == "Watch fixture passed"
+                }
+                tap(instrumentation, field(adapter.view(), "askButton") as View)
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_start))
+                await(instrumentation, "The fixture's authorized Watch window did not start") {
+                    fixture.ownsSession(gateway.permit.session()) && MiniBrowserKitAdapter.ownsWatchSession(gateway.permit.session())
+                }
+                assertCopyAndOpen(instrumentation, activity, adapter, gateway)
+                assertNotificationAndApproval(instrumentation, activity, adapter, gateway, fixture)
+                fun read() = gateway.submit(Kind.SNAPSHOT).get(3, TimeUnit.SECONDS)
+                expectRefusalSoon(::read, "approval without explicit Resume")
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_resume))
+                awaitRead(instrumentation, ::read, audits)
+                val title = ui(instrumentation) { field(adapter.view(), "title") as View }
+                tap(instrumentation, title)
+                expectRefusalSoon(::read, "owner input")
+                await(instrumentation, "Watch page did not regain focus after the owner's touch") { visible(activity, controller) }
+                ui(instrumentation) { check(adapter.resumeWatchFromOwner()) }
+                awaitRead(instrumentation, ::read, audits)
+                for ((event, suspend) in listOf<Pair<String, () -> Unit>>(
+                    "bubble" to { check(adapter.show(Mode.BUBBLE, null)) },
+                    "leave" to { activity.layer.onPause() },
+                    "lock" to { adapter.setPhoneLocked(true) },
+                )) {
+                    val started = SystemClock.elapsedRealtime()
+                    ui(instrumentation) {
+                        suspend()
+                        check(B39.readWatch(checkNotNull(live.get())).isCompletedExceptionally)
+                    }
+                    expectRefusalSoon(::read, event, started)
+                    ui(instrumentation) {
+                        adapter.setPhoneLocked(false)
+                        activity.layer.onResume()
+                        check(adapter.show(Mode.FLOAT, null))
+                    }
+                    await(instrumentation, "The page did not return after $event") { visible(activity, controller) }
+                    expectRefusalSoon(::read, "restoring $event without an owner Resume")
+                    ui(instrumentation) { check(adapter.resumeWatchFromOwner()) }
+                    awaitRead(instrumentation, ::read, audits)
+                }
+            } finally {
+                ui(instrumentation) {
+                    fixture.close()
+                    adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }.set(adapter, savedWatch)
+                }
+                gecko(instrumentation) { runtime.webExtensionController.uninstall(extension) }
+            }
+        }
+    }
+
+    private fun assertCopyAndOpen(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                  adapter: MiniBrowserKit, gateway: FixtureGateway) {
+        val clipboard = activity.getSystemService(ClipboardManager::class.java)
+        val previous = ui(instrumentation) { clipboard.primaryClip }
+        try {
+            tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_copy))
+            await(instrumentation, "Copy lost its attachment when the down event paused Watch") {
+                clipboard.primaryClip?.getItemAt(0)?.text == gateway.attach.line()
+            }
+            val chooser = instrumentation.addMonitor(IntentFilter(Intent.ACTION_CHOOSER),
+                Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null), true)
+            try {
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_open_claude))
+                await(instrumentation, "The real Companion Open Claude button did not reach the chooser") { chooser.hits == 1 }
+            } finally {
+                instrumentation.removeMonitor(chooser)
+            }
+        } finally {
+            ui(instrumentation) {
+                if (previous != null) clipboard.setPrimaryClip(previous)
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) clipboard.clearPrimaryClip()
+            }
+        }
+    }
+
+    private fun assertNotificationAndApproval(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                              adapter: MiniBrowserKit, gateway: FixtureGateway, fixture: MiniWatchConnection) {
+        fun deliver(request: AccessRequest) = ui(instrumentation) {
+            val notification = MiniWatchNotice.intent(activity, activity.javaClass, request.id())
+            check(notification.data == null && notification.extras?.size() == 1)
+            val id = checkNotNull(MiniWatchNotice.takeRequest(notification))
+            check(MiniWatchNotice.takeRequest(notification) == null)
+            activity.layer.requestWatchAttachment(id)
+        }
+        val unrelated = gateway.pending(session = UUID.randomUUID())
+        val stale = gateway.pending(current = false)
+        for (rejected in listOf(unrelated, stale)) {
+            deliver(rejected)
+            instrumentation.waitForIdleSync()
+            ui(instrumentation) { check(field(fixture, "review") == null && gateway.approvals == 0) }
+        }
+        val matching = gateway.pending()
+        deliver(matching)
+        val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog") {
+            (field(fixture, "review") as? AlertDialog)?.getButton(AlertDialog.BUTTON_POSITIVE)?.takeIf { it.hasWindowFocus() }
+        }
+        ui(instrumentation) { check(gateway.approvals == 0) }
+        tap(instrumentation, allow)
+        await(instrumentation, "The owner's Allow tap did not approve the matching Core request") {
+            gateway.approvals == 1 && activity.hasWindowFocus()
+        }
+        check(gateway.submit(Kind.ATTACH, JSONObject().put("attach_ref", gateway.attach.reference())).get(3, TimeUnit.SECONDS).status() == "done")
+        ui(instrumentation) {
+            check(adapter.view().findButtons(activity.getString(R.string.mini_watch_copy)).none { it.isShown })
+        }
+    }
+
+    private fun expectRefusalSoon(read: () -> CommandGateway.Outcome, event: String, started: Long = SystemClock.elapsedRealtime()) {
+        val outcome = read()
+        check(outcome.status() == "refused" && outcome.payload().optString("code") == "owner_required" &&
+            SystemClock.elapsedRealtime() - started < 1_000) { "Watch did not refuse within one second after $event: $outcome" }
+    }
+
+    private fun awaitRead(instrumentation: Instrumentation, read: () -> CommandGateway.Outcome, audits: MutableList<Int>) {
+        val before = ui(instrumentation) { audits.size }
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        do {
+            val result = read()
+            if (result.status() == "done" && result.payload().getJSONObject("document").optString("summary").contains("Fixture heading")) {
+                check(result.payload().getJSONObject("document").optString("summary").contains("Fixture link"))
+                ui(instrumentation) { check(audits.size > before && audits.last() == 2) }
+                return
+            }
+            SystemClock.sleep(50)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        error("The actual Watch content port did not return the two audited loopback results")
+    }
+
+    private class FixtureGateway : MiniWatchConnection.WatchGateway {
+        private val device = UUID.randomUUID()
+        private val client = UUID.randomUUID()
+        private val grant = UUID.randomUUID()
+        val permit = CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null, 1, Instant.now().plusSeconds(720))
+        val attach = Attach(UUID.randomUUID().toString(), UUID.randomUUID().toString(), Instant.now().plusSeconds(260))
+        private val pending = mutableMapOf<UUID, PendingRequest>()
+        @Volatile private var recipient: CommandGateway.Recipient? = null
+        @Volatile var approvals = 0
+            private set
+        lateinit var mount: () -> Unit
+
+        fun pending(session: UUID = permit.session(), current: Boolean = true): AccessRequest {
+            val request = AccessRequest(UUID.randomUUID(), client, "Fixture chat", CommandGateway.Mode.WATCH, "attach",
+                session, emptyList(), "Read these fixture results", 5, Instant.now().plusSeconds(60))
+            pending[request.id()] = PendingRequest(request) { current }
+            return request
+        }
+
+        override fun hasStartPage() = true
+        override fun pendingRequest(id: UUID) = CompletableFuture.completedFuture(pending[id])
+        override fun start(setup: Setup) = window()
+        override fun resume(paused: Started) = window()
+        private fun window(): CompletableFuture<Started> {
+            mount()
+            return CompletableFuture.completedFuture(Started(permit, attach))
+        }
+        override fun approveAttach(session: UUID, reference: String, request: UUID, client: UUID): CompletableFuture<UUID> {
+            val matching = checkNotNull(pending[request])
+            check(matching.current() && matching.access.session() == session && session == permit.session() &&
+                matching.access.client() == client && reference == attach.reference())
+            approvals++
+            return CompletableFuture.completedFuture(grant)
+        }
+        override fun connect(permit: CommandGateway.Permit, kit: CommandGateway.Recipient): CommandGateway.Lease {
+            recipient = kit
+            return object : CommandGateway.Lease {
+                override fun pause() = close()
+                override fun close() { if (recipient === kit) recipient = null }
+            }
+        }
+        override fun pause(session: UUID, reason: BrowserSessionHost.Pause) = Unit
+        override fun stop() { recipient = null }
+        override fun close() = stop()
+
+        fun submit(kind: Kind, args: JSONObject = JSONObject()): CompletableFuture<CommandGateway.Outcome> {
+            val open = recipient ?: return CompletableFuture.completedFuture(CommandGateway.Outcome.refused("owner_required"))
+            val now = Instant.now()
+            val expires = now.plusSeconds(5)
+            val command = CommandGateway.Queued(UUID.randomUUID(), UUID.randomUUID(), device, UUID.randomUUID(),
+                permit.session(), grant, permit.epoch(), 1, 1, kind, now, expires, "watch-fixture")
+            val claim = CommandGateway.Claimed(command.id(), device, command.session(), 1, kind, now, expires, command.nonce(), args)
+            return open.run(CommandGateway.Work(command, claim, permit) { recipient === open })
+        }
+    }
+
+    private const val WATCH = "org.lemma.browser.agent.watch."
+    private const val FIXTURE_ORIGIN = "https://watch.fixture.invalid"
+
+    private fun installLoopbackWatch(runtime: GeckoRuntime): GeckoResult<WebExtension> {
+        val type = Class.forName(WATCH + "WatchSession")
+        val companion = type.getField("Companion").get(null)
+        val install = companion.javaClass.methods.single { it.name.startsWith("install$") && it.parameterCount == 4 }
+        val site = Class.forName(WATCH + "ResultsSite")
+        val field = Class.forName(WATCH + "FilterField")
+        val effect = Class.forName(WATCH + "FilterEffect")
+        val factory = Class.forName(WATCH + "SavedWatchFilter").getConstructor(site, field, String::class.java, effect)
+        fun constant(enum: Class<*>, name: String) = enum.enumConstants.single { (it as Enum<*>).name == name }
+        fun filter(text: String, action: String) = factory.newInstance(constant(site, "AMAZON"), constant(field, "TITLE"), text, constant(effect, action))
+        @Suppress("UNCHECKED_CAST")
+        return install.invoke(companion, runtime, listOf(filter("Saved fixture exclusion", "HIDE"), filter("Fixture link", "DIM")),
+            "resource://android/assets/lemma-view-fixture/", NetworkAudit {}) as GeckoResult<WebExtension>
+    }
+
+    /** Exact BF4 fixture scope: the only HTTP document admitted is the disposable localhost fixture. */
+    private fun attachLoopbackWatch(controller: Any, mini: View, binding: MiniWatchConnection.Binding, page: URI,
+                                    owner: () -> Boolean): Any {
+        val watchType = Class.forName(WATCH + "WatchSession")
+        val watchView = Class.forName(WATCH + "WatchGeckoView")
+        val auditType = Class.forName(WATCH + "WatchAudit")
+        val policyType = Class.forName(WATCH + "WatchPolicy")
+        val bindingType = Class.forName("org.lemma.browser.shell.mini.MiniWatchBinding")
+        val gecko = B39.call(mini, "getGeckoView") as GeckoView
+        val attach = controller.javaClass.methods.single { it.name.startsWith("attachWatch$") && it.parameterCount == 1 }
+        val audit = proxy(auditType) { _, args -> binding.audit(args[0]); null }
+        val policy = proxy(policyType) { _, args ->
+            Origin.parse(args[0] as String)?.let { binding.policy(it, (args[1] as Enum<*>).name) } ?: false
+        }
+        var session: Any? = null
+        val make: (() -> Boolean) -> Any = { available ->
+            val actualOwner = { owner() && available() }
+            val origin: (URI) -> Origin? = { address -> Origin.parse(FIXTURE_ORIGIN).takeIf { address == page } }
+            val watch = watchType.getConstructor(watchView, WebExtension::class.java, Function0::class.java,
+                auditType, policyType, Function1::class.java).newInstance(gecko, binding.extension, actualOwner, audit, policy, origin)
+            session = watch
+            proxy(bindingType) { method, _ -> B39.call(watch, method.name) }
+        }
+        attach.invoke(controller, make)
+        return checkNotNull(session)
+    }
+
+    private fun proxy(type: Class<*>, run: (Method, Array<out Any>) -> Any?) = Proxy.newProxyInstance(
+        type.classLoader, arrayOf(type),
+    ) { _, method, args -> run(method, args ?: emptyArray()) }
+
+    private class Loopback(private val content: ByteArray) : Closeable {
+        private val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val address = URI("http://127.0.0.1:${server.localPort}/bf4-watch.html")
+        init {
+            thread(name = "a24-watch-fixture", isDaemon = true) {
+                while (!server.isClosed) runCatching {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 1_000
+                        val reader = socket.getInputStream().bufferedReader()
+                        val path = reader.readLine()?.split(' ')?.getOrNull(1)
+                        while (reader.readLine()?.isNotEmpty() == true) Unit
+                        val body = if (path == "/bf4-watch.html") content else byteArrayOf()
+                        val output = socket.getOutputStream()
+                        output.write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        output.write(body)
+                    }
+                }
+            }
+        }
+        override fun close() = server.close()
+    }
+
+    private fun visible(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any) =
+        activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true
+
+    private fun pageTitle(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any): String? {
+        val tab = B39.call(controller, "getSelectedTab") ?: return null
+        val id = B39.call(tab, "getId") as String
+        return PersonalBrowserSession.registry(activity).knownPage(id)?.title
+    }
+
+    private fun tapButton(instrumentation: Instrumentation, root: View, label: String) {
+        val button = awaitValue(instrumentation, "The Companion button $label was absent") {
+            root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
+        }
+        tap(instrumentation, button)
+    }
+
+    private fun View.findButtons(label: String): List<Button> = when {
+        this is Button && text.toString() == label -> listOf(this)
+        this is ViewGroup -> (0 until childCount).flatMap { getChildAt(it).findButtons(label) }
+        else -> emptyList()
+    }
+
+    private fun tap(instrumentation: Instrumentation, view: View) {
+        val rect = ui(instrumentation) {
+            Rect().also { area ->
+                check(view.getLocalVisibleRect(area) && !area.isEmpty)
+                val position = IntArray(2)
+                view.getLocationOnScreen(position)
+                area.offset(position[0], position[1])
+            }
+        }
+        val started = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(started, SystemClock.uptimeMillis(), action, rect.exactCenterX(), rect.exactCenterY(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+        }
+        instrumentation.waitForIdleSync()
+    }
+
+    private fun field(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name).let {
+        it.isAccessible = true
+        it.get(target)
+    }
+
+    private fun await(instrumentation: Instrumentation, message: String, condition: () -> Boolean) {
+        awaitValue(instrumentation, message) { Unit.takeIf { condition() } }
+    }
+
+    private fun <T> awaitValue(instrumentation: Instrumentation, message: String, ready: () -> T?): T {
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            ui(instrumentation, ready)?.let { return it }
+            SystemClock.sleep(50)
+        }
+        error(message)
+    }
+
+    private fun <T> ui(instrumentation: Instrumentation, action: () -> T): T {
+        val value = AtomicReference<Result<T>>()
+        instrumentation.runOnMainSync { value.set(runCatching(action)) }
+        return value.get().getOrThrow()
+    }
+
+    private fun <T> gecko(instrumentation: Instrumentation, action: () -> GeckoResult<T>): T {
+        val result = CompletableFuture<T>()
+        ui(instrumentation) { action().accept({ value -> result.complete(value) }, { error -> result.completeExceptionally(requireNotNull(error)) }) }
+        return result.get(15, TimeUnit.SECONDS)
+    }
+}

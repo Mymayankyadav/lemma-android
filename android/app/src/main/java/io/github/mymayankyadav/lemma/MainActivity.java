@@ -13,15 +13,18 @@ import com.getcapacitor.Plugin;
 import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
+import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 /** N123 · the Capacitor activity: the existing React app, plus Lemma's native plugin and share intake. */
 public class MainActivity extends BridgeActivity {
     static final List<Class<? extends Plugin>> APP_PLUGINS = Collections.unmodifiableList(
         Arrays.asList(LemmaNativePlugin.class, LifeBridgeFacade.class));
     private MiniBrowserLayer miniBrowser;
+    private UUID pendingWatchAttachment;
     private boolean resumed;
 
     @Override
@@ -36,6 +39,7 @@ public class MainActivity extends BridgeActivity {
         keepRunningOnBack();
         Channels.create(this);
         ShareIntake.capture(this, getIntent());
+        pendingWatchAttachment = MiniWatchNotice.takeRequest(getIntent());
         prepareMiniBrowser();
     }
 
@@ -105,14 +109,27 @@ public class MainActivity extends BridgeActivity {
             var life = getBridge().getPlugin("LemmaLife");
             if (life != null && life.getInstance() instanceof LifeBridgeFacade facade) facade.attachMiniBrowser();
             if (resumed) miniBrowser.onResume();
+            deliverWatchAttachment();
         });
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        UUID request = MiniWatchNotice.takeRequest(intent);
+        if (request != null) {
+            pendingWatchAttachment = request;
+            deliverWatchAttachment();
+        }
         configureLabDebugging(intent);
         ShareIntake.capture(this, intent);
+    }
+
+    private void deliverWatchAttachment() {
+        if (miniBrowser == null || pendingWatchAttachment == null) return;
+        UUID request = pendingWatchAttachment;
+        pendingWatchAttachment = null;
+        miniBrowser.requestWatchAttachment(request);
     }
 
     private void configureLabDebugging(Intent intent) {

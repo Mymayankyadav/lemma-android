@@ -54,6 +54,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     private Consumer<JSONObject> stateListener;
     private Consumer<String> contextReadyListener;
     private PopupMenu options;
+    private MenuContext optionsContext;
     private PendingAction pendingAction;
     private String lastEvent;
     private String lastWorkspaceLayout;
@@ -64,8 +65,10 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     private boolean workspaceKeyboard;
     private boolean closed;
 
+    private record MenuContext(MiniBrowserHostState.Page page, String selection) {}
+
     private record PendingAction(int action, String tabId, String workspaceUrl, long document,
-                                 MiniBrowserHostState.Page page, long deadline) {}
+                                 MenuContext context, long deadline) {}
 
     public static MiniBrowserLayer install(Activity activity, WebView webView, boolean enabled) {
         return install(activity, webView, enabled, WorkspaceBrowserSafety::isWorkspaceUrl);
@@ -175,11 +178,17 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         if (!closed) persistMembership();
     }
 
+    public void requestWatchAttachment(java.util.UUID request) {
+        if (!closed) kit.requestWatchAttachment(request);
+    }
+
     public void onWindowFocusChanged(boolean focused) {
         if (closed) return;
         kit.setOwnerFocused(focused && hostState.isResumed() && !hostState.isLocked());
         if (!focused) {
-            clearContextConsent();
+            // The Options popup can take window focus and hide Gecko's selection toolbar.
+            if (options == null) clearContextConsent();
+            else hostState.clearConsent();
         } else {
             setPhoneLocked(phoneIsLocked());
             if (hostState.isResumed()) {
@@ -248,7 +257,8 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
 
     public void clearContextConsent() {
         hostState.clearConsent();
-        if (pendingAction != null && pendingAction.page() != null) pendingAction = null;
+        if (optionsContext != null) dismissOptions();
+        if (pendingAction != null && pendingAction.context() != null) pendingAction = null;
     }
 
     public void setContextReadyListener(Consumer<String> listener) { contextReadyListener = listener; }
@@ -313,8 +323,11 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     public void onSnapshot(MiniBrowserKit.Snapshot next) {
         if (closed) return;
         snapshot = next;
-        hostState.pageChanged(shareablePage());
-        if (pendingAction != null && !Objects.equals(pendingAction.tabId(), next.tabId())) pendingAction = null;
+        var page = shareablePage();
+        hostState.pageChanged(page);
+        if (pendingAction != null && (!Objects.equals(pendingAction.tabId(), next.tabId())
+                || pendingAction.context() != null && !pendingAction.context().page().equals(page))) pendingAction = null;
+        if (optionsContext != null && !optionsContext.page().equals(page)) dismissOptions();
         if (kit == null) return;
         workspace.render(next, hostState.isObscured(), hostState.isPictureInPicture());
         if (next.closed() || next.mode() == MiniBrowserKit.Mode.BUBBLE || next.mode() == MiniBrowserKit.Mode.FULL) {
@@ -390,9 +403,12 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     }
 
     private void showOptions() {
-        if (!canUseWindowActions()) return;
+        if (!canUseWindowActions() || !activity.hasWindowFocus() || options != null) return;
+        var page = shareablePage();
+        // Read the current selection while Gecko still has the action toolbar. The popup takes focus.
+        optionsContext = page == null ? null : new MenuContext(page, kit.selection(page.tabId()));
         var menu = new PopupMenu(activity, workspace.options());
-        if (shareablePage() != null) {
+        if (optionsContext != null) {
             menu.getMenu().add(0, R.string.mini_host_send_tutor, 0, R.string.mini_host_send_tutor);
             menu.getMenu().add(0, R.string.mini_host_send_notes, 1, R.string.mini_host_send_notes);
         }
@@ -402,15 +418,19 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         menu.setOnMenuItemClickListener(item -> {
             if (!canUseWindowActions()) return false;
             int action = item.getItemId();
-            var page = action == R.string.mini_host_send_tutor || action == R.string.mini_host_send_notes
-                    ? shareablePage() : null;
+            MenuContext context = null;
+            if (action == R.string.mini_host_send_tutor || action == R.string.mini_host_send_notes) {
+                context = optionsContext;
+                if (context == null || !context.page().equals(shareablePage())) return false;
+            }
             pendingAction = new PendingAction(action, snapshot.tabId(), webView.getUrl(), safety.documentEpoch(),
-                    page, SystemClock.elapsedRealtime() + 1_000);
+                    context, SystemClock.elapsedRealtime() + 1_000);
             return true;
         });
         menu.setOnDismissListener(dismissed -> {
             if (options == dismissed) {
                 options = null;
+                optionsContext = null;
                 workspace.post(this::performPendingAction);
             }
         });
@@ -440,20 +460,22 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
                 || !pending.tabId().equals(snapshot.tabId()) || !Objects.equals(pending.workspaceUrl(), webView.getUrl())
                 || pending.document() != safety.documentEpoch()) return;
         int action = pending.action();
-        if (action == R.string.mini_host_send_tutor) authorizeContext("tutor", pending.page());
-        else if (action == R.string.mini_host_send_notes) authorizeContext("notes", pending.page());
+        if (action == R.string.mini_host_send_tutor) authorizeContext("tutor", pending.context());
+        else if (action == R.string.mini_host_send_notes) authorizeContext("notes", pending.context());
         else if (action == R.string.mini_host_open_adjacent) kit.openInSeparateWindow();
         else if (action == R.string.mini_host_start_watch) kit.attachWatchFromOwner();
         else if (action == R.string.mini_host_resume_watch) kit.resumeWatchFromOwner();
     }
 
-    private void authorizeContext(String destination, MiniBrowserHostState.Page expected) {
+    private void authorizeContext(String destination, MenuContext expected) {
         var page = shareablePage();
-        if (page != null && page.equals(expected) && hostState.authorize(page, kit.selection(page.tabId()), SystemClock.elapsedRealtime())
+        if (page != null && expected != null && page.equals(expected.page())
+                && hostState.authorize(page, expected.selection(), SystemClock.elapsedRealtime())
                 && contextReadyListener != null) contextReadyListener.accept(destination);
     }
 
     private void dismissOptions() {
+        optionsContext = null;
         if (options != null) options.dismiss();
     }
 

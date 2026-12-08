@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.browser.mini;
 import android.view.KeyEvent;
 import android.view.View;
 import java.util.List;
+import java.util.UUID;
 
 /** The Android host's port to the Personal browser kit. All calls run on the UI thread. */
 public interface MiniBrowserKit extends AutoCloseable {
@@ -48,6 +49,7 @@ public interface MiniBrowserKit extends AutoCloseable {
 
     default void onOwnerInput() {}
     default String selection(String tabId) { return null; }
+    default void requestWatchAttachment(UUID request) {}
 
     @Override
     void close();

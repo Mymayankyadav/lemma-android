@@ -15,13 +15,14 @@ internal object PersonalBrowserSession {
     private var registry: SharedPersonalTabs? = null
     private var launch: Ticket? = null
     private var returning: String? = null
-    private var mini: MiniBrowserKitAdapter? = null
+    @Volatile private var mini: MiniBrowserKitAdapter? = null
 
     fun enabled(activity: Activity) = activity.resources.getBoolean(R.bool.lemma_mini_browser_enabled) && MiniBrowserKitAdapter.available()
 
     fun registry(activity: Activity): SharedPersonalTabs = registry ?: SharedPersonalTabs(activity, "about:blank").also { registry = it }
 
     fun register(adapter: MiniBrowserKitAdapter) { mini = adapter }
+    fun ownsWatchSession(session: UUID?) = mini?.ownsMiniWatchSession(session) == true
     fun unregister(adapter: MiniBrowserKitAdapter): Boolean {
         if (mini !== adapter) return false
         mini = null

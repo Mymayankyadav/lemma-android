@@ -11,6 +11,7 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.WebView;
@@ -28,26 +29,47 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.mozilla.geckoview.BasicSelectionActionDelegate;
+import org.mozilla.geckoview.GeckoView;
 
 /** Runs the real native layer and B39 against a local, no-network workspace document. */
 public final class MiniBrowserHostInstrumentation {
     private static final String WORKSPACE_URL = "https://localhost/lemma/a24-fixture";
+    private static final String SELECTION_TEXT = "ReferenceExcerpt";
+    private static final String PAGE = """
+            <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Browser entry test</title>
+            <style>html, body { height:100%; margin:0 } body { display:grid; place-items:center; font:24px sans-serif }</style>
+            <p>ReferenceExcerpt</p>
+            """;
     private static final String WORKSPACE = """
             <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
             <title>A24 workspace</title>
             <style>
-              .v7-capture { position: fixed; bottom: 6px; left: 50%; translate: -50% 0; min-height: 56px; }
+              .v7-pinned-dock { position: fixed; inset: auto 0 0; }
+              .v7-dock-row { min-height: 68px; display: flex; align-items: center; justify-content: space-evenly; }
+              .v7-capture { min-height: 56px; }
               dialog { position: fixed; inset: 0; box-sizing: border-box; margin: 0; width: 100%; height: 100%;
                        max-width: none; max-height: none; }
               dialog button { position: absolute; top: 72%; left: 50%; transform: translate(-50%, -50%); min-height: 48px; }
             </style>
-            <button id="capture" class="v7-capture" onclick="document.getElementById('approval').showModal()">Capture</button>
-            <dialog id="approval" role="alertdialog" data-v7-layer="overlay" data-surface-role="S3">
-              <p>Approve this site?</p>
+            <div class="v7-dock-fade" aria-hidden="true"></div>
+            <div class="v7-pinned-dock v7-dock" data-surface-role="S1" data-v7-layer="overlay"
+                 data-inset="page" data-v7-navigation="true" role="complementary" aria-label="App controls">
+              <div class="v7-dock-row">
+                <nav class="v7-tabbar" aria-label="Main navigation"><a href="/lemma/">Today</a></nav>
+                <button id="capture" class="v7-capture" type="button" aria-label="Capture" aria-haspopup="dialog"
+                        onclick="document.getElementById('approval').showModal()">Capture</button>
+              </div>
+            </div>
+            <dialog id="approval" class="v7-sheet v7-sheet-full" aria-labelledby="approval-title"
+                    data-v7-layer="overlay" data-surface-role="S3">
+              <h2 id="approval-title">Approve this site?</h2>
               <button id="approve" onclick="this.closest('dialog').close(); document.title='Approval tapped'">Approve</button>
             </dialog>
-            <dialog id="payment" role="dialog" aria-modal="true" data-v7-layer="overlay" data-surface-role="S5">
-              <p>Review payment</p>
+            <dialog id="payment" class="v7-sheet" aria-labelledby="payment-title"
+                    data-v7-layer="overlay" data-surface-role="S5">
+              <h2 id="payment-title">Review payment</h2>
               <button id="cancel" onclick="this.closest('dialog').close(); document.title='Payment canceled'">Cancel</button>
             </dialog>
             """;
@@ -60,8 +82,9 @@ public final class MiniBrowserHostInstrumentation {
         } catch (ClassNotFoundException pinnedKitWithoutMini) {
             return false;
         }
+        MiniWatchAssetsInstrumentation.verify(instrumentation.getTargetContext().getAssets());
         try (var server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
-            var requests = new Thread(() -> BrowserEntryInstrumentation.serveFixture(server), "mini-browser-host-fixture");
+            var requests = new Thread(() -> BrowserEntryInstrumentation.serveFixture(server, PAGE), "mini-browser-host-fixture");
             requests.setDaemon(true);
             requests.start();
             exercise(instrumentation, "http://127.0.0.1:" + server.getLocalPort() + "/mini-host");
@@ -87,7 +110,7 @@ public final class MiniBrowserHostInstrumentation {
             await(instrumentation, () -> miniCard(fixture) != null && !state.get().optBoolean("loading")
                     && "Browser entry test".equals(state.get().optString("title")),
                     "The floating B39 browser did not render the loopback page");
-            assertOwnerContext(instrumentation, fixture, pageUrl);
+            assertOwnerContext(instrumentation, fixture, state, pageUrl);
             assertCaptureAndWebSheets(instrumentation, fixture, state, tabId);
             assertNativeSheet(instrumentation, fixture);
             assertRealWebViewDocking(instrumentation, fixture);
@@ -98,23 +121,87 @@ public final class MiniBrowserHostInstrumentation {
         }
     }
 
-    private static void assertOwnerContext(Instrumentation instrumentation, FixtureActivity fixture, String pageUrl) {
+    private static void assertOwnerContext(Instrumentation instrumentation, FixtureActivity fixture,
+                                           AtomicReference<JSONObject> state, String pageUrl) {
+        GeckoView gecko = ui(instrumentation, () -> visibleGecko(fixture.content));
+        require(gecko != null && gecko.getSession() != null, "The fixture page has no visible GeckoView session");
+        selectGeckoText(instrumentation, gecko);
         require("consent_required".equals(context(instrumentation, fixture).optString("error")),
                 "A workspace call shared page context without an Owner tap");
+        require(!state.get().has("selection"), "The browser state event delivered selected text");
         var destination = new AtomicReference<String>();
         instrumentation.runOnMainSync(() -> fixture.layer.setContextReadyListener(destination::set));
+        openOwnerOptions(instrumentation, fixture);
+        Rect send = awaitMenuItem(instrumentation, "Send to tutor");
+        require(destination.get() == null && "consent_required".equals(context(instrumentation, fixture).optString("error")),
+                "Opening the Options menu granted consent without the Send tap");
+        tap(instrumentation, send.centerX(), send.centerY());
+        await(instrumentation, () -> "tutor".equals(destination.get()), "The native Send menu did not authorize Tutor context");
+        JSONObject authorized = context(instrumentation, fixture);
+        require(authorized.optBoolean("ok") && pageUrl.equals(authorized.optString("url"))
+                && "Browser entry test".equals(authorized.optString("title"))
+                && SELECTION_TEXT.equals(authorized.optString("selection")),
+                "The explicit Send tap did not authorize the selected Gecko text and page");
+        require("consent_required".equals(context(instrumentation, fixture).optString("error")),
+                "The explicit Send tap authorized more than one context call");
+
+        selectGeckoText(instrumentation, gecko);
+        sendContext(instrumentation, fixture, destination, "Send to notes", "notes");
+        String nextPage = pageUrl + "?after-selection";
+        instrumentation.runOnMainSync(() -> gecko.getSession().loadUri(nextPage));
+        await(instrumentation, () -> nextPage.equals(state.get().optString("url")) && !state.get().optBoolean("loading"),
+                "The browser did not load the next document in the same tab");
+        require("consent_required".equals(context(instrumentation, fixture).optString("error")),
+                "A grant for selected text survived browser navigation");
+        sendContext(instrumentation, fixture, destination, "Send to tutor", "tutor");
+        JSONObject navigated = context(instrumentation, fixture);
+        require(navigated.optBoolean("ok") && nextPage.equals(navigated.optString("url")) && !navigated.has("selection"),
+                "An earlier Gecko selection followed a new document under a fresh Send tap");
+    }
+
+    private static void selectGeckoText(Instrumentation instrumentation, GeckoView gecko) {
+        float[] center = ui(instrumentation, () -> {
+            int[] location = new int[2];
+            gecko.getLocationOnScreen(location);
+            return new float[]{location[0] + gecko.getWidth() * gecko.getScaleX() / 2,
+                    location[1] + gecko.getHeight() * gecko.getScaleY() / 2};
+        });
+        long down = SystemClock.uptimeMillis();
+        pointer(instrumentation, down, MotionEvent.ACTION_DOWN, center[0], center[1]);
+        SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 250L);
+        pointer(instrumentation, down, MotionEvent.ACTION_UP, center[0], center[1]);
+        await(instrumentation, () -> {
+            if (!(gecko.getSession().getSelectionActionDelegate() instanceof BasicSelectionActionDelegate delegate)) return false;
+            var selection = delegate.getSelection();
+            return selection != null && SELECTION_TEXT.equals(selection.text);
+        }, "The native touch did not make a real text selection in Gecko");
+    }
+
+    private static GeckoView visibleGecko(View view) {
+        if (!view.isShown()) return null;
+        if (view instanceof GeckoView gecko && gecko.getWidth() > 0 && gecko.getHeight() > 0) return gecko;
+        if (view instanceof ViewGroup group) {
+            for (int index = 0; index < group.getChildCount(); index++) {
+                var found = visibleGecko(group.getChildAt(index));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void openOwnerOptions(Instrumentation instrumentation, FixtureActivity fixture) {
         Rect options = ui(instrumentation, () -> screenBounds(((MiniBrowserWorkspace) fixture.web.getParent()).options()));
         require(!options.isEmpty(), "The mini browser owner menu was not placed");
         tap(instrumentation, options.centerX(), options.centerY());
-        Rect send = awaitMenuItem(instrumentation, "Send to tutor");
+    }
+
+    private static void sendContext(Instrumentation instrumentation, FixtureActivity fixture,
+                                    AtomicReference<String> destination, String label, String expected) {
+        destination.set(null);
+        openOwnerOptions(instrumentation, fixture);
+        Rect send = awaitMenuItem(instrumentation, label);
         tap(instrumentation, send.centerX(), send.centerY());
-        await(instrumentation, () -> "tutor".equals(destination.get()), "The native Send selection did not authorize Tutor context");
-        JSONObject authorized = context(instrumentation, fixture);
-        require(authorized.optBoolean("ok") && pageUrl.equals(authorized.optString("url"))
-                && "Browser entry test".equals(authorized.optString("title")),
-                "The explicit Send tap did not authorize the selected page");
-        require("consent_required".equals(context(instrumentation, fixture).optString("error")),
-                "The explicit Send tap authorized more than one context call");
+        await(instrumentation, () -> expected.equals(destination.get()), "The native " + label + " did not authorize context");
     }
 
     private static JSONObject context(Instrumentation instrumentation, FixtureActivity fixture) {
@@ -233,12 +320,15 @@ public final class MiniBrowserHostInstrumentation {
 
     private static void tap(Instrumentation instrumentation, float x, float y) {
         long down = SystemClock.uptimeMillis();
-        for (int action : new int[]{MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
-            MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
-            event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            instrumentation.sendPointerSync(event);
-            event.recycle();
-        }
+        pointer(instrumentation, down, MotionEvent.ACTION_DOWN, x, y);
+        pointer(instrumentation, down, MotionEvent.ACTION_UP, x, y);
+    }
+
+    private static void pointer(Instrumentation instrumentation, long down, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        instrumentation.sendPointerSync(event);
+        event.recycle();
     }
 
     private static String js(Instrumentation instrumentation, FixtureActivity fixture, String script) throws Exception {
