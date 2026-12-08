@@ -14,13 +14,11 @@ import android.view.ViewTreeObserver
 import android.view.WindowManager
 import io.github.mymayankyadav.lemma.browser.session.BrowserSecureFillBinding
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
-import io.github.mymayankyadav.lemma.gateway.CoreAccess
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalEnrollmentRequiredException
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalFrame as NativeApprovalFrame
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalKeyGateway
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalSigner
 import io.github.mymayankyadav.lemma.gateway.keys.BrowserFillApprovalPrompt
-import io.github.mymayankyadav.lemma.gateway.keys.DeviceKeyGateway
 import org.lemma.browser.agent.approval.ApprovalFrame
 import org.lemma.browser.agent.approval.ApprovalSignature
 import org.lemma.browser.agent.approval.ApprovalSummary
@@ -204,20 +202,10 @@ internal class AndroidDriveApproval(
         }
         preparingEnrollment = true
         val connection = binding.connection
-        val credentials = connection.binding()
         val authorized = { !closed && attempt?.reply?.isDone != true && binding.current() }
         worker.execute {
             val result = runCatching {
-                check(authorized())
-                val devices = DeviceKeyGateway.create(activity, CoreAccess.ORIGIN, credentials.key(), true)
-                val phone = connection.phone()
-                val device = devices.register(phone.owner(), credentials.token(), "Lemma Android")
-                check(device.deviceId() == phone.device() && device.deviceKey() == connection.keys().appDeviceKey())
-                check(authorized())
-                val gateway = ApprovalKeyGateway(activity, devices, true)
-                val registration = if (replace) gateway.reenroll(device, credentials.token())
-                    else gateway.enroll(device, credentials.token())
-                check(registration.accountId() == phone.owner() && registration.deviceId() == phone.device())
+                val registration = binding.gateway.registerDriveApprovalKey(connection, replace, authorized)
                 val key = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(registration.publicKeySpki()))
                 Enrollment(registration, key, ApprovalEnrollmentTime(System.currentTimeMillis()))
             }

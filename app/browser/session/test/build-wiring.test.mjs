@@ -69,7 +69,9 @@ test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive t
     assert.match(binding, /\{ BrowserSafetySettings\.featureEnabled\(context\) \}/);
     assert.match(host, /val supervised = ports\?\.ownsDriveAutofill\(\) == true/);
     assert.match(host, /deferOwnerPage = true, supervisedAutofill = supervised/);
-    assert.match(host, /policy = if \(supervised\) policy\.withSecureFill\(BrowserPorts\.secureFill \{ ports \}\) else policy/);
+    assert.match(host, /guarded\.explainUnverifiedClicks\(policy\.withSecureFill\(BrowserPorts\.secureFill \{ ports \}\)\)/);
+    assert.match(host, /policy = installedPolicy/);
+    assert.match(host, /Toast\.makeText\(activity, reason, Toast\.LENGTH_LONG\)\.show\(\)/);
     assert.match(host, /approvalAuthority = if \(supervised\) BrowserPorts\.approvalAuthority \{ ports \} else null/);
     // Watch uses the same Gecko seat but a Watch permit cannot own Drive ports.
     assert.match(binding, /fun current\(\): Boolean = !revoked && ownerPaymentCurrent\(\) && !siteAccessObscuresPage\(\)/);
@@ -88,6 +90,12 @@ test('ordinary owner Autofill survives flag-off Drive, flag-on Watch and Drive t
     assert.match(patch, /hostState\(state\)[\s\S]*?setAutofillSuppressed\(mode == DriveMode\.DRIVING \|\| mode == DriveMode\.WAITING_FOR_YOU\)/);
     assert.match(patch, /gecko\.setAutofillEnabled\(!suppress\)/);
     assert.match(patch, /if \(suppress\) View\.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS else ownerAutofillImportance/);
+});
+
+test('Drive calls the gateway for current A18 enrollment in both modes', () => {
+    const approval = read(`${browserKotlin}/securefill/AndroidDriveApproval.kt`);
+    assert.match(approval, /binding\.gateway\.registerDriveApprovalKey\(connection, replace, authorized\)/);
+    assert.doesNotMatch(approval, /connection\.binding\(\)/);
 });
 
 test('the actual staging archive includes the three installed AF1 members', () => {

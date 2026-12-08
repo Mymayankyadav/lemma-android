@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.session
 
 import android.app.Activity
 import android.os.SystemClock
+import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.securefill.AndroidPasswordFill
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserPorts
@@ -79,8 +80,15 @@ class GeckoKitSeat(
         val policy = DriveRulePolicy(guarded.engine, guarded.rules, guarded.expectedScriptWrite,
             approvalMetadata = { context -> guarded.approvalFrom(context) { ports?.approvalMetadata(it) } },
             passkeyEnabled = supervised, classifyTarget = guarded.classifyTarget)
+        val installedPolicy = if (supervised) {
+            guarded.explainUnverifiedClicks(policy.withSecureFill(BrowserPorts.secureFill { ports })) { reason ->
+                if (ports?.ownsDriveAutofill() == true && activity.hasWindowFocus()) {
+                    Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
+                }
+            }
+        } else policy
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
-            policy = if (supervised) policy.withSecureFill(BrowserPorts.secureFill { ports }) else policy,
+            policy = installedPolicy,
             guard = guard, audit = DriveAudit { event ->
                 val performedAt = System.currentTimeMillis()
                 audit.record(event)

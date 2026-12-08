@@ -371,6 +371,47 @@ public final class AndroidLifeGateway {
         return siteAccessApproval;
     }
 
+    /** Enroll or replace A18 for the current Drive binding on its worker, independently of Site access. */
+    @TargetApi(30)
+    public synchronized ApprovalKeyGateway.Registration registerDriveApprovalKey(Connection connection, boolean replace,
+            BooleanSupplier authorized) throws IOException, GeneralSecurityException {
+        return enrollDriveApproval(core, active::get, connection, replace, authorized, (token, replacing) -> {
+            var registration = connection.keys().approval().enroll(app, token, replacing);
+            if (!connection.phone().owner().equals(registration.accountId())
+                    || !connection.phone().device().equals(registration.deviceId())) {
+                throw new GeneralSecurityException("The approval enrollment did not match the phone");
+            }
+            return registration;
+        });
+    }
+
+    @FunctionalInterface
+    interface DriveApprovalEnrollment<T> {
+        T enroll(String token, boolean replace) throws IOException, GeneralSecurityException;
+    }
+
+    static <T> T enrollDriveApproval(CoreAccess core, Supplier<Connection> active, Connection connection,
+            boolean replace, BooleanSupplier authorized, DriveApprovalEnrollment<T> enrollment)
+            throws IOException, GeneralSecurityException {
+        if (connection == null || connection != active.get() || !authorized.getAsBoolean()) {
+            throw new IOException("The Drive approval session has changed");
+        }
+        var phone = connection.phone();
+        var keys = connection.keys();
+        if (keys == null || !phone.device().equals(keys.device()) || !phone.key().equals(keys.deviceKey())) {
+            throw new GeneralSecurityException("The Drive approval phone has changed");
+        }
+        var credentials = core.current(phone.owner(), phone.authSession());
+        if (credentials == null || connection != active.get()) {
+            throw new IOException("The Drive approval session has changed");
+        }
+        var result = enrollment.enroll(credentials.token(), replace);
+        if (!authorized.getAsBoolean() || !matches(connection, core.current()) || connection != active.get()) {
+            throw new IOException("The Drive approval session has changed");
+        }
+        return result;
+    }
+
     public SiteAccessWork claimSiteAccessInventory(Connection connection) throws IOException {
         requireCurrent(connection);
         var backend = new CoreCommandBackend(core, connection.binding());

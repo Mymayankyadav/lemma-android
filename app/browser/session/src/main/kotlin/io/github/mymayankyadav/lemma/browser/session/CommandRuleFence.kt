@@ -3,11 +3,13 @@ package io.github.mymayankyadav.lemma.browser.session
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
+import org.lemma.browser.agent.DrivePolicy
 import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
+import org.lemma.browser.agent.StepPermission
 import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
@@ -34,11 +36,20 @@ internal class CommandRuleFence {
         val expectedScriptWrite: (StepContext) -> RequestEndpoint?,
         val classifyTarget: (StepTarget) -> ActionClass?,
         private val approvalTarget: (StepContext) -> ApprovalTarget?,
+        private val unverifiedClick: (StepContext) -> Boolean,
     ) {
         fun <T> approvalFrom(context: StepContext, lookup: (ApprovalTarget) -> T?): T? {
             val target = approvalTarget(context) ?: return null
             val plan = lookup(target) ?: return null
             return plan.takeIf { approvalTarget(context) == target }
+        }
+
+        fun explainUnverifiedClicks(policy: DrivePolicy, show: (String) -> Unit): DrivePolicy = DrivePolicy { context ->
+            val decision = policy.evaluate(context)
+            if (decision == StepPermission.Block && unverifiedClick(context)) {
+                show("Drive blocked this click because the beta could not verify the request details.")
+            }
+            decision
         }
     }
 
@@ -80,7 +91,15 @@ internal class CommandRuleFence {
             val rule = boundInputs(call, origin, action, inputs)?.request ?: return@approval null
             ApprovalTarget(work.command().id(), rule, click.target, context.tabId)
         }
-        return PolicyInputs(engine, rules, expectedScriptWrite, classifyTarget, approvalTarget)
+        val unverifiedClick = click@{ context: StepContext ->
+            val call = bound.get()?.takeIf(::current) ?: return@click false
+            val step = context.step as? DriveStep.Click ?: return@click false
+            val target = context.target ?: return@click false
+            call.work.command().kind() == Kind.ACT && call.work.permit().mode() == Mode.DRIVE &&
+                call.steps.any { it === step } && step.target == target.ref && !target.sensitive &&
+                classifyTarget(target) == null && current(call)
+        }
+        return PolicyInputs(engine, rules, expectedScriptWrite, classifyTarget, approvalTarget, unverifiedClick)
     }
 
     private fun boundInputs(

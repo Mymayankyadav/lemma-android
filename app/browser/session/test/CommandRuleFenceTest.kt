@@ -29,6 +29,7 @@ import org.lemma.browser.agent.StepRunner
 import org.lemma.browser.agent.StepPermission
 import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.agent.TargetRect
+import org.lemma.browser.agent.approval.ApprovalAuthority
 import org.lemma.browser.agent.approval.ApprovalDetails
 import org.lemma.browser.agent.approval.ApprovalRequestCommitment
 import org.lemma.browser.core.InstalledRuleEvaluation
@@ -70,6 +71,7 @@ object CommandRuleFenceTest {
         }, classifyTarget = ::classifyBrowserTarget)
         val policy = DriveRulePolicy(rules.engine, rules.rules, rules.expectedScriptWrite, rules.classifyTarget)
         trustedMetadataOnlyForBoundClick(work, engine, defaults.revision)
+        betaRefusesUnplannedApprovals(work, engine, defaults.revision)
         siteAccessOnlyForBoundCommand(work, engine, defaults.revision)
 
         // Session setup and attach can succeed for an ordinary selected HTTPS page. That is not
@@ -166,6 +168,54 @@ object CommandRuleFenceTest {
         SecureFillCommandTest.runAll(work, defaults)
         RetainedSessionSeatTest.runAll()
         println("A8_COMMAND_RULE_FENCE_PASS")
+    }
+
+    private fun betaRefusesUnplannedApprovals(work: Work, engine: RuleEngine, revision: String) {
+        val fence = CommandRuleFence()
+        val guarded = fence.policy(engine, { origin, action ->
+            DriveRuleInputs(RuleRequest(work.command().owner().toString(), work.command().device().toString(),
+                work.permit().session().toString(), revision, origin, action, Preset.STANDARD))
+        }, classifyTarget = ::classifyBrowserTarget)
+        val base = DriveRulePolicy(guarded.engine, guarded.rules, guarded.expectedScriptWrite,
+            { context -> guarded.approvalFrom<DriveApprovalMetadata>(context) { null } },
+            passkeyEnabled = true, classifyTarget = guarded.classifyTarget)
+        val notices = mutableListOf<String>()
+        val policy = guarded.explainUnverifiedClicks(base) { notice -> notices.add(notice) }
+        val scheduler = object : DriveScheduler {
+            override fun nowMillis() = 0L
+            override fun after(delayMillis: Long, action: () -> Unit): AutoCloseable = AutoCloseable {}
+            override fun dispatch(action: () -> Unit) = action()
+        }
+        val page = URI("https://general.fixture.invalid/")
+        for ((title, path) in listOf("Send message" to "mail/send", "Create account" to "signup", "Delete account" to "delete")) {
+            val ref = ElementRef("12345:1", "e1")
+            val click = DriveStep.Click(ref)
+            val target = StepTarget(ref, "button", title, "submit", false, page.resolve(path), "post", emptyList(),
+                true, TargetRect(0f, 0f, 20f, 20f), displaySourceOrigin = "https://general.fixture.invalid")
+            val preparedContext = StepContext(click, "t1", page, target.destination, target)
+            val browser = object : DriveBrowser {
+                override fun isAvailable() = true
+                override fun tabs(): List<DriveTab> = emptyList()
+                override fun prepare(step: DriveStep) = CompletableFuture.completedFuture<PreparedBrowserStep?>(
+                    object : PreparedBrowserStep { override val context = preparedContext },
+                )
+                override fun perform(step: PreparedBrowserStep, stillAuthorized: () -> Boolean): CompletableFuture<Boolean> =
+                    error("An unplanned approval reached browser input")
+                override fun cancelInput() = Unit
+            }
+            val audit = mutableListOf<StepOutcome>()
+            val authority = ApprovalAuthority({ error("An unplanned approval reached A18") }, { null })
+            val runner = StepRunner(browser, policy, DriveGuard { error("An unplanned approval reached the guard") },
+                DriveAudit { audit.add(it.outcome) }, scheduler,
+                onState = { check(it.approval == null && it.passkeyApproval == null) }, approvalAuthority = authority)
+            check(runner.giveBack())
+            notices.clear()
+            check(policy.evaluate(preparedContext) == StepPermission.Block && notices.isEmpty())
+            val result = fence.run(work, listOf(click)) { runner.run(listOf(click)) }.join()
+            check(result.single().outcome == StepOutcome.BLOCKED && audit == listOf(StepOutcome.BLOCKED)) { title }
+            check(notices.single() == "Drive blocked this click because the beta could not verify the request details.") { title }
+        }
+        println("A19_BETA_UNPLANNED_APPROVALS_REFUSED")
     }
 
     private fun siteAccessOnlyForBoundCommand(work: Work, engine: RuleEngine, revision: String) {

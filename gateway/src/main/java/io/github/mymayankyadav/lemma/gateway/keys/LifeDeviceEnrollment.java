@@ -33,7 +33,13 @@ public final class LifeDeviceEnrollment {
 
     @FunctionalInterface
     public interface ApprovalRegistration {
-        ApprovalKeyGateway.Registration enroll(Context context, String token) throws GeneralSecurityException, IOException;
+        ApprovalKeyGateway.Registration enroll(Context context, String token, boolean replace)
+                throws GeneralSecurityException, IOException;
+
+        default ApprovalKeyGateway.Registration enroll(Context context, String token)
+                throws GeneralSecurityException, IOException {
+            return enroll(context, token, false);
+        }
     }
 
     private LifeDeviceEnrollment() {}
@@ -63,7 +69,10 @@ public final class LifeDeviceEnrollment {
         if (deviceKey.equals(rulesKey)) throw new IOException("Life enrollment returned the same key for both purposes");
         return new Enrolled(id, deviceKey, registration.deviceKey(), rulesId, rules.spki(),
                 (binding, bytes) -> gateway.signResult(registration, binding, bytes),
-                (context, accessToken) -> new ApprovalKeyGateway(context, gateway, true).enroll(registration, accessToken));
+                (context, accessToken, replace) -> {
+                    var approval = new ApprovalKeyGateway(context, gateway, true);
+                    return replace ? approval.reenroll(registration, accessToken) : approval.enroll(registration, accessToken);
+                });
     }
 
     static UUID register(RegisterKey rpc, UUID deviceId, String purpose, AndroidDeviceKeys.PublicKeyInfo key,
