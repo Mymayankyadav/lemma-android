@@ -508,8 +508,8 @@ public final class MiniBrowserHostInstrumentation {
             content.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             setContentView(content);
             web.loadDataWithBaseURL(WORKSPACE_URL, WORKSPACE, "text/html", "UTF-8", WORKSPACE_URL);
-            MiniBrowserKitAdapter.prepare(this, () -> {
-                if (isFinishing() || isDestroyed()) return;
+            MiniBrowserKitAdapter.prepare(this, ready -> {
+                if (!ready || isFinishing() || isDestroyed()) return;
                 layer = MiniBrowserLayer.install(this, web, true);
                 if (layer != null && resumed) layer.onResume();
             });

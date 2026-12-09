@@ -18,6 +18,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -67,6 +70,39 @@ public class LifeBridgeFacadeTest {
             var invalid = new Reply("lifeCapabilities", data);
             facade.lifeCapabilities(invalid);
             assertEquals("invalid_request", invalid.body.getString("error"));
+        }
+    }
+
+    @Test public void capabilityHandshakeWaitsForTheCanaryHostAndRechecksOwner() throws Exception {
+        for (boolean ready : new boolean[] {false, true}) {
+            var startup = new CompletableFuture<Boolean>();
+            var ownerChanged = new AtomicBoolean(false);
+            var activity = new RecordingActivity(true, true, "ready");
+            var facade = new LifeBridgeFacade() {
+                @Override void withWorkspace(Bridge bridge, BiConsumer<Activity, BooleanSupplier> operation,
+                        Consumer<String> refuse) {
+                    boolean captured = ownerChanged.get();
+                    operation.accept(activity, () -> captured == ownerChanged.get());
+                }
+
+                @Override CompletionStage<Boolean> miniBrowserReadiness(Activity ignored) {
+                    return startup;
+                }
+            };
+            var legacy = new Reply("lifeCapabilities", new JSObject());
+            var abandoned = new Reply("lifeCapabilities", new JSObject().put("bridgeVersion", 5));
+            facade.lifeCapabilities(abandoned);
+            ownerChanged.set(true);
+            facade.lifeCapabilities(legacy);
+            assertEquals(0, abandoned.count);
+            assertEquals(0, legacy.count);
+            startup.complete(ready);
+
+            assertEquals(1, abandoned.count);
+            assertEquals("state_changed", abandoned.body.getString("error"));
+            assertEquals(1, legacy.count);
+            assertEquals(4, legacy.body.getInt("bridgeVersion"));
+            assertEquals(ready, legacy.body.getJSONObject("capabilities").getJSONObject("miniBrowser").getBoolean("available"));
         }
     }
 

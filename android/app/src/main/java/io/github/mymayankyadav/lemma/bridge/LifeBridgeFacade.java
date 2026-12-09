@@ -15,6 +15,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import io.github.mymayankyadav.lemma.AndroidAppSecurity;
 import io.github.mymayankyadav.lemma.AppSecurityBridge;
 import io.github.mymayankyadav.lemma.SessionStore;
+import io.github.mymayankyadav.lemma.MainActivity;
 import io.github.mymayankyadav.lemma.WorkspaceBridgeAccess;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
@@ -24,6 +25,8 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,6 +48,7 @@ public class LifeBridgeFacade extends Plugin {
         "activityIntake", "moneyIntake"};
     private static final int MAX_BROWSER_QUERY_LENGTH = 512;
     private static final int MAX_BROWSER_SEARCH_LIMIT = 50;
+    private static final long MINI_BROWSER_CAPABILITIES_TIMEOUT_MS = 10_000;
     private static final String SITE_ACCESS_LIST = "siteAccessList";
     private static final String SITE_ACCESS_REVOKE = "siteAccessRevoke";
     private final ExecutorService siteSettings = Executors.newFixedThreadPool(2, task -> {
@@ -200,33 +204,61 @@ public class LifeBridgeFacade extends Plugin {
                 reply.accept(failure("invalid_request"));
                 return;
             }
-            PhoneDataProvider provider = phoneDataProvider(activity);
-            boolean browserEnabled = BrowserEntry.isAvailable(activity);
-            if (provider != null) {
-                provider.phoneDataCapabilities(activity, current, data -> {
-                    if (destroyed || !current.getAsBoolean()) {
-                        reply.accept(failure("state_changed"));
-                        return;
-                    }
-                    // The web handshake must allow the installed phone-data calls. Native Activity intake
-                    // and app security still each read the shared Life resource independently.
-                    JSObject result = capabilities(version, true, browserEnabled, miniBrowser != null);
-                    JSONObject values = result.optJSONObject("capabilities");
-                    for (String name : new String[] {"health", "usage", "imap"}) {
-                        JSONObject value = data == null ? null : data.optJSONObject(name);
-                        if (value != null) {
-                            try { values.put(name, value); }
-                            catch (org.json.JSONException invalid) { reply.accept(failure("unavailable")); return; }
-                        }
-                    }
-                    reply.accept(result);
-                });
-            } else {
-                reply.accept(!destroyed && current.getAsBoolean()
-                    ? capabilities(version, AndroidAppSecurity.featureEnabled(activity), browserEnabled, miniBrowser != null)
-                    : failure("state_changed"));
-            }
+            // v4 clients cache a successful availability reply for this document.
+            var webView = bridge == null ? null : bridge.getWebView();
+            Runnable timeout = () -> reply.accept(failure("unavailable"));
+            if (webView != null) webView.postDelayed(timeout, MINI_BROWSER_CAPABILITIES_TIMEOUT_MS);
+            miniBrowserReadiness(activity).whenComplete((ready, error) -> {
+                if (webView != null) webView.removeCallbacks(timeout);
+                if (completed.get()) return;
+                if (error != null) {
+                    reply.accept(failure("unavailable"));
+                    return;
+                }
+                try {
+                    replyCapabilities(activity, current, version, Boolean.TRUE.equals(ready), reply);
+                } catch (RuntimeException unavailable) {
+                    reply.accept(failure("unavailable"));
+                }
+            });
         }, reason -> reply.accept(failure(reason)));
+    }
+
+    CompletionStage<Boolean> miniBrowserReadiness(Activity activity) {
+        return activity instanceof MainActivity main ? main.miniBrowserReadiness()
+                : CompletableFuture.completedFuture(miniBrowser != null);
+    }
+
+    private void replyCapabilities(Activity activity, BooleanSupplier current, int version, boolean miniReady,
+            Consumer<JSObject> reply) {
+        if (destroyed || !current.getAsBoolean()) {
+            reply.accept(failure("state_changed"));
+            return;
+        }
+        PhoneDataProvider provider = phoneDataProvider(activity);
+        boolean browserEnabled = BrowserEntry.isAvailable(activity);
+        if (provider == null) {
+            reply.accept(capabilities(version, AndroidAppSecurity.featureEnabled(activity), browserEnabled, miniReady));
+            return;
+        }
+        provider.phoneDataCapabilities(activity, current, data -> {
+            if (destroyed || !current.getAsBoolean()) {
+                reply.accept(failure("state_changed"));
+                return;
+            }
+            // The web handshake allows the installed phone-data calls. Activity intake and app security
+            // still each read the shared Life resource independently.
+            JSObject result = capabilities(version, true, browserEnabled, miniReady);
+            JSONObject values = result.optJSONObject("capabilities");
+            for (String name : new String[] {"health", "usage", "imap"}) {
+                JSONObject value = data == null ? null : data.optJSONObject(name);
+                if (value != null) {
+                    try { values.put(name, value); }
+                    catch (JSONException invalid) { reply.accept(failure("unavailable")); return; }
+                }
+            }
+            reply.accept(result);
+        });
     }
 
     private void resolveBrowserOpen(Bridge bridge, PluginCall call) {

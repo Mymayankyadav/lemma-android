@@ -20,12 +20,15 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /** N123 · the Capacitor activity: the existing React app, plus Lemma's native plugin and share intake. */
 public class MainActivity extends BridgeActivity {
     static final List<Class<? extends Plugin>> APP_PLUGINS = Collections.unmodifiableList(
         Arrays.asList(LemmaNativePlugin.class, LifeBridgeFacade.class));
     private MiniBrowserLayer miniBrowser;
+    private final CompletableFuture<Boolean> miniBrowserReady = new CompletableFuture<>();
     private UUID pendingWatchAttachment;
     private boolean resumed;
 
@@ -74,6 +77,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        miniBrowserReady.complete(false);
         if (miniBrowser != null) miniBrowser.close();
         miniBrowser = null;
         AndroidAppSecurity.cancelAppLock(this);
@@ -104,16 +108,27 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void prepareMiniBrowser() {
-        if (!getResources().getBoolean(io.github.mymayankyadav.lemma.browser.R.bool.lemma_mini_browser_enabled)) return;
-        MiniBrowserKitAdapter.prepare(this, () -> {
-            if (isFinishing() || isDestroyed() || getBridge() == null) return;
-            miniBrowser = MiniBrowserLayer.install(this, getBridge().getWebView(), true);
-            if (miniBrowser == null) return;
-            var life = getBridge().getPlugin("LemmaLife");
-            if (life != null && life.getInstance() instanceof LifeBridgeFacade facade) facade.attachMiniBrowser();
-            if (resumed) miniBrowser.onResume();
-            deliverWatchAttachment();
+        MiniBrowserKitAdapter.prepare(this, ready -> {
+            boolean attached = false;
+            try {
+                if (!ready || isFinishing() || isDestroyed() || getBridge() == null) return;
+                miniBrowser = MiniBrowserLayer.install(this, getBridge().getWebView(), true);
+                if (miniBrowser == null) return;
+                var life = getBridge().getPlugin("LemmaLife");
+                if (life != null && life.getInstance() instanceof LifeBridgeFacade facade) {
+                    facade.attachMiniBrowser();
+                    attached = true;
+                }
+                if (resumed) miniBrowser.onResume();
+                deliverWatchAttachment();
+            } finally {
+                miniBrowserReady.complete(attached);
+            }
         });
+    }
+
+    public CompletionStage<Boolean> miniBrowserReadiness() {
+        return miniBrowserReady;
     }
 
     @Override

@@ -19,6 +19,7 @@ import org.mozilla.geckoview.GeckoView
 import java.lang.reflect.InvocationHandler
 import java.util.UUID
 import java.util.concurrent.CompletionStage
+import java.util.function.Consumer
 
 /** The Android host owns the tab list, the Activity transitions, and the authorized Watch attachment. */
 internal class MiniBrowserKitAdapter private constructor(
@@ -434,12 +435,21 @@ internal class MiniBrowserKitAdapter private constructor(
 
         @JvmStatic fun ownsWatchSession(session: UUID?) = PersonalBrowserSession.ownsWatchSession(session)
 
-        @JvmStatic fun prepare(activity: Activity, ready: Runnable) {
-            if (!PersonalBrowserSession.enabled(activity)) return
+        @JvmStatic fun prepare(activity: Activity, ready: Consumer<Boolean>) {
+            if (!PersonalBrowserSession.enabled(activity)) {
+                ready.accept(false)
+                return
+            }
             InstalledDriveRuntime.enableManualBrowsing(activity).whenComplete { _, failure ->
-                if (failure == null) activity.runOnUiThread {
-                    if (!activity.isFinishing && !activity.isDestroyed) PersonalBrowserSession.registry(activity).mediaReady
-                        .whenComplete { _, _ -> activity.runOnUiThread(ready) }
+                activity.runOnUiThread {
+                    if (failure != null || activity.isFinishing || activity.isDestroyed) ready.accept(false)
+                    else {
+                        val media = runCatching { PersonalBrowserSession.registry(activity).mediaReady }.getOrNull()
+                        if (media == null) ready.accept(false)
+                        else media.whenComplete { _, mediaFailure ->
+                            activity.runOnUiThread { ready.accept(mediaFailure == null) }
+                        }
+                    }
                 }
             }
         }
