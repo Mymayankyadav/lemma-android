@@ -185,6 +185,16 @@ internal class MiniWatchConnection(
         setStatus(R.string.mini_watch_ready)
     }
 
+    private fun canStop(id: String) = tabId == id &&
+        (session != null || serverPaused || status == R.string.mini_watch_starting)
+
+    private fun stopFromOwner(id: String) {
+        if (closed || !canStop(id) || !ownerViewingPage() || review != null) return
+        tabId = null
+        serverPaused = false
+        browser.stop()
+    }
+
     override fun close() {
         if (closed) return
         closed = true
@@ -291,25 +301,27 @@ internal class MiniWatchConnection(
         if (!closed && workspacePresent()) Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
     }
 
+    private fun mayMountWatch(id: String, current: () -> Boolean) =
+        !closed && tabId == id && ownerViewingPage() && review == null && current()
+
     private fun mount(prepared: InstalledBrowserGateway.BrowserBinding, current: () -> Boolean): CompletableFuture<Unit> {
         val result = CompletableFuture<Unit>()
         val id = tabId
         ui.post {
-            if (prepared.permit.mode() != Mode.WATCH || id == null || id != tabId || !ownerViewingPage() || !current()) {
+            if (prepared.permit.mode() != Mode.WATCH || id == null || !mayMountWatch(id, current)) {
                 result.completeExceptionally(IllegalStateException("Watch requires the selected Personal page"))
                 return@post
             }
             try {
                 B39.installWatch(InstalledDriveRuntime.personalRuntime(activity), prepared.policy.networkAudit).accept({ extension ->
                     try {
-                        check(extension != null && id == tabId && ownerViewingPage() && current())
-                        mountAuthorizedWatch(Binding(extension, { event ->
+                        val installed = checkNotNull(extension) { "Watch extension is unavailable" }
+                        mountAuthorizedWatch(id, current, Binding(installed, { event ->
                             prepared.policy.recordWatch((B39.call(event, "getPhase") as Enum<*>).name,
                                 B39.call(event, "getCount") as Int, B39.call(event, "getApplied") == true)
                         }, { origin, action -> action == "READ" && current() && prepared.policy.permitsRead(origin) }))
                         result.complete(Unit)
                     } catch (failure: Exception) {
-                        detach()
                         result.completeExceptionally(failure)
                     }
                 }, { error -> result.completeExceptionally(error ?: IllegalStateException("Watch is unavailable")) })
@@ -320,10 +332,16 @@ internal class MiniWatchConnection(
         return result
     }
 
-    internal fun mountAuthorizedWatch(binding: Binding) {
-        check(!closed && tabId != null && ownerViewingPage() && review == null)
-        session = bind(binding)
-        reading = wantsRead && resumeKit()
+    internal fun mountAuthorizedWatch(id: String, current: () -> Boolean, binding: Binding) {
+        // An obsolete installation can finish after a new Watch is already attached.
+        check(mayMountWatch(id, current))
+        try {
+            session = bind(binding)
+            reading = wantsRead && resumeKit()
+        } catch (failure: Exception) {
+            detach()
+            throw failure
+        }
     }
 
     private fun pausePage() {
@@ -392,6 +410,11 @@ internal class MiniWatchConnection(
             ellipsize = TextUtils.TruncateAt.END
         }
         private val start = button(R.string.mini_watch_start) { this@MiniWatchConnection.start(selectedId) }
+        private val stop = button(R.string.mini_watch_stop_button) {
+            if (isShown && companion === this) stopFromOwner(selectedId)
+        }.apply {
+            contentDescription = activity.getString(R.string.mini_watch_stop)
+        }
         private val copy = button(R.string.mini_watch_copy) {
             val line = attachment ?: return@button
             if (!ownerViewingPage() || !browser.mayShare(line)) return@button
@@ -415,6 +438,7 @@ internal class MiniWatchConnection(
                     gravity = Gravity.CENTER_VERTICAL
                     addView(statusText, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                     addView(start)
+                    addView(stop)
                     addView(button(android.R.string.cancel, dismiss).apply {
                         text = "×"
                         contentDescription = activity.getString(R.string.mini_watch_close_panel)
@@ -494,9 +518,10 @@ internal class MiniWatchConnection(
         fun refresh() {
             statusText.setText(status)
             start.setText(if (serverPaused || session != null) R.string.mini_watch_resume else R.string.mini_watch_start)
-            // Preserve the actual Copy/Open targets through the DOWN event that pauses page commands.
+            // Keep the row geometry stable through the DOWN event that pauses page commands.
             start.visibility = if (status == R.string.mini_watch_live || status == R.string.mini_watch_starting) INVISIBLE else VISIBLE
             shareActions.visibility = if (attachment != null) VISIBLE else GONE
+            stop.visibility = if (canStop(selectedId)) VISIBLE else GONE
         }
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()

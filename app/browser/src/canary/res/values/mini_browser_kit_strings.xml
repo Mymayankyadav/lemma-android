@@ -9,6 +9,8 @@
     <string name="mini_watch_no_items">No Watch items on the visible page</string>
     <string name="mini_watch_start">Start Watch</string>
     <string name="mini_watch_resume">Resume Watch</string>
+    <string name="mini_watch_stop_button">Stop</string>
+    <string name="mini_watch_stop">Stop Watch</string>
     <string name="mini_watch_copy">Copy attach code</string>
     <string name="mini_watch_attach">Lemma Watch attachment</string>
     <string name="mini_watch_open_claude">Open Claude</string>
