@@ -234,11 +234,14 @@ internal object MiniWatchCompanionInstrumentation {
 
     private fun assertNotificationAndApproval(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
                                               adapter: MiniBrowserKit, gateway: FixtureGateway, fixture: MiniWatchConnection) {
+        fun route(id: UUID) = MiniWatchNotice.intent(activity, activity.javaClass, id).apply {
+            if (Build.VERSION.SDK_INT >= 29) setIdentifier(null)
+        }
         val first = UUID.randomUUID()
-        val firstRoute = MiniWatchNotice.intent(activity, activity.javaClass, first)
-        val secondRoute = MiniWatchNotice.intent(activity, activity.javaClass, UUID.randomUUID())
+        val firstRoute = route(first)
+        val secondRoute = route(UUID.randomUUID())
         val genericWake = Intent(activity, activity.javaClass).setAction(Intent.ACTION_MAIN)
-        check(firstRoute.filterEquals(MiniWatchNotice.intent(activity, activity.javaClass, first)))
+        check(firstRoute.filterEquals(route(first)))
         check(!firstRoute.filterEquals(secondRoute) && !firstRoute.filterEquals(genericWake) && !secondRoute.filterEquals(genericWake))
         fun deliver(request: AccessRequest) = ui(instrumentation) {
             val notification = MiniWatchNotice.intent(activity, activity.javaClass, request.id())
