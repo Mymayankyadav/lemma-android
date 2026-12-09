@@ -1,6 +1,6 @@
 {
   "plugin": "LemmaLife",
-  "bridgeVersion": 5,
+  "bridgeVersion": 4,
   "methods": {
     "browserSearchLocal": {"budgetMs": 50, "maxQueryLength": 512, "maxLimit": 50},
     "browserSuggest": {"budgetMs": 300, "maxQueryLength": 512},

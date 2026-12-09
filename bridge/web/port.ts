@@ -281,7 +281,7 @@ async function dispatchSecurity(
 }
 
 async function capabilities(transport: Transport): Promise<LifeResult<'lifeCapabilities'>> {
-  const result = await dispatch(transport, 'lifeCapabilities', {});
+  const result = await dispatch(transport, 'lifeCapabilities', {bridgeVersion: LIFE_BRIDGE_VERSION});
   if (!result.ok) return result;
   if (result.bridgeVersion !== LIFE_BRIDGE_VERSION || typeof result.enabled !== 'boolean'
     || !isRecord(result.capabilities)) return unsupported;

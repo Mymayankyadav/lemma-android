@@ -145,7 +145,7 @@ public final class LifePhoneDataFacadeTest {
         assertFalse(values.getJSONObject("rulesSigning").getBoolean("available"));
         assertFalse(values.getJSONObject("activityIntake").getBoolean("available"));
         assertFalse(values.getJSONObject("moneyIntake").getBoolean("available"));
-        assertEquals(LifeBridgeFacade.BRIDGE_VERSION, reply.value.getInt("bridgeVersion"));
+        assertEquals(LifeBridgeFacade.LEGACY_BRIDGE_VERSION, reply.value.getInt("bridgeVersion"));
         assertTrue(reply.value.getBoolean("enabled"));
 
         Reply intake = new Reply("intakeSet", new JSObject().put("activity", true));

@@ -38,7 +38,7 @@ public class LifeBridgeFacadeTest {
                 JSONObject reply = response.body;
                 assertEquals(4, reply.length());
                 assertTrue(reply.getBoolean("ok"));
-                assertEquals(LifeBridgeFacade.BRIDGE_VERSION, reply.getInt("bridgeVersion"));
+                assertEquals(LifeBridgeFacade.LEGACY_BRIDGE_VERSION, reply.getInt("bridgeVersion"));
                 assertEquals(lifeEnabled || browserEnabled, reply.getBoolean("enabled"));
                 JSONObject capabilities = reply.getJSONObject("capabilities");
                 assertEquals(names.size(), capabilities.length());
@@ -49,6 +49,24 @@ public class LifeBridgeFacadeTest {
                     assertEquals("not-needed", capability.getString("permission"));
                 }
             }
+        }
+    }
+
+    @Test public void currentAndLegacyCapabilityHandshakesExposeTheSameFeatures() throws Exception {
+        var facade = new FixtureFacade(new RecordingActivity(true, true, "ready"), "current");
+        var legacy = new Reply("lifeCapabilities", new JSObject());
+        var current = new Reply("lifeCapabilities", new JSObject().put("bridgeVersion", 5));
+        facade.lifeCapabilities(legacy);
+        facade.lifeCapabilities(current);
+        assertEquals(4, legacy.body.getInt("bridgeVersion"));
+        assertEquals(5, current.body.getInt("bridgeVersion"));
+        assertEquals(legacy.body.getJSONObject("capabilities").toString(),
+                current.body.getJSONObject("capabilities").toString());
+        for (var data : List.of(new JSObject().put("bridgeVersion", "5"),
+                new JSObject().put("bridgeVersion", 6), new JSObject().put("other", true))) {
+            var invalid = new Reply("lifeCapabilities", data);
+            facade.lifeCapabilities(invalid);
+            assertEquals("invalid_request", invalid.body.getString("error"));
         }
     }
 

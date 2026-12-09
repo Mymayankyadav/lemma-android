@@ -35,7 +35,7 @@ public final class LifeBrowserSearchFacadeTest {
             "bridge", "contract", "a23-search.json"));
         JSONObject contract = new JSONObject(new String(fixtureBytes, StandardCharsets.UTF_8));
         assertEquals(contract.getString("plugin"), LifeBridgeFacade.class.getAnnotation(CapacitorPlugin.class).name());
-        assertEquals(contract.getInt("bridgeVersion"), LifeBridgeFacade.BRIDGE_VERSION);
+        assertEquals(contract.getInt("bridgeVersion"), LifeBridgeFacade.LEGACY_BRIDGE_VERSION);
         Set<String> covered = new HashSet<>();
         JSONArray cases = contract.getJSONArray("cases");
         for (int index = 0; index < cases.length(); index++) {

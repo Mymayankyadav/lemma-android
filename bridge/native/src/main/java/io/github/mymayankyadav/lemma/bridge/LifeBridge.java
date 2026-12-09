@@ -21,7 +21,7 @@ public final class LifeBridge {
     private static final Pattern PACKAGE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+");
 
     public enum Method {
-        LIFE_CAPABILITIES("lifeCapabilities"),
+        LIFE_CAPABILITIES("lifeCapabilities", "bridgeVersion"),
         BROWSER_OPEN("browserOpen", "url", "site"),
         BROWSER_SEARCH_LOCAL("browserSearchLocal", "q", "limit"),
         BROWSER_SUGGEST("browserSuggest", "q"),
@@ -180,7 +180,8 @@ public final class LifeBridge {
                 return;
             }
             if (method == Method.LIFE_CAPABILITIES) {
-                reply.accept(capabilities(active, owner));
+                int version = LifeBridgeFacade.requestedBridgeVersion(request);
+                reply.accept(version == 0 ? failure("invalid_request") : capabilities(version, active, owner));
                 return;
             }
             if (!active) {
@@ -222,7 +223,7 @@ public final class LifeBridge {
         return host.currentOwner();
     }
 
-    private JSONObject capabilities(boolean active, OwnerSession owner) throws JSONException {
+    private JSONObject capabilities(int version, boolean active, OwnerSession owner) throws JSONException {
         boolean signedIn = active && owner != null;
         boolean canSign = signedIn && rules != null && rules.canSign(owner);
         boolean activity = signedIn && intake != null && intake.supportsActivity();
@@ -239,7 +240,7 @@ public final class LifeBridge {
         capabilities.put("rulesSigning", capability(canSign, canSign ? "granted" : "not-needed"));
         capabilities.put("activityIntake", capability(activity, activity ? intakePermission : "not-needed"));
         capabilities.put("moneyIntake", capability(money, money ? intakePermission : "not-needed"));
-        return success().put("bridgeVersion", BRIDGE_VERSION).put("enabled", active).put("capabilities", capabilities);
+        return success().put("bridgeVersion", version).put("enabled", active).put("capabilities", capabilities);
     }
 
     private JSONObject dispatchIntake(Method method, JSONObject request, OwnerSession owner) throws JSONException {

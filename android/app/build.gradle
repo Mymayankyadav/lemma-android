@@ -166,9 +166,11 @@ afterEvaluate {
     }
 }
 
+def canaryDeviceFixtures = providers.gradleProperty('lemmaCanaryDeviceFixtures').map { it == 'true' }.orElse(false)
+
 androidComponents {
     beforeVariants(selector().withFlavor('distribution', 'canary').withBuildType('debug')) { variant ->
-        variant.enable = false
+        variant.enable = canaryDeviceFixtures.get()
     }
     onVariants(selector().all()) { variant ->
         if (!(variant.name in ['communityDebug', 'communityRelease', 'canaryRelease'])) return

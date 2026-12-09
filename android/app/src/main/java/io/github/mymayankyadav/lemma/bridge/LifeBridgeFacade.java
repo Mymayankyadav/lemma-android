@@ -38,6 +38,7 @@ import org.json.JSONObject;
 @CapacitorPlugin(name = "LemmaLife")
 public class LifeBridgeFacade extends Plugin {
     public static final int BRIDGE_VERSION = 5;
+    static final int LEGACY_BRIDGE_VERSION = 4;
 
     private static final String[] CAPABILITIES = {"browser", "miniBrowser", "browserWatch", "browserDrive", "lookups",
         "health", "usage", "imap", "memorySignals", "approvals", "deviceRevocation", "rulesSigning",
@@ -194,7 +195,8 @@ public class LifeBridgeFacade extends Plugin {
             if (completed.compareAndSet(false, true)) call.resolve(result);
         };
         withWorkspace(bridge, (activity, current) -> {
-            if (call.getData() == null || call.getData().length() != 0) {
+            int version = requestedBridgeVersion(call.getData());
+            if (version == 0) {
                 reply.accept(failure("invalid_request"));
                 return;
             }
@@ -208,7 +210,7 @@ public class LifeBridgeFacade extends Plugin {
                     }
                     // The web handshake must allow the installed phone-data calls. Native Activity intake
                     // and app security still each read the shared Life resource independently.
-                    JSObject result = capabilities(true, browserEnabled, miniBrowser != null);
+                    JSObject result = capabilities(version, true, browserEnabled, miniBrowser != null);
                     JSONObject values = result.optJSONObject("capabilities");
                     for (String name : new String[] {"health", "usage", "imap"}) {
                         JSONObject value = data == null ? null : data.optJSONObject(name);
@@ -221,7 +223,7 @@ public class LifeBridgeFacade extends Plugin {
                 });
             } else {
                 reply.accept(!destroyed && current.getAsBoolean()
-                    ? capabilities(AndroidAppSecurity.featureEnabled(activity), browserEnabled, miniBrowser != null)
+                    ? capabilities(version, AndroidAppSecurity.featureEnabled(activity), browserEnabled, miniBrowser != null)
                     : failure("state_changed"));
             }
         }, reason -> reply.accept(failure(reason)));
@@ -506,13 +508,22 @@ public class LifeBridgeFacade extends Plugin {
         return activity != null && activity.getApplication() instanceof PhoneDataProvider provider ? provider : null;
     }
 
-    private static JSObject capabilities(boolean lifeEnabled, boolean browserEnabled, boolean miniBrowserEnabled) {
+    /** A23 and the OS-L48 workspace use the v4 no-argument handshake. */
+    static int requestedBridgeVersion(JSONObject request) {
+        if (request == null) return 0;
+        if (request.length() == 0) return LEGACY_BRIDGE_VERSION;
+        if (request.length() == 1 && request.opt("bridgeVersion") instanceof Number version
+                && version.doubleValue() == BRIDGE_VERSION) return BRIDGE_VERSION;
+        return 0;
+    }
+
+    private static JSObject capabilities(int version, boolean lifeEnabled, boolean browserEnabled, boolean miniBrowserEnabled) {
         JSObject capabilities = new JSObject();
         for (String name : CAPABILITIES) {
             boolean available = (browserEnabled && name.equals("browser")) || (miniBrowserEnabled && name.equals("miniBrowser"));
             capabilities.put(name, new JSObject().put("available", available).put("permission", "not-needed"));
         }
-        return new JSObject().put("ok", true).put("bridgeVersion", BRIDGE_VERSION)
+        return new JSObject().put("ok", true).put("bridgeVersion", version)
             .put("enabled", lifeEnabled || browserEnabled || miniBrowserEnabled)
             .put("capabilities", capabilities);
     }

@@ -110,7 +110,7 @@ function createCore() {
 
 test('the web facade forwards all 39 declared methods and consumes the shared wire fixtures', async t => {
   assert.equal(LIFE_METHODS.length, 39);
-  assert.equal(a23Fixtures.bridgeVersion, LIFE_BRIDGE_VERSION);
+  assert.equal(a23Fixtures.bridgeVersion, miniBrowser.capabilityRequests.compatibleVersion);
   assert.equal(a23Fixtures.plugin, LIFE_PLUGIN_NAME);
   assert.equal(a23Fixtures.methods.browserSearchLocal.maxLimit, BROWSER_SEARCH_MAX_LIMIT);
   assert.equal(a23Fixtures.methods.browserSearchLocal.maxQueryLength, BROWSER_SEARCH_MAX_QUERY_LENGTH);
@@ -124,12 +124,15 @@ test('the web facade forwards all 39 declared methods and consumes the shared wi
         if (method === 'lifeCapabilities' && fixture.method !== method) {
           return capabilityResponse({enabled: fixture.scenario !== 'disabled'}, miniBrowserAvailable);
         }
-        return fixture.result;
+        return fixture.method === 'lifeCapabilities' && fixture.result.ok
+          ? {...fixture.result, bridgeVersion: LIFE_BRIDGE_VERSION} : fixture.result;
       });
       await withWindow(host, async () => {
         const port = extendPlatformPort(createCore(), nativeOptions);
         const result = await port.life[fixture.method](request);
-        assert.deepEqual(result, fixture.result);
+        const expectedResult = fixture.method === 'lifeCapabilities' && fixture.result.ok
+          ? {...fixture.result, bridgeVersion: LIFE_BRIDGE_VERSION} : fixture.result;
+        assert.deepEqual(result, expectedResult);
         // The web edge rejects malformed JSON before a phone call. The native suite
         // exercises the same malformed cases against the platform boundary directly.
         if (fixture.scenario === 'invalid_security_request') {
@@ -137,7 +140,7 @@ test('the web facade forwards all 39 declared methods and consumes the shared wi
           return;
         }
         if (result.ok === false && result.error === 'invalid_request' && calls.length === 0) return;
-        const expected = [{method: 'lifeCapabilities', request: {}}];
+        const expected = [{method: 'lifeCapabilities', request: {bridgeVersion: LIFE_BRIDGE_VERSION}}];
         if (fixture.method !== 'lifeCapabilities' && !['disabled', 'mini_browser_disabled'].includes(fixture.scenario)) {
           expected.push({method: fixture.method, request});
         }
@@ -283,6 +286,9 @@ test('context failures expose only the refusal and replies cannot outlive the wo
 
 test('native event script emits fixture details, applies dock CSS before dispatch, and refuses foreign frames', () => {
   assert.equal(miniBrowser.bridgeVersion, LIFE_BRIDGE_VERSION);
+  assert.deepEqual(miniBrowser.capabilityRequests, {
+    current: {bridgeVersion: LIFE_BRIDGE_VERSION}, compatible: {}, compatibleVersion: 4,
+  });
   assert.deepEqual(miniBrowser.modes, BROWSER_PEEK_MODES);
   assert.deepEqual(miniBrowser.sources, BROWSER_PEEK_SOURCES);
   assert.deepEqual(miniBrowser.sizes, BROWSER_PEEK_SIZES);

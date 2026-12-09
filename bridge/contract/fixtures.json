@@ -6,7 +6,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 5,
+        "bridgeVersion": 4,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -32,7 +32,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 5,
+        "bridgeVersion": 4,
         "enabled": false,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -59,7 +59,7 @@
       "request": {},
       "result": {
         "ok": true,
-        "bridgeVersion": 5,
+        "bridgeVersion": 4,
         "enabled": true,
         "capabilities": {
           "browser": {"available":false,"permission":"not-needed"},
@@ -432,6 +432,11 @@
   ],
   "miniBrowser": {
     "bridgeVersion": 5,
+    "capabilityRequests": {
+      "current": {"bridgeVersion":5},
+      "compatible": {},
+      "compatibleVersion": 4
+    },
     "capability": "miniBrowser",
     "discovery": "await platformPort.life.supports('browserPeek')",
     "modes": ["float", "dock", "bubble", "full"],
