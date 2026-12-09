@@ -13,6 +13,18 @@ public final class MiniBrowserHostStateTest {
             "tab-1", "Lesson", "https://example.test/lesson", "https://localhost/lemma/p/w/tutor", 8);
 
     @Test
+    public void tutorActionFollowsTheCoreHashRoutes() {
+        String workspace = "https://localhost/lemma/";
+        assertTrue(MiniBrowserLayer.hasTutorRoute(workspace + "#/p/example/tutor"));
+        assertTrue(MiniBrowserLayer.hasTutorRoute(workspace + "?startup=1#/p/math%20lab/cp/first/tutor/?from=mini"));
+        assertFalse(MiniBrowserLayer.hasTutorRoute(workspace + "p/example/tutor#/p/example"));
+        assertFalse(MiniBrowserLayer.hasTutorRoute(workspace + "#/p/example/tutor-notes"));
+        assertFalse(MiniBrowserLayer.hasTutorRoute(workspace + "#/p/example/cp/first/tutor/other"));
+        assertFalse(MiniBrowserLayer.hasTutorRoute(workspace));
+        assertFalse(MiniBrowserLayer.hasTutorRoute(null));
+    }
+
+    @Test
     public void contextRequiresAOneUseGrantForTheCurrentPage() {
         var state = new MiniBrowserHostState();
         state.setResumed(true);

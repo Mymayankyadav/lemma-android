@@ -6,6 +6,9 @@ import { JSDOM } from 'jsdom';
 const java = readFileSync(new URL('../../src/main/java/io/github/mymayankyadav/lemma/browser/mini/WorkspaceBrowserSafety.java',
   import.meta.url), 'utf8');
 const observer = java.match(/private static final String OBSERVE = """\n([\s\S]*?)\n\s*""";/)[1];
+const layer = readFileSync(new URL('../../src/main/java/io/github/mymayankyadav/lemma/browser/mini/MiniBrowserLayer.java',
+  import.meta.url), 'utf8');
+const focusTutor = layer.match(/private static final String FOCUS_TUTOR = """\n([\s\S]*?)\n\s*""";/)[1];
 
 const workspace = `
   <div class="v7-dock-fade" aria-hidden="true"></div>
@@ -94,4 +97,44 @@ test('visible S5 or ARIA modal surfaces obscure the browser and hidden surfaces 
   panel.removeAttribute('aria-modal');
   await settle();
   assert.deepEqual(reports.at(-1), { obscured: false, bounds: captureBounds });
+});
+
+function tutorFixture(t, url) {
+  const { window } = new JSDOM(`
+    <textarea id="outside">Outside the composer</textarea>
+    <div class="keyboard-composer" hidden><form class="composer"><textarea id="hidden"></textarea></form></div>
+    <div class="keyboard-composer"><form class="composer">
+      <textarea id="locked" readonly></textarea>
+      <textarea id="answer"></textarea>
+      <div id="rich" contenteditable="true" role="textbox" tabindex="0"></div>
+    </form></div>`, { url, runScripts: 'outside-only' });
+  t.after(() => window.close());
+  for (const field of window.document.querySelectorAll('textarea, [role="textbox"]')) {
+    field.getClientRects = () => [new window.DOMRect(0, 0, 36, 18)];
+  }
+  return window;
+}
+
+test('the native Tutor choice focuses only the visible editable composer on the current hash route', t => {
+  const url = 'https://localhost/lemma/#/p/example/cp/first/tutor?from=mini';
+  const window = tutorFixture(t, url);
+  const { document } = window;
+  window.eval(`${focusTutor}(${JSON.stringify(url)})`);
+  assert.equal(document.activeElement.id, 'answer');
+
+  document.getElementById('answer').style.visibility = 'hidden';
+  window.eval(`${focusTutor}(${JSON.stringify(url)})`);
+  assert.equal(document.activeElement.id, 'rich');
+});
+
+test('a queued Tutor focus is dropped after navigation and outside the workspace origin', t => {
+  const tutor = 'https://localhost/lemma/#/p/example/tutor';
+  const moved = tutorFixture(t, 'https://localhost/lemma/#/p/another/tutor');
+  moved.eval(`${focusTutor}(${JSON.stringify(tutor)})`);
+  assert.equal(moved.document.activeElement, moved.document.body);
+
+  const foreign = 'https://example.invalid/lemma/#/p/example/tutor';
+  const outside = tutorFixture(t, foreign);
+  outside.eval(`${focusTutor}(${JSON.stringify(foreign)})`);
+  assert.equal(outside.document.activeElement, outside.document.body);
 });

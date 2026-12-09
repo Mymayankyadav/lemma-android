@@ -7,7 +7,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -19,10 +18,13 @@ import android.webkit.WebView;
 import android.widget.PopupMenu;
 import io.github.mymayankyadav.lemma.browser.R;
 import java.lang.ref.WeakReference;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -33,6 +35,20 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     private static final String MEMBERSHIP = "membership";
     private static final long OPTIONS_TAP_TIMEOUT_MS = 1_000;
     private static final WeakHashMap<Activity, WeakReference<MiniBrowserLayer>> INSTALLED = new WeakHashMap<>();
+    private static final Pattern TUTOR_ROUTE = Pattern.compile("/p/[^/]+(?:/cp/[^/]+)?/tutor/*", Pattern.CASE_INSENSITIVE);
+    private static final String FOCUS_TUTOR = """
+            (expected => {
+              if (window !== window.top || location.origin !== 'https://localhost' || location.href !== expected) return;
+              const fields = document.querySelectorAll('.keyboard-composer form.composer textarea:not(:disabled):not([readonly]),' +
+                  '.keyboard-composer form.composer [contenteditable="true"][role="textbox"]');
+              for (const field of fields) {
+                if (field.closest('[hidden],[inert]') || !field.getClientRects().length ||
+                    getComputedStyle(field).visibility !== 'visible') continue;
+                field.focus();
+                return;
+              }
+            })
+            """;
 
     private final Activity activity;
     private final WebView webView;
@@ -361,24 +377,30 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     }
 
     @Override
-    public boolean canFocusTutor() {
-        if (!hostState.canUseOwnerActions() || !safety.ready()) return false;
-        String path = Uri.parse(webView.getUrl()).getPath();
-        return path != null && path.matches("/lemma/p/[^/]+/tutor(?:/.*)?");
+    public boolean canFocusTutor() { return tutorAddress() != null; }
+
+    private String tutorAddress() {
+        if (closed || !hostState.canUseOwnerActions() || !safety.ready()) return null;
+        String address = webView.getUrl();
+        return hasTutorRoute(address) ? address : null;
+    }
+
+    static boolean hasTutorRoute(String address) {
+        if (address == null) return false;
+        try {
+            String route = new URI(address).getRawFragment();
+            return route != null && TUTOR_ROUTE.matcher(route.split("[?#]", 2)[0]).matches();
+        } catch (URISyntaxException malformed) {
+            return false;
+        }
     }
 
     @Override
     public void focusTutor() {
-        if (!canFocusTutor()) return;
+        String address = tutorAddress();
+        if (address == null) return;
         focusWorkspace();
-        webView.evaluateJavascript("""
-                (() => {
-                  if (window !== window.top || location.origin !== 'https://localhost' ||
-                      !/^\\/lemma\\/p\\/[^/]+\\/tutor(?:\\/.*)?$/.test(location.pathname)) return;
-                  const composer = document.querySelector('textarea, [contenteditable=true][role=textbox]');
-                  if (composer) composer.focus();
-                })()
-                """, null);
+        webView.evaluateJavascript(FOCUS_TUTOR + "(" + JSONObject.quote(address) + ")", null);
     }
 
     @Override

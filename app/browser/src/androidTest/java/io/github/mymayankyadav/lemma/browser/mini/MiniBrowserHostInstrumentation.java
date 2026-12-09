@@ -36,7 +36,7 @@ import org.mozilla.geckoview.GeckoView;
 
 /** Runs the real native layer and B39 against a local, no-network workspace document. */
 public final class MiniBrowserHostInstrumentation {
-    private static final String WORKSPACE_URL = "https://localhost/lemma/a24-fixture";
+    private static final String WORKSPACE_URL = "https://localhost/lemma/";
     private static final String SELECTION_TEXT = "ReferenceExcerpt";
     private static final String PAGE = """
             <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -58,6 +58,9 @@ public final class MiniBrowserHostInstrumentation {
                        max-width: none; max-height: none; }
               dialog button { position: absolute; top: 68%; left: 50%; transform: translate(-50%, -50%); min-height: 48px; }
             </style>
+            <div class="keyboard-composer" hidden><form class="composer">
+              <textarea id="tutor-answer" inputmode="none" onfocus="document.title='Tutor composer focused'"></textarea>
+            </form></div>
             <div class="v7-dock-fade" aria-hidden="true"></div>
             <div class="v7-pinned-dock v7-dock" data-surface-role="S1" data-v7-layer="overlay"
                  data-inset="page" data-v7-navigation="true" role="complementary" aria-label="App controls">
@@ -118,6 +121,7 @@ public final class MiniBrowserHostInstrumentation {
             assertOwnerContext(instrumentation, fixture, state, pageUrl);
             assertCaptureAndWebSheets(instrumentation, fixture, state, tabId);
             assertNativeSheet(instrumentation, fixture);
+            assertAskTutor(instrumentation, fixture, "/p/example/tutor?from=mini");
             assertRealWebViewDocking(instrumentation, fixture, state, tabId);
             require(tabId.equals(state.get().optString("tabId")), "The workspace layout changed the active Personal tab");
         } finally {
@@ -264,7 +268,25 @@ public final class MiniBrowserHostInstrumentation {
                 && fixture.web.getHeight() == fullHeight, "Escape did not restore the workspace allocation");
 
         dock(instrumentation, fixture, request, fullWidth, fullHeight);
+        assertAskTutor(instrumentation, fixture, "/p/example/cp/first/tutor");
         assertDockedControls(instrumentation, fixture, state, tabId);
+    }
+
+    private static void assertAskTutor(Instrumentation instrumentation, FixtureActivity fixture, String route) throws Exception {
+        js(instrumentation, fixture, "document.title='A24 workspace';"
+                + "document.querySelector('.keyboard-composer').hidden=false;location.hash=" + JSONObject.quote(route));
+        await(instrumentation, () -> fixture.layer.canFocusTutor() && find(fixture.content, "Ask") != null,
+                "The native Tutor option was unavailable on " + route);
+        Rect ask = ui(instrumentation, () -> screenBounds(find(fixture.content, "Ask")));
+        tap(instrumentation, ask.centerX(), ask.centerY());
+        awaitMenuItem(instrumentation, "Ask Claude about this page");
+        Rect tutor = awaitMenuItem(instrumentation, "Ask the tutor here");
+        tap(instrumentation, tutor.centerX(), tutor.centerY());
+        await(instrumentation, () -> "Tutor composer focused".equals(fixture.web.getTitle()),
+                "The Tutor menu tap did not focus the workspace composer on " + route);
+        require("true".equals(js(instrumentation, fixture, "document.activeElement.id==='tutor-answer'")),
+                "The Tutor choice did not leave the real workspace field focused");
+        js(instrumentation, fixture, "document.activeElement.blur();document.querySelector('.keyboard-composer').hidden=true");
     }
 
     private static void dock(Instrumentation instrumentation, FixtureActivity fixture, JSONObject request,
