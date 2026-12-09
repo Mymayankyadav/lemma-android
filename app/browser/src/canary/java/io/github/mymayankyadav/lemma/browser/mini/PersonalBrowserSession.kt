@@ -26,6 +26,8 @@ internal object PersonalBrowserSession {
         activity, "about:blank", runtime = InstalledDriveRuntime.personalRuntime(activity),
     ).also { registry = it }
 
+    fun activeRegistry(): SharedPersonalTabs? = registry
+
     fun register(adapter: MiniBrowserKitAdapter, activity: Activity) {
         workspace = activity.componentName
         mini = adapter

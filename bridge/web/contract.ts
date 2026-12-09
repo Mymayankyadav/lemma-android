@@ -1,4 +1,4 @@
-export const LIFE_BRIDGE_VERSION = 4;
+export const LIFE_BRIDGE_VERSION = 5;
 export const LIFE_PLUGIN_NAME = 'LemmaLife';
 
 export const LIFE_CAPABILITIES = [
@@ -29,6 +29,9 @@ export const BROWSER_PEEK_STATE_EVENT = 'browserPeekState';
 export const BROWSER_PEEK_CONTEXT_READY_EVENT = 'browserPeekContextReady';
 export const BROWSER_PEEK_LAYOUT_PROPERTY = '--lemma-peek';
 export const BROWSER_PEEK_LAYOUTS = ['none', 'dock-bottom', 'dock-side'] as const;
+export const BROWSER_SEARCH_KINDS = ['tab', 'bookmark', 'history'] as const;
+export const BROWSER_SEARCH_MAX_QUERY_LENGTH = 512;
+export const BROWSER_SEARCH_MAX_LIMIT = 50;
 export const LOOKUP_MINUTES = [15, 30, 60] as const;
 export const APPROVAL_DECISIONS = ['allow', 'allow_once', 'deny'] as const;
 export const RULE_SCOPES = ['all', 'session'] as const;
@@ -132,6 +135,12 @@ interface BrowserSession {
   readonly endsAt: string;
 }
 
+export interface BrowserSearchResult {
+  readonly kind: (typeof BROWSER_SEARCH_KINDS)[number];
+  readonly url: string;
+  readonly title: string;
+}
+
 interface LookupWindow {
   readonly clientId: string;
   readonly sources: readonly string[];
@@ -168,6 +177,10 @@ interface LifeRequests {
   browserPeekSet: {readonly mode: BrowserPeekMode; readonly size?: (typeof BROWSER_PEEK_SIZES)[number]};
   browserPeekClose: undefined;
   browserPeekContext: undefined;
+  browserSearchLocal: {readonly q: string; readonly limit: number};
+  browserSuggest: {readonly q: string};
+  browserSettingsOpen: undefined;
+  browserOpenTab: {readonly url: string; readonly background?: boolean};
   browserDrive: {readonly task?: string; readonly preset: (typeof BROWSER_PRESETS)[number]};
   browserWatch: undefined;
   browserSessions: undefined;
@@ -217,6 +230,10 @@ interface LifeResponses {
   browserPeekSet: Acknowledgement;
   browserPeekClose: Acknowledgement;
   browserPeekContext: BrowserPeekContext;
+  browserSearchLocal: {readonly results: readonly BrowserSearchResult[]};
+  browserSuggest: {readonly suggestions: readonly string[]};
+  browserSettingsOpen: Acknowledgement;
+  browserOpenTab: Acknowledgement;
   browserDrive: Acknowledgement;
   browserWatch: Acknowledgement;
   browserSessions: {readonly sessions: readonly BrowserSession[]};

@@ -1,6 +1,7 @@
 package org.lemma.browser.core
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.Looper
@@ -42,6 +43,7 @@ object InstalledDriveRuntime {
 
     /** The supervised Personal view installs its Watch extension on the already-owned runtime. */
     fun personalRuntime(activity: Activity): GeckoRuntime = BrowserRuntime.engine(activity, BrowserProfile.Personal)
+    fun isPersonalProcess(context: Context): Boolean = BrowserRuntime.isPersonalProcess(context)
 
     /** Restore ordinary tabs only after the previous guarded sessions have been closed. */
     fun enableManualBrowsing(activity: Activity): CompletableFuture<Unit> = transition {

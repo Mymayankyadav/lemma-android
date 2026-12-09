@@ -96,12 +96,14 @@ public final class LifeBridgeContractTest {
                 assertEquals(name + " app lock prompts", securityAllowed ? 1 : 0, host.appLockPrompts);
             }
         }
-        assertEquals(new HashSet<>(Arrays.asList(LifeBridge.Method.values())), covered);
+        Set<LifeBridge.Method> hostMethods = new HashSet<>(Arrays.asList(LifeBridge.Method.values()));
+        hostMethods.removeIf(LifeBridge.Method::usesBrowserSearchFacade);
+        assertEquals(hostMethods, covered);
     }
 
     @Test
     public void capacitorDiscoversTheSamePromisesInTheInstalledAndHostBackedLifePlugins() throws Exception {
-        assertEquals(4, LifeBridgeFacade.BRIDGE_VERSION);
+        assertEquals(5, LifeBridgeFacade.BRIDGE_VERSION);
         assertEquals(LifeBridgeFacade.BRIDGE_VERSION, LifeBridge.BRIDGE_VERSION);
         // Index the public methods with Capacitor without starting a native activity.
         var indexMethods = PluginHandle.class.getDeclaredConstructor(Class.class, Bridge.class);
@@ -160,10 +162,10 @@ public final class LifeBridgeContractTest {
                  "target":{"kind":"installed","origin":"https://reading.fixture.invalid"}}
                 """);
         for (var plugin : List.of(new LifeBridgeFacade(), new LifeBridgePlugin())) {
-            var listWithoutOwner = new SiteSettingsReply("siteAccessList", new JSObject());
-            var webRevoke = new SiteSettingsReply("siteAccessRevoke", new JSObject(revoke.toString()).put("revoked_from", "web"));
-            var validList = new SiteSettingsReply("siteAccessList", list);
-            var validRevoke = new SiteSettingsReply("siteAccessRevoke", revoke);
+            var listWithoutOwner = new RecordedReply("siteAccessList", new JSObject());
+            var webRevoke = new RecordedReply("siteAccessRevoke", new JSObject(revoke.toString()).put("revoked_from", "web"));
+            var validList = new RecordedReply("siteAccessList", list);
+            var validRevoke = new RecordedReply("siteAccessRevoke", revoke);
             plugin.siteAccessList(listWithoutOwner);
             plugin.siteAccessRevoke(webRevoke);
             plugin.siteAccessList(validList);
@@ -175,11 +177,32 @@ public final class LifeBridgeContractTest {
         }
     }
 
-    private static final class SiteSettingsReply extends PluginCall {
+    @Test
+    public void browserSearchPromisesUseTheSameRequestChecksAndWorkspaceGateInBothPlugins() throws Exception {
+        var requests = Map.of(
+            "browserSearchLocal", new JSObject().put("q", "garden").put("limit", 5),
+            "browserSuggest", new JSObject().put("q", "garden"),
+            "browserSettingsOpen", new JSObject(),
+            "browserOpenTab", new JSObject().put("url", "https://example.test/"));
+        for (var plugin : List.of(new LifeBridgeFacade(), new LifeBridgePlugin())) {
+            for (var request : requests.entrySet()) {
+                var method = plugin.getClass().getMethod(request.getKey(), PluginCall.class);
+                var valid = new RecordedReply(request.getKey(), request.getValue());
+                var invalid = new RecordedReply(request.getKey(),
+                    new JSObject(request.getValue().toString()).put("private", true));
+                method.invoke(plugin, valid);
+                method.invoke(plugin, invalid);
+                valid.check("unsupported");
+                invalid.check("invalid_request");
+            }
+        }
+    }
+
+    private static final class RecordedReply extends PluginCall {
         private final List<JSObject> results = new ArrayList<>();
 
-        SiteSettingsReply(String method, JSObject request) {
-            super(null, "LemmaLife", "site-access-contract", method, request);
+        RecordedReply(String method, JSObject request) {
+            super(null, "LemmaLife", "life-contract", method, request);
         }
 
         @Override public void resolve(JSObject result) { results.add(result); }

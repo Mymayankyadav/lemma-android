@@ -28,6 +28,10 @@ window.addEventListener(BROWSER_PEEK_CONTEXT_READY_EVENT, event => {
   const destination: 'tutor' | 'notes' = event.detail.destination;
   void destination;
 });
+const searchResult: Promise<LifeResult<'browserSearchLocal'>> = port.life.browserSearchLocal({q: 'garden', limit: 5});
+const suggestions: Promise<LifeResult<'browserSuggest'>> = port.life.browserSuggest({q: 'garden'});
+const browserSettingsResult: Promise<LifeResult<'browserSettingsOpen'>> = port.life.browserSettingsOpen();
+const browserTabResult: Promise<LifeResult<'browserOpenTab'>> = port.life.browserOpenTab({url: 'https://fixture.example'});
 
 void legacyPort;
 void rulesResult;
@@ -35,6 +39,10 @@ void secureWindowResult;
 void appLockResult;
 void browserPeekResult;
 void browserPeekAvailable;
+void searchResult;
+void suggestions;
+void browserSettingsResult;
+void browserTabResult;
 
 // @ts-expect-error Activation requires a local owner session binding.
 void extendPlatformPort(core, {enabled: () => true});
@@ -64,3 +72,9 @@ void port.life.browserPeek({url: 'https://fixture.example', mode: 'float', from:
 void port.life.browserPeekSet({mode: 'drive'});
 // @ts-expect-error Only a native owner action can grant page context consent.
 void port.life.browserPeekContext({consented: true});
+// @ts-expect-error Browser search cannot request a Private profile.
+void port.life.browserSearchLocal({q: 'garden', limit: 5, private: true});
+// @ts-expect-error Browser settings has no arguments.
+void port.life.browserSettingsOpen({section: 'browser'});
+// @ts-expect-error The background option requires a boolean.
+void port.life.browserOpenTab({url: 'https://fixture.example', background: 'true'});

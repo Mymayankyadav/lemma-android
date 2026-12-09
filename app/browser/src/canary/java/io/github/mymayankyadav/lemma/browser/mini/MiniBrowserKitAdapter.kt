@@ -42,9 +42,9 @@ internal class MiniBrowserKitAdapter private constructor(
     private var membershipBeforeFull: List<String>? = null
     private var previousMembers = emptyList<String>()
     private val selectionReader = MiniSelection()
-    private val watch = MiniWatchConnection(activity, ::watchWorkspacePresent, ::watchVisible, ::selectedAddress,
+    private val watch = MiniWatchConnection(activity, ::watchWorkspacePresent, ::watchMayRead, ::selectedAddress,
         ::bindWatch, ::resumeKitWatch, ::pauseKitWatch, ::detachKitWatch)
-    private val drive = MiniDriveHandoff(activity, ::selectedAddress, ::watchVisible, ::currentMiniId)
+    private val drive = MiniDriveHandoff(activity, ::selectedAddress, ::watchVisible, ::currentMiniId) { watch.end() }
     private val kitHost = InvocationHandler { proxy, method, raw ->
         val args = raw ?: emptyArray()
         when (method.name) {
@@ -262,7 +262,10 @@ internal class MiniBrowserKitAdapter private constructor(
         watch.pause()
     }
 
-    fun releaseForFullGuard() = parkForOrdinaryBrowser()
+    fun releaseForFullGuard() {
+        watch.end()
+        parkForOrdinaryBrowser()
+    }
 
     override fun close() {
         if (closed) return
@@ -365,8 +368,10 @@ internal class MiniBrowserKitAdapter private constructor(
         (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE) &&
         selectedSnapshot?.let { B39.call(it, "getPageVisible") == true } == true
 
+    private fun watchMayRead(): Boolean = !drive.takingOver() && watchVisible()
+
     private fun bindWatch(binding: MiniWatchConnection.Binding): Any {
-        return B39.attachWatch(controller, geckoView(), binding.extension, binding.audit, binding.policy, ::watchVisible)
+        return B39.attachWatch(controller, geckoView(), binding.extension, binding.audit, binding.policy, ::watchMayRead)
     }
 
     private fun geckoView() = B39.call(kit, "getGeckoView") as GeckoView

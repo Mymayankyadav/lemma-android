@@ -4,6 +4,8 @@ import {
   BROWSER_PEEK_SIZES,
   BROWSER_PEEK_SOURCES,
   BROWSER_PRESETS,
+  BROWSER_SEARCH_MAX_LIMIT,
+  BROWSER_SEARCH_MAX_QUERY_LENGTH,
   HEALTH_TYPES,
   LOOKUP_MINUTES,
   RULE_ACTIONS,
@@ -21,6 +23,11 @@ type Shape = Readonly<Record<string, Parser>>;
 
 const text: Parser = value => typeof value === 'string' ? value : invalid;
 const boolean: Parser = value => typeof value === 'boolean' ? value : invalid;
+const browserQuery: Parser = value => typeof value === 'string' && value.length <= BROWSER_SEARCH_MAX_QUERY_LENGTH
+  ? value
+  : invalid;
+const browserLimit: Parser = value => typeof value === 'number' && Number.isInteger(value)
+  && value >= 1 && value <= BROWSER_SEARCH_MAX_LIMIT ? value : invalid;
 const port: Parser = value => typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 65535
   ? value
   : invalid;
@@ -82,6 +89,10 @@ const shapes = {
   browserPeekSet: {mode: oneOf(BROWSER_PEEK_MODES), size: optional(oneOf(BROWSER_PEEK_SIZES))},
   browserPeekClose: empty,
   browserPeekContext: empty,
+  browserSearchLocal: {q: browserQuery, limit: browserLimit},
+  browserSuggest: {q: browserQuery},
+  browserSettingsOpen: empty,
+  browserOpenTab: {url: text, background: optional(boolean)},
   browserDrive: {task: optional(text), preset: oneOf(BROWSER_PRESETS)},
   browserWatch: empty,
   browserSessions: empty,

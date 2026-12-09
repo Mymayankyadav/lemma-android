@@ -3,6 +3,14 @@
     <string name="app_name">Lemma Canary</string>
     <string name="title_activity_main">Lemma Canary</string>
     <string name="share_label">Add to Lemma Canary</string>
+    <string name="ask_claude_share">Ask Claude</string>
+    <string name="ask_claude_continue">Continue to Companion</string>
+    <string name="ask_claude_share_unsupported">Share one image, up to 8,000 characters of text, or both.</string>
+    <string name="ask_claude_image_preparing">Preparing the shared image…</string>
+    <string name="ask_claude_image_unavailable">This image could not be prepared.</string>
+    <string name="ask_claude_image_preview">Shared JPEG image preview</string>
+    <string name="ask_claude_companion_unavailable">The Companion is unavailable in this build.</string>
+    <string name="shortcut_search_lemma">Search Lemma</string>
     <string name="package_name" translatable="false">io.github.mymayankyadav.lemma.canary</string>
     <string name="custom_url_scheme" translatable="false">io.github.mymayankyadav.lemma.canary</string>
     <string name="phone_data_launcher">Canary phone data</string>

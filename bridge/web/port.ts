@@ -1,5 +1,6 @@
 import {
   BROWSER_PEEK_METHODS,
+  BROWSER_SEARCH_KINDS,
   LIFE_BRIDGE_VERSION,
   LIFE_CAPABILITIES,
   LIFE_ERRORS,
@@ -10,6 +11,7 @@ import {
   RULE_SCOPES,
   type AppliedRuleChange,
   type BrowserPeekMethod,
+  type BrowserSearchResult,
   type LifeBridge,
   type LifeCapabilities,
   type LifeFailure,
@@ -206,6 +208,28 @@ function readBrowserPeekReply(method: BrowserPeekMethod, response: Record<string
   }
 }
 
+function readBrowserSearchResults(response: WireSuccess, limit: unknown): LifeResult<'browserSearchLocal'> {
+  if (!Array.isArray(response.results) || typeof limit !== 'number' || response.results.length > limit) return unavailable;
+  const results: BrowserSearchResult[] = [];
+  for (const result of response.results) {
+    if (!isRecord(result) || typeof result.url !== 'string' || typeof result.title !== 'string') return unavailable;
+    const kind = BROWSER_SEARCH_KINDS.find(candidate => candidate === result.kind);
+    if (!kind) return unavailable;
+    results.push({kind, url: result.url, title: result.title});
+  }
+  return {ok: true, results};
+}
+
+function readBrowserSuggestions(response: WireSuccess): LifeResult<'browserSuggest'> {
+  if (!Array.isArray(response.suggestions)) return unavailable;
+  const suggestions: string[] = [];
+  for (const suggestion of response.suggestions) {
+    if (typeof suggestion !== 'string') return unavailable;
+    suggestions.push(suggestion);
+  }
+  return {ok: true, suggestions};
+}
+
 async function dispatch(
   transport: Transport,
   method: Exclude<LifeMethod, LifeSecurityMethod>,
@@ -215,9 +239,16 @@ async function dispatch(
     const response = await transport.send.call(transport.capacitor, LIFE_PLUGIN_NAME, method, body);
     if (!isRecord(response)) return unavailable;
     if (response.ok === true) {
-      if (method === 'rulesSet') return readAppliedChanges(response, body);
       if (isBrowserPeekMethod(method)) return readBrowserPeekReply(method, response);
-      return {...response, ok: true};
+      const success = {...response, ok: true} as const;
+      switch (method) {
+        case 'rulesSet': return readAppliedChanges(success, body);
+        case 'browserSearchLocal': return readBrowserSearchResults(success, body.limit);
+        case 'browserSuggest': return readBrowserSuggestions(success);
+        case 'browserSettingsOpen':
+        case 'browserOpenTab': return {ok: true};
+        default: return success;
+      }
     }
     const error = LIFE_ERRORS.find(candidate => candidate === response.error);
     return response.ok === false && error && (error !== 'consent_required' || method === 'browserPeekContext')

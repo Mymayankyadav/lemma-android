@@ -10,7 +10,7 @@ import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** N123 · N3 dynamic launcher shortcuts ("Review 12", "Resume Real analysis"), next to the three static ones in shortcuts.xml.
+/** N123 · N3 dynamic launcher shortcuts ("Review 12", "Resume Real analysis"), next to the static ones in shortcuts.xml.
  *  N157 (P7): Review is only here (it replaces a static Review), and Resume shows a route, never the Atlas star. */
 public final class Shortcuts {
     private Shortcuts() {}
@@ -20,7 +20,7 @@ public final class Shortcuts {
         ShortcutManager manager = context.getSystemService(ShortcutManager.class);
         if (manager == null) return;
         List<ShortcutInfo> shortcuts = new ArrayList<>();
-        int limit = Math.min(2, Math.max(0, manager.getMaxShortcutCountPerActivity() - 3));
+        int limit = dynamicLimit(manager.getMaxShortcutCountPerActivity(), manager.getManifestShortcuts().size());
         for (int i = 0; i < items.length() && shortcuts.size() < limit; i++) {
             JSONObject item = items.optJSONObject(i);
             if (item == null || item.optString("id").isEmpty()) continue;
@@ -38,5 +38,9 @@ public final class Shortcuts {
         } catch (IllegalStateException | IllegalArgumentException rateLimited) {
             // Launchers rate-limit updates; the next sync tries again.
         }
+    }
+
+    static int dynamicLimit(int maximum, int manifestShortcuts) {
+        return Math.min(2, Math.max(0, maximum - manifestShortcuts));
     }
 }

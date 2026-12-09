@@ -17,8 +17,14 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.PopupWindow
 import android.widget.TextView
+import io.github.mymayankyadav.lemma.browser.BrowserSearch
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
+import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway
+import io.github.mymayankyadav.lemma.browser.session.SiteAccessBindingInstrumentation
+import io.github.mymayankyadav.lemma.gateway.CommandGateway
 import org.json.JSONArray
+import org.json.JSONObject
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.guard.AuditDestination
 import org.lemma.browser.guard.DrivePolicy
@@ -35,6 +41,7 @@ import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -60,6 +67,7 @@ object MiniKitInstrumentation {
             val controller = ui(instrumentation) { checkNotNull(B39.call(adapter.view(), "getController")) }
             MiniAdapterContractInstrumentation.run(instrumentation, activity, adapter, controller)
             personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
+            searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
@@ -98,6 +106,30 @@ object MiniKitInstrumentation {
                 "A non-Personal session changed one of the views: ${profile.first}"
             }
             owner.releaseSession()
+        }
+    }
+
+    private fun searchAndBackgroundTabShareTheMiniRegistry(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit) {
+        val source = "https://example.invalid/a24-shared-source"
+        val background = "https://example.invalid/a24-shared-background?keep=1#anchor"
+        val original = ui(instrumentation) {
+            checkNotNull(adapter.open(source, Mode.FLOAT))
+            checkNotNull((B39.call(adapter.view(), "getGeckoView") as GeckoView).session)
+        }
+        val opened = CompletableFuture<JSONObject>()
+        ui(instrumentation) { BrowserSearch.openTab(activity, background, true, { true }, opened::complete) }
+        check(opened.get(5, TimeUnit.SECONDS).getBoolean("ok"))
+        val found = CompletableFuture<JSONObject>()
+        ui(instrumentation) { BrowserSearch.searchLocal(activity, "a24-shared-", 10, { true }, found::complete) }
+        val rows = found.get(5, TimeUnit.SECONDS).getJSONArray("results")
+        val tabs = (0 until rows.length()).map { rows.getJSONObject(it) }
+            .filter { it.optString("kind") == "tab" }.map { it.getString("url") }
+        check(source in tabs && background in tabs) { "A23 search did not see both tabs in the shared Personal list" }
+        ui(instrumentation) {
+            check((B39.call(adapter.view(), "getGeckoView") as GeckoView).session === original) {
+                "A23 background open changed the selected mini session"
+            }
         }
     }
 
@@ -162,7 +194,27 @@ object MiniKitInstrumentation {
         val target = "https://example.invalid:443/a24-drive?source=mini#reference"
         val tab = ui(instrumentation) { checkNotNull(adapter.open(target, Mode.FLOAT)) }
         val originalSession = ui(instrumentation) { checkNotNull((B39.call(adapter.view(), "getGeckoView") as GeckoView).session) }
+        val siteAccess = ui(instrumentation) { SiteAccessBindingInstrumentation.Fixture(activity) }
+        val watchGateway = SiteAccessWatchGateway(siteAccess)
+        val watch = ui(instrumentation) {
+            MiniWatchConnection(activity, { !activity.isFinishing }, adapter::watchPageVisible, { target },
+                { error("The fixture controls the remote Watch grant and already has a real Site Access lease") },
+                { false }, {}, {}, watchGateway)
+        }
+        val watchField = adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }
+        val previousWatch = ui(instrumentation) { watchField.get(adapter) }
         try {
+            await(instrumentation, "The mini page was unavailable for Watch") {
+                true.takeIf { adapter.watchPageVisible() }
+            }
+            ui(instrumentation) {
+                siteAccess.account.attach()
+                watchField.set(adapter, watch)
+                check(watch.start(tab))
+            }
+            await(instrumentation, "The real Site Access account did not acquire the mini Watch window") {
+                true.takeIf { siteAccess.account.window.get() === watchGateway.binding }
+            }
             ui(instrumentation) {
                 val defaults = RuleDefaults.bundled()
                 val origin = checkNotNull(Origin.parse("https://example.invalid"))
@@ -174,11 +226,15 @@ object MiniKitInstrumentation {
                 authorizer.set(handoff, MiniDriveHandoff.Authorizer { task ->
                     check(task == "Find the public fixture")
                     requests.incrementAndGet()
+                    check(siteAccess.account.window.get() == null) {
+                        "Watch kept the account Site Access window when the owner confirmed Drive"
+                    }
                     val selected = checkNotNull(PersonalBrowserSession.registry(activity).knownPage(tab)?.address)
                     check(selected.endsWith("#reference")) { "The Drive regression lost its selected page fragment" }
                     CompletableFuture.completedFuture(MiniDriveHandoff.Approved(selected, Instant.now().plusSeconds(60),
                         policy, AuditDestination("fixture-mini-drive", NetworkAudit {}), authorized::get,
-                        { AutoCloseable {} }, { authorized.set(false) }))
+                        { siteAccess.startWindow(); AutoCloseable { siteAccess.binding.end() } },
+                        { authorized.set(false) }))
                 })
             }
             val obscuredPrompt = openDrivePrompt(instrumentation, activity, adapter, controller, handoff)
@@ -186,6 +242,9 @@ object MiniKitInstrumentation {
             val dialog = openDrivePrompt(instrumentation, activity, adapter, controller, handoff)
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
+                check(siteAccess.account.window.get() === watchGateway.binding) {
+                    "An ordinary pause should retain Watch's resumable binding until Drive is confirmed"
+                }
                 check(dialog.window!!.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0) {
                     "The native Drive prompt lost the workspace's screen protection"
                 }
@@ -200,6 +259,9 @@ object MiniKitInstrumentation {
                 if (stack.lineSequence().any { "topResumedActivity" in it && "GuardedDriveActivity" in it }) {
                     check(requests.get() == 1)
                     ui(instrumentation) {
+                        check(siteAccess.account.window.get() === siteAccess.binding) {
+                            "Drive did not acquire the same account's real Site Access window"
+                        }
                         val mini = (B39.call(adapter.view(), "getGeckoView") as GeckoView).session
                         val full = PersonalBrowserSession.registry(activity).knownPage(tab)?.fullView?.session
                         check(mini === originalSession || full === originalSession) { "Drive replaced the Personal session" }
@@ -217,9 +279,47 @@ object MiniKitInstrumentation {
             ui(instrumentation) {
                 handoff.close()
                 authorizer.set(handoff, originalAuthorizer)
+                watch.close()
+                watchField.set(adapter, previousWatch)
+                siteAccess.close()
                 if (!wasSecure) activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
         }
+    }
+
+    /** Supplies the remote receipt, then uses the production command lease and account window. */
+    private class SiteAccessWatchGateway(
+        private val siteAccess: SiteAccessBindingInstrumentation.Fixture,
+    ) : MiniWatchConnection.WatchGateway {
+        private val ends = Instant.now().plusSeconds(120)
+        private val permit = CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null, 1, ends)
+        val binding = siteAccess.windowBinding(permit.session(), canRequest = false)
+
+        override fun hasStartPage() = true
+        override fun start(setup: BrowserSessionHost.Setup) = CompletableFuture.completedFuture(
+            BrowserSessionHost.Started(permit, BrowserSessionHost.Attach("fixture-attach-code", "fixture-attach-reference", ends)))
+        override fun resume(paused: BrowserSessionHost.Started) = start(BrowserSessionHost.Setup(
+            CommandGateway.Mode.WATCH, null, null, "Read the fixture", "research", false))
+        override fun pendingRequest(id: UUID) =
+            CompletableFuture.completedFuture<InstalledBrowserGateway.PendingRequest?>(null)
+        override fun approveAttach(session: UUID, reference: String, request: UUID, client: UUID) =
+            CompletableFuture.completedFuture<UUID>(null)
+        override fun connect(permit: CommandGateway.Permit, kit: CommandGateway.Recipient): CommandGateway.Lease {
+            val lease = siteAccess.openLease(permit, kit)
+            try {
+                binding.attach()
+                return lease
+            } catch (failure: RuntimeException) {
+                lease.close()
+                throw failure
+            }
+        }
+        override fun pause(session: UUID, reason: BrowserSessionHost.Pause) {
+            check(session == permit.session())
+            if (reason == BrowserSessionHost.Pause.EXPIRED) binding.end() else binding.cancelPending()
+        }
+        override fun stop() = binding.end()
+        override fun close() = binding.close()
     }
 
     private fun openDrivePrompt(instrumentation: Instrumentation,

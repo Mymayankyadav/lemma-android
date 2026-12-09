@@ -1,20 +1,8 @@
---- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabs.kt
-+++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabs.kt
-@@ -22,9 +22,9 @@
-         if (snapshot.revision == 0L) commit(snapshot.tabs, snapshot.selected)
-     }
-
--    fun open() {
-+    fun open(address: String? = null) {
-         if (snapshot.tabs.size >= MAX_TABS) return
--        val tab = ManualTab(newId())
-+        val tab = ManualTab(newId(), address)
-         val ordered = snapshot.tabs.toMutableList()
-         val index = ordered.indexOfFirst { it.id == snapshot.selected }
-         ordered.add(index + 1, tab)
+diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
+index 56af811..8667952 100644
 --- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
 +++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-@@ -59,6 +59,8 @@
+@@ -60,6 +60,8 @@ class ManualTabView private constructor(
      private val store: PersonalTabStore?,
      openPrivate: (() -> Unit)?,
      extraControls: List<View>,
@@ -23,7 +11,7 @@
  ) : LinearLayout(activity), AutoCloseable {
      private val profiles = ProfileManager(activity)
      // Private activities never construct a personal history, memory, or pinned-answer store.
-@@ -79,8 +81,8 @@
+@@ -80,8 +82,8 @@ class ManualTabView private constructor(
              addView(button(R.string.browser_picture_in_picture) { fullscreen.enterPictureInPicture() })
          }
      }
@@ -34,12 +22,33 @@
          restored = try {
              store?.load()
          } catch (_: IOException) {
-@@ -171,6 +173,30 @@
-         if (privateMode) return null
-         val page = attached ?: return null
-         return SelectedTab(page.tabId ?: return null, page.location ?: return null)
-+    }
-+
+@@ -179,6 +181,7 @@ class ManualTabView private constructor(
+     /** Snapshot only regular Personal tabs, including lazily restored tabs. */
+     fun personalSearchTabs(): List<PersonalSearchTab> {
+         if (closed) return emptyList()
++        sharedTabs?.let { return it.personalSearchTabs() }
+         return tabs.personalSearchTabs(privateMode).mapNotNull { tab ->
+             val page = pages[tab.id]
+             val address = page?.location ?: pendingTabAddresses[tab.id] ?: tab.address
+@@ -189,10 +192,11 @@ class ManualTabView private constructor(
+     /** A background tab is stored without changing the selected session or opening a popup. */
+     fun openHostTab(address: String, background: Boolean): Boolean {
+         val target = geckoWebAddress(address)?.toASCIIString() ?: return false
+-        val personal = store ?: return false
+-        if (closed || (!background && (suspending || suspended))) return false
++        if (closed || privateMode || (!background && (suspending || suspended))) return false
+         if (background && tabs.snapshot.tabs.size + popups.size >= MAX_TABS) return false
+-        if (!appendHostTab(tabs, personal, target, background)) return false
++        val opened = sharedTabs?.openHostTab(target, background)
++            ?: store?.let { appendHostTab(tabs, it, target, background) } ?: false
++        if (!opened) return false
+         if (background) {
+             renderTray(tabs.snapshot)
+         } else {
+@@ -202,6 +206,30 @@ class ManualTabView private constructor(
+         return true
+     }
+
 +    /** Select the ordinary tab whose original Gecko view the mini kit just returned. */
 +    fun selectSharedTab(id: String): Boolean {
 +        if (sharedTabs == null || closed || suspended || tabs.snapshot.tabs.none { it.id == id }) return false
@@ -62,10 +71,22 @@
 +        attached?.detachSharedPage()
 +        viewport.removeAllViews()
 +        attached = null
++    }
++
+     /** Load an Android link using the ordinary personal-tab navigation rules. */
+     fun openExternalAddress(address: String) {
+         val target = webAddress(address)?.toASCIIString() ?: return
+@@ -296,7 +324,8 @@ class ManualTabView private constructor(
+         renderTray(state)
+         val selected = state.tabs.first { it.id == state.selected }
+         showPage(pages.getOrPut(selected.id) {
+-            Page(selected.id, pendingTabAddresses.remove(selected.id) ?: selected.address ?: startPage)
++            val pending = if (sharedTabs == null) takePendingHostAddress(selected.id) else null
++            Page(selected.id, pending ?: selected.address ?: startPage)
+         })
      }
 
-     /** Load an Android link using the ordinary personal-tab navigation rules. */
-@@ -277,7 +303,9 @@
+@@ -310,7 +339,9 @@ class ManualTabView private constructor(
              )
              tabRow.addView(LinearLayout(activity).apply {
                  addView(Button(activity).apply {
@@ -76,7 +97,7 @@
                      isAllCaps = false
                      isSelected = tab.id == snapshot.selected
                      setOnClickListener { update { tabs.select(tab.id) } }
-@@ -288,7 +316,9 @@
+@@ -321,7 +352,9 @@ class ManualTabView private constructor(
                      val minSize = (48 * resources.displayMetrics.density).toInt()
                      minimumWidth = minSize
                      minimumHeight = minSize
@@ -87,7 +108,7 @@
                  })
              })
          }
-@@ -297,6 +327,7 @@
+@@ -330,6 +363,7 @@ class ManualTabView private constructor(
      private fun showPage(page: Page) {
          if (attached !== page) {
              attached?.features?.unselect()
@@ -95,7 +116,7 @@
              leaveFullscreen()
              hideFind()
              clearAddressFocus()
-@@ -312,6 +343,7 @@
+@@ -345,6 +379,7 @@ class ManualTabView private constructor(
      private fun renderPage(page: Page) {
          val browser = page.browser ?: page.open()
          if (browser != null) {
@@ -103,7 +124,7 @@
              viewport.addView(browser.view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
          } else {
              page.title = resources.getString(R.string.tab_open_failed)
-@@ -381,6 +413,12 @@
+@@ -414,6 +449,12 @@ class ManualTabView private constructor(
          val page = attached ?: return
          val browser = page.browser ?: return
          PopupMenu(activity, anchor).apply {
@@ -116,7 +137,7 @@
              historyControls?.let { controls ->
                  menu.add(R.string.history_save_bookmark).setEnabled(page.location != null).setOnMenuItemClickListener {
                      if (attached === page) page.location?.let { controls.saveBookmark(it, page.title) }
-@@ -497,7 +535,7 @@
+@@ -530,7 +571,7 @@ class ManualTabView private constructor(
              attached = null
          }
          page.features.close()
@@ -125,7 +146,7 @@
      }
 
      private fun configureAutofill(page: BrowserPage) {
-@@ -551,6 +589,25 @@
+@@ -584,6 +625,25 @@ class ManualTabView private constructor(
          suspending = true
          hideFind()
          leaveFullscreen()
@@ -151,7 +172,7 @@
          val live = pages.values.mapNotNull { page -> page.browser?.let { page to it } }
          val captured = live.map { (_, browser) -> browser.captureState() }
          val result = CompletableFuture<Unit>()
-@@ -575,6 +632,7 @@
+@@ -608,6 +668,7 @@ class ManualTabView private constructor(
      fun resumeAfterSession() {
          check(!closed && suspended)
          suspended = false
@@ -159,7 +180,7 @@
          attached?.let(::renderPage)
      }
 
-@@ -587,6 +645,7 @@
+@@ -620,6 +681,7 @@ class ManualTabView private constructor(
      override fun close() {
          if (closed) return
          closed = true
@@ -167,7 +188,7 @@
          viewTreeObserver.removeOnGlobalFocusChangeListener(addressFocusChanged)
          historyControls?.close()
          memories?.close()
-@@ -609,23 +668,30 @@
+@@ -642,23 +704,30 @@ class ManualTabView private constructor(
          override val mediaSessionDelegate get() = features.media
          var browser: BrowserPage? = null
          var restoration: GeckoSession.SessionState? = null
@@ -189,14 +210,13 @@
              val opened = browser ?: return
 -            canReuseStartPage = false
 -            opened.navigate(address)
--        }
 +            reusableStart = false
 +            sharedPage?.navigate(address) ?: opened.navigate(address)
-+        }
-+
+         }
+
 +        fun attachSharedPage() { sharedPage?.attach(activity, this) }
 +        fun detachSharedPage() { sharedPage?.detach(this) }
-
++
          fun open(): BrowserPage? = try {
 -            val page = if (privateMode) {
 +            val page = if (sharedTabs != null && tabId != null) {
@@ -205,7 +225,7 @@
                  profiles.openPrivate(activity, initialAddress, this)
              } else {
                  profiles.openPersonal(activity, if (restoration == null) initialAddress else "about:blank", this)
-@@ -649,7 +715,7 @@
+@@ -682,7 +751,7 @@ class ManualTabView private constructor(
          }
 
          override fun onLocation(location: String) {
@@ -214,7 +234,20 @@
              val address = geckoWebAddress(location)?.toASCIIString()
              val changed = this.location != address
              this.location = address
-@@ -716,6 +782,15 @@
+@@ -757,7 +826,11 @@ class ManualTabView private constructor(
+                 (pendingTabAddresses[tab.id] ?: tab.address)?.let { PersonalSearchTab(it, "") }
+             }
+
+-        private fun appendHostTab(tabs: ManualTabs, store: PersonalTabStore, target: String, background: Boolean): Boolean = try {
++        internal fun pendingHostAddress(id: String): String? = pendingTabAddresses[id]
++
++        internal fun takePendingHostAddress(id: String): String? = pendingTabAddresses.remove(id)
++
++        internal fun appendHostTab(tabs: ManualTabs, store: PersonalTabStore, target: String, background: Boolean): Boolean = try {
+             val saved = store.addressFor(target)
+             val id = tabs.open(saved, background)
+             if (id != null && saved == null) pendingTabAddresses[id] = target
+@@ -780,6 +853,15 @@ class ManualTabView private constructor(
              openPrivate, extraControls,
          )
 

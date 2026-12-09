@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Iterator;
@@ -94,7 +95,8 @@ public final class MiniBrowserContractTest {
 
     private static JSONObject fixtures() throws Exception {
         Path checkout = Path.of(System.getProperty("lemma.checkout"));
-        return new JSONObject(Files.readString(checkout.resolve("bridge/contract/fixtures.json"))).getJSONObject("miniBrowser");
+        byte[] data = Files.readAllBytes(checkout.resolve("bridge/contract/fixtures.json"));
+        return new JSONObject(new String(data, StandardCharsets.UTF_8)).getJSONObject("miniBrowser");
     }
 
     private static JSONObject packet(String script) throws Exception {

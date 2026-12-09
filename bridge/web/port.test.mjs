@@ -11,6 +11,8 @@ import {
   BROWSER_PEEK_SIZES,
   BROWSER_PEEK_SOURCES,
   BROWSER_PEEK_STATE_EVENT,
+  BROWSER_SEARCH_MAX_LIMIT,
+  BROWSER_SEARCH_MAX_QUERY_LENGTH,
   LIFE_BRIDGE_VERSION,
   LIFE_CAPABILITIES,
   LIFE_PLUGIN_NAME,
@@ -19,7 +21,8 @@ import {extendPlatformPort} from './port.ts';
 import {LIFE_METHODS} from './requests.ts';
 
 const {cases: lifeCases, miniBrowser} = JSON.parse(readFileSync(new URL('../contract/fixtures.json', import.meta.url), 'utf8'));
-const fixtures = [...lifeCases, ...miniBrowser.cases];
+const a23Fixtures = JSON.parse(readFileSync(new URL('../contract/a23-search.json', import.meta.url), 'utf8'));
+const fixtures = [...lifeCases, ...a23Fixtures.cases, ...miniBrowser.cases];
 const unsupported = {ok: false, error: 'unsupported'};
 const invalidRequest = {ok: false, error: 'invalid_request'};
 const unavailable = {ok: false, error: 'unavailable'};
@@ -105,8 +108,13 @@ function createCore() {
   };
 }
 
-test('the web facade forwards all 35 declared methods and consumes the shared wire fixtures', async t => {
-  assert.equal(LIFE_METHODS.length, 35);
+test('the web facade forwards all 39 declared methods and consumes the shared wire fixtures', async t => {
+  assert.equal(LIFE_METHODS.length, 39);
+  assert.equal(a23Fixtures.bridgeVersion, LIFE_BRIDGE_VERSION);
+  assert.equal(a23Fixtures.plugin, LIFE_PLUGIN_NAME);
+  assert.equal(a23Fixtures.methods.browserSearchLocal.maxLimit, BROWSER_SEARCH_MAX_LIMIT);
+  assert.equal(a23Fixtures.methods.browserSearchLocal.maxQueryLength, BROWSER_SEARCH_MAX_QUERY_LENGTH);
+  assert.equal(a23Fixtures.methods.browserSuggest.maxQueryLength, BROWSER_SEARCH_MAX_QUERY_LENGTH);
   assert.deepEqual(new Set(fixtures.map(fixture => fixture.method)), new Set(LIFE_METHODS));
   for (const fixture of fixtures) {
     await t.test(fixture.name, async () => {
@@ -194,8 +202,8 @@ test('the adapter requires one registered promise header for the plugin and the 
   });
 });
 
-test('only the exact enabled v4 handshake dispatches a Life operation', async () => {
-  for (const value of [1, 2, 3, 5, '4', null]) {
+test('only the exact enabled v5 handshake dispatches a Life operation', async () => {
+  for (const value of [1, 2, 3, 4, 6, '5', null]) {
     const {host, calls} = createHost(() => capabilityResponse({bridgeVersion: value}));
     await withWindow(host, async () => {
       const {life} = extendPlatformPort(createCore(), nativeOptions);
@@ -331,6 +339,43 @@ test('native event script emits fixture details, applies dock CSS before dispatc
   }
   assert.equal(events.length, states.cases.length + consent.cases.length);
   assert.equal(cssWrites.length, states.cases.length);
+});
+
+test('browser search methods reject invalid request shapes before any phone call', async () => {
+  const {host, calls} = createHost();
+  await withWindow(host, async () => {
+    const {life} = extendPlatformPort(createCore(), nativeOptions);
+    for (const limit of [0, 0.5, BROWSER_SEARCH_MAX_LIMIT + 1, '5', null]) {
+      assert.deepEqual(await life.browserSearchLocal({q: 'garden', limit}), invalidRequest);
+    }
+    const q = 'x'.repeat(BROWSER_SEARCH_MAX_QUERY_LENGTH + 1);
+    assert.deepEqual(await life.browserSearchLocal({q, limit: 5}), invalidRequest);
+    assert.deepEqual(await life.browserSuggest({q}), invalidRequest);
+    assert.deepEqual(await life.browserSettingsOpen({section: 'browser'}), invalidRequest);
+    assert.deepEqual(await life.browserOpenTab({background: false}), invalidRequest);
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('browser search requires its advertised promises and validates native results', async () => {
+  const privateRow = {kind: 'private', url: 'https://example.invalid', title: 'Private'};
+  const row = {kind: 'tab', url: 'https://example.invalid', title: 'Tab'};
+  const requests = [
+    ['browserSearchLocal', {q: 'garden', limit: 1}, {ok: true, results: [privateRow]}],
+    ['browserSearchLocal', {q: 'garden', limit: 1}, {ok: true, results: [row, row]}],
+    ['browserSearchLocal', {q: 'garden', limit: 1}, {ok: true, results: [{...row, title: null}]}],
+    ['browserSuggest', {q: 'garden'}, {ok: true, suggestions: [1]}],
+  ];
+  for (const [method, request, malformed] of requests) {
+    const {host, calls, methods} = createHost(name => name === 'lifeCapabilities' ? capabilityResponse() : malformed);
+    await withWindow(host, async () => {
+      const {life} = extendPlatformPort(createCore(), nativeOptions);
+      assert.deepEqual(await life[method](request), unavailable);
+      methods.find(entry => entry.name === method).rtype = 'callback';
+      assert.deepEqual(await life[method](request), unsupported);
+    });
+    assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities', method, 'lifeCapabilities']);
+  }
 });
 
 test('both security methods require their own promise headers in Life discovery', async () => {

@@ -1,0 +1,115 @@
+{
+  "plugin": "LemmaLife",
+  "bridgeVersion": 5,
+  "methods": {
+    "browserSearchLocal": {"budgetMs": 50, "maxQueryLength": 512, "maxLimit": 50},
+    "browserSuggest": {"budgetMs": 300, "maxQueryLength": 512},
+    "browserSettingsOpen": {},
+    "browserOpenTab": {}
+  },
+  "cases": [
+    {
+      "name": "Search personal open tabs, bookmarks and history",
+      "method": "browserSearchLocal",
+      "request": {"q": "garden", "limit": 5},
+      "result": {"ok": true, "results": [
+        {"kind": "tab", "url": "https://example.test/garden", "title": "Garden"},
+        {"kind": "bookmark", "url": "https://example.test/garden/bookmarked", "title": "Garden books"},
+        {"kind": "history", "url": "https://example.test/garden/visited", "title": "Garden visits"}
+      ]}
+    },
+    {
+      "name": "Local search rejects an out-of-range limit",
+      "method": "browserSearchLocal",
+      "request": {"q": "garden", "limit": 0},
+      "result": {"ok": false, "error": "invalid_request"}
+    },
+    {
+      "name": "Local search rejects a private scope",
+      "method": "browserSearchLocal",
+      "request": {"q": "garden", "limit": 5, "private": true},
+      "result": {"ok": false, "error": "invalid_request"}
+    },
+    {
+      "name": "Local search returns no rows for an empty query",
+      "method": "browserSearchLocal",
+      "request": {"q": " ", "limit": 5},
+      "result": {"ok": true, "results": []}
+    },
+    {
+      "name": "Search engine suggestions",
+      "method": "browserSuggest",
+      "request": {"q": "garden"},
+      "result": {"ok": true, "suggestions": ["garden design", "garden plants"]}
+    },
+    {
+      "name": "Search suggestions disabled",
+      "method": "browserSuggest",
+      "request": {"q": "garden"},
+      "settingEnabled": false,
+      "result": {"ok": true, "suggestions": []}
+    },
+    {
+      "name": "Search suggestions suppress a likely secret",
+      "method": "browserSuggest",
+      "request": {"q": "OTP 1234"},
+      "result": {"ok": true, "suggestions": []}
+    },
+    {
+      "name": "Suggestions reject non-text queries",
+      "method": "browserSuggest",
+      "request": {"q": 1234},
+      "result": {"ok": false, "error": "invalid_request"}
+    },
+    {
+      "name": "Open native Browser settings",
+      "method": "browserSettingsOpen",
+      "request": {},
+      "result": {"ok": true}
+    },
+    {
+      "name": "Open a foreground tab by default",
+      "method": "browserOpenTab",
+      "request": {"url": "https://example.test/garden"},
+      "result": {"ok": true}
+    },
+    {
+      "name": "Open a background tab",
+      "method": "browserOpenTab",
+      "request": {"url": "https://example.test/garden", "background": true},
+      "result": {"ok": true}
+    },
+    {
+      "name": "Open tab rejects a non-boolean background option",
+      "method": "browserOpenTab",
+      "request": {"url": "https://example.test/garden", "background": "true"},
+      "result": {"ok": false, "error": "invalid_request"}
+    },
+    {
+      "name": "Open tab rejects credential-bearing addresses",
+      "method": "browserOpenTab",
+      "request": {"url": "https://user@example.test/garden"},
+      "result": {"ok": false, "error": "invalid_request"}
+    }
+  ],
+  "shortcut": {
+    "id": "search_lemma",
+    "label": "Search Lemma",
+    "action": "io.github.mymayankyadav.lemma.action.SEARCH_LEMMA",
+    "queryExtra": "io.github.mymayankyadav.lemma.extra.LEMMA_BAR_QUERY",
+    "coreRoutes": [
+      {"query": "", "route": "/?lemmaBar="},
+      {"query": "tabs & café + #", "route": "/?lemmaBar=tabs%20%26%20caf%C3%A9%20%2B%20%23"}
+    ]
+  },
+  "share": {
+    "label": "Ask Claude",
+    "action": "android.intent.action.SEND",
+    "mimeTypes": ["text/plain", "image/*"],
+    "mode": "hand-off",
+    "imageMimeType": "image/jpeg",
+    "maxImageEdgePx": 1600,
+    "maxImageBytes": 1000000,
+    "sendRequiresOwnerTap": true
+  }
+}

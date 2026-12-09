@@ -32,6 +32,7 @@ internal class MiniDriveHandoff(
     private val address: () -> String?,
     private val ownerPresent: () -> Boolean,
     private val selectedTab: () -> String?,
+    private val endWatch: () -> Unit,
 ) : AutoCloseable {
     /** The authorization boundary is separate from UI focus and the actual guarded Activity launch. */
     internal data class Approved(
@@ -70,6 +71,8 @@ internal class MiniDriveHandoff(
         result
     }, ::stop, ::stop)
     private val authorizer = Authorizer(::authorizeFromCore)
+
+    fun takingOver(): Boolean = requestInFlight || approved != null
 
     fun open(taskId: String) {
         if (closed || taskId.isBlank() || taskId != selectedTab() || prompt != null || requestInFlight || drive != null ||
@@ -148,7 +151,13 @@ internal class MiniDriveHandoff(
     private fun start(expectedTarget: String, startAddress: String, task: String) {
         requestInFlight = true
         val request = ++generation
-        val authorization = try { authorizer.request(task) } catch (_: RuntimeException) {
+        val authorization = try {
+            // A background pause keeps Watch's Site Access window for Resume. Drive
+            // needs that account slot, so end the Watch binding before authorizing.
+            endWatch()
+            check(ownerPresent() && expectedTarget == target())
+            authorizer.request(task)
+        } catch (_: RuntimeException) {
             requestInFlight = false
             unavailable()
             return

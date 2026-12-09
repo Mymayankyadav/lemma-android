@@ -50,6 +50,16 @@ class SharedPersonalTabs(
 
     fun knownPage(id: String): Page? = pages[id]
 
+    fun personalSearchTabs(): List<ManualTabView.PersonalSearchTab> =
+        tabs.personalSearchTabs(privateMode = false).mapNotNull { tab ->
+            val page = pages[tab.id]
+            val address = page?.address ?: ManualTabView.pendingHostAddress(tab.id) ?: tab.address
+            address?.let { ManualTabView.PersonalSearchTab(it, page?.title.orEmpty()) }
+        }
+
+    fun openHostTab(target: String, background: Boolean): Boolean =
+        (background || canDisplay) && ManualTabView.appendHostTab(tabs, store, target, background)
+
     fun observePlayback(listener: (Page) -> Unit): AutoCloseable {
         playbackListeners += listener
         return AutoCloseable { playbackListeners -= listener }
@@ -65,8 +75,7 @@ class SharedPersonalTabs(
         if (!canDisplay || tabs.snapshot.tabs.size >= MAX_TABS) return null
         return try {
             tabs.initialize()
-            tabs.open(store.addressFor(target))
-            val id = checkNotNull(tabs.snapshot.selected)
+            val id = tabs.open(store.addressFor(target)) ?: return null
             page(id, target) ?: run {
                 closeTab(id)
                 null
@@ -80,12 +89,15 @@ class SharedPersonalTabs(
     fun page(id: String, address: String? = null): Page? {
         if (!canDisplay) return null
         val record = tabs.snapshot.tabs.firstOrNull { it.id == id } ?: return null
-        val entry = pages.getOrPut(id) { Page(id, address ?: record.address ?: startPage) }
+        val entry = pages.getOrPut(id) {
+            Page(id, ManualTabView.takePendingHostAddress(id) ?: address ?: record.address ?: startPage)
+        }
         return runCatching { entry.open(); entry }.getOrNull()
     }
 
     internal fun closeTab(id: String) {
         tabs.close(id)
+        ManualTabView.takePendingHostAddress(id)
         beforeClose(id)
         pages.remove(id)?.close()
     }

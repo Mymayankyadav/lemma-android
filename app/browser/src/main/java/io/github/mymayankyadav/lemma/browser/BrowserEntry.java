@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /** Shared browser entry points for the app and the browser activity. */
 public final class BrowserEntry {
@@ -24,6 +26,12 @@ public final class BrowserEntry {
     /** The same IDNA and path encoding used by the ordinary browser's public entry point. */
     public static String canonicalWebAddress(String url) {
         return BrowserIntent.webAddress(url);
+    }
+
+    /** Request the native Companion draft. The caller has already prepared and previewed the attachment. */
+    public static void openAskHandoff(Context context, String text, byte[] sanitizedJpeg,
+            BooleanSupplier current, Consumer<Boolean> delivered) {
+        BrowserSearch.openAskHandoff(context, text, sanitizedJpeg, current, delivered);
     }
 
     /** Open a request for review. The Activity resolves it against the signed-in owner's requests. */
