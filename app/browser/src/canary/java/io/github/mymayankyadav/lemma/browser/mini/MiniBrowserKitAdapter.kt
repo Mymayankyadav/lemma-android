@@ -52,9 +52,13 @@ internal class MiniBrowserKitAdapter private constructor(
     private var membershipBeforeFull: List<String>? = null
     private var previousMembers = emptyList<String>()
     private val selectionReader = MiniSelection()
-    private val watch = MiniWatchConnection(activity, ::watchWorkspacePresent, ::watchMayRead, ::selectedAddress,
-        ::bindWatch, ::resumeKitWatch, ::pauseKitWatch, ::detachKitWatch)
-    private val drive = MiniDriveHandoff(activity, ::selectedAddress, ::watchVisible, ::currentMiniId) { watch.end() }
+    private val watch: MiniWatchConnection = MiniWatchConnection(
+        activity, ::watchWorkspacePresent, ::watchMayRead, ::selectedAddress,
+        ::bindWatch, ::resumeKitWatch, ::pauseKitWatch, ::detachKitWatch,
+    )
+    private val drive: MiniDriveHandoff = MiniDriveHandoff(
+        activity, ::selectedAddress, ::watchVisible, ::currentMiniId,
+    ) { watch.end() }
     private val kitHost = InvocationHandler { proxy, method, raw ->
         val args = raw ?: emptyArray()
         when (method.name) {
@@ -77,7 +81,7 @@ internal class MiniBrowserKitAdapter private constructor(
             "focusWorkspace" -> host.focusWorkspace()
             "presentationFor" -> presentation(tabs.page(tabId(args[0])))
             "playbackFor" -> playback(tabs.page(tabId(args[0])))
-            "getAskTutor" -> if (host.canFocusTutor()) ({ host.focusTutor() }) else null
+            "getAskTutor" -> if (host.canFocusTutor()) host::focusTutor else null
             "getOpenFullDrive" -> { handoff: Any -> drive.open(B39.call(handoff, "getTaskId") as String) }
             "driveTaskFor" -> tabs.page(tabId(args[0]))?.let { entry ->
                 entry.id.takeIf { entry.address?.startsWith("https://") == true }
@@ -85,7 +89,7 @@ internal class MiniBrowserKitAdapter private constructor(
             else -> error("Unknown B39 host callback ${method.name}")
         }
     }
-    private val kit = B39.view(activity, kitHost, { parent, request ->
+    private val kit: View = B39.view(activity, kitHost, { parent, request ->
         B39.sharedOmnibox(activity, parent, request) {
             members().mapNotNull { id -> tabs.knownPage(id)?.let { B39.OmniboxTab(id, it.address.orEmpty(), it.title) } }
         } ?: run {
