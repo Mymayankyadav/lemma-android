@@ -10,6 +10,7 @@ import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Snapshot
+import org.json.JSONObject
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.PersonalAddressOverlay
 import org.lemma.browser.shell.PrivateTabsActivity
@@ -17,12 +18,21 @@ import org.lemma.browser.shell.SharedPersonalTabs
 import org.mozilla.geckoview.GeckoView
 import java.lang.reflect.InvocationHandler
 import java.util.UUID
+import java.util.concurrent.CompletionStage
 
 /** The Android host owns the tab list, the Activity transitions, and the authorized Watch attachment. */
 internal class MiniBrowserKitAdapter private constructor(
     private val activity: Activity,
     private val host: MiniBrowserKit.Host,
 ) : MiniBrowserKit {
+    /** B34's relay boundary for owner messages, audited replies, and OS-L46 uploads. */
+    internal interface CompanionTransport {
+        fun sendOwnerMessage(session: UUID, question: String, captures: List<UUID>): CompletionStage<Unit>
+        fun observeSay(session: UUID, receive: (JSONObject) -> Unit): AutoCloseable
+        fun uploadCapture(capture: JSONObject, jpeg: ByteArray?): CompletionStage<UUID>
+        fun createTurn(turn: JSONObject): CompletionStage<String>
+    }
+
     private val tabs = PersonalBrowserSession.registry(activity)
     private var selectedPageId: String? = null
     private var page: Any? = null
@@ -59,7 +69,6 @@ internal class MiniBrowserKitAdapter private constructor(
                 invalidateSelectionOnPageChange(nextId, args[1])
                 selectedPageId = nextId
                 page = args[1]
-                watch.pageChanged()
                 publish()
             }
             "onMiniTabEvicted" -> Unit // B39 has already returned it to the ordinary full view.
@@ -88,7 +97,7 @@ internal class MiniBrowserKitAdapter private constructor(
         @Suppress("UNCHECKED_CAST")
         val close = B39.call(request, "getClose") as () -> Unit
         val id = tabId(checkNotNull(B39.call(request, "getTab")))
-        watch.companion(id, { companionAddress(id) }, close)
+        watch.companion(id, close)
     })
     private val controller = checkNotNull(B39.call(kit, "getController"))
     private val subscription: AutoCloseable
@@ -355,12 +364,6 @@ internal class MiniBrowserKitAdapter private constructor(
 
     private fun selectedAddress(): String? = currentMiniId()?.let { tabs.knownPage(it)?.address }
 
-    private fun companionAddress(id: String): String? {
-        if (currentMiniId() != id || selectedPageId != id) return null
-        val presentation = page ?: return null
-        if (B39.call(presentation, "getLoading") == true) return null
-        return B39.call(presentation, "getAddress") as? String
-    }
     private fun watchWorkspacePresent(): Boolean = !closed && visible && !locked && !obscured && fullId == null &&
         !activity.isFinishing && !activity.isDestroyed && activity.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != true
 

@@ -4,7 +4,6 @@ import android.app.AlertDialog
 import android.app.Instrumentation
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
@@ -13,6 +12,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.EditText
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
@@ -82,11 +82,18 @@ internal object MiniWatchCompanionInstrumentation {
                 previous
             }
             try {
-                ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.FLOAT)) }
+                ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
                 await(instrumentation, "The loopback Watch results did not paint") {
                     visible(activity, controller) && pageTitle(activity, controller) == "Watch fixture passed"
                 }
-                tap(instrumentation, field(adapter.view(), "askButton") as View)
+                val dock = openWatchOnlyPanel(instrumentation, activity, adapter, "dockCompanion")
+                tapButton(instrumentation, dock, "×")
+                ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
+                await(instrumentation, "The floating Watch page did not regain visibility") { visible(activity, controller) }
+                openWatchOnlyPanel(instrumentation, activity, adapter, "floatCompanion")
+                check(live.get() == null && !fixture.ownsSession(gateway.permit.session())) {
+                    "Opening the Companion strip started Watch before the Owner chose Start Watch"
+                }
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_start))
                 await(instrumentation, "The fixture's authorized Watch window did not start") {
                     fixture.ownsSession(gateway.permit.session()) && MiniBrowserKitAdapter.ownsWatchSession(gateway.permit.session())
@@ -158,6 +165,28 @@ internal object MiniWatchCompanionInstrumentation {
         }
     }
 
+    private fun openWatchOnlyPanel(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                   adapter: MiniBrowserKit, slot: String): View {
+        val kit = adapter.view()
+        tap(instrumentation, ui(instrumentation) { field(kit, "askButton") as View })
+        return awaitValue(instrumentation, "The Watch strip did not mount in $slot") {
+            val panel = field(kit, "companionView") as? View ?: return@awaitValue null
+            if (!panel.isShown || panel.height == 0 || panel.parent !== field(kit, slot)) return@awaitValue null
+            val controls = panel.visibleCompanionControls()
+            check(controls.map { (it as? Button)?.text?.toString() } == listOf(activity.getString(R.string.mini_watch_start), "×")) {
+                "The Companion offered controls beyond Watch and Close without a transport"
+            }
+            panel
+        }
+    }
+
+    private fun View.visibleCompanionControls(): List<View> = when {
+        !isShown -> emptyList()
+        this is Button || this is EditText -> listOf(this)
+        this is ViewGroup -> (0 until childCount).flatMap { getChildAt(it).visibleCompanionControls() }
+        else -> emptyList()
+    }
+
     private fun assertShortFloatOptionsStart(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
         fixture: MiniWatchConnection, gateway: FixtureGateway, live: AtomicReference<Any>, audits: MutableList<Int>) {
@@ -216,11 +245,23 @@ internal object MiniWatchCompanionInstrumentation {
             await(instrumentation, "Resuming Watch lost its full touch target while the attach code was still visible") {
                 adapter.view().hasWatchTouchTarget(activity.getString(R.string.mini_watch_resume))
             }
-            val chooser = instrumentation.addMonitor(IntentFilter(Intent.ACTION_CHOOSER),
-                Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null), true)
+            val target = AtomicReference<Intent>()
+            val chooser = object : Instrumentation.ActivityMonitor() {
+                override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                    if (intent.action != Intent.ACTION_CHOOSER) return null
+                    @Suppress("DEPRECATION")
+                    target.set(intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
+                    return Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null)
+                }
+            }
+            instrumentation.addMonitor(chooser)
             try {
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_open_claude))
-                await(instrumentation, "The real Companion Open Claude button did not reach the chooser") { chooser.hits == 1 }
+                await(instrumentation, "The Watch attach button did not reach the chooser") { target.get() != null }
+                check(target.get().action == Intent.ACTION_VIEW &&
+                    target.get().dataString == gateway.attach.claudeLink().toASCIIString()) {
+                    "The Watch button did not pass the current attach instruction to Claude"
+                }
             } finally {
                 instrumentation.removeMonitor(chooser)
             }

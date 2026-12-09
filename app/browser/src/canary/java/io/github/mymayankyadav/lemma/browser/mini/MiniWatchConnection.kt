@@ -10,15 +10,11 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
-import android.text.InputFilter
-import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -44,9 +40,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.rules.Origin
-import org.lemma.browser.shell.PersonalCompanionDraft
 import org.mozilla.geckoview.WebExtension
-import java.net.URI
 import java.time.Clock
 import java.time.Instant
 import java.util.UUID
@@ -153,7 +147,6 @@ internal class MiniWatchConnection(
     fun visibilityChanged() { delivery.visibilityChanged() }
 
     fun pause(locked: Boolean = false) {
-        if (locked || !workspacePresent()) companion?.dismissDraft()
         if (tabId == null) return
         dismissReview()
         pausePage()
@@ -167,11 +160,8 @@ internal class MiniWatchConnection(
     fun ownsSession(id: UUID?) = routing?.let { it.session == id && Instant.now().isBefore(it.until) } == true
 
     fun tabChanged(selected: String?) {
-        pageChanged()
         if (tabId != null && tabId != selected) end()
     }
-
-    fun pageChanged() { companion?.pageChanged() }
 
     fun end() {
         if (tabId == null) return
@@ -199,7 +189,6 @@ internal class MiniWatchConnection(
         if (closed) return
         closed = true
         routing = null
-        companion?.dismissDraft()
         dismissReview()
         delivery.close()
         browser.close()
@@ -386,24 +375,13 @@ internal class MiniWatchConnection(
 
     private fun setStatus(resource: Int) { status = resource; companion?.refresh() }
 
-    fun companion(selectedId: String, currentAddress: () -> String?, dismiss: () -> Unit): View =
-        WatchPanel(selectedId, currentAddress, dismiss).also { companion = it }
-
-    private fun openClaude(url: URI, error: Int): Boolean {
-        val link = Intent(Intent.ACTION_VIEW, Uri.parse(url.toASCIIString())).addCategory(Intent.CATEGORY_BROWSABLE)
-        return runCatching {
-            activity.startActivity(Intent.createChooser(link, null).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
-                arrayOf(ComponentName(activity, BrowserActivity::class.java))))
-        }.onFailure { report(error) }.isSuccess
-    }
+    fun companion(selectedId: String, dismiss: () -> Unit): View =
+        WatchPanel(selectedId, dismiss).also { companion = it }
 
     private inner class WatchPanel(
         private val selectedId: String,
-        private val currentAddress: () -> String?,
         dismiss: () -> Unit,
-    ) : ScrollView(activity), AutoCloseable {
-        private var draftDialog: AlertDialog? = null
-        private var draftAddress: String? = null
+    ) : ScrollView(activity) {
         private val statusText = TextView(activity).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             maxLines = 1
@@ -422,14 +400,19 @@ internal class MiniWatchConnection(
             clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
             activity.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
         }
-        private val handOff = button(R.string.mini_watch_open_claude) {
+        private val openAttachment = button(R.string.mini_watch_open_claude) {
             val line = attachment ?: return@button
             if (!ownerViewingPage() || !browser.mayShare(line)) return@button
-            openClaude(line.claudeLink(), R.string.mini_watch_open_unavailable)
+            val link = Intent(Intent.ACTION_VIEW, Uri.parse(line.claudeLink().toASCIIString()))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+            runCatching {
+                activity.startActivity(Intent.createChooser(link, null).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                    arrayOf(ComponentName(activity, BrowserActivity::class.java))))
+            }.onFailure { report(R.string.mini_watch_open_unavailable) }
         }
         private val shareActions = LinearLayout(activity).apply {
             addView(copy, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            addView(handOff, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(openAttachment, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         }
         init {
             addView(LinearLayout(activity).apply {
@@ -445,74 +428,8 @@ internal class MiniWatchConnection(
                     })
                 })
                 addView(shareActions)
-                addView(button(R.string.mini_companion_draft, ::showDraft))
             })
             refresh()
-        }
-
-        private fun showDraft() {
-            if (draftDialog != null || !isShown || !ownerViewingPage()) return
-            val address = currentAddress() ?: return
-            val link = PersonalCompanionDraft.pageLink(address)
-            val question = EditText(activity).apply {
-                setHint(R.string.mini_companion_question)
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                filters = arrayOf(InputFilter.LengthFilter(2_000))
-                minLines = 2
-                maxLines = 5
-            }
-            val includePage = CheckBox(activity).apply {
-                setText(R.string.mini_companion_include_link)
-                visibility = if (link == null) GONE else VISIBLE
-                minHeight = (48 * resources.displayMetrics.density).toInt()
-            }
-            val content = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                val padding = (24 * resources.displayMetrics.density).toInt()
-                setPadding(padding, 0, padding, 0)
-                addView(question)
-                if (link != null) {
-                    addView(includePage)
-                    addView(TextView(activity).apply { text = link.toASCIIString() })
-                }
-            }
-            val dialog = AlertDialog.Builder(activity)
-                .setTitle(R.string.mini_companion_draft)
-                .setView(content)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.mini_companion_open_draft, null)
-                .create()
-            draftDialog = dialog
-            draftAddress = address
-            dialog.setOnDismissListener {
-                if (draftDialog === dialog) {
-                    draftDialog = null
-                    draftAddress = null
-                }
-            }
-            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            dialog.show()
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                if (draftDialog !== dialog || !isShown || !workspacePresent() || currentAddress() != address ||
-                    dialog.window?.decorView?.hasWindowFocus() != true) {
-                    dismissDraft()
-                    return@setOnClickListener
-                }
-                val target = PersonalCompanionDraft.claude(question.text.toString(), link.takeIf { includePage.isChecked })
-                if (target == null) {
-                    question.error = activity.getString(R.string.mini_companion_invalid_question)
-                    return@setOnClickListener
-                }
-                if (openClaude(target, R.string.mini_companion_draft_unavailable)) dialog.dismiss()
-            }
-        }
-
-        fun pageChanged() {
-            if (draftAddress != null && draftAddress != currentAddress()) dismissDraft()
-        }
-
-        fun dismissDraft() {
-            draftDialog?.dismiss()
         }
 
         fun refresh() {
@@ -530,10 +447,8 @@ internal class MiniWatchConnection(
         }
         override fun onDetachedFromWindow() {
             if (companion === this) companion = null
-            dismissDraft()
             super.onDetachedFromWindow()
         }
-        override fun close() { dismissDraft() }
         private fun button(label: Int, action: () -> Unit) = Button(activity).apply {
             setText(label)
             minimumHeight = (48 * resources.displayMetrics.density).toInt()

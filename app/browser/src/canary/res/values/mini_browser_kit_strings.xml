@@ -21,12 +21,6 @@
     <string name="mini_watch_review_after_resume">Restore the mini browser and resume Watch to review this chat</string>
     <string name="mini_watch_open_unavailable">Claude could not open. Copy the attach code to paste it into a chat.</string>
     <string name="mini_watch_close_panel">Close Companion</string>
-    <string name="mini_companion_draft">Ask in Claude</string>
-    <string name="mini_companion_question">Your question</string>
-    <string name="mini_companion_include_link">Include page link</string>
-    <string name="mini_companion_open_draft">Open draft</string>
-    <string name="mini_companion_invalid_question">Enter a question without credentials</string>
-    <string name="mini_companion_draft_unavailable">Claude could not open</string>
     <string name="mini_drive_open">Let Claude drive</string>
     <string name="mini_drive_task">Describe the task</string>
     <string name="mini_drive_continue">Open full Drive</string>

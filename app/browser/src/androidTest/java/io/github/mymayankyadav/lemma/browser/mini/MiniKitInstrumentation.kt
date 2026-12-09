@@ -71,7 +71,6 @@ object MiniKitInstrumentation {
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
-            MiniCompanionDraftInstrumentation.run(instrumentation, activity, adapter, controller)
             MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
         } finally {
             ui(instrumentation, activity::finish)
