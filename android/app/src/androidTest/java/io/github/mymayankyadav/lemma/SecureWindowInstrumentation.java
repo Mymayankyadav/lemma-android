@@ -11,7 +11,6 @@ import android.view.WindowManager;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginHandle;
-import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -65,7 +64,8 @@ public final class SecureWindowInstrumentation extends Instrumentation {
             PluginHandle life = awaitLifeBridge(activity);
             JSObject capabilities = invokeLife(activity, life, "lifeCapabilities", new JSObject()).body();
             require(Boolean.TRUE.equals(capabilities.opt("ok")) && Boolean.TRUE.equals(capabilities.opt("enabled"))
-                    && capabilities.optInt("bridgeVersion") == 4, "The installed Life bridge must report enabled version 4");
+                    && capabilities.optInt("bridgeVersion") == 4,
+                "The installed Life bridge must support the v4 workspace handshake");
             JSObject invalid = invokeLife(activity, life, "confirmAppLock", new JSObject().put("authenticated", true)).body();
             require(invalid.length() == 1 && Boolean.FALSE.equals(invalid.opt("authenticated")),
                 "The installed app-lock method must refuse malformed requests");

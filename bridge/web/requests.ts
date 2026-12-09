@@ -1,5 +1,8 @@
 import {
   APPROVAL_DECISIONS,
+  BROWSER_PEEK_MODES,
+  BROWSER_PEEK_SIZES,
+  BROWSER_PEEK_SOURCES,
   BROWSER_PRESETS,
   BROWSER_SEARCH_MAX_LIMIT,
   BROWSER_SEARCH_MAX_QUERY_LENGTH,
@@ -30,6 +33,20 @@ const port: Parser = value => typeof value === 'number' && Number.isInteger(valu
   : invalid;
 const optional = (parser: Parser): Parser => value => value === undefined ? undefined : parser(value);
 const oneOf = (values: readonly (string | number)[]): Parser => value => values.find(member => member === value) ?? invalid;
+
+export function isBrowserPeekAddress(value: unknown): value is string {
+  if (typeof value !== 'string' || /[\u0000-\u0020\u007f\\]|%(?![\da-f]{2})/i.test(value)) return false;
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority || /[@%]/.test(authority)) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.hostname !== '' && parsed.port !== '0';
+  } catch {
+    return false;
+  }
+}
+
+const browserPeekAddress: Parser = value => isBrowserPeekAddress(value) ? value : invalid;
 
 function arrayOf(parser: Parser): Parser {
   return value => {
@@ -68,6 +85,10 @@ const apps = {apps: arrayOf(text)};
 const shapes = {
   lifeCapabilities: empty,
   browserOpen: {url: optional(text), site: optional(text)},
+  browserPeek: {url: browserPeekAddress, mode: oneOf(BROWSER_PEEK_MODES), from: oneOf(BROWSER_PEEK_SOURCES)},
+  browserPeekSet: {mode: oneOf(BROWSER_PEEK_MODES), size: optional(oneOf(BROWSER_PEEK_SIZES))},
+  browserPeekClose: empty,
+  browserPeekContext: empty,
   browserSearchLocal: {q: browserQuery, limit: browserLimit},
   browserSuggest: {q: browserQuery},
   browserSettingsOpen: empty,

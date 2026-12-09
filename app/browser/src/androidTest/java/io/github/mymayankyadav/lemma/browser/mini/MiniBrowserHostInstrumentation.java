@@ -1,0 +1,560 @@
+package io.github.mymayankyadav.lemma.browser.mini;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.content.res.Resources;
+import android.graphics.Rect;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.WebView;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.BrowserActivity;
+import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation;
+import io.github.mymayankyadav.lemma.browser.R;
+import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.mozilla.geckoview.BasicSelectionActionDelegate;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoView;
+
+/** Runs the real native layer and B39 against a local, no-network workspace document. */
+public final class MiniBrowserHostInstrumentation {
+    private static final String WORKSPACE_URL = "https://localhost/lemma/";
+    private static final String SELECTION_TEXT = "ReferenceExcerpt";
+    private static final String PAGE = """
+            <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Browser entry test</title>
+            <style>html, body { height:100%; margin:0 } body { display:grid; place-items:center; font:24px sans-serif }</style>
+            <p>ReferenceExcerpt</p>
+            """;
+    private static final String WORKSPACE = """
+            <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>A24 workspace</title>
+            <style>
+              :root { --v7-safe-bottom: 16px; }
+              .v7-pinned-dock { position: fixed; inset: auto 12px calc(12px + var(--v7-safe-bottom));
+                                border: 1px solid transparent; }
+              .v7-dock-row { height: 64px; display: flex; align-items: center; padding-inline: 4px; }
+              .v7-tabbar { flex: 1; min-width: 0; }
+              .v7-capture { box-sizing: border-box; flex: none; width: 48px; height: 48px; }
+              dialog { position: fixed; inset: 0; box-sizing: border-box; margin: 0; width: 100%; height: 100%;
+                       max-width: none; max-height: none; }
+              dialog button { position: absolute; top: 68%; left: 50%; transform: translate(-50%, -50%); min-height: 48px; }
+            </style>
+            <div class="keyboard-composer" hidden><form class="composer">
+              <textarea id="tutor-answer" inputmode="none" onfocus="document.title='Tutor composer focused'"></textarea>
+            </form></div>
+            <div class="v7-dock-fade" aria-hidden="true"></div>
+            <div class="v7-pinned-dock v7-dock" data-surface-role="S1" data-v7-layer="overlay"
+                 data-inset="page" data-v7-navigation="true" role="complementary" aria-label="App controls">
+              <div class="v7-dock-row">
+                <nav class="v7-tabbar" aria-label="Main navigation"><a href="/lemma/">Today</a></nav>
+                <button id="capture" class="v7-capture" type="button" aria-label="Capture" aria-haspopup="dialog"
+                        onclick="document.getElementById('approval').showModal()">Capture</button>
+              </div>
+            </div>
+            <dialog id="approval" class="v7-sheet v7-sheet-full" aria-labelledby="approval-title"
+                    data-v7-layer="overlay" data-surface-role="S3">
+              <h2 id="approval-title">Approve this site?</h2>
+              <button id="approve" onclick="this.closest('dialog').close(); document.title='Approval tapped'">Approve</button>
+            </dialog>
+            <dialog id="payment" class="v7-sheet" aria-labelledby="payment-title"
+                    data-v7-layer="overlay" data-surface-role="S5">
+              <h2 id="payment-title">Review payment</h2>
+              <button id="cancel" onclick="this.closest('dialog').close(); document.title='Payment canceled'">Cancel</button>
+            </dialog>
+            """;
+
+    private MiniBrowserHostInstrumentation() {}
+
+    public static boolean run(Instrumentation instrumentation) throws Exception {
+        try {
+            Class.forName("org.lemma.browser.shell.mini.MiniBrowserView");
+        } catch (ClassNotFoundException pinnedKitWithoutMini) {
+            return false;
+        }
+        MiniWatchAssetsInstrumentation.verify(instrumentation.getTargetContext().getAssets());
+        try (var server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            var requests = new Thread(() -> BrowserEntryInstrumentation.serveFixture(server, PAGE), "mini-browser-host-fixture");
+            requests.setDaemon(true);
+            requests.start();
+            exercise(instrumentation, "http://127.0.0.1:" + server.getLocalPort() + "/mini-host");
+        }
+        return true;
+    }
+
+    private static void exercise(Instrumentation instrumentation, String pageUrl) throws Exception {
+        var intent = new Intent(instrumentation.getTargetContext(), FixtureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var fixture = (FixtureActivity) instrumentation.startActivitySync(intent);
+        try {
+            await(instrumentation, () -> fixture.layer != null && fixture.hasWindowFocus(), "The browser host was not installed");
+            var state = new AtomicReference<JSONObject>();
+            var page = new JSONObject().put("url", pageUrl).put("mode", "float").put("from", "tutor");
+            JSONObject opened = ui(instrumentation, () -> {
+                fixture.layer.setStateListener(state::set);
+                var result = new AtomicReference<JSONObject>();
+                fixture.layer.peek(page, result::set);
+                return result.get();
+            });
+            require(opened.optBoolean("shown"), "The real Personal MiniBrowserView declined the fixture page");
+            String tabId = opened.getString("tabId");
+            await(instrumentation, () -> miniCard(fixture) != null && !state.get().optBoolean("loading")
+                    && "Browser entry test".equals(state.get().optString("title")),
+                    "The floating B39 browser did not render the loopback page");
+            assertOwnerContext(instrumentation, fixture, state, pageUrl);
+            assertCaptureAndWebSheets(instrumentation, fixture, state, tabId);
+            assertNativeSheet(instrumentation, fixture);
+            assertAskTutor(instrumentation, fixture, "/p/example/tutor?from=mini");
+            assertRealWebViewDocking(instrumentation, fixture, state, tabId);
+            require(tabId.equals(state.get().optString("tabId")), "The workspace layout changed the active Personal tab");
+        } finally {
+            instrumentation.runOnMainSync(fixture::finish);
+            instrumentation.waitForIdleSync();
+        }
+    }
+
+    private static void assertOwnerContext(Instrumentation instrumentation, FixtureActivity fixture,
+                                           AtomicReference<JSONObject> state, String pageUrl) {
+        GeckoView gecko = ui(instrumentation, () -> visibleGecko(fixture.content));
+        require(gecko != null && gecko.getSession() != null, "The fixture page has no visible GeckoView session");
+        selectGeckoText(instrumentation, gecko);
+        require("consent_required".equals(context(instrumentation, fixture).optString("error")),
+                "A workspace call shared page context without an Owner tap");
+        require(!state.get().has("selection"), "The browser state event delivered selected text");
+        var destination = new AtomicReference<String>();
+        instrumentation.runOnMainSync(() -> fixture.layer.setContextReadyListener(destination::set));
+        openOwnerOptions(instrumentation, fixture);
+        Rect send = awaitMenuItem(instrumentation, "Send to tutor");
+        require(destination.get() == null && "consent_required".equals(context(instrumentation, fixture).optString("error")),
+                "Opening the Options menu granted consent without the Send tap");
+        tap(instrumentation, send.centerX(), send.centerY());
+        await(instrumentation, () -> "tutor".equals(destination.get()), "The native Send menu did not authorize Tutor context");
+        JSONObject authorized = context(instrumentation, fixture);
+        require(authorized.optBoolean("ok") && pageUrl.equals(authorized.optString("url"))
+                && "Browser entry test".equals(authorized.optString("title"))
+                && SELECTION_TEXT.equals(authorized.optString("selection")),
+                "The explicit Send tap did not authorize the selected Gecko text and page");
+        require("consent_required".equals(context(instrumentation, fixture).optString("error")),
+                "The explicit Send tap authorized more than one context call");
+
+        selectGeckoText(instrumentation, gecko);
+        sendContext(instrumentation, fixture, destination, "Send to notes", "notes");
+        String nextPage = pageUrl + "?after-selection";
+        instrumentation.runOnMainSync(() -> gecko.getSession().loadUri(nextPage));
+        await(instrumentation, () -> nextPage.equals(state.get().optString("url")) && !state.get().optBoolean("loading"),
+                "The browser did not load the next document in the same tab");
+        require("consent_required".equals(context(instrumentation, fixture).optString("error")),
+                "A grant for selected text survived browser navigation");
+        sendContext(instrumentation, fixture, destination, "Send to tutor", "tutor");
+        JSONObject navigated = context(instrumentation, fixture);
+        require(navigated.optBoolean("ok") && nextPage.equals(navigated.optString("url")) && !navigated.has("selection"),
+                "An earlier Gecko selection followed a new document under a fresh Send tap");
+    }
+
+    private static void selectGeckoText(Instrumentation instrumentation, GeckoView gecko) {
+        float[] center = ui(instrumentation, () -> {
+            int[] location = new int[2];
+            gecko.getLocationOnScreen(location);
+            return new float[]{location[0] + gecko.getWidth() * gecko.getScaleX() / 2,
+                    location[1] + gecko.getHeight() * gecko.getScaleY() / 2};
+        });
+        long down = SystemClock.uptimeMillis();
+        pointer(instrumentation, down, MotionEvent.ACTION_DOWN, center[0], center[1]);
+        SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 250L);
+        pointer(instrumentation, down, MotionEvent.ACTION_UP, center[0], center[1]);
+        await(instrumentation, () -> {
+            if (!(gecko.getSession().getSelectionActionDelegate() instanceof BasicSelectionActionDelegate delegate)) return false;
+            var selection = delegate.getSelection();
+            return selection != null && SELECTION_TEXT.equals(selection.text);
+        }, "The native touch did not make a real text selection in Gecko");
+    }
+
+    private static GeckoView visibleGecko(View view) {
+        if (!view.isShown()) return null;
+        if (view instanceof GeckoView gecko && gecko.getWidth() > 0 && gecko.getHeight() > 0) return gecko;
+        if (view instanceof ViewGroup group) {
+            for (int index = 0; index < group.getChildCount(); index++) {
+                var found = visibleGecko(group.getChildAt(index));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void openOwnerOptions(Instrumentation instrumentation, FixtureActivity fixture) {
+        Rect options = ui(instrumentation, () -> screenBounds(((MiniBrowserWorkspace) fixture.web.getParent()).options()));
+        require(!options.isEmpty(), "The mini browser owner menu was not placed");
+        tap(instrumentation, options.centerX(), options.centerY());
+    }
+
+    private static void sendContext(Instrumentation instrumentation, FixtureActivity fixture,
+                                    AtomicReference<String> destination, String label, String expected) {
+        destination.set(null);
+        openOwnerOptions(instrumentation, fixture);
+        Rect send = awaitMenuItem(instrumentation, label);
+        tap(instrumentation, send.centerX(), send.centerY());
+        await(instrumentation, () -> expected.equals(destination.get()), "The native " + label + " did not authorize context");
+    }
+
+    private static JSONObject context(Instrumentation instrumentation, FixtureActivity fixture) {
+        return ui(instrumentation, () -> {
+            var result = new AtomicReference<JSONObject>();
+            fixture.layer.context(result::set);
+            return result.get();
+        });
+    }
+
+    private static void assertCaptureAndWebSheets(Instrumentation instrumentation, FixtureActivity fixture,
+                                                  AtomicReference<JSONObject> state, String tabId) throws Exception {
+        int[] capture = buttonCenter(instrumentation, fixture, "capture");
+        Rect browser = ui(instrumentation, () -> screenBounds(miniCard(fixture)));
+        require(!browser.contains(capture[0], capture[1]), "The browser overlaps the workspace Capture control");
+        tap(instrumentation, capture[0], capture[1]);
+        await(instrumentation, () -> miniCard(fixture) == null, "The workspace's approval did not hide the browser");
+        require("true".equals(js(instrumentation, fixture, "document.getElementById('approval').open")),
+                "The Capture touch did not reach the visible workspace approval");
+        int[] approval = buttonCenter(instrumentation, fixture, "approve");
+        require(browser.contains(approval[0], approval[1]), "The approval fixture did not intersect the floating browser's prior frame");
+        tap(instrumentation, approval[0], approval[1]);
+        await(instrumentation, () -> miniCard(fixture) != null, "The browser did not reappear when approval closed");
+        require("\"Approval tapped\"".equals(js(instrumentation, fixture, "document.title")), "The approval did not receive its tap");
+
+        js(instrumentation, fixture, "document.getElementById('payment').showModal()");
+        await(instrumentation, () -> miniCard(fixture) == null, "The payment sheet did not take priority over the browser");
+        int[] cancel = buttonCenter(instrumentation, fixture, "cancel");
+        tap(instrumentation, cancel[0], cancel[1]);
+        await(instrumentation, () -> miniCard(fixture) != null, "The browser did not reappear when the payment closed");
+        require("\"Payment canceled\"".equals(js(instrumentation, fixture, "document.title")), "The payment sheet did not receive its tap");
+        require(tabId.equals(state.get().optString("tabId")), "A temporary sheet replaced the selected browser session");
+    }
+
+    private static void assertNativeSheet(Instrumentation instrumentation, FixtureActivity fixture) {
+        SiteAccessApprovalSheet sheet = ui(instrumentation, () -> {
+            var approval = new SiteAccessApprovalSheet(fixture.content, fixture.layer::setWorkspaceObscured);
+            approval.show("https://example.invalid", "A24 native approval", () -> true, ignored -> new CompletableFuture<>());
+            return approval;
+        });
+        await(instrumentation, () -> miniCard(fixture) == null && textShown(fixture.content, "A24 native approval"),
+                "The native approval was not visible above the mini browser");
+        require(ui(instrumentation, sheet::dismiss), "The native approval did not dismiss");
+        await(instrumentation, () -> miniCard(fixture) != null, "The mini browser did not reappear after the native approval");
+    }
+
+    private static void assertRealWebViewDocking(Instrumentation instrumentation, FixtureActivity fixture,
+                                                AtomicReference<JSONObject> state, String tabId) throws Exception {
+        int fullWidth = ui(instrumentation, fixture.web::getWidth);
+        int fullHeight = ui(instrumentation, fixture.web::getHeight);
+        var request = new JSONObject().put("mode", "dock").put("size", "medium");
+        dock(instrumentation, fixture, request, fullWidth, fullHeight);
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_ESCAPE);
+        await(instrumentation, () -> "bubble".equals(state.get().optString("mode")) && fixture.web.getWidth() == fullWidth
+                && fixture.web.getHeight() == fullHeight, "Escape did not restore the workspace allocation");
+
+        dock(instrumentation, fixture, request, fullWidth, fullHeight);
+        assertAskTutor(instrumentation, fixture, "/p/example/cp/first/tutor");
+        assertDockedControls(instrumentation, fixture, state, tabId);
+    }
+
+    private static void assertAskTutor(Instrumentation instrumentation, FixtureActivity fixture, String route) throws Exception {
+        js(instrumentation, fixture, "document.title='A24 workspace';"
+                + "document.querySelector('.keyboard-composer').hidden=false;location.hash=" + JSONObject.quote(route));
+        await(instrumentation, () -> fixture.layer.canFocusTutor() && find(fixture.content, "Ask") != null,
+                "The native Tutor option was unavailable on " + route);
+        Rect ask = ui(instrumentation, () -> screenBounds(find(fixture.content, "Ask")));
+        tap(instrumentation, ask.centerX(), ask.centerY());
+        awaitMenuItem(instrumentation, "Ask Claude about this page");
+        Rect tutor = awaitMenuItem(instrumentation, "Ask the tutor here");
+        tap(instrumentation, tutor.centerX(), tutor.centerY());
+        await(instrumentation, () -> "Tutor composer focused".equals(fixture.web.getTitle()),
+                "The Tutor menu tap did not focus the workspace composer on " + route);
+        require("true".equals(js(instrumentation, fixture, "document.activeElement.id==='tutor-answer'")),
+                "The Tutor choice did not leave the real workspace field focused");
+        js(instrumentation, fixture, "document.activeElement.blur();document.querySelector('.keyboard-composer').hidden=true");
+    }
+
+    private static void dock(Instrumentation instrumentation, FixtureActivity fixture, JSONObject request,
+                             int fullWidth, int fullHeight) {
+        instrumentation.runOnMainSync(() -> fixture.layer.set(request, result -> require(result.optBoolean("ok"), "Docking failed")));
+        await(instrumentation, () -> {
+            if ("dock-bottom".equals(fixture.layer.workspaceLayout())) return fixture.web.getHeight() < fullHeight;
+            if ("dock-side".equals(fixture.layer.workspaceLayout())) return fixture.web.getWidth() < fullWidth;
+            return false;
+        }, "Docking did not resize the native WebView frame");
+    }
+
+    private static void assertDockedControls(Instrumentation instrumentation, FixtureActivity fixture,
+                                             AtomicReference<JSONObject> state, String tabId) throws Exception {
+        String layout = ui(instrumentation, fixture.layer::workspaceLayout);
+        Rect capture = buttonBounds(instrumentation, fixture, "capture");
+        await(instrumentation, () -> {
+            var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
+            return options.isShown() && options.getWidth() > 0 && visibleGecko(fixture.content) != null
+                    && !Rect.intersects(screenBounds(options), capture);
+        }, "The docked Options button did not move clear of Capture");
+        if ("dock-bottom".equals(layout)) {
+            Rect card = ui(instrumentation, () -> screenBounds(miniCard(fixture)));
+            float density = ui(instrumentation, () -> fixture.getResources().getDisplayMetrics().density);
+            int target = Math.round(48 * density);
+            int gap = Math.round(4 * density);
+            var preferred = new Rect(card.right - target, card.top - gap - target, card.right, card.top - gap);
+            require(Rect.intersects(preferred, capture), "The phone fixture did not reproduce the Core Capture overlap");
+        }
+
+        Rect allocation = ui(instrumentation, () -> screenBounds(fixture.web));
+        GeckoSession original = ui(instrumentation, () -> visibleGecko(fixture.content).getSession());
+        require(original != null && original.isOpen(), "The docked browser has no live Gecko session");
+        String pageUrl = state.get().optString("url");
+        var destination = new AtomicReference<String>();
+        instrumentation.runOnMainSync(() -> fixture.layer.setContextReadyListener(destination::set));
+        for (String target : new String[]{"tutor", "notes"}) {
+            sendContext(instrumentation, fixture, destination, "Send to " + target, target);
+            JSONObject shared = context(instrumentation, fixture);
+            require(shared.optBoolean("ok") && pageUrl.equals(shared.optString("url")), "Docked Send to " + target + " lost the active page");
+            require(ui(instrumentation, () -> layout.equals(fixture.layer.workspaceLayout()) && allocation.equals(screenBounds(fixture.web))),
+                    "Docked Send to " + target + " changed the workspace allocation");
+        }
+
+        tap(instrumentation, capture.centerX(), capture.centerY());
+        await(instrumentation, () -> miniCard(fixture) == null, "The docked Capture tap did not open its approval sheet");
+        require("true".equals(js(instrumentation, fixture, "document.getElementById('approval').open")),
+                "The docked Options button intercepted the Capture tap");
+        Rect approve = buttonBounds(instrumentation, fixture, "approve");
+        tap(instrumentation, approve.centerX(), approve.centerY());
+        await(instrumentation, () -> {
+            GeckoView returned = visibleGecko(fixture.content);
+            return returned != null && returned.getSession() == original && layout.equals(fixture.layer.workspaceLayout())
+                    && allocation.equals(screenBounds(fixture.web)) && tabId.equals(state.get().optString("tabId"));
+        }, "Dismissing the Capture sheet did not restore the same docked session and workspace allocation");
+        openDockedInSeparateWindow(instrumentation, fixture, state, tabId, original);
+    }
+
+    private static void openDockedInSeparateWindow(Instrumentation instrumentation, FixtureActivity fixture,
+                                                    AtomicReference<JSONObject> state, String tabId, GeckoSession original) {
+        await(instrumentation, () -> {
+            var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
+            return options.isShown() && options.getWidth() > 0;
+        }, "Docked Options did not reappear after Capture");
+        var monitor = instrumentation.addMonitor(BrowserActivity.class.getName(), null, false);
+        Activity launched = null;
+        try {
+            openOwnerOptions(instrumentation, fixture);
+            Rect action = awaitMenuItem(instrumentation, "Open in a separate window");
+            tap(instrumentation, action.centerX(), action.centerY());
+            launched = monitor.waitForActivityWithTimeout(12_000);
+            require(launched instanceof BrowserActivity, "The separate-window action did not launch the full BrowserActivity");
+            Activity full = launched;
+            int flags = ui(instrumentation, () -> fixture.browserLaunch == null ? 0 : fixture.browserLaunch.getFlags());
+            int required = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT;
+            require((flags & required) == required, "The docked separate-window action omitted Android's adjacent launch flags");
+            await(instrumentation, () -> {
+                View content = full.findViewById(android.R.id.content);
+                if (content == null) return false;
+                GeckoView gecko = visibleGecko(content);
+                JSONObject selected = state.get();
+                return gecko != null && gecko.getSession() == original && original.isOpen()
+                        && "full".equals(selected.optString("mode")) && tabId.equals(selected.optString("tabId"));
+            }, "The full browser did not render the same live session transferred from the dock");
+        } finally {
+            instrumentation.removeMonitor(monitor);
+            if (launched != null) instrumentation.runOnMainSync(launched::finish);
+        }
+    }
+
+    private static View miniCard(FixtureActivity fixture) { return find(fixture.content, "Mini browser"); }
+
+    private static View find(View root, String description) {
+        if (root.isShown() && root.getWidth() > 0 && description.contentEquals(root.getContentDescription() == null
+                ? "" : root.getContentDescription())) return root;
+        if (root instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = find(group.getChildAt(i), description);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static boolean textShown(View root, String text) {
+        if (root instanceof TextView label && root.isShown() && text.contentEquals(label.getText())) return true;
+        if (root instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) if (textShown(group.getChildAt(i), text)) return true;
+        }
+        return false;
+    }
+
+    private static Rect screenBounds(View view) {
+        int[] location = new int[2];
+        view.getLocationOnScreen(location);
+        return new Rect(location[0], location[1], location[0] + view.getWidth(), location[1] + view.getHeight());
+    }
+
+    private static int[] buttonCenter(Instrumentation instrumentation, FixtureActivity fixture, String id) throws Exception {
+        Rect bounds = buttonBounds(instrumentation, fixture, id);
+        return new int[]{bounds.centerX(), bounds.centerY()};
+    }
+
+    private static Rect buttonBounds(Instrumentation instrumentation, FixtureActivity fixture, String id) throws Exception {
+        var position = new JSONArray(js(instrumentation, fixture, "(() => { const r=document.getElementById('" + id
+                + "').getBoundingClientRect(); return [r.left/innerWidth,r.top/innerHeight,r.right/innerWidth,r.bottom/innerHeight]; })()"));
+        Rect workspace = ui(instrumentation, () -> screenBounds(fixture.web));
+        return new Rect(workspace.left + (int) Math.floor(position.getDouble(0) * workspace.width()),
+                workspace.top + (int) Math.floor(position.getDouble(1) * workspace.height()),
+                workspace.left + (int) Math.ceil(position.getDouble(2) * workspace.width()),
+                workspace.top + (int) Math.ceil(position.getDouble(3) * workspace.height()));
+    }
+
+    private static Rect awaitMenuItem(Instrumentation instrumentation, String label) {
+        var automation = instrumentation.getUiAutomation();
+        long deadline = SystemClock.uptimeMillis() + 5_000;
+        while (SystemClock.uptimeMillis() < deadline) {
+            var root = automation.getRootInActiveWindow();
+            if (root != null) {
+                for (var node : root.findAccessibilityNodeInfosByText(label)) {
+                    if (label.contentEquals(node.getText() == null ? "" : node.getText())) {
+                        var bounds = new Rect();
+                        node.getBoundsInScreen(bounds);
+                        if (!bounds.isEmpty()) return bounds;
+                    }
+                }
+            }
+            SystemClock.sleep(50);
+        }
+        throw new AssertionError("Could not find the native owner menu item " + label);
+    }
+
+    private static void tap(Instrumentation instrumentation, float x, float y) {
+        long down = SystemClock.uptimeMillis();
+        pointer(instrumentation, down, MotionEvent.ACTION_DOWN, x, y);
+        pointer(instrumentation, down, MotionEvent.ACTION_UP, x, y);
+    }
+
+    private static void pointer(Instrumentation instrumentation, long down, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        instrumentation.sendPointerSync(event);
+        event.recycle();
+    }
+
+    private static String js(Instrumentation instrumentation, FixtureActivity fixture, String script) throws Exception {
+        var response = new CompletableFuture<String>();
+        instrumentation.runOnMainSync(() -> fixture.web.evaluateJavascript(script, response::complete));
+        return response.get(5, TimeUnit.SECONDS);
+    }
+
+    private static void await(Instrumentation instrumentation, BooleanSupplier condition, String message) {
+        long deadline = SystemClock.uptimeMillis() + 12_000;
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (ui(instrumentation, condition::getAsBoolean)) return;
+            SystemClock.sleep(50);
+        }
+        throw new AssertionError(message);
+    }
+
+    private static <T> T ui(Instrumentation instrumentation, Supplier<T> supplier) {
+        var result = new AtomicReference<T>();
+        instrumentation.runOnMainSync(() -> result.set(supplier.get()));
+        return result.get();
+    }
+
+    private static void require(boolean condition, String message) { if (!condition) throw new AssertionError(message); }
+
+    public static final class FixtureActivity extends Activity {
+        private Resources flagged;
+        FrameLayout content;
+        WebView web;
+        MiniBrowserLayer layer;
+        Intent browserLaunch;
+        boolean resumed;
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public Resources getResources() {
+            if (flagged == null) {
+                Resources base = super.getResources();
+                flagged = new Resources(base.getAssets(), base.getDisplayMetrics(), base.getConfiguration()) {
+                    @Override public boolean getBoolean(int id) {
+                        return id == R.bool.lemma_mini_browser_enabled || super.getBoolean(id);
+                    }
+                };
+            }
+            return flagged;
+        }
+
+        @Override
+        public void onCreate(Bundle saved) {
+            super.onCreate(saved);
+            getSharedPreferences(MiniBrowserLayer.SETTINGS, MODE_PRIVATE).edit().clear().apply();
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            content = new FrameLayout(this);
+            web = new WebView(this);
+            web.getSettings().setJavaScriptEnabled(true);
+            content.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            setContentView(content);
+            web.loadDataWithBaseURL(WORKSPACE_URL, WORKSPACE, "text/html", "UTF-8", WORKSPACE_URL);
+            MiniBrowserKitAdapter.prepare(this, ready -> {
+                if (!ready || isFinishing() || isDestroyed()) return;
+                layer = MiniBrowserLayer.install(this, web, true);
+                if (layer != null && resumed) layer.onResume();
+            });
+        }
+
+        @Override
+        public void onResume() {
+            super.onResume();
+            resumed = true;
+            if (layer != null) layer.onResume();
+        }
+
+        @Override
+        public void onPause() {
+            resumed = false;
+            if (layer != null) layer.onPause();
+            super.onPause();
+        }
+
+        @Override
+        public void onWindowFocusChanged(boolean focused) {
+            super.onWindowFocusChanged(focused);
+            if (layer != null) layer.onWindowFocusChanged(focused);
+        }
+
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent event) {
+            return layer != null && layer.handleKeyEvent(event) || super.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public void startActivity(Intent intent) {
+            if (intent.getComponent() != null && BrowserActivity.class.getName().equals(intent.getComponent().getClassName())) {
+                browserLaunch = new Intent(intent);
+            }
+            super.startActivity(intent);
+        }
+
+        @Override
+        public void onDestroy() {
+            if (layer != null) layer.close();
+            content.removeView(web);
+            web.destroy();
+            getSharedPreferences(MiniBrowserLayer.SETTINGS, MODE_PRIVATE).edit().clear().apply();
+            super.onDestroy();
+        }
+    }
+}

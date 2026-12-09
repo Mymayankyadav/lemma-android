@@ -103,7 +103,7 @@ public final class LifeBridgeContractTest {
 
     @Test
     public void capacitorDiscoversTheSamePromisesInTheInstalledAndHostBackedLifePlugins() throws Exception {
-        assertEquals(4, LifeBridgeFacade.BRIDGE_VERSION);
+        assertEquals(5, LifeBridgeFacade.BRIDGE_VERSION);
         assertEquals(LifeBridgeFacade.BRIDGE_VERSION, LifeBridge.BRIDGE_VERSION);
         // Index the public methods with Capacitor without starting a native activity.
         var indexMethods = PluginHandle.class.getDeclaredConstructor(Class.class, Bridge.class);
@@ -111,7 +111,8 @@ public final class LifeBridgeContractTest {
         String headerMarker = "\nwindow.Capacitor.PluginHeaders = ";
         Set<String> expected = new HashSet<>();
         for (LifeBridge.Method method : LifeBridge.Method.values()) expected.add(method.wireName());
-        expected.addAll(List.of("siteAccessList", "siteAccessRevoke"));
+        expected.addAll(List.of("siteAccessList", "siteAccessRevoke", "browserPeek", "browserPeekSet",
+            "browserPeekClose", "browserPeekContext"));
         for (var plugin : List.of(LifeBridgeFacade.class, LifeBridgePlugin.class)) {
             PluginHandle handle = indexMethods.newInstance(plugin, null);
             String script = JSExport.getPluginJS(List.of(handle));

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mini_host_options">Mini browser options</string>
+    <string name="mini_host_send_tutor">Send to tutor</string>
+    <string name="mini_host_send_notes">Send to notes</string>
+    <string name="mini_host_open_adjacent">Open in a separate window</string>
+    <string name="mini_host_start_watch">Watch with Claude</string>
+    <string name="mini_host_resume_watch">Resume Watch</string>
+</resources>

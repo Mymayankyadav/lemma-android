@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import {runInNewContext} from 'node:vm';
 import {
+  BROWSER_PEEK_CONTEXT_READY_EVENT,
+  BROWSER_PEEK_LAYOUT_PROPERTY,
+  BROWSER_PEEK_LAYOUTS,
+  BROWSER_PEEK_METHODS,
+  BROWSER_PEEK_MODES,
+  BROWSER_PEEK_SIZES,
+  BROWSER_PEEK_SOURCES,
+  BROWSER_PEEK_STATE_EVENT,
   BROWSER_SEARCH_MAX_LIMIT,
   BROWSER_SEARCH_MAX_QUERY_LENGTH,
   LIFE_BRIDGE_VERSION,
@@ -11,9 +20,9 @@ import {
 import {extendPlatformPort} from './port.ts';
 import {LIFE_METHODS} from './requests.ts';
 
-const a9Fixtures = JSON.parse(readFileSync(new URL('../contract/fixtures.json', import.meta.url), 'utf8'));
+const {cases: lifeCases, miniBrowser} = JSON.parse(readFileSync(new URL('../contract/fixtures.json', import.meta.url), 'utf8'));
 const a23Fixtures = JSON.parse(readFileSync(new URL('../contract/a23-search.json', import.meta.url), 'utf8'));
-const fixtures = [...a9Fixtures.cases, ...a23Fixtures.cases];
+const fixtures = [...lifeCases, ...a23Fixtures.cases, ...miniBrowser.cases];
 const unsupported = {ok: false, error: 'unsupported'};
 const invalidRequest = {ok: false, error: 'invalid_request'};
 const unavailable = {ok: false, error: 'unavailable'};
@@ -44,13 +53,13 @@ const sessionException = {
   signatureBase64,
 };
 
-function capabilityResponse(overrides = {}) {
+function capabilityResponse(overrides = {}, miniBrowserAvailable = false) {
   return {
     ok: true,
     bridgeVersion: LIFE_BRIDGE_VERSION,
     enabled: true,
     capabilities: Object.fromEntries(LIFE_CAPABILITIES.map(name =>
-      [name, {available: false, permission: 'not-needed'}],
+      [name, {available: name === 'miniBrowser' && miniBrowserAvailable, permission: 'not-needed'}],
     )),
     ...overrides,
   };
@@ -61,7 +70,7 @@ function createHost(reply = method => method === 'lifeCapabilities' ? capability
   const methods = LIFE_METHODS.map(name => ({name, rtype: 'promise'}));
   const host = {
     location: {origin: 'https://localhost', pathname: '/lemma/settings'},
-    androidBridge: {postMessage() {}},
+    androidBridge: {postMessage() {}, addEventListener() {}, removeEventListener() {}},
     Capacitor: {
       isNativePlatform: () => true,
       getPlatform: () => 'android',
@@ -99,9 +108,9 @@ function createCore() {
   };
 }
 
-test('the web facade forwards all 35 declared methods and consumes the shared wire fixtures', async t => {
-  assert.equal(LIFE_METHODS.length, 35);
-  assert.equal(a23Fixtures.bridgeVersion, LIFE_BRIDGE_VERSION);
+test('the web facade forwards all 39 declared methods and consumes the shared wire fixtures', async t => {
+  assert.equal(LIFE_METHODS.length, 39);
+  assert.equal(a23Fixtures.bridgeVersion, miniBrowser.capabilityRequests.compatibleVersion);
   assert.equal(a23Fixtures.plugin, LIFE_PLUGIN_NAME);
   assert.equal(a23Fixtures.methods.browserSearchLocal.maxLimit, BROWSER_SEARCH_MAX_LIMIT);
   assert.equal(a23Fixtures.methods.browserSearchLocal.maxQueryLength, BROWSER_SEARCH_MAX_QUERY_LENGTH);
@@ -110,16 +119,20 @@ test('the web facade forwards all 35 declared methods and consumes the shared wi
   for (const fixture of fixtures) {
     await t.test(fixture.name, async () => {
       const request = fixture.request ?? {};
+      const miniBrowserAvailable = BROWSER_PEEK_METHODS.includes(fixture.method) && fixture.scenario !== 'mini_browser_disabled';
       const {host, calls} = createHost(method => {
         if (method === 'lifeCapabilities' && fixture.method !== method) {
-          return capabilityResponse({enabled: fixture.scenario !== 'disabled'});
+          return capabilityResponse({enabled: fixture.scenario !== 'disabled'}, miniBrowserAvailable);
         }
-        return fixture.result;
+        return fixture.method === 'lifeCapabilities' && fixture.result.ok
+          ? {...fixture.result, bridgeVersion: LIFE_BRIDGE_VERSION} : fixture.result;
       });
       await withWindow(host, async () => {
         const port = extendPlatformPort(createCore(), nativeOptions);
         const result = await port.life[fixture.method](request);
-        assert.deepEqual(result, fixture.result);
+        const expectedResult = fixture.method === 'lifeCapabilities' && fixture.result.ok
+          ? {...fixture.result, bridgeVersion: LIFE_BRIDGE_VERSION} : fixture.result;
+        assert.deepEqual(result, expectedResult);
         // The web edge rejects malformed JSON before a phone call. The native suite
         // exercises the same malformed cases against the platform boundary directly.
         if (fixture.scenario === 'invalid_security_request') {
@@ -127,8 +140,8 @@ test('the web facade forwards all 35 declared methods and consumes the shared wi
           return;
         }
         if (result.ok === false && result.error === 'invalid_request' && calls.length === 0) return;
-        const expected = [{method: 'lifeCapabilities', request: {}}];
-        if (fixture.method !== 'lifeCapabilities' && fixture.scenario !== 'disabled') {
+        const expected = [{method: 'lifeCapabilities', request: {bridgeVersion: LIFE_BRIDGE_VERSION}}];
+        if (fixture.method !== 'lifeCapabilities' && !['disabled', 'mini_browser_disabled'].includes(fixture.scenario)) {
           expected.push({method: fixture.method, request});
         }
         assert.deepEqual(calls, expected);
@@ -144,7 +157,7 @@ test('the extension preserves Core version, discovery and receiver-bound methods
   assert.equal(port.discover(), core.capabilities);
   assert.equal(await port.native(), core.plugin);
   assert.equal(await (await port.native()).timerClear(), 'legacy');
-  assert.deepEqual(Object.keys(port.life), LIFE_METHODS);
+  assert.deepEqual(Object.keys(port.life), [...LIFE_METHODS, 'supports']);
 });
 
 test('Life is off by default and the web, iPad, foreign origin and subframes stay unbound', async () => {
@@ -192,8 +205,8 @@ test('the adapter requires one registered promise header for the plugin and the 
   });
 });
 
-test('only the exact enabled v4 handshake dispatches a Life operation', async () => {
-  for (const value of [1, 2, 3, 5, '4', null]) {
+test('only the exact enabled v5 handshake dispatches a Life operation', async () => {
+  for (const value of [1, 2, 3, 4, 6, '5', null]) {
     const {host, calls} = createHost(() => capabilityResponse({bridgeVersion: value}));
     await withWindow(host, async () => {
       const {life} = extendPlatformPort(createCore(), nativeOptions);
@@ -209,6 +222,129 @@ test('only the exact enabled v4 handshake dispatches a Life operation', async ()
       assert.deepEqual(calls.map(call => call.method), ['lifeCapabilities']);
     });
   }
+});
+
+test('mini-browser discovery requires the Canary capability, framed transport and registered promise', async () => {
+  const request = {url: 'https://example.invalid/reference', mode: 'dock', from: 'tutor'};
+  const opened = {ok: true, shown: true, tabId: 'tab-fixture'};
+  for (const available of [false, true]) {
+    const {host, calls, methods} = createHost(method => method === 'lifeCapabilities'
+      ? capabilityResponse({}, available) : opened);
+    await withWindow(host, async () => {
+      const {life} = extendPlatformPort(createCore(), nativeOptions);
+      assert.equal(await life.supports('browserPeek'), available);
+      assert.deepEqual(await life.browserPeek(request), available ? opened : unsupported);
+      assert.deepEqual(calls.map(call => call.method), available
+        ? ['lifeCapabilities', 'lifeCapabilities', 'browserPeek'] : ['lifeCapabilities', 'lifeCapabilities']);
+      methods.splice(methods.findIndex(entry => entry.name === 'browserPeek'), 1);
+      assert.equal(await life.supports('browserPeek'), false);
+      assert.deepEqual(await life.browserPeek(request), unsupported);
+      methods.push({name: 'browserPeek', rtype: 'promise'});
+      delete host.androidBridge.addEventListener;
+      assert.equal(await life.supports('browserPeek'), false);
+      assert.deepEqual(await life.browserPeekContext(), unsupported);
+    });
+    assert.equal(calls.filter(call => call.method === 'browserPeek').length, Number(available));
+    assert.equal(calls.some(call => call.method === 'browserPeekContext'), false);
+  }
+});
+
+test('context failures expose only the refusal and replies cannot outlive the workspace owner or origin', async () => {
+  const page = {title: 'A quoted title', url: 'https://example.invalid/reference', selection: 'Reference excerpt'};
+  const refused = {ok: false, error: 'consent_required'};
+  for (const [response, expected] of [
+    [{...refused, ...page}, refused],
+    [{ok: true, ...page, rawPage: 'extra data'}, unavailable],
+    [{ok: true, ...page, selection: null}, unavailable],
+    [{ok: true, ...page, url: 'file:///independent-fixture.html'}, unavailable],
+  ]) {
+    const {host} = createHost(method => method === 'lifeCapabilities' ? capabilityResponse({}, true) : response);
+    await withWindow(host, async () => {
+      const {life} = extendPlatformPort(createCore(), nativeOptions);
+      assert.deepEqual(await life.browserPeekContext(), expected);
+    });
+  }
+
+  let ownerSession = 'fixture-first-owner';
+  const {host} = createHost(method => {
+    if (method === 'lifeCapabilities') return capabilityResponse({}, true);
+    ownerSession = 'fixture-other-owner';
+    return {ok: true, ...page};
+  });
+  await withWindow(host, async () => {
+    const {life} = extendPlatformPort(createCore(), {...nativeOptions, ownerSession: () => ownerSession});
+    assert.deepEqual(await life.browserPeekContext(), {ok: false, error: 'state_changed'});
+    const send = host.Capacitor.nativePromise;
+    host.Capacitor.nativePromise = async function (plugin, method, request) {
+      const result = await send.call(this, plugin, method, request);
+      if (method === 'browserPeekContext') host.location.origin = 'https://foreign.example';
+      return result;
+    };
+    assert.deepEqual(await life.browserPeekContext(), unsupported);
+  });
+});
+
+test('native event script emits fixture details, applies dock CSS before dispatch, and refuses foreign frames', () => {
+  assert.equal(miniBrowser.bridgeVersion, LIFE_BRIDGE_VERSION);
+  assert.deepEqual(miniBrowser.capabilityRequests, {
+    current: {bridgeVersion: LIFE_BRIDGE_VERSION}, compatible: {}, compatibleVersion: 4,
+  });
+  assert.deepEqual(miniBrowser.modes, BROWSER_PEEK_MODES);
+  assert.deepEqual(miniBrowser.sources, BROWSER_PEEK_SOURCES);
+  assert.deepEqual(miniBrowser.sizes, BROWSER_PEEK_SIZES);
+  const states = miniBrowser.events[BROWSER_PEEK_STATE_EVENT];
+  const consent = miniBrowser.events[BROWSER_PEEK_CONTEXT_READY_EVENT];
+  assert.equal(states.css.property, BROWSER_PEEK_LAYOUT_PROPERTY);
+  assert.deepEqual(states.css.values, BROWSER_PEEK_LAYOUTS);
+
+  const nativeSource = readFileSync(new URL('../../android/app/src/main/java/io/github/mymayankyadav/lemma/bridge/MiniBrowserContract.java',
+    import.meta.url), 'utf8');
+  const template = /WORKSPACE_EVENT = """\s*([\s\S]*?)\s*""";/u.exec(nativeSource)?.[1];
+  assert.ok(template, 'the Java WebView event script is present');
+
+  const window = new EventTarget();
+  window.top = window;
+  window.location = {origin: 'https://localhost', pathname: '/lemma/tutor/fixture'};
+  window.androidBridge = {addEventListener() {}, removeEventListener() {}};
+  const events = [];
+  const cssWrites = [];
+  const document = {documentElement: {style: {setProperty(name, value) { cssWrites.push({name, value}); }}}};
+  for (const name of [BROWSER_PEEK_STATE_EVENT, BROWSER_PEEK_CONTEXT_READY_EVENT]) {
+    window.addEventListener(name, event => {
+      events.push({name, detail: structuredClone(event.detail), layout: cssWrites.at(-1)?.value});
+    });
+  }
+  const execute = (name, detail, layout) => runInNewContext(
+    template.replace('%s', () => JSON.stringify({name, detail, layout})), {window, document, CustomEvent},
+  );
+
+  for (const [index, fixture] of states.cases.entries()) {
+    assert.equal(execute(BROWSER_PEEK_STATE_EVENT, fixture.detail, fixture.layout), true);
+    assert.deepEqual(events[index], {name: BROWSER_PEEK_STATE_EVENT, detail: fixture.detail, layout: fixture.layout});
+    assert.deepEqual(cssWrites[index], {name: BROWSER_PEEK_LAYOUT_PROPERTY, value: fixture.layout});
+    window.location.pathname = '/lemma/reader/fixture';
+  }
+  for (const fixture of consent.cases) {
+    assert.equal(execute(BROWSER_PEEK_CONTEXT_READY_EVENT, fixture.detail, null), true);
+    assert.deepEqual(events.at(-1), {name: BROWSER_PEEK_CONTEXT_READY_EVENT, detail: fixture.detail, layout: 'none'});
+  }
+  assert.equal(cssWrites.length, states.cases.length);
+
+  for (const [origin, pathname, top, channel] of [
+    ['https://foreign.example', '/lemma/', window, window.androidBridge],
+    ['https://localhost', '/outside/', window, window.androidBridge],
+    ['https://localhost', '/lemma/%2e%2e/outside/', window, window.androidBridge],
+    ['https://localhost', '/lemma/', new EventTarget(), window.androidBridge],
+    ['https://localhost', '/lemma/', window, {postMessage() {}}],
+  ]) {
+    window.location = {origin, pathname};
+    window.top = top;
+    window.androidBridge = channel;
+    assert.equal(execute(BROWSER_PEEK_STATE_EVENT, states.cases[0].detail, 'dock-bottom'), false);
+    assert.equal(execute(BROWSER_PEEK_CONTEXT_READY_EVENT, consent.cases[0].detail, null), false);
+  }
+  assert.equal(events.length, states.cases.length + consent.cases.length);
+  assert.equal(cssWrites.length, states.cases.length);
 });
 
 test('browser search methods reject invalid request shapes before any phone call', async () => {

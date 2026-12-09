@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Keep Gradle's default runner first; the playback fixture has its own explicit runner. -->
+    <instrumentation
+        android:name="androidx.test.runner.AndroidJUnitRunner"
+        android:targetPackage="io.github.mymayankyadav.lemma.canary" />
+    <instrumentation
+        android:name="io.github.mymayankyadav.lemma.MiniPlaybackInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.canary" />
+</manifest>

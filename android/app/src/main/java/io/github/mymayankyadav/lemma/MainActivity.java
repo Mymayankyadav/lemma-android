@@ -6,20 +6,31 @@ import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.KeyEvent;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.Plugin;
 import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
+import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /** N123 · the Capacitor activity: the existing React app, plus Lemma's native plugin and share intake. */
 public class MainActivity extends BridgeActivity {
     static final List<Class<? extends Plugin>> APP_PLUGINS = Collections.unmodifiableList(
         Arrays.asList(LemmaNativePlugin.class, LifeBridgeFacade.class));
+    private MiniBrowserLayer miniBrowser;
+    private final CompletableFuture<Boolean> miniBrowserReady = new CompletableFuture<>();
+    private UUID pendingWatchAttachment;
+    private boolean resumed;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -34,6 +45,8 @@ public class MainActivity extends BridgeActivity {
         keepRunningOnBack();
         Channels.create(this);
         ShareIntake.capture(this, getIntent());
+        pendingWatchAttachment = MiniWatchNotice.takeRequest(getIntent());
+        prepareMiniBrowser();
     }
 
     @Override
@@ -43,15 +56,90 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        resumed = true;
+        if (miniBrowser != null) miniBrowser.onResume();
+    }
+
+    @Override
+    public void onPause() {
+        resumed = false;
+        if (miniBrowser != null) miniBrowser.onPause();
+        super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        if (miniBrowser != null) miniBrowser.onStop();
+        super.onStop();
+    }
+
+    @Override
     public void onDestroy() {
+        miniBrowserReady.complete(false);
+        if (miniBrowser != null) miniBrowser.close();
+        miniBrowser = null;
         AndroidAppSecurity.cancelAppLock(this);
         super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (miniBrowser != null) miniBrowser.onWindowFocusChanged(focused);
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        if (miniBrowser != null) miniBrowser.onUserLeaveHint();
+        super.onUserLeaveHint();
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean enabled, Configuration configuration) {
+        super.onPictureInPictureModeChanged(enabled, configuration);
+        if (miniBrowser != null) miniBrowser.onPictureInPictureModeChanged(enabled);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        return miniBrowser != null && miniBrowser.handleKeyEvent(event) || super.dispatchKeyEvent(event);
+    }
+
+    private void prepareMiniBrowser() {
+        MiniBrowserKitAdapter.prepare(this, ready -> {
+            boolean attached = false;
+            try {
+                if (!ready || isFinishing() || isDestroyed() || getBridge() == null) return;
+                miniBrowser = MiniBrowserLayer.install(this, getBridge().getWebView(), true);
+                if (miniBrowser == null) return;
+                var life = getBridge().getPlugin("LemmaLife");
+                if (life != null && life.getInstance() instanceof LifeBridgeFacade facade) {
+                    facade.attachMiniBrowser();
+                    attached = true;
+                }
+                if (resumed) miniBrowser.onResume();
+                deliverWatchAttachment();
+            } finally {
+                miniBrowserReady.complete(attached);
+            }
+        });
+    }
+
+    public CompletionStage<Boolean> miniBrowserReadiness() {
+        return miniBrowserReady;
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         Intent routed = routeSearchShortcut(intent);
         super.onNewIntent(routed);
+        UUID request = MiniWatchNotice.takeRequest(routed);
+        if (request != null) {
+            pendingWatchAttachment = request;
+            deliverWatchAttachment();
+        }
         configureLabDebugging(routed);
         ShareIntake.capture(this, routed);
     }
@@ -67,6 +155,13 @@ public class MainActivity extends BridgeActivity {
         }
         // Cold starts expose this URL through getLaunchUrl, and warm starts through appUrlOpen.
         return new Intent(Intent.ACTION_VIEW, Uri.parse(Links.ORIGIN + "#" + LemmaSearchShortcut.route(query)));
+    }
+
+    private void deliverWatchAttachment() {
+        if (miniBrowser == null || pendingWatchAttachment == null) return;
+        UUID request = pendingWatchAttachment;
+        pendingWatchAttachment = null;
+        miniBrowser.requestWatchAttachment(request);
     }
 
     private void configureLabDebugging(Intent intent) {

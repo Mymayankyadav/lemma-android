@@ -13,6 +13,8 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation;
+import io.github.mymayankyadav.lemma.browser.mini.MiniKitInstrumentation;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost;
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway;
@@ -62,9 +64,13 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             BrowserStateInstrumentation.run(this);
             A23SearchInstrumentation.run(this);
             unavailableNativeGatewayCompletesWithoutMounting();
+            boolean miniHostRan = MiniBrowserHostInstrumentation.run(this);
+            MiniKitInstrumentation.run(this);
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
-                    + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection");
+                    + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection\n"
+                    + (miniHostRan ? "A24_HOST_PASS native/Capture ordering, WebView sizing, and Owner consent"
+                    : "A24_HOST_B39_ABSENT the pinned build has no MiniBrowserView"));
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
@@ -317,9 +323,13 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         return null;
     }
 
-    private static void serveFixture(ServerSocket server) {
+    public static void serveFixture(ServerSocket server) {
+        serveFixture(server, "<!doctype html><title>Browser entry test</title>");
+    }
+
+    public static void serveFixture(ServerSocket server, String html) {
         byte[] response = ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-            + "<!doctype html><title>Browser entry test</title>").getBytes(StandardCharsets.US_ASCII);
+            + html).getBytes(StandardCharsets.UTF_8);
         while (!server.isClosed()) {
             try (Socket request = server.accept()) {
                 request.setSoTimeout(2_000);

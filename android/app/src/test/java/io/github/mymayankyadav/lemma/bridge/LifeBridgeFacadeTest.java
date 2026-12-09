@@ -18,6 +18,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -27,7 +30,7 @@ import org.junit.Test;
 
 public class LifeBridgeFacadeTest {
     @Test public void advertisesOnlyTheBrowserWhenItsOwnFlagIsEnabled() throws Exception {
-        List<String> names = List.of("browser", "browserWatch", "browserDrive", "lookups", "health", "usage", "imap",
+        List<String> names = List.of("browser", "miniBrowser", "browserWatch", "browserDrive", "lookups", "health", "usage", "imap",
             "memorySignals", "approvals", "deviceRevocation", "rulesSigning", "activityIntake", "moneyIntake");
         for (boolean lifeEnabled : new boolean[] {false, true}) {
             for (boolean browserEnabled : new boolean[] {false, true}) {
@@ -38,7 +41,7 @@ public class LifeBridgeFacadeTest {
                 JSONObject reply = response.body;
                 assertEquals(4, reply.length());
                 assertTrue(reply.getBoolean("ok"));
-                assertEquals(4, reply.getInt("bridgeVersion"));
+                assertEquals(LifeBridgeFacade.LEGACY_BRIDGE_VERSION, reply.getInt("bridgeVersion"));
                 assertEquals(lifeEnabled || browserEnabled, reply.getBoolean("enabled"));
                 JSONObject capabilities = reply.getJSONObject("capabilities");
                 assertEquals(names.size(), capabilities.length());
@@ -49,6 +52,57 @@ public class LifeBridgeFacadeTest {
                     assertEquals("not-needed", capability.getString("permission"));
                 }
             }
+        }
+    }
+
+    @Test public void currentAndLegacyCapabilityHandshakesExposeTheSameFeatures() throws Exception {
+        var facade = new FixtureFacade(new RecordingActivity(true, true, "ready"), "current");
+        var legacy = new Reply("lifeCapabilities", new JSObject());
+        var current = new Reply("lifeCapabilities", new JSObject().put("bridgeVersion", 5));
+        facade.lifeCapabilities(legacy);
+        facade.lifeCapabilities(current);
+        assertEquals(4, legacy.body.getInt("bridgeVersion"));
+        assertEquals(5, current.body.getInt("bridgeVersion"));
+        assertEquals(legacy.body.getJSONObject("capabilities").toString(),
+                current.body.getJSONObject("capabilities").toString());
+        for (var data : List.of(new JSObject().put("bridgeVersion", "5"),
+                new JSObject().put("bridgeVersion", 6), new JSObject().put("other", true))) {
+            var invalid = new Reply("lifeCapabilities", data);
+            facade.lifeCapabilities(invalid);
+            assertEquals("invalid_request", invalid.body.getString("error"));
+        }
+    }
+
+    @Test public void capabilityHandshakeWaitsForTheCanaryHostAndRechecksOwner() throws Exception {
+        for (boolean ready : new boolean[] {false, true}) {
+            var startup = new CompletableFuture<Boolean>();
+            var ownerChanged = new AtomicBoolean(false);
+            var activity = new RecordingActivity(true, true, "ready");
+            var facade = new LifeBridgeFacade() {
+                @Override void withWorkspace(Bridge bridge, BiConsumer<Activity, BooleanSupplier> operation,
+                        Consumer<String> refuse) {
+                    boolean captured = ownerChanged.get();
+                    operation.accept(activity, () -> captured == ownerChanged.get());
+                }
+
+                @Override CompletionStage<Boolean> miniBrowserReadiness(Activity ignored) {
+                    return startup;
+                }
+            };
+            var legacy = new Reply("lifeCapabilities", new JSObject());
+            var abandoned = new Reply("lifeCapabilities", new JSObject().put("bridgeVersion", 5));
+            facade.lifeCapabilities(abandoned);
+            ownerChanged.set(true);
+            facade.lifeCapabilities(legacy);
+            assertEquals(0, abandoned.count);
+            assertEquals(0, legacy.count);
+            startup.complete(ready);
+
+            assertEquals(1, abandoned.count);
+            assertEquals("state_changed", abandoned.body.getString("error"));
+            assertEquals(1, legacy.count);
+            assertEquals(4, legacy.body.getInt("bridgeVersion"));
+            assertEquals(ready, legacy.body.getJSONObject("capabilities").getJSONObject("miniBrowser").getBoolean("available"));
         }
     }
 
@@ -102,6 +156,32 @@ public class LifeBridgeFacadeTest {
         assertEquals(2, browser.body.length());
         assertEquals(Boolean.FALSE, browser.body.get("ok"));
         assertEquals("unsupported", browser.body.getString("error"));
+    }
+
+    @Test public void miniBrowserPromisesValidateBeforeUseAndRequireTheWorkspaceGate() throws Exception {
+        var gated = new LifeBridgeFacade() {
+            @Override void withWorkspace(Bridge bridge, BiConsumer<Activity, BooleanSupplier> operation,
+                    Consumer<String> refuse) {
+                refuse.accept("state_changed");
+            }
+        };
+        var open = new Reply("browserPeek", new JSObject().put("url", "https://example.invalid/reference")
+                .put("mode", "dock").put("from", "tutor"));
+        var mode = new Reply("browserPeekSet", new JSObject().put("mode", "float").put("size", "medium"));
+        var close = new Reply("browserPeekClose", new JSObject());
+        var context = new Reply("browserPeekContext", new JSObject());
+        var spoofedContext = new Reply("browserPeekContext", new JSObject().put("consented", true));
+        gated.browserPeek(open);
+        gated.browserPeekSet(mode);
+        gated.browserPeekClose(close);
+        gated.browserPeekContext(context);
+        gated.browserPeekContext(spoofedContext);
+        for (Reply reply : List.of(open, mode, close, context, spoofedContext)) {
+            assertEquals(1, reply.count);
+            assertEquals(2, reply.body.length());
+            assertEquals(Boolean.FALSE, reply.body.get("ok"));
+            assertEquals(reply == spoofedContext ? "invalid_request" : "state_changed", reply.body.getString("error"));
+        }
     }
 
     @Test public void siteAccessSettingsIsOffWhenOnlyTheBrowserIsEnabled() {

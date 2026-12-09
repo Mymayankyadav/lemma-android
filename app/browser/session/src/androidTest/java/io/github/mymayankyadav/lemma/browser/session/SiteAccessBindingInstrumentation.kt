@@ -183,10 +183,13 @@ object SiteAccessBindingInstrumentation {
             worker, SiteAccessRuleEngine.installed ?: fixtureRules)
         private val local = RuleStore(RuleStore.Enrollment(owner.toString(), phone.toString(), pin.rulesKeyId(), defaults.revision,
             pin.rulesSpki()), AndroidRuleStore(activity), clock, { StoredDecision.ALLOW }, {})
-        val binding = SiteAccessBinding.Binding(account, session, ends, object : SiteAccessBinding.InstalledRules {
+        val binding = windowBinding(session, canRequest = true)
+
+        fun windowBinding(id: UUID, canRequest: Boolean) = SiteAccessBinding.Binding(
+            account, id, ends, object : SiteAccessBinding.InstalledRules {
             override fun blockSite(origin: String) = local.blockSite(origin)
             override fun siteBlocked(origin: String) = local.siteBlocked(origin)
-        }, "Read the synthetic fixture", true, { present.get() && activity.hasWindowFocus() },
+        }, "Read the synthetic fixture", canRequest, { present.get() && activity.hasWindowFocus() },
             SiteAccessCoordinator.Signer { statement ->
                 signatures.incrementAndGet()
                 CompletableFuture.completedFuture(SignedSiteGrant(statement, sign(rulesKey, statement.signingBytes()),
@@ -197,9 +200,13 @@ object SiteAccessBindingInstrumentation {
 
         init { InstalledRuleEvaluation.bindOriginInputs(engine, ::inputs) }
 
-        fun startWindow() {
+        fun openLease(permit: Permit, recipient: Recipient): Lease {
             val approved = commands.beginAuthorization { present.get() }.complete(permit)
-            lease = commands.open(approved, object : Recipient {
+            return commands.open(approved, recipient)
+        }
+
+        fun startWindow() {
+            lease = openLease(permit, object : Recipient {
                 override fun run(work: Work) = error("The fixture only queues site access commands here")
                 override fun stopped() = Unit
             })

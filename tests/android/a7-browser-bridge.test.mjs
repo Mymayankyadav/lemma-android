@@ -48,7 +48,7 @@ for (const fixture of fixtures) {
       if (fixture.webRejects) {
         assert.deepEqual(calls, []);
       } else {
-        const expected = [{ method: 'lifeCapabilities', request: {} }];
+        const expected = [{ method: 'lifeCapabilities', request: { bridgeVersion: LIFE_BRIDGE_VERSION } }];
         if (enabled) expected.push({ method: 'browserOpen', request: fixture.request });
         assert.deepEqual(calls, expected);
       }

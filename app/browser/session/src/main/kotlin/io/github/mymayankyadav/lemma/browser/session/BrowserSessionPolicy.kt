@@ -47,6 +47,9 @@ internal class BrowserSessionPolicy private constructor(
 
     fun recordPayment(status: String) = journal.record(session, "payment", status)
 
+    fun recordWatch(phase: String, count: Int, applied: Boolean) =
+        journal.record(session, "watch", "$phase:$count:$applied")
+
     fun inputs(origin: Origin, action: ActionClass): DriveRuleInputs {
         val request = RuleRequest(owner, phone, session.toString(), snapshot.revision(), origin, action, preset)
         return DriveRuleInputs(request, scoped(origin, action, RuleScope.SITE), scoped(origin, action, RuleScope.SESSION),

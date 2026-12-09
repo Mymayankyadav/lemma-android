@@ -1,0 +1,591 @@
+package io.github.mymayankyadav.lemma.browser.mini
+
+import android.app.AlertDialog
+import android.app.Instrumentation
+import android.content.ClipboardManager
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import io.github.mymayankyadav.lemma.browser.R
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
+import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Attach
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
+import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Started
+import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway.PendingRequest
+import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest
+import io.github.mymayankyadav.lemma.gateway.CommandGateway
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import org.json.JSONObject
+import org.lemma.browser.core.InstalledDriveRuntime
+import org.lemma.browser.guard.NetworkAudit
+import org.lemma.browser.rules.Origin
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebExtension
+import java.io.Closeable
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URI
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import kotlin.math.roundToInt
+
+/** Replaces only the Core transport and Watch test URL; Android, B39, Gecko, audit, and lease routing run normally. */
+internal object MiniWatchCompanionInstrumentation {
+    fun run(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+            adapter: MiniBrowserKit, controller: Any) {
+        val fixtureDocument = activity.assets.open("a24-fixture/bf4-watch.html").use { it.readBytes() }
+        Loopback(fixtureDocument).use { loopback ->
+            val runtime = ui(instrumentation) { InstalledDriveRuntime.personalRuntime(activity) }
+            val installed = gecko(instrumentation) { runtime.webExtensionController.list() }
+            installed.firstOrNull { it.id == "watch-view@lemma.invalid" }?.let { existing ->
+                gecko(instrumentation) { runtime.webExtensionController.uninstall(existing) }
+            }
+            val extension = gecko(instrumentation) { installLoopbackWatch(runtime) }
+            val gateway = FixtureGateway()
+            val audits = mutableListOf<Int>()
+            val live = AtomicReference<Any>()
+            val fixture = MiniWatchConnection(activity, { !activity.isFinishing }, { visible(activity, controller) },
+                { loopback.address.toString() }, { binding ->
+                    attachLoopbackWatch(controller, adapter.view(), binding, loopback.address) { visible(activity, controller) }
+                        .also(live::set)
+                }, { B39.call(controller, "resumeWatchFromOwner") == true }, { B39.call(controller, "pauseWatch") },
+                { B39.call(controller, "detachWatch") }, gateway)
+            gateway.mount = { current ->
+                val tab = checkNotNull(B39.call(controller, "getSelectedTab"))
+                val binding = MiniWatchConnection.Binding(extension, { event ->
+                    check(B39.call(event, "getApplied") == true)
+                    audits += B39.call(event, "getCount") as Int
+                }, { origin, action -> origin.value == FIXTURE_ORIGIN && action == "READ" })
+                fixture.mountAuthorizedWatch(B39.call(tab, "getId") as String, current, binding)
+            }
+            val savedWatch = ui(instrumentation) {
+                val field = adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }
+                val previous = field.get(adapter) as MiniWatchConnection
+                field.set(adapter, fixture)
+                previous
+            }
+            try {
+                ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
+                await(instrumentation, "The loopback Watch results did not paint") {
+                    visible(activity, controller) && pageTitle(activity, controller) == "Watch fixture passed"
+                }
+                val dock = openWatchOnlyPanel(instrumentation, activity, adapter, "dockCompanion")
+                tapButton(instrumentation, dock, "×")
+                ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
+                await(instrumentation, "The floating Watch page did not regain visibility") { visible(activity, controller) }
+                openWatchOnlyPanel(instrumentation, activity, adapter, "floatCompanion")
+                check(live.get() == null && !fixture.ownsSession(gateway.permit.session())) {
+                    "Opening the Companion strip started Watch before the Owner chose Start Watch"
+                }
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_start))
+                await(instrumentation, "The fixture's authorized Watch window did not start") {
+                    fixture.ownsSession(gateway.permit.session()) && MiniBrowserKitAdapter.ownsWatchSession(gateway.permit.session())
+                }
+                await(instrumentation, "Stop Watch did not have a full touch target alongside the attach code") {
+                    adapter.view().hasWatchTouchTarget(activity.getString(R.string.mini_watch_stop_button))
+                }
+                assertCopyAndOpen(instrumentation, activity, adapter, gateway)
+                assertNotificationAndApproval(instrumentation, activity, adapter, gateway, fixture)
+                fun read() = gateway.submit(Kind.SNAPSHOT).get(3, TimeUnit.SECONDS)
+                expectRefusalSoon(::read, "approval without explicit Resume")
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_resume))
+                awaitRead(instrumentation, ::read, audits)
+                val stoppedSession = checkNotNull(live.get())
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_stop_button))
+                expectRefusalSoon(::read, "Stop Watch")
+                ui(instrumentation) {
+                    check(gateway.stops == 1 && !fixture.ownsSession(gateway.permit.session()))
+                    check(B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getWatchAttached") == false)
+                    check(B39.readWatch(stoppedSession).isCompletedExceptionally)
+                }
+                val savedInstall = CompletableFuture<Unit>()
+                ui(instrumentation) { gateway.nextInstall = savedInstall }
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_start))
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_stop_button))
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_start))
+                awaitRead(instrumentation, ::read, audits)
+                ui(instrumentation) {
+                    check(gateway.stops == 2)
+                    val replacement = live.get()
+                    check(savedInstall.complete(Unit) && live.get() === replacement)
+                }
+                awaitRead(instrumentation, ::read, audits)
+                val title = ui(instrumentation) { field(adapter.view(), "title") as View }
+                tap(instrumentation, title)
+                expectRefusalSoon(::read, "owner input")
+                await(instrumentation, "Watch page did not regain focus after the owner's touch") { visible(activity, controller) }
+                tapOwnerOptions(instrumentation, activity, controller, R.string.mini_host_resume_watch)
+                awaitRead(instrumentation, ::read, audits)
+                for ((event, suspend) in listOf<Pair<String, () -> Unit>>(
+                    "bubble" to { check(adapter.show(Mode.BUBBLE, null)) },
+                    "leave" to { activity.layer.onPause() },
+                    "lock" to { adapter.setPhoneLocked(true) },
+                )) {
+                    val started = SystemClock.elapsedRealtime()
+                    ui(instrumentation) {
+                        suspend()
+                        check(B39.readWatch(checkNotNull(live.get())).isCompletedExceptionally)
+                    }
+                    expectRefusalSoon(::read, event, started)
+                    ui(instrumentation) {
+                        adapter.setPhoneLocked(false)
+                        activity.layer.onResume()
+                        check(adapter.show(Mode.FLOAT, null))
+                    }
+                    await(instrumentation, "The page did not return after $event") { visible(activity, controller) }
+                    expectRefusalSoon(::read, "restoring $event without an owner Resume")
+                    ui(instrumentation) { check(adapter.resumeWatchFromOwner()) }
+                    awaitRead(instrumentation, ::read, audits)
+                }
+                assertShortFloatOptionsStart(instrumentation, activity, adapter, controller, fixture, gateway, live, audits)
+            } finally {
+                ui(instrumentation) {
+                    fixture.close()
+                    adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }.set(adapter, savedWatch)
+                }
+                gecko(instrumentation) { runtime.webExtensionController.uninstall(extension) }
+            }
+        }
+    }
+
+    private fun openWatchOnlyPanel(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                   adapter: MiniBrowserKit, slot: String): View {
+        val kit = adapter.view()
+        tap(instrumentation, ui(instrumentation) { field(kit, "askButton") as View })
+        return awaitValue(instrumentation, "The Watch strip did not mount in $slot") {
+            val panel = field(kit, "companionView") as? View ?: return@awaitValue null
+            if (!panel.isShown || panel.height == 0 || panel.parent !== field(kit, slot)) return@awaitValue null
+            val controls = panel.visibleCompanionControls()
+            check(controls.map { (it as? Button)?.text?.toString() } == listOf(activity.getString(R.string.mini_watch_start), "×")) {
+                "The Companion offered controls beyond Watch and Close without a transport"
+            }
+            panel
+        }
+    }
+
+    private fun View.visibleCompanionControls(): List<View> = when {
+        !isShown -> emptyList()
+        this is Button || this is EditText -> listOf(this)
+        this is ViewGroup -> (0 until childCount).flatMap { getChildAt(it).visibleCompanionControls() }
+        else -> emptyList()
+    }
+
+    private fun assertShortFloatOptionsStart(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
+        fixture: MiniWatchConnection, gateway: FixtureGateway, live: AtomicReference<Any>, audits: MutableList<Int>) {
+        val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
+        val savedHeight = ui(instrumentation) { workspace.layoutParams.height }
+        val previous = live.get()
+        val density = activity.resources.displayMetrics.density
+        try {
+            ui(instrumentation) {
+                fixture.end()
+                // Exercise a short native viewport without rotating the test Activity or replacing its session.
+                workspace.layoutParams = workspace.layoutParams.apply { height = minOf(workspace.height, (385 * density).roundToInt()) }
+                check(adapter.show(Mode.FLOAT, Size.LARGE))
+            }
+            await(instrumentation, "The short Floating Large page did not settle") {
+                visible(activity, controller) && !fixture.ownsSession(gateway.permit.session()) &&
+                    B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getWatchAttached") == false
+            }
+            ui(instrumentation) {
+                val viewport = screenBounds(adapter.view())
+                val card = screenBounds(field(adapter.view(), "card") as View)
+                val anchor = workspace.options()
+                val bounds = screenBounds(anchor)
+                val space = (48 * density).roundToInt() + (4 * density).roundToInt()
+                check(card.top - viewport.top < space && viewport.bottom - card.bottom < space) {
+                    "The fixture did not constrain the above-card and below-card Options placements"
+                }
+                check(anchor.isShown && bounds.width() >= (48 * density).roundToInt() &&
+                    bounds.height() >= (48 * density).roundToInt() && viewport.contains(bounds)) {
+                    "Options has no usable touch target in the short Floating Large viewport"
+                }
+            }
+            val before = ui(instrumentation) { audits.size }
+            tapOwnerOptions(instrumentation, activity, controller, R.string.mini_host_start_watch)
+            await(instrumentation, "The short-window Options Watch tap never started its authorized session") {
+                fixture.ownsSession(gateway.permit.session()) && live.get() !== previous
+            }
+            val read = ui(instrumentation) { B39.readWatch(checkNotNull(live.get())) }.get(5, TimeUnit.SECONDS).getJSONArray("items")
+            val names = (0 until read.length()).map { read.getJSONObject(it).optString("name") }
+            check(names.containsAll(listOf("Fixture heading", "Fixture link")))
+            ui(instrumentation) { check(audits.size > before && audits.last() == 2) }
+        } finally {
+            ui(instrumentation) { workspace.layoutParams = workspace.layoutParams.apply { height = savedHeight } }
+        }
+    }
+
+    private fun assertCopyAndOpen(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                  adapter: MiniBrowserKit, gateway: FixtureGateway) {
+        val clipboard = activity.getSystemService(ClipboardManager::class.java)
+        val previous = ui(instrumentation) { clipboard.primaryClip }
+        try {
+            tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_copy))
+            await(instrumentation, "Copy lost its attachment when the down event paused Watch") {
+                clipboard.primaryClip?.getItemAt(0)?.text == gateway.attach.line()
+            }
+            await(instrumentation, "Resuming Watch lost its full touch target while the attach code was still visible") {
+                adapter.view().hasWatchTouchTarget(activity.getString(R.string.mini_watch_resume))
+            }
+            val target = AtomicReference<Intent>()
+            val chooser = object : Instrumentation.ActivityMonitor() {
+                override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                    if (intent.action != Intent.ACTION_CHOOSER) return null
+                    @Suppress("DEPRECATION")
+                    target.set(intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
+                    return Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null)
+                }
+            }
+            instrumentation.addMonitor(chooser)
+            try {
+                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_open_claude))
+                await(instrumentation, "The Watch attach button did not reach the chooser") { target.get() != null }
+                check(target.get().action == Intent.ACTION_VIEW &&
+                    target.get().dataString == gateway.attach.claudeLink().toASCIIString()) {
+                    "The Watch button did not pass the current attach instruction to Claude"
+                }
+            } finally {
+                instrumentation.removeMonitor(chooser)
+            }
+        } finally {
+            ui(instrumentation) {
+                if (previous != null) clipboard.setPrimaryClip(previous)
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) clipboard.clearPrimaryClip()
+            }
+        }
+    }
+
+    private fun assertNotificationAndApproval(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                              adapter: MiniBrowserKit, gateway: FixtureGateway, fixture: MiniWatchConnection) {
+        fun route(id: UUID) = MiniWatchNotice.intent(activity, activity.javaClass, id).apply {
+            if (Build.VERSION.SDK_INT >= 29) setIdentifier(null)
+        }
+        val first = UUID.randomUUID()
+        val firstRoute = route(first)
+        val secondRoute = route(UUID.randomUUID())
+        val genericWake = Intent(activity, activity.javaClass).setAction(Intent.ACTION_MAIN)
+        check(firstRoute.filterEquals(route(first)))
+        check(!firstRoute.filterEquals(secondRoute) && !firstRoute.filterEquals(genericWake) && !secondRoute.filterEquals(genericWake))
+        fun deliver(request: AccessRequest) = ui(instrumentation) {
+            val notification = MiniWatchNotice.intent(activity, activity.javaClass, request.id())
+            check(notification.data == null && notification.extras?.size() == 1)
+            val id = checkNotNull(MiniWatchNotice.takeRequest(notification))
+            check(MiniWatchNotice.takeRequest(notification) == null)
+            activity.layer.requestWatchAttachment(id)
+        }
+        val unrelated = gateway.pending(session = UUID.randomUUID())
+        val stale = gateway.pending(current = false)
+        for (rejected in listOf(unrelated, stale)) {
+            deliver(rejected)
+            instrumentation.waitForIdleSync()
+            ui(instrumentation) { check(field(fixture, "review") == null && gateway.approvals == 0) }
+        }
+        val matching = gateway.pending()
+        deliver(matching)
+        val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog") {
+            (field(fixture, "review") as? AlertDialog)?.getButton(AlertDialog.BUTTON_POSITIVE)?.takeIf { it.hasWindowFocus() }
+        }
+        ui(instrumentation) { check(gateway.approvals == 0) }
+        tap(instrumentation, allow)
+        await(instrumentation, "The owner's Allow tap did not approve the matching Core request") {
+            gateway.approvals == 1 && activity.hasWindowFocus()
+        }
+        check(gateway.submit(Kind.ATTACH, JSONObject().put("attach_ref", gateway.attach.reference())).get(3, TimeUnit.SECONDS).status() == "done")
+        ui(instrumentation) {
+            check(adapter.view().findButtons(activity.getString(R.string.mini_watch_copy)).none { it.isShown })
+        }
+    }
+
+    private fun expectRefusalSoon(read: () -> CommandGateway.Outcome, event: String, started: Long = SystemClock.elapsedRealtime()) {
+        val outcome = read()
+        check(outcome.status() == "refused" && outcome.payload().optString("code") == "owner_required" &&
+            SystemClock.elapsedRealtime() - started < 1_000) { "Watch did not refuse within one second after $event: $outcome" }
+    }
+
+    private fun awaitRead(instrumentation: Instrumentation, read: () -> CommandGateway.Outcome, audits: MutableList<Int>) {
+        val before = ui(instrumentation) { audits.size }
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        do {
+            val result = read()
+            if (result.status() == "done" && result.payload().getJSONObject("document").optString("summary").contains("Fixture heading")) {
+                check(result.payload().getJSONObject("document").optString("summary").contains("Fixture link"))
+                ui(instrumentation) { check(audits.size > before && audits.last() == 2) }
+                return
+            }
+            SystemClock.sleep(50)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        error("The actual Watch content port did not return the two audited loopback results")
+    }
+
+    private class FixtureGateway : MiniWatchConnection.WatchGateway {
+        private val device = UUID.randomUUID()
+        private val client = UUID.randomUUID()
+        private val grant = UUID.randomUUID()
+        val permit = CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null, 1, Instant.now().plusSeconds(720))
+        val attach = Attach(UUID.randomUUID().toString(), UUID.randomUUID().toString(), Instant.now().plusSeconds(260))
+        private val pending = mutableMapOf<UUID, PendingRequest>()
+        @Volatile private var recipient: CommandGateway.Recipient? = null
+        @Volatile var approvals = 0
+            private set
+        var stops = 0
+            private set
+        private var attempt = 0
+        var nextInstall: CompletableFuture<Unit>? = null
+        lateinit var mount: (() -> Boolean) -> Unit
+
+        fun pending(session: UUID = permit.session(), current: Boolean = true): AccessRequest {
+            val request = AccessRequest(UUID.randomUUID(), client, "Fixture chat", CommandGateway.Mode.WATCH, "attach",
+                session, emptyList(), "Read these fixture results", 5, Instant.now().plusSeconds(60))
+            pending[request.id()] = PendingRequest(request) { current }
+            return request
+        }
+
+        override fun hasStartPage() = true
+        override fun pendingRequest(id: UUID) = CompletableFuture.completedFuture(pending[id])
+        override fun start(setup: Setup) = window()
+        override fun resume(paused: Started) = window()
+        private fun window(): CompletableFuture<Started> {
+            val request = ++attempt
+            val install = nextInstall ?: CompletableFuture.completedFuture(Unit)
+            nextInstall = null
+            return install.thenApply {
+                mount { request == attempt }
+                Started(permit, attach)
+            }
+        }
+        override fun approveAttach(session: UUID, reference: String, request: UUID, client: UUID): CompletableFuture<UUID> {
+            val matching = checkNotNull(pending[request])
+            check(matching.current() && matching.access.session() == session && session == permit.session() &&
+                matching.access.client() == client && reference == attach.reference())
+            approvals++
+            return CompletableFuture.completedFuture(grant)
+        }
+        override fun connect(permit: CommandGateway.Permit, kit: CommandGateway.Recipient): CommandGateway.Lease {
+            recipient = kit
+            return object : CommandGateway.Lease {
+                override fun pause() = close()
+                override fun close() { if (recipient === kit) recipient = null }
+            }
+        }
+        override fun pause(session: UUID, reason: BrowserSessionHost.Pause) = Unit
+        override fun stop() {
+            attempt++
+            stops++
+            recipient = null
+        }
+        override fun close() { recipient = null }
+
+        fun submit(kind: Kind, args: JSONObject = JSONObject()): CompletableFuture<CommandGateway.Outcome> {
+            val open = recipient ?: return CompletableFuture.completedFuture(CommandGateway.Outcome.refused("owner_required"))
+            val now = Instant.now()
+            val expires = now.plusSeconds(5)
+            val command = CommandGateway.Queued(UUID.randomUUID(), UUID.randomUUID(), device, UUID.randomUUID(),
+                permit.session(), grant, permit.epoch(), 1, 1, kind, now, expires, "watch-fixture")
+            val claim = CommandGateway.Claimed(command.id(), device, command.session(), 1, kind, now, expires, command.nonce(), args)
+            return open.run(CommandGateway.Work(command, claim, permit) { recipient === open })
+        }
+    }
+
+    private const val WATCH = "org.lemma.browser.agent.watch."
+    private const val FIXTURE_ORIGIN = "https://watch.fixture.invalid"
+
+    private fun installLoopbackWatch(runtime: GeckoRuntime): GeckoResult<WebExtension> {
+        val type = Class.forName(WATCH + "WatchSession")
+        val companion = type.getField("Companion").get(null)
+        val install = companion.javaClass.methods.single { it.name.startsWith("install$") && it.parameterCount == 4 }
+        val site = Class.forName(WATCH + "ResultsSite")
+        val field = Class.forName(WATCH + "FilterField")
+        val effect = Class.forName(WATCH + "FilterEffect")
+        val factory = Class.forName(WATCH + "SavedWatchFilter").getConstructor(site, field, String::class.java, effect)
+        fun constant(enum: Class<*>, name: String) = enum.enumConstants.single { (it as Enum<*>).name == name }
+        fun filter(text: String, action: String) = factory.newInstance(constant(site, "AMAZON"), constant(field, "TITLE"), text, constant(effect, action))
+        @Suppress("UNCHECKED_CAST")
+        return install.invoke(companion, runtime, listOf(filter("Saved fixture exclusion", "HIDE"), filter("Fixture link", "DIM")),
+            "resource://android/assets/lemma-view-fixture/", NetworkAudit {}) as GeckoResult<WebExtension>
+    }
+
+    /** Exact BF4 fixture scope: the only HTTP document admitted is the disposable localhost fixture. */
+    private fun attachLoopbackWatch(controller: Any, mini: View, binding: MiniWatchConnection.Binding, page: URI,
+                                    owner: () -> Boolean): Any {
+        val watchType = Class.forName(WATCH + "WatchSession")
+        val watchView = Class.forName(WATCH + "WatchGeckoView")
+        val auditType = Class.forName(WATCH + "WatchAudit")
+        val policyType = Class.forName(WATCH + "WatchPolicy")
+        val bindingType = Class.forName("org.lemma.browser.shell.mini.MiniWatchBinding")
+        val gecko = B39.call(mini, "getGeckoView") as GeckoView
+        val attach = controller.javaClass.methods.single { it.name.startsWith("attachWatch$") && it.parameterCount == 1 }
+        val audit = proxy(auditType) { _, args -> binding.audit(args[0]); null }
+        val policy = proxy(policyType) { _, args ->
+            Origin.parse(args[0] as String)?.let { binding.policy(it, (args[1] as Enum<*>).name) } ?: false
+        }
+        var session: Any? = null
+        val make: (() -> Boolean) -> Any = { available ->
+            val actualOwner = { owner() && available() }
+            val origin: (URI) -> Origin? = { address -> Origin.parse(FIXTURE_ORIGIN).takeIf { address == page } }
+            val watch = watchType.getConstructor(watchView, WebExtension::class.java, Function0::class.java,
+                auditType, policyType, Function1::class.java).newInstance(gecko, binding.extension, actualOwner, audit, policy, origin)
+            session = watch
+            proxy(bindingType) { method, _ -> B39.call(watch, method.name) }
+        }
+        attach.invoke(controller, make)
+        return checkNotNull(session)
+    }
+
+    private fun proxy(type: Class<*>, run: (Method, Array<out Any>) -> Any?) = Proxy.newProxyInstance(
+        type.classLoader, arrayOf(type),
+    ) { _, method, args -> run(method, args ?: emptyArray()) }
+
+    private class Loopback(private val content: ByteArray) : Closeable {
+        private val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val address = URI("http://127.0.0.1:${server.localPort}/bf4-watch.html")
+        init {
+            thread(name = "a24-watch-fixture", isDaemon = true) {
+                while (!server.isClosed) runCatching {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 1_000
+                        val reader = socket.getInputStream().bufferedReader()
+                        val path = reader.readLine()?.split(' ')?.getOrNull(1)
+                        while (reader.readLine()?.isNotEmpty() == true) Unit
+                        val body = if (path == "/bf4-watch.html") content else byteArrayOf()
+                        val output = socket.getOutputStream()
+                        output.write("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        output.write(body)
+                    }
+                }
+            }
+        }
+        override fun close() = server.close()
+    }
+
+    private fun visible(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any) =
+        activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true
+
+    private fun pageTitle(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any): String? {
+        val tab = B39.call(controller, "getSelectedTab") ?: return null
+        val id = B39.call(tab, "getId") as String
+        return PersonalBrowserSession.registry(activity).knownPage(id)?.title
+    }
+
+    private fun tapButton(instrumentation: Instrumentation, root: View, label: String) {
+        val button = awaitValue(instrumentation, "The Companion button $label was absent") {
+            root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
+        }
+        tap(instrumentation, button)
+    }
+
+    private fun View.hasWatchTouchTarget(label: String): Boolean {
+        val minimum = (48 * resources.displayMetrics.density).toInt()
+        return findButtons(label).any { button ->
+            val hit = Rect()
+            button.isShown && button.getLocalVisibleRect(hit) && hit.width() >= minimum && hit.height() >= minimum
+        }
+    }
+
+    private fun tapOwnerOptions(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                controller: Any, label: Int) {
+        val anchor = awaitValue(instrumentation, "The native Options button was absent") {
+            (activity.web.parent as MiniBrowserWorkspace).options().takeIf { it.isShown && it.width > 0 }
+        }
+        tap(instrumentation, anchor)
+        await(instrumentation, "The Options popup did not withdraw B39 page visibility") {
+            !activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == false
+        }
+        val text = activity.getString(label)
+        val automation = instrumentation.uiAutomation
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val node = automation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
+                ?.firstOrNull { it.text?.toString() == text && it.isEnabled }
+            val bounds = Rect()
+            node?.getBoundsInScreen(bounds)
+            if (!bounds.isEmpty) {
+                tap(instrumentation, bounds)
+                return
+            }
+            SystemClock.sleep(50)
+        }
+        error("The real native Options popup did not show $text")
+    }
+
+    private fun View.findButtons(label: String): List<Button> = when {
+        this is Button && text.toString() == label -> listOf(this)
+        this is ViewGroup -> (0 until childCount).flatMap { getChildAt(it).findButtons(label) }
+        else -> emptyList()
+    }
+
+    private fun tap(instrumentation: Instrumentation, view: View) {
+        val rect = ui(instrumentation) {
+            Rect().also { area ->
+                check(view.getLocalVisibleRect(area) && !area.isEmpty)
+                val position = IntArray(2)
+                view.getLocationOnScreen(position)
+                area.offset(position[0], position[1])
+            }
+        }
+        tap(instrumentation, rect)
+    }
+
+    private fun screenBounds(view: View): Rect {
+        val position = IntArray(2)
+        view.getLocationOnScreen(position)
+        return Rect(position[0], position[1], position[0] + view.width, position[1] + view.height)
+    }
+
+    private fun tap(instrumentation: Instrumentation, rect: Rect) {
+        val started = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(started, SystemClock.uptimeMillis(), action, rect.exactCenterX(), rect.exactCenterY(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+        }
+        instrumentation.waitForIdleSync()
+    }
+
+    private fun field(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name).let {
+        it.isAccessible = true
+        it.get(target)
+    }
+
+    private fun await(instrumentation: Instrumentation, message: String, condition: () -> Boolean) {
+        awaitValue(instrumentation, message) { Unit.takeIf { condition() } }
+    }
+
+    private fun <T> awaitValue(instrumentation: Instrumentation, message: String, ready: () -> T?): T {
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            ui(instrumentation, ready)?.let { return it }
+            SystemClock.sleep(50)
+        }
+        error(message)
+    }
+
+    private fun <T> ui(instrumentation: Instrumentation, action: () -> T): T {
+        val value = AtomicReference<Result<T>>()
+        instrumentation.runOnMainSync { value.set(runCatching(action)) }
+        return value.get().getOrThrow()
+    }
+
+    private fun <T> gecko(instrumentation: Instrumentation, action: () -> GeckoResult<T>): T {
+        val result = CompletableFuture<T>()
+        ui(instrumentation) { action().accept({ value -> result.complete(value) }, { error -> result.completeExceptionally(requireNotNull(error)) }) }
+        return result.get(15, TimeUnit.SECONDS)
+    }
+}

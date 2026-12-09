@@ -1,8 +1,8 @@
-export const LIFE_BRIDGE_VERSION = 4;
+export const LIFE_BRIDGE_VERSION = 5;
 export const LIFE_PLUGIN_NAME = 'LemmaLife';
 
 export const LIFE_CAPABILITIES = [
-  'browser', 'browserWatch', 'browserDrive', 'lookups', 'rulesSigning',
+  'browser', 'miniBrowser', 'browserWatch', 'browserDrive', 'lookups', 'rulesSigning',
   'activityIntake', 'moneyIntake', 'health', 'usage', 'imap', 'memorySignals',
   'approvals', 'deviceRevocation',
 ] as const;
@@ -10,7 +10,7 @@ export const LIFE_CAPABILITIES = [
 export const LIFE_PERMISSIONS = ['granted', 'denied', 'not-asked', 'not-needed'] as const;
 export const LIFE_ERRORS = [
   'unsupported', 'invalid_request', 'sign_in_required', 'authentication_failed',
-  'state_changed', 'unavailable',
+  'state_changed', 'unavailable', 'consent_required',
 ] as const;
 
 // The wire vocabulary follows the merged B11 engine and the A5 signing statement.
@@ -21,6 +21,14 @@ export const RULE_ACTIONS = [
 export const RULE_DECISIONS = ['blocked', 'ask-every-time', 'session-only', 'allow'] as const;
 
 export const BROWSER_PRESETS = ['research', 'shopping', 'errands', 'custom'] as const;
+export const BROWSER_PEEK_MODES = ['float', 'dock', 'bubble', 'full'] as const;
+export const BROWSER_PEEK_SOURCES = ['tutor', 'reader', 'money', 'search', 'today', 'other'] as const;
+export const BROWSER_PEEK_SIZES = ['small', 'medium', 'large'] as const;
+export const BROWSER_PEEK_METHODS = ['browserPeek', 'browserPeekSet', 'browserPeekClose', 'browserPeekContext'] as const;
+export const BROWSER_PEEK_STATE_EVENT = 'browserPeekState';
+export const BROWSER_PEEK_CONTEXT_READY_EVENT = 'browserPeekContextReady';
+export const BROWSER_PEEK_LAYOUT_PROPERTY = '--lemma-peek';
+export const BROWSER_PEEK_LAYOUTS = ['none', 'dock-bottom', 'dock-side'] as const;
 export const BROWSER_SEARCH_KINDS = ['tab', 'bookmark', 'history'] as const;
 export const BROWSER_SEARCH_MAX_QUERY_LENGTH = 512;
 export const BROWSER_SEARCH_MAX_LIMIT = 50;
@@ -81,6 +89,43 @@ export interface RuleView {
   readonly signedHere: boolean;
 }
 
+export type BrowserPeekMode = (typeof BROWSER_PEEK_MODES)[number];
+export type BrowserPeekMethod = (typeof BROWSER_PEEK_METHODS)[number];
+export type BrowserPeekLayout = (typeof BROWSER_PEEK_LAYOUTS)[number];
+
+export type BrowserPeekState = {
+  readonly mode: BrowserPeekMode;
+  readonly tabId: string;
+  readonly title: string;
+  readonly url: string;
+  readonly loading: boolean;
+  readonly claude: 'none' | 'watch';
+} | {
+  readonly mode: null;
+  readonly tabId: null;
+  readonly title: null;
+  readonly url: null;
+  readonly loading: false;
+  readonly claude: 'none';
+};
+
+export interface BrowserPeekContextReady {
+  readonly destination: 'tutor' | 'notes';
+}
+
+export interface BrowserPeekContext {
+  readonly title: string;
+  readonly url: string;
+  readonly selection?: string;
+}
+
+declare global {
+  interface WindowEventMap {
+    [BROWSER_PEEK_STATE_EVENT]: CustomEvent<BrowserPeekState>;
+    [BROWSER_PEEK_CONTEXT_READY_EVENT]: CustomEvent<BrowserPeekContextReady>;
+  }
+}
+
 interface BrowserSession {
   readonly id: string;
   readonly kind: 'watch' | 'drive';
@@ -124,6 +169,14 @@ interface HealthOptions {
 interface LifeRequests {
   lifeCapabilities: undefined;
   browserOpen: {readonly url?: string; readonly site?: string};
+  browserPeek: {
+    readonly url: string;
+    readonly mode: BrowserPeekMode;
+    readonly from: (typeof BROWSER_PEEK_SOURCES)[number];
+  };
+  browserPeekSet: {readonly mode: BrowserPeekMode; readonly size?: (typeof BROWSER_PEEK_SIZES)[number]};
+  browserPeekClose: undefined;
+  browserPeekContext: undefined;
   browserSearchLocal: {readonly q: string; readonly limit: number};
   browserSuggest: {readonly q: string};
   browserSettingsOpen: undefined;
@@ -173,6 +226,10 @@ type Acknowledgement = Record<never, never>;
 interface LifeResponses {
   lifeCapabilities: LifeCapabilities;
   browserOpen: Acknowledgement;
+  browserPeek: {readonly shown: true; readonly tabId: string} | {readonly shown: false; readonly tabId: null};
+  browserPeekSet: Acknowledgement;
+  browserPeekClose: Acknowledgement;
+  browserPeekContext: BrowserPeekContext;
   browserSearchLocal: {readonly results: readonly BrowserSearchResult[]};
   browserSuggest: {readonly suggestions: readonly string[]};
   browserSettingsOpen: Acknowledgement;
@@ -223,4 +280,7 @@ export type LifeBridge = {
   readonly [Method in LifeMethod]: (
     ...args: LifeRequests[Method] extends undefined ? [] : [options: LifeRequests[Method]]
   ) => Promise<LifeResult<Method>>;
+} & {
+  /** Availability requires both the installed promise and the native feature resource. */
+  supports(method: BrowserPeekMethod): Promise<boolean>;
 };

@@ -81,6 +81,11 @@ android {
         test.java.srcDir rootProject.file('../tests/android/java')
         testCanary.java.srcDir rootProject.file('../tests/android/canary/java')
         testCanary.java.srcDir 'src/canary/test/java'
+        androidTestCanary {
+            java.srcDir rootProject.file('../tests/android/mini-playback/java')
+            assets.srcDir rootProject.file('../tests/android/mini-playback/assets')
+            manifest.srcFile rootProject.file('../tests/android/mini-playback/AndroidManifest.xml')
+        }
     }
     buildFeatures {
         buildConfig = true
@@ -161,9 +166,11 @@ afterEvaluate {
     }
 }
 
+def canaryDeviceFixtures = providers.gradleProperty('lemmaCanaryDeviceFixtures').map { it == 'true' }.orElse(false)
+
 androidComponents {
     beforeVariants(selector().withFlavor('distribution', 'canary').withBuildType('debug')) { variant ->
-        variant.enable = false
+        variant.enable = canaryDeviceFixtures.get()
     }
     onVariants(selector().all()) { variant ->
         if (!(variant.name in ['communityDebug', 'communityRelease', 'canaryRelease'])) return
@@ -213,6 +220,7 @@ androidComponents {
                 assert manifest.@package.text() == applicationId
                 assert application.'@android:label'.text() == '@string/app_name'
                 assert activity.'@android:label'.text() == '@string/title_activity_main'
+                assert (activity.'@android:supportsPictureInPicture'.text() == 'true') == canary
                 assert stringValues.find { it.@name.text() == 'app_name' }.text() == label
                 assert stringValues.find { it.@name.text() == 'title_activity_main' }.text() == label
                 assert stringValues.find { it.@name.text() == 'package_name' }.text() == applicationId
@@ -221,6 +229,15 @@ androidComponents {
                 assert application.'@android:roundIcon'.text() == (canary ? icon : '@mipmap/ic_launcher_round')
                 assert fileProvider.'@android:authorities'.text() == "${applicationId}.fileprovider"
                 def permissions = manifest.'uses-permission'.collect { it.'@android:name'.text() }.toSet()
+                assert !permissions.contains('android.permission.SYSTEM_ALERT_WINDOW')
+                def driveActivity = application.activity.find {
+                    it.'@android:name'.text() == 'org.lemma.browser.guard.GuardedDriveActivity'
+                }
+                assert !driveActivity.isEmpty() == canary
+                if (canary) {
+                    assert driveActivity.'@android:exported'.text() == 'false'
+                    assert driveActivity.'@android:process'.text() == ':lemma_drive'
+                }
                 def phonePermissions = ['android.permission.PACKAGE_USAGE_STATS', 'android.permission.health.READ_STEPS',
                     'android.permission.health.READ_SLEEP', 'android.permission.health.READ_EXERCISE',
                     'android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND', 'android.permission.health.READ_HEALTH_DATA_HISTORY']

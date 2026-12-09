@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.core.InstalledDriveRuntime
@@ -59,6 +60,7 @@ object BrowserSearch {
             }
             val app = context.applicationContext
             val activeTabs = BrowserActivity.personalShell()?.personalSearchTabs()
+                ?: PersonalBrowserSession.activeRegistry()?.personalSearchTabs()
             val liveTabs = matchingTabs(activeTabs.orEmpty(), query, limit)
             var tabs = liveTabs
             val response = TimedReply(budget, current, reply) { localResults(tabs) }
@@ -129,6 +131,7 @@ object BrowserSearch {
         } else if (background) {
             val result = runCatching {
                 BrowserActivity.personalShell()?.openHostTab(address, background = true)
+                    ?: PersonalBrowserSession.activeRegistry()?.openHostTab(address, background = true)
                     ?: ManualTabView.storeBackgroundPersonalTab(context.applicationContext, address)
             }.getOrDefault(false)
             reply.accept(outcome(if (result) null else "unavailable"))
