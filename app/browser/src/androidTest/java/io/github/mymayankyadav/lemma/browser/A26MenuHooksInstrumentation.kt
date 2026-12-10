@@ -57,7 +57,7 @@ object A26MenuHooksInstrumentation {
             check(registry.perform(id, link))
             val ticket = takeTicket()
             val peek = ticket.get() as JSONObject
-            check(peek.getString("url") == expectedTarget && peek.getString("mode") == mode)
+            check(peek.getString("url") == expectedTarget && peek.getString("mode") == mode && peek.getString("from") == "other")
             check(ticket.get() == null)
         }
         check(registry.perform(MenuIds.OpenPageInMiniBrowser, quote.copy(target = MenuTarget.PAGE, quote = null)))

@@ -66,7 +66,7 @@ internal fun menuMiniIntent(packageName: String, request: MenuMiniBrowserRequest
         else -> null
     }
     val target = BrowserEntry.canonicalWebAddress(address) ?: return null
-    val peek = JSONObject().put("url", target).put("mode", if (request.preview) "float" else "dock")
+    val peek = JSONObject().put("url", target).put("mode", if (request.preview) "float" else "dock").put("from", "other")
     // Only the Binder crosses the Activity handoff. The Personal address stays in this process.
     val ticket = MenuMiniTicket(peek, canDisplay)
     return Intent(OPEN_MENU_MINI).setClassName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY)

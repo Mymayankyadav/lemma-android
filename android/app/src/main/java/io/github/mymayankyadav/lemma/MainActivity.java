@@ -73,7 +73,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         resumed = false;
-        pendingMenuMini = null;
+        consumeMenuMini();
         if (miniBrowser != null) miniBrowser.onPause();
         super.onPause();
     }
@@ -86,6 +86,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        consumeMenuMini();
         miniBrowserReady.complete(false);
         if (miniBrowser != null) miniBrowser.close();
         miniBrowser = null;
@@ -158,7 +159,7 @@ public class MainActivity extends BridgeActivity {
 
     /** A browser-menu ticket holds one in-process Personal link for the existing A24 peek route. */
     private void takeMenuMini(Intent intent) {
-        pendingMenuMini = null;
+        consumeMenuMini();
         if (intent == null || !OPEN_MENU_MINI.equals(intent.getAction()) || !BrowserEntry.isAvailable(this)) return;
         try {
             Bundle extras = intent.getExtras();
@@ -172,11 +173,15 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void deliverMenuMini() {
-        if (!resumed || !miniBrowserReady.isDone() || pendingMenuMini == null) return;
+    /** Retire the ticket itself on pause or replacement, even if Android retains the launching Intent. */
+    private Object consumeMenuMini() {
         var ticket = pendingMenuMini;
         pendingMenuMini = null;
-        if (!(ticket.get() instanceof JSONObject request)) return;
+        return ticket == null ? null : ticket.get();
+    }
+
+    private void deliverMenuMini() {
+        if (!resumed || !miniBrowserReady.isDone() || !(consumeMenuMini() instanceof JSONObject request)) return;
         if (!Boolean.TRUE.equals(miniBrowserReady.getNow(false)) || miniBrowser == null) {
             Toast.makeText(this, "The mini browser is unavailable.", Toast.LENGTH_SHORT).show();
             return;
