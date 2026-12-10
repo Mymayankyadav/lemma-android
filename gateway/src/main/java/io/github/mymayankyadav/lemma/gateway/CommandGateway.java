@@ -214,6 +214,9 @@ public final class CommandGateway implements AutoCloseable {
         @Override void close();
     }
 
+    // Only claims whose recipient has never run can wait for a clock read.
+    private record AwaitingClock(Queued command, Claimed claim, long failedAtNanos) {}
+
     private enum WindowState { OPEN, PAUSED, CLOSED }
 
     public final class Window implements Lease {
@@ -221,6 +224,7 @@ public final class CommandGateway implements AutoCloseable {
         private final Object generation;
         private final Recipient recipient;
         private final BooleanSupplier ownerIntent;
+        private volatile AwaitingClock awaitingClock;
         private volatile WindowState state = WindowState.OPEN;
         private ScheduledFuture<?> expiration;
 
@@ -520,6 +524,7 @@ public final class CommandGateway implements AutoCloseable {
                 if (window.state == WindowState.OPEN) {
                     window.state = pause && inFlightAct == window ? WindowState.PAUSED : WindowState.CLOSED;
                     windows.remove(window);
+                    window.awaitingClock = null;
                     window.expiration.cancel(false);
                     ended.add(window);
                 } else if (!pause) {
@@ -565,7 +570,10 @@ public final class CommandGateway implements AutoCloseable {
             signedIn = false;
         }
         if (!signedIn) endWindows(current);
-        else endWindows(current.stream().filter(window -> !window.active()).collect(Collectors.toList()));
+        else {
+            endWindows(current.stream().filter(window -> !window.active()).collect(Collectors.toList()));
+            if (current.stream().anyMatch(window -> window.awaitingClock != null)) wakeWindows();
+        }
     }
 
     private void drain() {
@@ -592,6 +600,7 @@ public final class CommandGateway implements AutoCloseable {
                     endWindows(active.stream().filter(window -> window.permit.epoch() != policy.epoch())
                             .collect(Collectors.toList()));
                     if (active.stream().noneMatch(Window::active)) continue;
+                    for (Window window : active) resumeClockRead(window);
                     for (Queued command : backend.pending(phone)) {
                         if (command.kind() != null && command.kind().siteAccess()) continue;
                         Window window = choose(command, active);
@@ -766,7 +775,21 @@ public final class CommandGateway implements AutoCloseable {
         return null;
     }
 
+    private void resumeClockRead(Window window) throws IOException {
+        var waiting = window.awaitingClock;
+        if (waiting == null) return;
+        if (!live(window, waiting.command())) {
+            window.awaitingClock = null;
+            return;
+        }
+        if (System.nanoTime() - waiting.failedAtNanos() < TimeUnit.MILLISECONDS.toNanos(250)
+                || (waiting.command().kind() == Kind.LOOKUP && lookupRunning.get())) return;
+        window.awaitingClock = null;
+        dispatchClaim(window, waiting.command(), waiting.claim(), true);
+    }
+
     private void handle(Window window, Queued command) throws IOException {
+        if (window.awaitingClock != null) return;
         Permit permit = window.permit;
         Refusal refusal = check(window, command);
         if (refusal != null) {
@@ -788,16 +811,20 @@ public final class CommandGateway implements AutoCloseable {
             return;
         }
         remember(command, used);
+        dispatchClaim(window, command, claim, false);
+    }
+
+    private void dispatchClaim(Window window, Queued command, Claimed claim, boolean recovering) throws IOException {
         boolean act = command.kind() == Kind.ACT;
         if (!startResult(window, command, act)) {
             rejected.accept(Refusal.STOPPED);
             return;
         }
-        if (lookup) {
+        if (command.kind() == Kind.LOOKUP) {
             lookupRunning.set(true);
             lookupWorker.execute(() -> {
                 try {
-                    if (live(window, command)) finishResult(window, command, claim, false);
+                    if (live(window, command)) finishResult(window, command, claim, false, recovering);
                 } catch (IOException | RuntimeException unavailable) {
                     rejected.accept(Refusal.UNAVAILABLE);
                 } finally {
@@ -808,7 +835,7 @@ public final class CommandGateway implements AutoCloseable {
             return;
         }
         try {
-            finishResult(window, command, claim, act);
+            finishResult(window, command, claim, act, recovering);
         } finally {
             if (act) {
                 synchronized (lock) { inFlightAct = null; }
@@ -824,17 +851,29 @@ public final class CommandGateway implements AutoCloseable {
         }
     }
 
-    private void finishResult(Window window, Queued command, Claimed claim, boolean act) throws IOException {
+    private void finishResult(Window window, Queued command, Claimed claim, boolean act, boolean recovering) throws IOException {
         // Fetch the claim clock before the recipient can change the page. Core bounds the signed
         // time by its claim and upload clocks. Transit time must not put the result in the future.
         Instant claimedAt;
         try {
+            if (recovering) {
+                Refusal refusal = checkAuthority(window, command, backend.authority(phone, command, window.permit));
+                if (refusal != null) {
+                    rejected.accept(refusal);
+                    return;
+                }
+            }
             claimedAt = backend.claimedAt(phone, command);
         } catch (IOException unavailable) {
-            if (!retryable(unavailable) || !live(window, command)) throw unavailable;
-            claimedAt = backend.claimedAt(phone, command);
+            if (!retryable(unavailable)) throw unavailable;
+            // Core's pending feed no longer includes this command. Keep its exact, unused claim
+            // on this lease; the periodic window check also wakes the drain without another push.
+            synchronized (lock) {
+                if (live(window, command)) window.awaitingClock = new AwaitingClock(command, claim, System.nanoTime());
+            }
+            return;
         }
-        if (claimedAt.isBefore(command.issued()) || !claimedAt.isBefore(command.expires())) {
+        if (claimedAt == null || claimedAt.isBefore(command.issued()) || !claimedAt.isBefore(command.expires())) {
             rejected.accept(Refusal.RESULT);
             return;
         }

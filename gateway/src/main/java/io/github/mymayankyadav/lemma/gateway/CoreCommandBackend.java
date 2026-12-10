@@ -151,11 +151,11 @@ final class CoreCommandBackend implements Backend {
         var row = first("life_device_commands?select=claimed_at&user_id=eq." + phone.owner()
                 + "&device_id=eq." + phone.device() + "&device_key_id=eq." + phone.key()
                 + "&id=eq." + command.id() + "&status=eq.claimed");
-        if (row == null) throw new IOException("The command is no longer claimed");
+        if (row == null) return null;
         try {
             return time(row, "claimed_at");
         } catch (JSONException | java.time.DateTimeException malformed) {
-            throw invalid(malformed);
+            return null;
         }
     }
 

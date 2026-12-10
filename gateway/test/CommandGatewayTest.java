@@ -48,6 +48,8 @@ public final class CommandGatewayTest {
         signsAndUploadsOnlyOnce();
         signedCompletionUsesCoreTime();
         transientClaimClockReadDoesNotLoseOrRepeatAnAction();
+        repeatedClockFailuresResumeTheAcquiredAction();
+        recoveredClockCannotRunARevokedAction();
         overlappingLookupsRouteByGrant();
         heldLookupDoesNotDelayBrowser();
         lookupSignsThePerCommandSession();
@@ -290,12 +292,51 @@ public final class CommandGatewayTest {
         try (var fixture = new Fixture()) {
             queueTwoStepAct(fixture);
             fixture.result = CompletableFuture.completedFuture(partialAct());
-            fixture.core.loseFirstClockRead = true;
+            fixture.core.unavailableClockReads = 1;
             fixture.open();
             var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
             check(receipt != null && fixture.ran.get() == 1 && fixture.core.claims.get() == 1
                     && fixture.core.clockReads.get() == 2,
                     "losing the first clock read lost or repeated a claimed ACT");
+        }
+    }
+
+    static void repeatedClockFailuresResumeTheAcquiredAction() throws Exception {
+        try (var fixture = new Fixture(Clock.fixed(NOW.plusSeconds(2), ZoneOffset.UTC))) {
+            queueTwoStepAct(fixture);
+            fixture.result = CompletableFuture.completedFuture(partialAct());
+            var act = fixture.core.commands.get(0);
+            var claim = fixture.core.claim;
+            fixture.core.claim = command -> {
+                fixture.core.commands = List.of(); // Core removes a claimed command from its pending feed.
+                return claim.apply(command);
+            };
+            fixture.core.unavailableClockReads = 2;
+            fixture.open();
+            check(fixture.core.clockOutages.await(4, TimeUnit.SECONDS), "expected two failed clock reads");
+            check(fixture.ran.get() == 0 && fixture.core.commands.isEmpty(), "ACT ran before its timestamp was known");
+            var receipt = fixture.core.uploads.poll(4, TimeUnit.SECONDS);
+            check(receipt != null && receipt.context().commandId().equals(act.id())
+                    && fixture.core.claims.get() == 1 && fixture.ran.get() == 1 && fixture.signed.get() == 1,
+                    "two clock outages stranded or repeated the acquired ACT");
+            var wire = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
+            check("handed_over".equals(wire.getString("outcome")), "the ACT step receipt was lost");
+            check(Instant.parse(wire.getString("completed_at")).equals(NOW), "recovery used the handset clock");
+        }
+    }
+
+    static void recoveredClockCannotRunARevokedAction() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueTwoStepAct(fixture);
+            fixture.core.unavailableClockReads = 2;
+            fixture.open();
+            check(fixture.core.clockOutages.await(4, TimeUnit.SECONDS), "expected two failed clock reads");
+            fixture.core.commands = List.of();
+            fixture.core.authority = new Authority(GOOD_POLICY, GOOD_SESSION, null);
+            fixture.core.broadcast();
+            fixture.refused(Refusal.GRANT);
+            check(fixture.core.claims.get() == 1 && fixture.ran.get() == 0 && fixture.core.uploads.isEmpty(),
+                    "a recovered clock revived revoked authority");
         }
     }
 
@@ -924,9 +965,13 @@ public final class CommandGatewayTest {
             return claim.apply(command);
         }
         final AtomicInteger clockReads = new AtomicInteger();
-        volatile boolean loseFirstClockRead;
+        volatile int unavailableClockReads;
+        final CountDownLatch clockOutages = new CountDownLatch(2);
         public Instant claimedAt(Phone phone, Queued command) throws IOException {
-            if (clockReads.incrementAndGet() == 1 && loseFirstClockRead) throw new IOException("clock read lost");
+            if (clockReads.incrementAndGet() <= unavailableClockReads) {
+                clockOutages.countDown();
+                throw new CoreAccess.Unavailable(503);
+            }
             return NOW;
         }
         public void upload(Phone phone, SignedDeviceResult result) throws IOException {

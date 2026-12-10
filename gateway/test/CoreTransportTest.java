@@ -157,7 +157,9 @@ public final class CoreTransportTest {
                 && clockRead.contains("device_key_id=eq." + KEY) && clockRead.contains("status=eq.claimed"),
                 "result clock must belong to the claimed command");
         f.body = "[]";
-        fails(() -> backend.claimedAt(PHONE, GOOD), "a missing claim supplied a completion time");
+        check(backend.claimedAt(PHONE, GOOD) == null, "a missing claim supplied a completion time");
+        f.body = new JSONArray().put(new JSONObject().put("claimed_at", "invalid")).toString();
+        check(backend.claimedAt(PHONE, GOOD) == null, "a malformed claim supplied a completion time");
 
         // Preserve the signed text exactly, including whitespace and non-ASCII content.
         String resultJson = "{ \"protocol_version\":1, \"command_id\":\"" + COMMAND
