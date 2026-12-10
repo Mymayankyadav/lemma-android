@@ -316,7 +316,7 @@ public final class KeyInstrumentation extends Instrumentation {
         }
     }
 
-    private static boolean authenticationRequired(Throwable cause) {
+    static boolean authenticationRequired(Throwable cause) {
         if (cause instanceof UserNotAuthenticatedException) return true;
         if (Build.VERSION.SDK_INT >= 33) {
             return cause instanceof android.security.KeyStoreException keystoreFailure

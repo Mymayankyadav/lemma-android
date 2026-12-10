@@ -178,6 +178,8 @@ final class AndroidApprovalKeys {
         // Legacy guard checks can accept an empty SID list. An unguarded key also needs
         // this probe to detect a first enrollment on a currently unavailable sensor.
         if (probe.hasEnrollment()) return true;
+        // A legacy guard with no remaining biometric SID must be retired even during a sensor outage.
+        if (guarded && status == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE) return false;
         if (status == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
                 || status == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE
                 || status == BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED) return false;

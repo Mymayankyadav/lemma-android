@@ -39,7 +39,7 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
                 const list = document.querySelectorAll('dialog[open],[role="alertdialog"],' +
                     '[role="dialog"][aria-modal="true"],[data-surface-role="S3"],[data-surface-role="S5"]');
                 const obscured = Array.from(list).some(node => node.tagName === 'DIALOG' ? node.open : visible(node));
-                const capture = document.querySelector('.v7-capture');
+                const capture = document.querySelector('[data-v7-navigation="true"] button.v7-capture');
                 const rect = capture && visible(capture) && capture.getBoundingClientRect();
                 const viewport = window.visualViewport;
                 const width = viewport ? viewport.width : innerWidth;
