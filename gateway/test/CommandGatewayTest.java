@@ -50,6 +50,7 @@ public final class CommandGatewayTest {
         transientClaimClockReadDoesNotLoseOrRepeatAnAction();
         repeatedClockFailuresResumeTheAcquiredAction();
         recoveredClockCannotRunARevokedAction();
+        stopCancelsClaimClockRecovery();
         overlappingLookupsRouteByGrant();
         heldLookupDoesNotDelayBrowser();
         lookupSignsThePerCommandSession();
@@ -292,12 +293,26 @@ public final class CommandGatewayTest {
         try (var fixture = new Fixture()) {
             queueTwoStepAct(fixture);
             fixture.result = CompletableFuture.completedFuture(partialAct());
-            fixture.core.unavailableClockReads = 1;
+            fixture.core.unavailableClockReads = 2;
             fixture.open();
             var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
             check(receipt != null && fixture.ran.get() == 1 && fixture.core.claims.get() == 1
-                    && fixture.core.clockReads.get() == 2,
-                    "losing the first clock read lost or repeated a claimed ACT");
+                    && fixture.core.clockReads.get() == 3,
+                    "a temporary Core outage lost or repeated a claimed ACT");
+        }
+    }
+
+    static void stopCancelsClaimClockRecovery() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueTwoStepAct(fixture);
+            fixture.result = CompletableFuture.completedFuture(partialAct());
+            fixture.core.unavailableClockReads = Integer.MAX_VALUE;
+            fixture.open();
+            check(fixture.core.failedClockRead.await(2, TimeUnit.SECONDS), "the clock outage was not reached");
+            fixture.gateway.stopLocal();
+            fixture.core.unavailableClockReads = 0;
+            check(fixture.work.poll(350, TimeUnit.MILLISECONDS) == null && fixture.core.uploads.isEmpty(),
+                    "the claimed ACT ran after Stop when the clock endpoint recovered");
         }
     }
 
@@ -966,9 +981,11 @@ public final class CommandGatewayTest {
         }
         final AtomicInteger clockReads = new AtomicInteger();
         volatile int unavailableClockReads;
+        final CountDownLatch failedClockRead = new CountDownLatch(1);
         final CountDownLatch clockOutages = new CountDownLatch(2);
         public Instant claimedAt(Phone phone, Queued command) throws IOException {
             if (clockReads.incrementAndGet() <= unavailableClockReads) {
+                failedClockRead.countDown();
                 clockOutages.countDown();
                 throw new CoreAccess.Unavailable(503);
             }
