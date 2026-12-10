@@ -1,35 +1,42 @@
 diff --git a/agent/DriveGeckoView.kt b/agent/DriveGeckoView.kt
-index 00ba56232d60dcdac753a80601b33323c173d132..5dfbb1781d772a318d612ee8601820d314acc24f 100644
+index dd0ffd4..64fdfab 100644
 --- a/agent/DriveGeckoView.kt
 +++ b/agent/DriveGeckoView.kt
-@@ -294,4 +294,5 @@ class DriveLifecycle(
+@@ -306,6 +306,7 @@ class DriveLifecycle(
+     private val onBrowserAvailable: () -> Unit,
      private val pause: (PauseReason) -> Unit,
  ) : Application.ActivityLifecycleCallbacks, AutoCloseable {
 +    internal var siteAccessAuthenticating: () -> Boolean = { false }
      constructor(activity: Activity, view: DriveGeckoView, pause: (PauseReason) -> Unit) :
          this(activity, view, { null }, {}, pause)
-@@ -360,7 +361,7 @@ class DriveLifecycle(
+ 
+@@ -372,9 +373,9 @@ class DriveLifecycle(
+         windowEvents.post { if (isAvailable()) onBrowserAvailable() }
      }
-
+ 
 -    // A18's SystemUI window can take focus and open its own keyboard while the
 -    // activity stays resumed. Only the current sheet's signing attempt can wait.
 -    private fun waitingForAuthenticator(): Boolean = eligibleWindow() && passkeyApproval()?.awaitingNativeWindow == true
 +    // An active approval may wait for SystemUI while the browser Activity stays resumed.
 +    private fun waitingForAuthenticator(): Boolean = eligibleWindow() &&
 +        (passkeyApproval()?.awaitingNativeWindow == true || siteAccessAuthenticating())
-
+ 
      private fun lifecycleReason(reason: PauseReason): PauseReason {
+         val actual = if (activity.isFinishing || activity.isDestroyed) PauseReason.LEFT else exitReason(reason)
 diff --git a/agent/DriveRulePolicy.kt b/agent/DriveRulePolicy.kt
-index 5f1c80c906f2df3e62e0c58d9e5f5934d7369c4d..515bc9c0f9b9cea2039a6b09039a8b5e9cf65399 100644
+index 1313eeb..1f6e2ea 100644
 --- a/agent/DriveRulePolicy.kt
 +++ b/agent/DriveRulePolicy.kt
-@@ -2,4 +2,5 @@
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MPL-2.0
  package org.lemma.browser.agent
-
+ 
 +import org.lemma.browser.core.InstalledRuleEvaluation
  import org.lemma.browser.agent.approval.ApprovalDetails
  import org.lemma.browser.agent.approval.ApprovalSummary
-@@ -211,5 +212,6 @@ class DriveRulePolicy private constructor(
+ import org.lemma.browser.agent.media.MediaSource
+@@ -223,7 +224,8 @@ class DriveRulePolicy private constructor(
+ 
      private fun evaluateOrigin(origin: Origin, action: ActionClass): StepPermission {
          val rules = rulesFor(origin, action) ?: return StepPermission.Block
 -        return when (engine.evaluate(rules.request, rules.site, rules.session, rules.relaxation)) {
@@ -37,17 +44,21 @@ index 5f1c80c906f2df3e62e0c58d9e5f5934d7369c4d..515bc9c0f9b9cea2039a6b09039a8b5e
 +            rules.relaxation, forStep = true)) {
              Decision.BLOCKED, Decision.PASSKEY -> StepPermission.Block
              Decision.ASK_EVERY_TIME -> StepPermission.Ask()
+             Decision.SESSION_ONLY -> if (rules.approvedInSetup) StepPermission.Allow
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 7c13c3b28c360d0cb09ad2001d7e1daa2434d4ff..f49f9f95b644a0c048226cfbde26212bc2cfba36 100644
+index 9d6fcbe..04a1124 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -114,4 +114,5 @@ class GeckoDriveSeat(
+@@ -113,6 +113,7 @@ class GeckoDriveSeat(
+ 
      private val scheduler = AndroidDriveScheduler()
      private val gecko = DriveGeckoView(activity)
 +    internal var hostSiteAccessAuthenticating: () -> Boolean = { false }
      private val ownerAutofillImportance = gecko.importantForAutofill
      private var autofillSuppressed = false
-@@ -134,5 +135,8 @@ class GeckoDriveSeat(
+ 
+@@ -133,7 +134,10 @@ class GeckoDriveSeat(
+             if (reason in setOf(PauseReason.LEFT, PauseReason.LOCKED, PauseReason.PICTURE_IN_PICTURE)) payment?.revokeTouch()
              if (::runner.isInitialized) runner.pause(reason)
          },
 -    ).apply { onWindowExit = { payment?.revokeTouch() } }
@@ -57,17 +68,21 @@ index 7c13c3b28c360d0cb09ad2001d7e1daa2434d4ff..f49f9f95b644a0c048226cfbde26212b
 +    }
      private var payment: DrivePaymentBoundary? = null
      private var paymentWatch: AutoCloseable? = null
+     private val paymentAudit = PaymentStepAudit()
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 33562f3e76b944d5392dcc4026814d88dbac7dd4..48a3771a155c3dc5a7bd270d906ce085ccfdf93f 100644
+index 33562f3..48a3771 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-@@ -3,4 +3,5 @@ package org.lemma.browser.guard
-
+@@ -2,6 +2,7 @@
+ package org.lemma.browser.guard
+ 
  import java.net.URI
 +import org.lemma.browser.core.InstalledRuleEvaluation
  import org.lemma.browser.rules.ActionClass
  import org.lemma.browser.rules.Decision
-@@ -48,5 +49,6 @@ class DrivePolicy(
+ import org.lemma.browser.rules.RuleEngine
+@@ -47,7 +48,8 @@ class DrivePolicy(
+     internal fun evaluate(initiator: String?, destination: String?, wireAction: String?): Decision {
          if (initiator != site || destination != site) return Decision.BLOCKED
          val action = ActionClass.entries.firstOrNull { it.wireName == wireAction } ?: return Decision.BLOCKED
 -        return rules.evaluate(session.copy(action = action), siteRule(action), sessionRule(action), relaxation(action))
@@ -75,3 +90,4 @@ index 33562f3e76b944d5392dcc4026814d88dbac7dd4..48a3771a155c3dc5a7bd270d906ce085
 +            sessionRule(action), relaxation(action))
      }
  }
+ 
