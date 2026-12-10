@@ -221,43 +221,84 @@ public final class SiteAccessCoordinator {
         return request(request, session, null);
     }
 
-    public synchronized CompletableFuture<Result> request(Request request, Session session, Instant answerBy) {
+    public CompletableFuture<Result> request(Request request, Session session, Instant answerBy) {
         Objects.requireNonNull(request);
         String origin = SiteGrant.isCanonicalOrigin(request.origin) ? request.origin : null;
         String sessionId = session == null ? null : session.id;
         var key = new RequestKey(sessionId, request.id);
-        var previous = requests.get(key);
-        boolean validRequest = origin != null && SiteGrant.validId(request.id) && grantable(request.level)
-                && (request.source == Source.CHAT || request.source == Source.STEP) && validReason(request.reason);
-        if (validRequest && previous != null && Objects.equals(previous.origin, origin) && previous.level == request.level
-                && previous.source == request.source) return previous.result.thenApply(result -> result);
         try {
-            record(Event.REQUEST, sessionId, origin, request.level, Duration.SESSION, request.source, null);
-            if (previous != null || !validRequest) {
-                return refused(sessionId, origin, request.level, request.source, Refusal.INVALID);
+            SiteGrantStore.Delivery recovery;
+            Pending pending;
+            synchronized (this) {
+                var previous = requests.get(key);
+                boolean validRequest = origin != null && SiteGrant.validId(request.id) && grantable(request.level)
+                        && (request.source == Source.CHAT || request.source == Source.STEP) && validReason(request.reason);
+                if (validRequest && previous != null && Objects.equals(previous.origin, origin) && previous.level == request.level
+                        && previous.source == request.source) return previous.result.thenApply(result -> result);
+                record(Event.REQUEST, sessionId, origin, request.level, Duration.SESSION, request.source, null);
+                if (previous != null || !validRequest) {
+                    return refused(sessionId, origin, request.level, request.source, Refusal.INVALID);
+                }
+                if (!policy.requestable(origin)) {
+                    return rememberRefusal(key, request, session, Refusal.NEVER_ASK);
+                }
+                if (approvalWindow == null || !current(session) || visible != null || installed.containsKey(origin)
+                        || revokingOrigins.contains(origin) || hasGrant(origin, session)) {
+                    return rememberRefusal(key, request, session, Refusal.INVALID);
+                }
+                if (answerBy != null && !clock.instant().isBefore(answerBy)) {
+                    return rememberRefusal(key, request, session, Refusal.TIMEOUT);
+                }
+                recovery = request.source == Source.STEP ? sealedStepApproval(origin, session) : null;
+                pending = new Pending(key, request, session, answerBy);
+                requests.put(key, pending);
+                if (recovery == null) {
+                    visible = pending;
+                    try {
+                        approvalWindow.ui.execute(() -> show(pending, request.reason));
+                    } catch (RuntimeException unavailable) {
+                        refuse(pending, null, Refusal.INVALID);
+                    }
+                    return pending.result.thenApply(result -> result);
+                }
             }
-            if (!policy.requestable(origin)) {
-                return rememberRefusal(key, request, session, Refusal.NEVER_ASK);
-            }
-            if (approvalWindow == null || !current(session) || visible != null || installed.containsKey(origin)
-                    || revokingOrigins.contains(origin) || hasGrant(origin, session)) {
-                return rememberRefusal(key, request, session, Refusal.INVALID);
-            }
-            if (answerBy != null && !clock.instant().isBefore(answerBy)) {
-                return rememberRefusal(key, request, session, Refusal.TIMEOUT);
-            }
-            var pending = new Pending(key, request, session, answerBy);
-            requests.put(key, pending);
-            visible = pending;
+            // Local steps have fresh IDs. Finish the existing owner decision on the worker.
             try {
-                approvalWindow.ui.execute(() -> show(pending, request.reason));
+                worker.execute(() -> recoverStep(pending, recovery));
             } catch (RuntimeException unavailable) {
-                refuse(pending, null, Refusal.INVALID);
+                pending.result.completeExceptionally(unavailable);
             }
             return pending.result.thenApply(result -> result);
         } catch (RuntimeException unavailable) {
             return failed(unavailable);
         }
+    }
+
+    private void recoverStep(Pending pending, SiteGrantStore.Delivery delivery) {
+        synchronized (deliveryLock) {
+            try {
+                if (!current(pending.session)) throw new IllegalStateException("Drive session ended");
+                publishGrant(delivery, pending.session);
+                if (!current(pending.session) || !activeInventory(pending.session).grants().contains(delivery.proof())) {
+                    throw new IllegalStateException("The recovered site grant is no longer active");
+                }
+                var row = grantAuditRow(delivery);
+                pending.result.complete(new Result(new Selection(row.level, row.duration), delivery.proof().statement().grantId(), null));
+            } catch (Exception unavailable) {
+                pending.result.completeExceptionally(unavailable);
+            }
+        }
+    }
+
+    private SiteGrantStore.Delivery sealedStepApproval(String origin, Session session) {
+        for (var delivery : store.pendingDeliveries()) {
+            var grant = delivery.proof().statement();
+            if (delivery.source().equals(Source.STEP.wireName) && grant.origin().equals(origin)
+                    && (grant.sessionId() == null || grant.sessionId().equals(session.id))
+                    && !revokingIds.contains(grant.grantId())
+                    && store.canJournal(delivery, policy.defaultsRevision(), clock.instant().getEpochSecond())) return delivery;
+        }
+        return null;
     }
 
     private CompletableFuture<Result> rememberRefusal(RequestKey key, Request request, Session session, Refusal reason) {
@@ -344,8 +385,7 @@ public final class SiteAccessCoordinator {
                     prepared = true;
                     if (visible == pending) visible = null;
                 }
-                if (!journalGrant(delivery)) throw new IllegalStateException("The approved site grant is no longer available");
-                deliverPending(pending.session, false);
+                publishGrant(delivery, pending.session);
                 synchronized (this) { finish(pending, new Result(selected, statement.grantId(), null)); }
             } catch (Exception unavailable) {
                 if (prepared || (staged && !fenceUnconfirmedGrant(statement.grantId()))) {
@@ -361,13 +401,32 @@ public final class SiteAccessCoordinator {
         }
     }
 
+    private void publishGrant(SiteGrantStore.Delivery delivery, Session session) throws Exception {
+        if (!journalGrant(delivery)) throw new IllegalStateException("The approved site grant is no longer available");
+        try {
+            deliverPending(session, false, () -> true);
+        } catch (Exception unavailable) {
+            if (delivery.source().equals(Source.STEP.wireName)) {
+                // Local steps have no Core command to redeliver. Retry the durable outbox once on the worker.
+                worker.execute(() -> {
+                    synchronized (deliveryLock) {
+                        if (!current(session)) return;
+                        try { deliverPending(session, false, () -> current(session)); }
+                        catch (Exception stillUnavailable) { /* Keep the sealed delivery for the next sync. */ }
+                    }
+                });
+            }
+            throw unavailable;
+        }
+    }
+
     /** Recovery also publishes a fresh complete inventory, so Core can list/revoke every local grant. */
     public CompletableFuture<Void> synchronize(Session session) {
         var result = new CompletableFuture<Void>();
         try {
             worker.execute(() -> {
                 try {
-                    synchronized (deliveryLock) { deliverPending(session, true); }
+                    synchronized (deliveryLock) { deliverPending(session, true, () -> true); }
                     result.complete(null);
                 } catch (Exception unavailable) { result.completeExceptionally(unavailable); }
             });
@@ -375,7 +434,7 @@ public final class SiteAccessCoordinator {
         return result;
     }
 
-    private void deliverPending(Session session, boolean fullInventory) throws Exception {
+    private void deliverPending(Session session, boolean fullInventory, BooleanSupplier current) throws Exception {
         recoverRevocationAudits();
         var deliveries = store.pendingDeliveries();
         var reconciled = new ArrayList<SiteGrantStore.Delivery>();
@@ -384,7 +443,7 @@ public final class SiteAccessCoordinator {
             var grant = proof.statement();
             BooleanSupplier active = () -> {
                 var saved = snapshot(session);
-                return saved.grants().contains(proof) && !saved.revokedGrantIds().contains(grant.grantId());
+                return current.getAsBoolean() && saved.grants().contains(proof) && !saved.revokedGrantIds().contains(grant.grantId());
             };
             if (journalGrant(delivery) && delivery.result() != null && active.getAsBoolean()
                     && gateway.mirrorGrant(delivery, active)) {
@@ -399,7 +458,7 @@ public final class SiteAccessCoordinator {
             var grants = activeInventory(session);
             var sites = list(session).stream().filter(site -> site.source == SiteSource.INSTALLED
                     && site.status == SiteStatus.ACTIVE).collect(java.util.stream.Collectors.toList());
-            gateway.synchronizeGrants(grants, sites, () -> grants.equals(activeInventory(session))
+            gateway.synchronizeGrants(grants, sites, () -> current.getAsBoolean() && grants.equals(activeInventory(session))
                     && sites.equals(list(session).stream().filter(site -> site.source == SiteSource.INSTALLED
                             && site.status == SiteStatus.ACTIVE).collect(java.util.stream.Collectors.toList())));
             for (var delivery : reconciled) acknowledge(delivery);
