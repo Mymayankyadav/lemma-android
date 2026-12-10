@@ -115,6 +115,7 @@ object A26MenuHooksInstrumentation {
         val quote = " α + β = 2 & 1?\n#✓ % "
         val address = "https://example.org/数学?q=a+b&x=%26#part"
         val title = "Proof & counterexample #1"
+        val maximumNote = "a".repeat(2048 - "/notes/new?text=&source=&title=".length)
         instrumentation.addMonitor(monitor)
         try {
             val exercise = FutureTask<Unit> {
@@ -122,13 +123,18 @@ object A26MenuHooksInstrumentation {
                 check(LemmaCaptures.saveToNotes(activity, quote, address, title))
                 check(!LemmaCaptures.saveToNotes(activity, "  ", address, title))
                 check(!LemmaCaptures.saveToNotes(activity, "α".repeat(2048), address, title))
+                check(LemmaCaptures.saveToNotes(activity, maximumNote, "", ""))
+                check(!LemmaCaptures.saveToNotes(activity, maximumNote + "a", "", ""))
                 refuse = true
                 check(!LemmaCaptures.saveToNotes(activity, quote, address, title))
             }
             instrumentation.runOnMainSync(exercise)
             exercise.get()
-            check(requests.size == 2)
-            val routes = requests.map { intent ->
+            check(requests.size == 3)
+            val boundary = checkNotNull(requests.last().data?.encodedFragment)
+            check(boundary.length == 2048)
+            check(Uri.parse(boundary).getQueryParameter("text") == maximumNote)
+            val routes = requests.take(2).map { intent ->
                 check(intent.action == Intent.ACTION_VIEW)
                 check(intent.component?.packageName == context.packageName)
                 val data = checkNotNull(intent.data)

@@ -5,6 +5,7 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -25,9 +26,13 @@ import java.util.function.Predicate;
 final class A27PhotoShareDevice {
     private static final String CAPTION = " A∩B  +  α\nsecond line ";
     private static final String SHELL = "org.lemma.browser.shell.ManualTabView";
+    private static final String DEFAULT_PAGE = "https://mymayankyadav.github.io/lemma/privacy.html";
+    private static final String DEFAULT_TITLE = "Privacy · Lemma";
 
-    static void run(MiniPlaybackInstrumentation test, boolean requireDelivery) throws Exception {
+    static void run(MiniPlaybackInstrumentation test, boolean requireDelivery, Bundle options) throws Exception {
         var context = test.getTargetContext();
+        String page = options.getString("fixtureUrl", DEFAULT_PAGE);
+        String pageTitle = options.getString("fixtureTitle", DEFAULT_TITLE);
         Class<?> shellType = Class.forName(SHELL);
         Method kit = handoffMethod(shellType);
         require((kit != null) == requireDelivery, requireDelivery
@@ -40,13 +45,14 @@ final class A27PhotoShareDevice {
             writePhoto(source);
             // B41 requires an eligible HTTPS Personal page. Older Kits refuse before launching the browser.
             if (requireDelivery) {
-                browser = (BrowserActivity) test.startActivitySync(new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.org/"))
+                Uri uri = Uri.parse(page);
+                require("https".equals(uri.getScheme()) && uri.getHost() != null && !pageTitle.isEmpty(),
+                    "Use a titled HTTPS fixture for B41");
+                browser = (BrowserActivity) test.startActivitySync(new Intent(Intent.ACTION_VIEW, uri)
                     .setClass(context, BrowserActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             }
             BrowserActivity full = browser;
-            View shell = full == null ? null : test.await("B41 needs the HTTPS Example Domain page to finish loading", () ->
-                full.hasWindowFocus() && "Example Domain".contentEquals(full.getTitle())
-                    ? find(full.getWindow().getDecorView(), View.class, shellType::isInstance) : null);
+            View shell = full == null ? null : awaitEligibleTab(test, full, shellType, page, pageTitle);
             var uri = FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", source);
             var incoming = new Intent(Intent.ACTION_SEND).setClass(context, AskClaudeShareActivity.class)
                 .setType("image/png").putExtra(Intent.EXTRA_TEXT, CAPTION).putExtra(Intent.EXTRA_STREAM, uri)
@@ -128,6 +134,19 @@ final class A27PhotoShareDevice {
             });
             source.delete();
         }
+    }
+
+    private static View awaitEligibleTab(MiniPlaybackInstrumentation test, BrowserActivity full, Class<?> shellType,
+            String page, String pageTitle) throws NoSuchMethodException {
+        Method selectedTab = shellType.getMethod("selectedPersonalTab");
+        Method address = selectedTab.getReturnType().getMethod("getAddress");
+        return test.await("B41 needs the selected HTTPS fixture to finish loading", () -> {
+            // B29 mirrors the ordinary page title onto its Activity when the visible page updates.
+            if (!full.hasWindowFocus() || !pageTitle.contentEquals(full.getTitle())) return null;
+            View shell = find(full.getWindow().getDecorView(), View.class, shellType::isInstance);
+            Object tab = shell == null ? null : invoke(selectedTab, shell);
+            return tab != null && page.equals(invoke(address, tab)) ? shell : null;
+        });
     }
 
     private static Method handoffMethod(Class<?> shellType) {

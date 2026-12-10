@@ -39,22 +39,23 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
     private static final String AUDIO_TITLE = "A24 audio playing";
     private static final String BASE_PAGE = "https://localhost/lemma/a24-playback";
 
-    private String selectedTest;
+    private Bundle arguments;
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
-        selectedTest = args == null ? null : args.getString("class");
+        arguments = args == null ? Bundle.EMPTY : args;
         start();
     }
 
     @Override public void onStart() {
         var result = new Bundle();
+        String selectedTest = arguments.getString("class");
         String photoTest = A27PhotoShareDevice.class.getName();
         boolean requireDelivery = photoTest.equals(selectedTest);
         boolean requireRefusal = (photoTest + "#retainsUnavailablePreview").equals(selectedTest);
         try {
             if (requireDelivery || requireRefusal) {
-                A27PhotoShareDevice.run(this, requireDelivery);
+                A27PhotoShareDevice.run(this, requireDelivery, arguments);
                 result.putString(REPORT_KEY_STREAMRESULT, requireDelivery
                     ? "A27_PHOTO_PASS exact preview text and JPEG at the B41 entry"
                     : "A27_PHOTO_REFUSAL_PASS preview retained on a Kit without the B41 entry");
