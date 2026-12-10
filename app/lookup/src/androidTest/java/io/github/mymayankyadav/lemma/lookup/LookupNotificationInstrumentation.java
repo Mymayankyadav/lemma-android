@@ -108,6 +108,20 @@ public final class LookupNotificationInstrumentation extends Instrumentation {
                 && notification(notices, "lemma.lookup.window", null) == null, "Stop did not close the service window");
         check(stop.stopSawOpen.get(), "The lookup lease was removed before Stop could revoke its epoch");
 
+        var older = new FakePhone(60, false);
+        var newer = new FakePhone(60, false);
+        openFromNotification(app, notices, older);
+        openFromNotification(app, notices, newer);
+        check(older.closed.get() == 0, "opening the newer grant closed the older one");
+        newer.current.set(false);
+        await(() -> newer.closed.get() == 1 && older.closed.get() == 0,
+                "revoking the newer grant disrupted the older window");
+        var remaining = notification(notices, "lemma.lookup.window", null);
+        check(remaining != null, "revoking one grant removed the shared Stop control");
+        stopAction(remaining.getNotification()).send();
+        await(() -> older.stops.get() == 1 && older.closed.get() == 1,
+                "shared Stop did not revoke the remaining grant");
+
         var dismissed = new FakePhone(60, false);
         openFromNotification(app, notices, dismissed);
         var shown = notification(notices, "lemma.lookup.window", null);

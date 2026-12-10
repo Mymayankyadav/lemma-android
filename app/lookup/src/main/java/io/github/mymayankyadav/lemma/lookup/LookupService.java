@@ -22,6 +22,8 @@ import android.os.SystemClock;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
@@ -31,7 +33,7 @@ import java.util.function.Supplier;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
 
-/** Foreground owner-visible lifetime of one lookup window. */
+/** Foreground owner-visible lifetime of the owner's approved lookup windows. */
 public final class LookupService extends Service {
     private static final String START = "io.github.mymayankyadav.lemma.lookup.START";
     private static final String STOP = "io.github.mymayankyadav.lemma.lookup.STOP";
@@ -185,15 +187,17 @@ public final class LookupService extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable timer = this::expire;
-    private LookupWindow window;
-    private Authorized grant;
+    private record Active(Authorized grant, LookupWindow window) {}
+    private final Map<UUID, Active> windows = new LinkedHashMap<>();
     private UUID windowId;
     private boolean foreground;
     private boolean registered;
     private final BroadcastReceiver display = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (window == null) return;
-            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) window.locked();
+            if (windows.isEmpty()) return;
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                for (var active : windows.values()) active.window().locked();
+            }
             expire();
             updateNotification();
         }
@@ -201,56 +205,62 @@ public final class LookupService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            if (window == null) stopSelf(startId);
+            if (windows.isEmpty()) stopSelf(startId);
             return START_NOT_STICKY;
         }
         if (STOP.equals(intent.getAction())) {
-            if (window != null && windowId.equals(readUuid(intent.getStringExtra(TICKET)))) {
+            if (!windows.isEmpty() && windowId.equals(readUuid(intent.getStringExtra(TICKET)))) {
                 stopAll();
-            } else if (window == null) {
+            } else if (windows.isEmpty()) {
                 stopSelf(startId);
             }
             return START_NOT_STICKY;
         }
         if (!START.equals(intent.getAction())) {
-            if (window == null) stopSelf(startId);
+            if (windows.isEmpty()) stopSelf(startId);
             return START_NOT_STICKY;
         }
         Authorized approved = start.take(readUuid(intent.getStringExtra(TICKET)), SystemClock.elapsedRealtime());
-        if (window != null) {
-            if (approved != null) approved.discard();
-            return START_NOT_STICKY;
-        }
         try {
-            // A startForegroundService launch must be promoted even if its ticket or grant is now invalid.
-            var manager = getSystemService(NotificationManager.class);
-            if (manager != null) createWindowChannel(manager);
-            promote(windowNotificationBuilder().setContentTitle("Preparing lookup").build());
-            if (approved != null && approved.isCurrent() && canShowStop(this)) {
+            // Promote the first start even if its approval expired while Android was launching us.
+            if (!foreground) {
+                var manager = getSystemService(NotificationManager.class);
+                if (manager != null) createWindowChannel(manager);
+                promote(windowNotificationBuilder().setContentTitle("Preparing lookup").build());
+            }
+            if (approved != null && approved.isCurrent() && canShowStop(this)
+                    && !windows.containsKey(approved.approval().permit().grant())) {
                 openWindow(approved);
                 return START_NOT_STICKY;
             }
         } catch (RuntimeException unavailable) {
-            // Use the same cleanup when Android rejects the promotion or the grant expires during startup.
+            // Opening one grant cannot extend or discard another approved window.
         }
-        releaseWindow();
-        stopSelf(startId);
         if (approved != null) approved.discard();
+        if (windows.isEmpty()) {
+            releaseWindows();
+            stopSelf(startId);
+        }
         return START_NOT_STICKY;
     }
 
     private void openWindow(Authorized approved) {
-        windowId = UUID.randomUUID();
-        UUID running = windowId;
-        grant = approved;
-        window = new LookupWindow(approved.approval(), approved.transport(), approved.recipes(),
+        UUID id = approved.approval().permit().grant();
+        var window = new LookupWindow(approved.approval(), approved.transport(), approved.recipes(),
                 approved.pinnedLookupV2(), Clock.systemUTC(), SystemClock::elapsedRealtime,
-                () -> approved.isCurrent() && canShowStop(this) && unlocked(this), () -> main.post(() -> {
-                    if (running.equals(windowId)) finishWindow();
-                }));
-        promote(notification());
-        registerDisplay();
-        window.start();
+                () -> approved.isCurrent() && canShowStop(this) && unlocked(this), () -> main.post(timer));
+        if (windows.isEmpty()) windowId = UUID.randomUUID();
+        windows.put(id, new Active(approved, window));
+        try {
+            promote(notification());
+            if (!registered) registerDisplay();
+            window.start();
+        } catch (RuntimeException unavailable) {
+            windows.remove(id);
+            window.close();
+            updateNotification();
+            throw unavailable;
+        }
         expire();
     }
 
@@ -282,9 +292,10 @@ public final class LookupService extends Service {
                 .setData(Uri.parse("lemma-lookup://stop/" + windowId)).putExtra(TICKET, windowId.toString());
         var action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE);
         return windowNotificationBuilder()
-                .setContentTitle("Claude lookup window")
+                .setContentTitle(windows.size() == 1 ? "Claude lookup window" : "Claude lookup windows (" + windows.size() + ")")
                 .setContentText(unlocked(this) ? "Time left to read approved sources" : "Unlock to let Claude read")
-                .setWhen(System.currentTimeMillis() + window.remainingMillis())
+                .setWhen(System.currentTimeMillis() + windows.values().stream()
+                        .mapToLong(active -> active.window().remainingMillis()).max().orElse(0L))
                 .setUsesChronometer(true)
                 .setChronometerCountDown(true)
                 .setDeleteIntent(action)
@@ -303,52 +314,74 @@ public final class LookupService extends Service {
     }
 
     private void updateNotification() {
-        if (!foreground || window == null) return;
+        if (!foreground || windows.isEmpty()) return;
         var manager = getSystemService(NotificationManager.class);
         if (manager != null) {
             try {
                 manager.notify(WINDOW_NOTIFICATION, notification());
             } catch (SecurityException unavailable) {
-                finishWindow();
+                finishWindows();
             }
         }
     }
 
     private void expire() {
         main.removeCallbacks(timer);
-        if (window == null) return;
-        long remaining = window.remainingMillis();
-        if (grant == null || !grant.isCurrent() || !canShowStop(this) || remaining == 0) {
-            finishWindow();
+        if (windows.isEmpty()) return;
+        if (!canShowStop(this)) {
+            finishWindows();
+            return;
+        }
+        long next = VALIDATE_WINDOW_MS;
+        boolean locked = !unlocked(this);
+        boolean removed = false;
+        var iterator = windows.values().iterator();
+        while (iterator.hasNext()) {
+            var active = iterator.next();
+            long remaining = active.window().remainingMillis();
+            if (!active.grant().isCurrent() || remaining == 0) {
+                iterator.remove();
+                active.window().close();
+                removed = true;
+            } else {
+                if (locked) active.window().locked();
+                next = Math.min(next, remaining);
+            }
+        }
+        if (windows.isEmpty()) {
+            finishWindows();
         } else {
-            if (!unlocked(this)) window.locked();
-            main.postDelayed(timer, Math.min(remaining, VALIDATE_WINDOW_MS));
+            main.postDelayed(timer, next);
+            if (removed) updateNotification();
         }
     }
 
     private void stopAll() {
         try {
-            // Keep this permit registered until A6 has revoked its epoch along with the other active windows.
-            if (grant != null && grant.isCurrent()) grant.stopAll().run();
+            // Stop is owner-wide. Keep the leases registered until the gateway revokes the epoch.
+            for (var active : windows.values()) {
+                if (active.grant().isCurrent()) {
+                    active.grant().stopAll().run();
+                    break;
+                }
+            }
         } catch (RuntimeException unavailable) {
-            // The local lookup still stops if the owner-wide notification cannot be scheduled.
+            // A failed Core notification must still close every local lease.
         } finally {
-            finishWindow();
+            finishWindows();
         }
     }
 
-    private void finishWindow() {
-        releaseWindow();
+    private void finishWindows() {
+        releaseWindows();
         stopSelf();
     }
 
-    private void releaseWindow() {
-        main.removeCallbacks(timer);
-        var prior = window;
-        window = null;
+    private void releaseWindows() {
+        for (var active : windows.values()) active.window().close();
+        windows.clear();
         windowId = null;
-        grant = null;
-        if (prior != null) prior.close();
+        main.removeCallbacks(timer);
         if (registered) {
             registered = false;
             unregisterReceiver(display);
@@ -372,7 +405,7 @@ public final class LookupService extends Service {
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override public void onDestroy() {
-        releaseWindow();
+        releaseWindows();
         super.onDestroy();
     }
 }

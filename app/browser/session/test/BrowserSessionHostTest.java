@@ -197,6 +197,7 @@ public final class BrowserSessionHostTest {
                     public Claimed claim(Phone phone, Queued command) {
                         throw new AssertionError("The Stop fixture queues no command");
                     }
+                    public Instant claimedAt(Phone phone, Queued command) { throw new AssertionError("No claim"); }
                     public void upload(Phone phone,
                             io.github.mymayankyadav.lemma.gateway.keys.SignedDeviceResult result) {
                         throw new AssertionError("The Stop fixture queues no command");

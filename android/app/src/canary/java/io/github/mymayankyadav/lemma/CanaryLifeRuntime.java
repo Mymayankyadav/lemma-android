@@ -22,9 +22,8 @@ import io.github.mymayankyadav.lemma.lookup.LookupService;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Initializes Life in the Canary UI and in the process Android starts for FCM delivery. */
 public final class CanaryLifeRuntime {
@@ -34,13 +33,13 @@ public final class CanaryLifeRuntime {
     private static final int COMMAND_WAKE = 40882;
     private final Context app;
     private final AndroidLifeGateway gateway;
-    private final AtomicBoolean refreshingToken = new AtomicBoolean();
-    private final AtomicBoolean refreshRequested = new AtomicBoolean();
-    private final ExecutorService io = Executors.newFixedThreadPool(2, task -> {
+    private final ScheduledExecutorService io = Executors.newScheduledThreadPool(2, task -> {
         Thread thread = new Thread(task, "lemma-life-io");
         thread.setDaemon(true);
         return thread;
     });
+
+    private final LifeTokenRefresh tokens = new LifeTokenRefresh(io, this::readNotificationTokens);
 
     public CanaryLifeRuntime(Context context) {
         app = context.getApplicationContext();
@@ -53,7 +52,7 @@ public final class CanaryLifeRuntime {
         gateway = AndroidLifeGateway.instance();
         LemmaMessagingService.installLifeReceiver(AndroidLifeGateway::onMessage, this::refreshNotificationToken);
         LookupPhoneRuntime.install(gateway, io);
-        refreshNotificationToken();
+        if (gateway.notificationsConfigured()) tokens.start(Duration.ofMinutes(15));
     }
 
     private CoreAccess.AppSession session() {
@@ -72,12 +71,10 @@ public final class CanaryLifeRuntime {
 
     private void refreshNotificationToken() {
         if (gateway == null || !gateway.notificationsConfigured()) return;
-        refreshRequested.set(true);
-        if (refreshingToken.compareAndSet(false, true)) io.execute(this::readNotificationTokens);
+        tokens.request();
     }
 
-    private void readNotificationTokens() {
-        refreshRequested.set(false);
+    private void readNotificationTokens(Runnable finished) {
         try {
             if (gateway.hasNotificationEnrollment()) {
                 var life = lifeMessaging().getToken();
@@ -89,7 +86,7 @@ public final class CanaryLifeRuntime {
                     } catch (IOException | RuntimeException unavailable) {
                         // A later session update or Firebase token change can retry the first-party registration.
                     } finally {
-                        finishTokenRefresh();
+                        finished.run();
                     }
                 });
                 return;
@@ -97,12 +94,7 @@ public final class CanaryLifeRuntime {
         } catch (RuntimeException unavailable) {
             // Firebase or Play Services may be unavailable on this installation.
         }
-        finishTokenRefresh();
-    }
-
-    private void finishTokenRefresh() {
-        refreshingToken.set(false);
-        if (refreshRequested.get()) refreshNotificationToken();
+        finished.run();
     }
 
     static boolean lifeConfigured() {

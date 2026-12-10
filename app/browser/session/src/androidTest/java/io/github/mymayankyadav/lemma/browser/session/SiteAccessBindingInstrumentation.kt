@@ -301,6 +301,7 @@ object SiteAccessBindingInstrumentation {
                 claimed[command.id()] = entry
                 return f.claimed(command, entry.args)
             }
+            override fun claimedAt(phone: Phone, command: Queued) = error("Expected the site access transport")
             override fun upload(phone: Phone, result: SignedDeviceResult) = error("Expected the exact site access transport")
             override fun subscribe(phone: Phone, wake: Runnable) = AutoCloseable {}
 

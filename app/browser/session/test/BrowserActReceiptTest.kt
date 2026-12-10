@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.function.BooleanSupplier
 
 object BrowserActReceiptTest {
-    private val now = Instant.parse("2026-12-03T10:01:00.900Z")
+    private val now = Instant.parse("2026-12-03T10:01:00.150Z")
     private val publicKey = KeyPairGenerator.getInstance("EC").apply {
         initialize(ECGenParameterSpec("secp256r1"))
     }.generateKeyPair()
@@ -97,8 +97,9 @@ object BrowserActReceiptTest {
         val wiped = cancelled.proof()
         cancelled.receipt().use { check(it.retain(wiped.first)) }
         check(wiped.first.frame.bytes.all { it == 0.toByte() })
-        exerciseUpload(pauseBeforeUpload = false)
-        exerciseUpload(pauseBeforeUpload = true)
+        cases.put(checkNotNull(exerciseUpload(pauseBeforeUpload = false)))
+        cases.put(checkNotNull(exerciseUpload(pauseBeforeUpload = true)))
+        cases.put(checkNotNull(exerciseUpload(pauseBeforeUpload = true, clockConflict = true)))
         exerciseUpload(pauseBeforeUpload = true, copy = true)
         exerciseUpload(pauseBeforeUpload = true, stop = true)
         exerciseUpload(pauseBeforeUpload = true, forge = "arbitrary")
@@ -125,7 +126,7 @@ object BrowserActReceiptTest {
         val args = JSONObject().put("snapshot_ref", "snapshot-fixture").put("steps", JSONArray().put(JSONObject()
             .put("kind", "secure_fill").put("target_ref", step.target.ref).put("fill_kind", kind.wireName)))
         val command = Queued(UUID.randomUUID(), phone.owner(), phone.device(), phone.key(), permit.session(), permit.grant(),
-            permit.epoch(), 1, 1, Kind.ACT, now.minusMillis(600), now.plusSeconds(20), UUID.randomUUID().toString())
+            permit.epoch(), 1, 1, Kind.ACT, now.minusMillis(1_500), now.plusSeconds(20), UUID.randomUUID().toString())
         val claim = Claimed(command.id(), phone.device(), command.session(), 1, Kind.ACT, command.issued(),
             command.expires(), command.nonce(), args)
 
@@ -168,12 +169,14 @@ object BrowserActReceiptTest {
             .put("wire", bytes.toString(Charsets.UTF_8))
     }
 
-    private fun exerciseUpload(pauseBeforeUpload: Boolean, copy: Boolean = false, stop: Boolean = false, forge: String? = null) {
+    private fun exerciseUpload(pauseBeforeUpload: Boolean, copy: Boolean = false, stop: Boolean = false,
+                               forge: String? = null, clockConflict: Boolean = false): JSONObject? {
         val fixture = Fixture(FillKind.CODE)
         val opened = AtomicReference<Lease>()
         val installed = CountDownLatch(1)
         val signed = CountDownLatch(1)
         val uploaded = ArrayBlockingQueue<String>(1)
+        val firstReceipt = AtomicReference<SignedDeviceResult>()
         val offered = AtomicBoolean()
         val backend = object : Backend {
             override fun signedIn(phone: Phone) = true
@@ -188,7 +191,11 @@ object BrowserActReceiptTest {
                 Grant(local.grant(), local.client(), local.mode().scope, local.epoch(), now.minusSeconds(1), local.ends(), false),
             )
             override fun claim(phone: Phone, command: Queued) = fixture.claim
+            // Core claimed in the previous second, before the phone received the claim.
+            override fun claimedAt(phone: Phone, command: Queued) = now.minusMillis(1_140)
             override fun upload(phone: Phone, result: SignedDeviceResult) {
+                if (clockConflict && firstReceipt.compareAndSet(null, result)) throw CoreAccess.Unavailable(409)
+                if (clockConflict) check(result === firstReceipt.get()) { "A parked clock retry changed signed bytes" }
                 uploaded.add(result.resultUtf8().toString(Charsets.UTF_8))
             }
             override fun subscribe(phone: Phone, wake: Runnable) = AutoCloseable {}
@@ -233,8 +240,24 @@ object BrowserActReceiptTest {
                 installed.countDown()
                 check(signed.await(3, TimeUnit.SECONDS)) { "The real gateway did not sign the active receipt" }
                 val output = uploaded.poll(if (copy || stop || forge != null) 300 else 3_000, TimeUnit.MILLISECONDS)
-                if (copy || stop || forge != null) check(output == null) { "A copied or stopped receipt drained" }
-                else check(JSONObject(checkNotNull(output)).getJSONObject("payload").has("audit"))
+                if (copy || stop || forge != null) {
+                    check(output == null) { "A copied or stopped receipt drained" }
+                    return null
+                }
+                val sent = checkNotNull(output)
+                val payload = JSONObject(sent).getJSONObject("payload")
+                check(payload.has("audit")) { "The gateway upload lost its secure-fill audit" }
+                val audit = payload.getJSONArray("audit")
+                check(audit.length() == 2
+                    && audit.getJSONObject(0).getString("event") == "approved_with_passkey"
+                    && audit.getJSONObject(1).getString("event") == "code_filled"
+                    && (0 until audit.length()).all { audit.getJSONObject(it).getString("performed_at") == now.toString() }) {
+                    "The uploaded receipt changed or omitted the precise secure-fill audit markers"
+                }
+                val name = if (clockConflict) "parked gateway audit after clock conflict"
+                    else if (pauseBeforeUpload) "parked gateway audit after clock rollover"
+                    else "gateway audit after clock rollover"
+                return fixture.wire(name, sent.toByteArray(Charsets.UTF_8))
             }
         }
     }

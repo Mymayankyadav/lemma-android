@@ -231,6 +231,7 @@ public final class ParkedPaymentStopTest {
         }
         public CommandGateway.Authority authority(CommandGateway.Phone ignored, CommandGateway.Queued queued, CommandGateway.Permit permit) { throw new AssertionError("No command is dispatched"); }
         public CommandGateway.Claimed claim(CommandGateway.Phone ignored, CommandGateway.Queued queued) { throw new AssertionError("No command is claimed"); }
+        public Instant claimedAt(CommandGateway.Phone ignored, CommandGateway.Queued queued) { throw new AssertionError("No claim"); }
         public void upload(CommandGateway.Phone ignored, SignedDeviceResult result) { throw new AssertionError("No receipt is uploaded"); }
         public AutoCloseable subscribe(CommandGateway.Phone ignored, Runnable wake) {
             subscriptions.incrementAndGet();
