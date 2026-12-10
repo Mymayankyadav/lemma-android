@@ -3,6 +3,10 @@ package io.github.mymayankyadav.lemma.browser
 import android.content.Context
 import org.json.JSONArray
 import org.lemma.browser.shell.ManualTabView
+import org.lemma.browser.shell.omnibox.Suggestion
+import org.lemma.browser.shell.omnibox.SuggestionAction
+import org.lemma.browser.shell.omnibox.SuggestionProvider
+import org.lemma.browser.shell.omnibox.SuggestionScope
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -13,42 +17,15 @@ import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
 
-/** B28/B34 contracts used by the host while its Kit pin is on main. */
 internal object A23BrowserKitAdapter {
-    // B28 PR #25 at 40b0c5a. Drop these declarations for its imports when the Kit pin moves.
-    private enum class SuggestionScope { ALL, CLIPBOARD, TABS, BOOKMARKS, HISTORY, LEMMA, MONEY, WEB, ANSWERS, ASK, COMMANDS }
-
-    private interface SuggestionProvider {
-        val id: String
-        val scope: SuggestionScope
-        suspend fun suggest(query: String, limit: Int): List<Suggestion>
-    }
-
-    private data class Suggestion(
-        val id: String, val title: String, val action: SuggestionAction, val subtitle: String? = null,
-        val score: Double = 0.0, val updatedAtMillis: Long? = null,
-    )
-
-    private sealed interface SuggestionAction {
-        data class Navigate(val address: String) : SuggestionAction
-        data class SwitchTab(val tabId: String, val address: String) : SuggestionAction
-        data class Search(val query: String) : SuggestionAction
-        data class Ask(val question: String) : SuggestionAction
-        data object SearchImage : SuggestionAction
-        data class Host(val open: () -> Unit) : SuggestionAction
-    }
-
     // The B34 entry only opens a Hand-off draft. Its own Send control owns transport.
     private fun interface CompanionHandoff {
         fun open(text: String?, jpeg: ByteArray?): Boolean
     }
 
     private val companion by lazy { shellMethod("openCompanionHandoff", String::class.java, ByteArray::class.java) }
-    // B32 publishes this native host entry point for A23.
-    private val settings by lazy { shellMethod("showBrowserSettings") }
 
     val hasCompanion: Boolean get() = companion != null
-    val hasSettings: Boolean get() = settings != null
 
     fun openCompanion(shell: ManualTabView, text: String?, jpeg: ByteArray?): Boolean {
         val entry = companion ?: return false
@@ -59,8 +36,7 @@ internal object A23BrowserKitAdapter {
     }
 
     fun openSettings(shell: ManualTabView): Boolean {
-        val entry = settings ?: return false
-        entry.invoke(shell)
+        shell.showBrowserSettings()
         return true
     }
 

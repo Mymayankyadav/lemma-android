@@ -39,8 +39,7 @@ object BrowserSearch {
 
     @JvmStatic
     fun isAvailable(context: Context, method: String): Boolean = isAvailable(context) && when (method) {
-        "browserSearchLocal", "browserSuggest", "browserOpenTab" -> true
-        "browserSettingsOpen" -> A23BrowserKitAdapter.hasSettings
+        "browserSearchLocal", "browserSuggest", "browserOpenTab", "browserSettingsOpen" -> true
         else -> false
     }
 
