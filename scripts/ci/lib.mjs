@@ -64,9 +64,11 @@ export function matches(path, glob) {
 export const matchesAny = (path, globs) => (globs || []).some((g) => matches(path, g));
 
 // ---- names and line 1 (lemma-control RULES.md) ----
-export const NAME_FORMATS = '`chat-<n>#<tag>` (chats; <tag> = 4 random lowercase letters or digits kept for the conversation) or `codex-<order id>` (Codex, e.g. codex-B-A9-1)';
-const NAME_RES = [/^chat-\d+#[a-z0-9]{4}$/, /^codex-[BCDR]-[A-Za-z0-9.-]+$/, /^owner-setup[A-Za-z0-9_-]*$/];
+export const NAME_FORMATS = '`chat-<n>#<tag>` (chats; <tag> = 4 random lowercase letters or digits kept for the conversation), `codex-<order id>` (Codex, e.g. codex-B-A9-1) or `claude-<order id>` (Claude sessions Control starts for an order of a task the board marks `crew: claude`, e.g. claude-R-BF2-5a47d52-1)';
+const NAME_RES = [/^chat-\d+#[a-z0-9]{4}$/, /^codex-[BCDR]-[A-Za-z0-9.-]+$/, /^claude-[BCDR]-[A-Za-z0-9.-]+$/, /^owner-setup[A-Za-z0-9_-]*$/];
 export const validAgentName = (n) => NAME_RES.some((re) => re.test(String(n ?? '').trim()));
+/** An order's own signature: `codex-<order>`, or `claude-<order>` for a Claude-crew task (Owner, 6 Dec 2026). */
+export const orderSigned = (agent, order) => agent === `codex-${order}` || agent === `claude-${order}`;
 const LINE1_TASK = /^Task:\s*([^·\s]+)\s*·\s*Agent:\s*([^·\s]+)\s*$/;
 const LINE1_LEGACY = /^Agent:\s*([^·\s]+)\s*·\s*Item:\s*([^·\s]+)\s*$/;
 /** { task, agent } from `Task: <ID> · Agent: <name>` (or the older `Agent: <name> · Item: <id>`), else null. */
@@ -124,14 +126,14 @@ export function signalsFor(comments, head) {
 }
 
 /** Pure: approvals that count (gate SPEC, merge bot rule 2): naming the head, from an order-reviewer issue that exists,
- *  signed codex-<that order>, by an agent with no `Agent:` commit trailer in the PR, one per order. */
+ *  signed codex-<that order> (or claude-<that order>), by an agent with no `Agent:` commit trailer in the PR, one per order. */
 export function orderApprovals({ verdicts, head, orders, trailers }) {
   const seen = new Set();
   const ok = [];
   const ignored = [];
   for (const v of verdicts) {
     if (v.kind !== 'approve' || v.head !== head) continue;
-    const why = v.agent !== `codex-${v.order}` ? `it is not signed codex-${v.order}`
+    const why = !orderSigned(v.agent, v.order) ? `it is not signed codex-${v.order} (or claude-${v.order})`
       : !orders?.has(v.order) ? `order ${v.order} is not a reviewer order in ${CONTROL_REPO}`
       : trailers?.has(v.agent) ? `${v.agent} has a commit in this PR`
       : seen.has(v.order) ? 'another approval already uses that order' : null;

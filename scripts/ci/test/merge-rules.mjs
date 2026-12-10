@@ -50,6 +50,14 @@ test('rule 1: Ready must name the current head; a continuation builder may post 
   const outsider = { ...ready(), author_association: 'NONE' };
   assert.equal(evaluateMerge(ctx({ comments: [outsider, appr('R-T1-eeeeeee-1')] })).merge, false);
 });
+test('rule 2: a Claude-crew reviewer signs claude-<order>; another order\'s name is refused', () => {
+  const claude = (order, agent = `claude-${order}`) => cm(2, `Approve\nOrder: ${order} · Head: ${H} · Agent: ${agent}`, 6);
+  assert.equal(evaluateMerge(ctx({ comments: [ready(), claude('R-T1-eeeeeee-1')] })).merge, true);
+  const wrong = evaluateMerge(ctx({ comments: [ready(), claude('R-T1-eeeeeee-1', 'claude-R-T1-eeeeeee-2')] }));
+  assert.equal(wrong.merge, false);
+  assert.match(wrong.reasons.join(' '), /not signed codex-R-T1-eeeeeee-1 \(or claude-R-T1-eeeeeee-1\)/);
+  assert.match(evaluateMerge(ctx({ comments: [ready(), claude('R-T1-eeeeeee-1')], trailers: new Set(['claude-R-T1-eeeeeee-1']) })).reasons.join(' '), /has a commit in this PR/);
+});
 test('rule 2: approvals are order-signed, from known orders, by non-committers, on this head', () => {
   const r = (comments, over = {}) => evaluateMerge(ctx({ comments, ...over }));
   assert.match(r([ready(), appr('R-T1-eeeeeee-9')]).reasons.join(' '), /not a reviewer order/);
