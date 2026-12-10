@@ -1,0 +1,136 @@
+package io.github.mymayankyadav.lemma.browser
+
+import android.app.Instrumentation
+import android.content.Intent
+import android.net.Uri
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import org.lemma.browser.shell.ManualTabView
+import org.lemma.browser.shell.MenuAskRequest
+import org.lemma.browser.shell.MenuContext
+import org.lemma.browser.shell.MenuIds
+import org.lemma.browser.shell.MenuTarget
+import org.lemma.browser.shell.R as KitR
+import org.lemma.browser.shell.companion.CompanionBrowser
+import org.lemma.browser.shell.companion.CompanionHost
+import org.mozilla.geckoview.GeckoView
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.Callable
+import java.util.concurrent.FutureTask
+
+/** Exercises the installed host and a repeat mount of the same Gecko session on the device. */
+object CompanionHostInstrumentation {
+    @JvmStatic fun run(instrumentation: Instrumentation) {
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
+            val address = "http://127.0.0.1:${server.localPort}/a26-companion"
+            Thread({
+                BrowserEntryInstrumentation.serveFixture(server, "<title>Companion fixture</title><p>Local quote</p>")
+            }, "a26-companion-page").apply { isDaemon = true; start() }
+
+            val intent = Intent(instrumentation.targetContext, BrowserActivity::class.java)
+                .setAction(Intent.ACTION_VIEW).setData(Uri.parse(address)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val activity = instrumentation.startActivitySync(intent) as BrowserActivity
+            try {
+                val wrapper = await(instrumentation, "Companion did not mount on the selected personal page") {
+                    BrowserEntryInstrumentation.find(activity.findViewById(android.R.id.content), CompanionBrowser::class.java) {
+                        it.browser.selectedPersonalTab()?.address == address
+                    }
+                }
+                onUi(instrumentation) {
+                    val shell = wrapper.browser
+                    val panel = wrapper.findViewById<View>(KitR.id.companion_panel)
+                    check(shell.findViewById<View>(KitR.id.browser_ask).performClick())
+                    check(panel.isShown) { "Toolbar Ask must open the local Companion with transport disabled" }
+                    check(!panel.findViewById<View>(KitR.id.companion_send).isShown)
+                    check(wrapper.back() && !panel.isShown)
+
+                    val selection = MenuContext(MenuTarget.SELECTION, isPrivate = false, url = address, quote = "Local quote")
+                    check(!shell.menuRegistry.perform(MenuIds.SelectionAsk, selection.copy(isPrivate = true)))
+                    check(!panel.isShown)
+                    check(shell.menuRegistry.perform(MenuIds.SelectionAsk, selection))
+                    check(panel.isShown) { "The selection Ask action must open the same Companion" }
+                    check(wrapper.back())
+                    borrowedShellRestoresItsSlot(activity, wrapper)
+                }
+            } finally {
+                onUi(instrumentation) { activity.finish() }
+                instrumentation.waitForIdleSync()
+            }
+        }
+    }
+
+    private fun borrowedShellRestoresItsSlot(activity: BrowserActivity, wrapper: CompanionBrowser) {
+        val shell = wrapper.browser
+        val view = checkNotNull(BrowserEntryInstrumentation.find(shell, GeckoView::class.java) { it.session != null })
+        val session = checkNotNull(view.session)
+        val page = wrapper.parent as ViewGroup
+        val slot = page.indexOfChild(wrapper)
+        val pageLayout = wrapper.layoutParams
+        wrapper.close()
+        check(page.getChildAt(slot) === shell && shell.layoutParams === pageLayout && shell.menuHost.askAbout == null)
+
+        val column = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val before = View(activity)
+        val after = View(activity)
+        val weighted = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        page.removeView(shell)
+        page.addView(column, slot, pageLayout)
+        column.addView(before)
+        column.addView(shell, weighted)
+        column.addView(after)
+        try {
+            val handle = CompanionBrowser.mountExisting(activity, shell, CompanionHost())
+            val mounted = shell.parent as CompanionBrowser
+            check(column.getChildAt(1) === mounted && mounted.layoutParams === weighted)
+            val ask = checkNotNull(shell.menuHost.askAbout)
+            CompanionBrowser.mountExisting(activity, shell, CompanionHost()).close()
+            check(shell.parent === mounted && shell.menuHost.askAbout === ask)
+            handle.close()
+            handle.close()
+            check(column.getChildAt(0) === before && column.getChildAt(1) === shell && column.getChildAt(2) === after)
+            check(shell.layoutParams === weighted && shell.menuHost.askAbout == null && session.isOpen)
+
+            val injected = IllegalStateException("Companion fixture rejected the initial tab")
+            val failure = runCatching {
+                CompanionBrowser.mountExisting(activity, shell, CompanionHost(groupForTab = { throw injected }))
+            }.exceptionOrNull()
+            check(failure === injected)
+            check(column.getChildAt(1) === shell && shell.layoutParams === weighted)
+            check(shell.menuHost.askAbout == null && session.isOpen)
+
+            val remount = CompanionBrowser.mountExisting(activity, shell, CompanionHost())
+            check(column.getChildAt(1) === shell.parent && shell.parent is CompanionBrowser)
+            check(BrowserEntryInstrumentation.find(shell, GeckoView::class.java) { it.session === session } != null)
+            val replacement: (MenuAskRequest) -> Unit = {}
+            shell.menuHost.askAbout = replacement
+            remount.close()
+            check(shell.menuHost.askAbout === replacement)
+            CompanionBrowser.mountExisting(activity, shell, CompanionHost()).close()
+            check(shell.parent === column && shell.menuHost.askAbout === replacement)
+            shell.menuHost.askAbout = null
+        } finally {
+            (shell.parent as? CompanionBrowser)?.close()
+            (shell.parent as? ViewGroup)?.removeView(shell)
+            page.removeView(column)
+            page.addView(shell, slot, pageLayout)
+        }
+    }
+
+    private fun <T : Any> await(test: Instrumentation, message: String, read: () -> T?): T {
+        val deadline = SystemClock.uptimeMillis() + 25_000
+        do {
+            onUi(test, read)?.let { return it }
+            SystemClock.sleep(100)
+        } while (SystemClock.uptimeMillis() < deadline)
+        throw AssertionError(message)
+    }
+
+    private fun <T> onUi(test: Instrumentation, block: () -> T): T {
+        val result = FutureTask(Callable { block() })
+        test.runOnMainSync(result)
+        return result.get()
+    }
+}

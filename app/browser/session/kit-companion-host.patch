@@ -28,22 +28,22 @@ index 60bf28f1..faf3708a 100644
      }.also { button ->
          if (!privateMode && context is Activity) CompanionBrowser.mountDefaultOnAttach(button, context)
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
-index 98273aab..48016805 100644
+index 98273aab..5dce9c84 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
-@@ -43,6 +43,7 @@ import org.lemma.browser.shell.MenuContext
- import org.lemma.browser.shell.MenuIds
+@@ -44,6 +44,7 @@ import org.lemma.browser.shell.MenuIds
  import org.lemma.browser.shell.MenuQuote
  import org.lemma.browser.shell.MenuTarget
-+import org.lemma.browser.shell.SharedPersonalTabs
  import org.lemma.browser.shell.PersonalTabStore
++import org.lemma.browser.shell.SharedPersonalTabs
  import org.lemma.browser.shell.R
  import org.lemma.browser.shell.ask.AskSayAnswer
+ import org.lemma.browser.shell.ask.AskSource
 @@ -70,6 +71,7 @@ class CompanionBrowser private constructor(
      val browser: ManualTabView,
      private val host: CompanionHost,
      private val ownsBrowser: Boolean,
-+    private val explicitHost: Boolean = false,
++    private val releaseShell: ((CompanionBrowser) -> Unit)? = null,
  ) : FrameLayout(activity), AutoCloseable {
      private data class Session(val bridge: CompanionGecko, var tab: CompanionTab? = null)
      private data class AlternateRead(val origin: CompanionTab, val target: String)
@@ -52,7 +52,7 @@ index 98273aab..48016805 100644
      private val groupStore = if (omnibox != null && host.groupForTab == null) PersonalTabStore.personal(activity, "") else null
      private val toolbarAsk = browser.findViewById<View>(R.id.browser_ask)
 -    private val askEntry = CompanionEntry(host.transport != null, ::open) {
-+    private val askEntry = CompanionEntry(host.transport != null, ::open, opensFromToolbar = explicitHost || host.transport != null) {
++    private val askEntry = CompanionEntry(host.transport != null, ::open, opensFromToolbar = releaseShell != null || host.transport != null) {
          syncPage()
          access.refusal(tab) != CaptureRefusal.NEVER_ASK
      }
@@ -64,7 +64,11 @@ index 98273aab..48016805 100644
          if (!expanded || drawingFromPanel) {
              panel.visibility = GONE
              browser.setEndMargin(0)
-@@ -1325,6 +1328,52 @@ class CompanionBrowser private constructor(
+@@ -1322,9 +1325,70 @@ class CompanionBrowser private constructor(
+         groupStore?.close()
+         io.shutdown()
+         if (ownsBrowser) browser.close()
++        releaseShell?.invoke(this)
      }
  
      companion object {
@@ -83,41 +87,55 @@ index 98273aab..48016805 100644
 +
 +            var released = false
 +            var mounted: CompanionBrowser? = null
++            fun release(wrapper: CompanionBrowser) {
++                released = true
++                mounted = null
++                managed[browser] = false
++                if (browser.parent !== wrapper) return
++                wrapper.removeView(browser)
++                // A removed wrapper may belong to a previous workspace or guarded seat.
++                val container = wrapper.parent as? ViewGroup ?: return
++                val index = container.indexOfChild(wrapper)
++                val layout = wrapper.layoutParams
++                container.removeViewAt(index)
++                container.addView(browser, index, layout)
++            }
 +            val attach = Runnable {
 +                if (released || !eligible() || !browser.isAttachedToWindow) return@Runnable
 +                val index = parent.indexOfChild(browser)
 +                val layout = browser.layoutParams
 +                parent.removeViewAt(index)
-+                val wrapper = CompanionBrowser(activity, browser, host, ownsBrowser = false, explicitHost = true)
-+                mounted = wrapper
-+                parent.addView(wrapper, index, layout)
++                try {
++                    val wrapper = CompanionBrowser(activity, browser, host, ownsBrowser = false, releaseShell = ::release)
++                    mounted = wrapper
++                    parent.addView(wrapper, index, layout)
++                } catch (failure: RuntimeException) {
++                    released = true
++                    managed[browser] = false
++                    try {
++                        (browser.parent as? CompanionBrowser)?.close()
++                    } finally {
++                        if (browser.parent == null) parent.addView(browser, index.coerceAtMost(parent.childCount), layout)
++                    }
++                    throw failure
++                }
 +            }
 +            if (browser.isAttachedToWindow) attach.run() else browser.post(attach)
 +            return AutoCloseable {
-+                if (released) return@AutoCloseable
-+                released = true
-+                browser.removeCallbacks(attach)
-+                mounted?.let { wrapper ->
-+                    wrapper.close()
-+                    if (browser.parent === wrapper) {
-+                        wrapper.removeView(browser)
-+                        (wrapper.parent as? ViewGroup)?.let { container ->
-+                            val index = container.indexOfChild(wrapper)
-+                            val layout = wrapper.layoutParams
-+                            container.removeViewAt(index)
-+                            container.addView(browser, index, layout)
-+                        }
-+                    }
++                check(Looper.myLooper() == Looper.getMainLooper())
++                if (!released) {
++                    released = true
++                    managed[browser] = false
++                    browser.removeCallbacks(attach)
++                    mounted?.close()
 +                }
-+                mounted = null
-+                managed[browser] = false
 +            }
 +        }
 +
          /** A bare personal shell gets the default Companion unless its host already handles Ask. */
          internal fun mountDefaultOnAttach(anchor: View, activity: Activity) {
              anchor.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-@@ -1332,10 +1381,10 @@ class CompanionBrowser private constructor(
+@@ -1332,10 +1396,10 @@ class CompanionBrowser private constructor(
                  override fun onViewAttachedToWindow(view: View) {
                      val browser = generateSequence(view.parent) { it.parent }.filterIsInstance<ManualTabView>().firstOrNull() ?: return
                      val content = activity.findViewById<ViewGroup>(android.R.id.content)
@@ -130,7 +148,7 @@ index 98273aab..48016805 100644
                          ) return@post
                          val position = content.indexOfChild(browser)
                          val layout = browser.layoutParams
-@@ -1357,3 +1406,13 @@ class CompanionBrowser private constructor(
+@@ -1357,3 +1421,13 @@ class CompanionBrowser private constructor(
          )
      }
  }
