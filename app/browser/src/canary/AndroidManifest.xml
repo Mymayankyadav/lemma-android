@@ -7,6 +7,16 @@
             android:exported="false"
             android:persistableMode="persistNever"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <service
+            android:name="org.lemma.browser.guard.ResearchDocumentService"
+            android:enabled="@bool/lemma_browser_enabled"
+            android:exported="false"
+            android:process=":lemma_research" />
+        <service
+            android:name="org.lemma.browser.core.ProvenanceService"
+            android:enabled="@bool/lemma_browser_enabled"
+            android:exported="false"
+            android:process=":lemma_provenance" />
         <provider
             android:name="io.github.mymayankyadav.lemma.browser.SiteAccessSettingsProvider"
             android:authorities="${applicationId}.lemma.siteaccess"
