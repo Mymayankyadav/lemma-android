@@ -13,9 +13,12 @@ import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuIds
 import org.lemma.browser.shell.MenuTarget
 import org.lemma.browser.shell.R as KitR
+import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.CompanionHost
+import org.lemma.browser.shell.companion.companionTabs
 import org.mozilla.geckoview.GeckoView
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.Callable
@@ -54,6 +57,7 @@ object CompanionHostInstrumentation {
                     check(panel.isShown) { "The selection Ask action must open the same Companion" }
                     check(wrapper.back())
                     borrowedShellRestoresItsSlot(activity, wrapper)
+                    coldPersonalTabKeepsItsIdentity(activity, address)
                 }
             } finally {
                 onUi(instrumentation) { activity.finish() }
@@ -111,11 +115,31 @@ object CompanionHostInstrumentation {
             CompanionBrowser.mountExisting(activity, shell, CompanionHost()).close()
             check(shell.parent === column && shell.menuHost.askAbout === replacement)
             shell.menuHost.askAbout = null
+
+            // Closing after replacement must release the borrowed shell without covering the replacement.
+            val detached = CompanionBrowser.mountExisting(activity, shell, CompanionHost())
+            column.removeView(shell.parent as CompanionBrowser)
+            detached.close()
+            check(column.childCount == 2 && shell.parent == null && session.isOpen)
         } finally {
             (shell.parent as? CompanionBrowser)?.close()
             (shell.parent as? ViewGroup)?.removeView(shell)
             page.removeView(column)
             page.addView(shell, slot, pageLayout)
+        }
+    }
+
+    private fun coldPersonalTabKeepsItsIdentity(activity: BrowserActivity, address: String) {
+        val store = File.createTempFile("a26-cold-tab-", ".tabs", activity.cacheDir)
+        try {
+            val registry = SharedPersonalTabs(activity, "about:blank", storage = store)
+            check(registry.openHostTab(address, background = true))
+            val choice = registry.companionTabs().single { it.address == address }
+            check(choice.id.isNotBlank() && choice.group == "ungrouped")
+            check(registry.knownPage(choice.id) == null) { "Opening the chooser loaded a cold tab" }
+            check(registry.companionTabs().single { it.address == address }.id == choice.id)
+        } finally {
+            store.delete()
         }
     }
 

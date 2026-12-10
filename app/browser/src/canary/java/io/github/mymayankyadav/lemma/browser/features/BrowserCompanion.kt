@@ -4,6 +4,7 @@ import android.widget.Toast
 import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.CompanionDefault
 import org.lemma.browser.shell.companion.CompanionHost
+import org.lemma.browser.shell.companion.CompanionTab
 import org.lemma.browser.shell.companion.companionTabs
 import org.lemma.browser.shell.settings.AskSharing
 import org.lemma.browser.shell.settings.BrowserPreferences
@@ -25,12 +26,19 @@ internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
         pickFile = c.pickFile,
         // A23 accepts incoming share drafts only. A turn from Companion needs an outbound chat route.
         openChat = { false },
-        makeCard = { tab, text -> LemmaCaptures.makeCard(c.activity, text, tab.address, tab.title) },
+        makeCard = { tab, text -> LemmaCaptures.makeCard(c.activity, text, tab.address, c.sourceTitle(tab)) },
         saveToNotes = { tab, text ->
-            if (!LemmaCaptures.saveToNotes(c.activity, text, tab.address, tab.title)) {
+            if (!LemmaCaptures.saveToNotes(c.activity, text, tab.address, c.sourceTitle(tab))) {
                 Toast.makeText(c.activity, "Could not save to notes.", Toast.LENGTH_SHORT).show()
             }
         },
     )
     return CompanionBrowser.mountExisting(c.activity, c.shell, host)
+}
+
+private fun BrowserFeatureContext.sourceTitle(tab: CompanionTab): String {
+    if (tab.title.isNotBlank()) return tab.title
+    val live = personalTabs?.knownPage(tab.id)
+    if (live != null && live.address == tab.address && live.title.isNotBlank()) return live.title
+    return shell.personalSearchTabs().singleOrNull { it.address == tab.address }?.title.orEmpty()
 }

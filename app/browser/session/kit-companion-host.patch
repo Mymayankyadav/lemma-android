@@ -5,13 +5,13 @@ index 012535ff..5f92cf04 100644
 @@ -13,7 +13,10 @@ import org.lemma.browser.shell.R
  import org.lemma.browser.shell.PrivateTabsActivity
  import org.lemma.browser.shell.companion.CompanionBrowser
- 
+
 -internal data class CompanionEntry(val canSend: Boolean, val open: (String) -> Unit, val canOpenDraft: () -> Boolean)
 +internal data class CompanionEntry(
 +    val canSend: Boolean, val open: (String) -> Unit, val opensFromToolbar: Boolean = canSend,
 +    val canOpenDraft: () -> Boolean,
 +)
- 
+
  internal var View.companionEntry: CompanionEntry?
      get() = getTag(R.id.companion_entry) as? CompanionEntry
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt
@@ -28,7 +28,7 @@ index 60bf28f1..faf3708a 100644
      }.also { button ->
          if (!privateMode && context is Activity) CompanionBrowser.mountDefaultOnAttach(button, context)
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
-index 98273aab..5dce9c84 100644
+index 98273aab..cf921476 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
 @@ -44,6 +44,7 @@ import org.lemma.browser.shell.MenuIds
@@ -47,7 +47,15 @@ index 98273aab..5dce9c84 100644
  ) : FrameLayout(activity), AutoCloseable {
      private data class Session(val bridge: CompanionGecko, var tab: CompanionTab? = null)
      private data class AlternateRead(val origin: CompanionTab, val target: String)
-@@ -120,7 +122,7 @@ class CompanionBrowser private constructor(
+@@ -92,6 +94,7 @@ class CompanionBrowser private constructor(
+     private var gecko: GeckoView? = null
+     private var pageMarks: CompanionPageMarks? = null
+     private var drawingFromPanel = false
++    private var addedMarksRail = false
+     private val marksRail = browser.findViewById<LinearLayout>(R.id.b35_marks_rail) ?: LinearLayout(activity)
+     private var selection: Pair<CompanionTab, CaptureDraft>? = null
+     private var overlay: View? = null
+@@ -120,7 +123,7 @@ class CompanionBrowser private constructor(
          ?.getTag(R.id.companion_omnibox) as? OmniboxOverlay
      private val groupStore = if (omnibox != null && host.groupForTab == null) PersonalTabStore.personal(activity, "") else null
      private val toolbarAsk = browser.findViewById<View>(R.id.browser_ask)
@@ -56,21 +64,45 @@ index 98273aab..5dce9c84 100644
          syncPage()
          access.refusal(tab) != CaptureRefusal.NEVER_ASK
      }
-@@ -1187,6 +1189,7 @@ class CompanionBrowser private constructor(
+@@ -220,6 +223,7 @@ class CompanionBrowser private constructor(
+         } else (address?.parent as? LinearLayout)?.let { toolbar ->
+             toolbar.addView(entry, toolbar.indexOfChild(address) + 1)
+             toolbar.addView(marksRail)
++            addedMarksRail = true
+         }
+         if (omnibox != null) omnibox.setCompanion(askEntry)
+         else browser.findViewById<View>(R.id.ask_actions)?.companionEntry = askEntry
+@@ -1187,6 +1191,7 @@ class CompanionBrowser private constructor(
      }
- 
+
      private fun layoutPanel() {
 +        if (closed) return
          if (!expanded || drawingFromPanel) {
              panel.visibility = GONE
              browser.setEndMargin(0)
-@@ -1322,9 +1325,70 @@ class CompanionBrowser private constructor(
-         groupStore?.close()
-         io.shutdown()
-         if (ownsBrowser) browser.close()
-+        releaseShell?.invoke(this)
+@@ -1303,6 +1308,19 @@ class CompanionBrowser private constructor(
+
+     override fun close() {
+         if (closed) return
++        try {
++            closeContents()
++        } finally {
++            releaseShell?.let { release ->
++                closed = true
++                (entry.parent as? ViewGroup)?.removeView(entry)
++                if (addedMarksRail) (marksRail.parent as? ViewGroup)?.removeView(marksRail)
++                release(this)
++            }
++        }
++    }
++
++    private fun closeContents() {
+         hide()
+         closed = true
+         handler.removeCallbacks(poll)
+@@ -1325,6 +1343,66 @@ class CompanionBrowser private constructor(
      }
- 
+
      companion object {
 +        // A host that explicitly manages this shell also owns when to remount it after close.
 +        private val managed = java.util.WeakHashMap<ManualTabView, Boolean>()
@@ -135,7 +167,7 @@ index 98273aab..5dce9c84 100644
          /** A bare personal shell gets the default Companion unless its host already handles Ask. */
          internal fun mountDefaultOnAttach(anchor: View, activity: Activity) {
              anchor.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-@@ -1332,10 +1396,10 @@ class CompanionBrowser private constructor(
+@@ -1332,10 +1410,10 @@ class CompanionBrowser private constructor(
                  override fun onViewAttachedToWindow(view: View) {
                      val browser = generateSequence(view.parent) { it.parent }.filterIsInstance<ManualTabView>().firstOrNull() ?: return
                      val content = activity.findViewById<ViewGroup>(android.R.id.content)
@@ -148,7 +180,7 @@ index 98273aab..5dce9c84 100644
                          ) return@post
                          val position = content.indexOfChild(browser)
                          val layout = browser.layoutParams
-@@ -1357,3 +1421,13 @@ class CompanionBrowser private constructor(
+@@ -1357,3 +1435,13 @@ class CompanionBrowser private constructor(
          )
      }
  }
@@ -168,7 +200,7 @@ index 5807d9fe..0a61b1f0 100644
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 @@ -307,6 +307,7 @@ class ManualTabView private constructor(
      )
- 
+
      /** Register owner-supplied menu capabilities on the main thread. */
 +    internal val acceptsCompanionHost get() = !closed && !privateMode
      val menuHost = MenuHost()
