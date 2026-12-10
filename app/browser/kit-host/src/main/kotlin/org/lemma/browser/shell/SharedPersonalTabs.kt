@@ -7,10 +7,15 @@ import android.view.ViewGroup
 import org.lemma.browser.core.BrowserPage
 import org.lemma.browser.core.ProfileManager
 import org.lemma.browser.shell.autofill.AndroidPasswordFilling
+import org.lemma.browser.shell.chrome.BrowserNavigationRules
+import org.lemma.browser.shell.library.LibraryTabTimes
+import org.lemma.browser.shell.features.MediaPlaybackService
 import org.lemma.browser.shell.features.BrowserMedia
 import org.lemma.browser.shell.features.geckoWebAddress
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.history.HistoryVisits
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
@@ -23,12 +28,13 @@ import java.util.concurrent.CompletableFuture
 /** The app's one ordinary Personal tab list, shared by the full shell and the mini host. */
 class SharedPersonalTabs(
     context: Context, private val startPage: String,
-    storage: File = File(context.applicationContext.noBackupFilesDir, "manual-personal-tabs.v1"),
+    storage: File? = null,
     runtime: GeckoRuntime? = null,
 ) {
     private val application = context.applicationContext
     private val profiles = ProfileManager(application)
-    private val store = PersonalTabStore(storage, startPage)
+    internal val store = storage?.let { PersonalTabStore(it, startPage) } ?: PersonalTabStore.personal(application, startPage)
+    private val tabTimes = LibraryTabTimes(application)
     private val history = HistoryStore.personal(application)
     private val inlineMedia = runtime?.let(::PersonalInlineMedia)
     val mediaReady: CompletableFuture<Unit> = inlineMedia?.ready ?: CompletableFuture.completedFuture(Unit)
@@ -36,14 +42,19 @@ class SharedPersonalTabs(
     private val playbackListeners = linkedSetOf<(Page) -> Unit>()
     private var suspensionOwner: Any? = null
     internal val diskReadFailed: Boolean
-    internal val tabs: ManualTabs
+    internal val menuTabs: MenuTabModel
+    internal val tabs get() = menuTabs.tabs
+    private val retainedClosed = mutableSetOf<String>()
     internal var beforeClose: (String) -> Unit = {}
     internal var windowBadge: (String) -> Boolean = { false }
 
     init {
         val restored = runCatching { store.load() }
         diskReadFailed = restored.isFailure
-        tabs = ManualTabs(restored.getOrNull(), retainLastTab = true, save = store::save)
+        menuTabs = MenuTabModel(restored.getOrNull(), retainLastTab = true, save = { before, after ->
+            store.save(before, after)
+            tabTimes.synchronize(before, after)
+        }, now = System::currentTimeMillis, startPage = startPage)
     }
 
     val canDisplay get() = suspensionOwner == null
@@ -54,7 +65,7 @@ class SharedPersonalTabs(
         tabs.personalSearchTabs(privateMode = false).mapNotNull { tab ->
             val page = pages[tab.id]
             val address = page?.address ?: ManualTabView.pendingHostAddress(tab.id) ?: tab.address
-            address?.let { ManualTabView.PersonalSearchTab(it, page?.title.orEmpty()) }
+            ManualTabView.searchableAddress(address)?.let { ManualTabView.PersonalSearchTab(it, page?.title ?: tab.title) }
         }
 
     fun openHostTab(target: String, background: Boolean): Boolean =
@@ -86,34 +97,64 @@ class SharedPersonalTabs(
     }
 
     @JvmOverloads
-    fun page(id: String, address: String? = null): Page? {
+    fun page(id: String, address: String? = null): Page? =
+        entry(id, address)?.let { page -> runCatching { page.open(); page }.getOrNull() }
+
+    internal fun pageForShell(
+        id: String, address: String, navigation: String?, configure: (Page, Boolean) -> Unit,
+    ): Page? = entry(id, address)?.also { it.open(navigation, configure) }
+
+    private fun entry(id: String, address: String?): Page? {
         if (!canDisplay) return null
         val record = tabs.snapshot.tabs.firstOrNull { it.id == id } ?: return null
-        val entry = pages.getOrPut(id) {
+        return pages.getOrPut(id) {
             Page(id, ManualTabView.takePendingHostAddress(id) ?: address ?: record.address ?: startPage)
         }
-        return runCatching { entry.open(); entry }.getOrNull()
+    }
+
+    /** Return borrowed sessions as soon as a tab closes, preserving B29's in-memory Undo window. */
+    internal fun pruneClosedPages(retained: Collection<String>) {
+        val open = tabs.snapshot.tabs.mapTo(mutableSetOf(), ManualTab::id)
+        for (id in retainedClosed.intersect(open)) {
+            pages[id]?.setRetainedForUndo(false)
+            retainedClosed.remove(id)
+        }
+        for (id in pages.keys - open) {
+            if (retainedClosed.add(id)) {
+                beforeClose(id)
+                pages[id]?.setRetainedForUndo(true)
+            }
+            if (id !in retained) {
+                pages.remove(id)?.close()
+                retainedClosed.remove(id)
+            }
+        }
     }
 
     internal fun closeTab(id: String) {
         tabs.close(id)
         ManualTabView.takePendingHostAddress(id)
-        beforeClose(id)
-        pages.remove(id)?.close()
+        pruneClosedPages(emptyList())
     }
 
     /** The installed full browser's existing A8 transition closes every Personal session first. */
-    internal fun suspendForGuard(owner: Any, stillCurrent: () -> Boolean): CompletableFuture<Unit> {
+    internal fun suspendForGuard(owner: Any, stillCurrent: () -> Boolean, beforeRelease: () -> Unit): CompletableFuture<Unit> {
         val live = pages.values.mapNotNull { page -> page.browser?.let { page to it } }
         check(canDisplay && live.all { (_, browser) -> (browser.view as GeckoView).session != null })
         suspensionOwner = owner
         val captures = live.map { (_, browser) -> browser.captureState() }
         return CompletableFuture.allOf(*captures.toTypedArray()).handle { _, error ->
-            if (error != null || suspensionOwner !== owner || !stillCurrent()) {
+            try {
+                if (error != null) throw error
+                check(suspensionOwner === owner && stillCurrent() && live.all { (page, browser) -> page.browser === browser }) {
+                    "Personal tabs changed during checkpoint"
+                }
+                beforeRelease()
+                live.forEachIndexed { index, (page, _) -> page.suspend(captures[index].join()) }
+            } catch (failure: Throwable) {
                 resumeAfterGuard(owner)
-                throw error ?: IllegalStateException("The Personal browser Activity changed during its checkpoint")
+                throw failure
             }
-            live.forEachIndexed { index, (page, _) -> page.suspend(captures[index].join()) }
         }
     }
 
@@ -126,8 +167,10 @@ class SharedPersonalTabs(
         private val renderingContext = MutableContextWrapper(application)
         private val visits = HistoryVisits(history) {}
         private val playback = PersonalPlayback(application) { playbackListeners.toList().forEach { it(this) } }
+        private val mediaDelegate = TabMediaDelegate(playback, MediaPlaybackService::clear)
         private var inlineDocument: PersonalInlineMedia.Document? = null
         private var ownEvents: BrowserPage.Events? = null
+        private var navigationRules: BrowserNavigationRules? = null
         private var restoration: GeckoSession.SessionState? = null
         internal var browser: BrowserPage? = null
             private set
@@ -144,36 +187,47 @@ class SharedPersonalTabs(
             private set
         private var reusableStart = initialAddress == startPage
         internal val canReuseStartPage get() = reusableStart
-        override val mediaSessionDelegate: MediaSession.Delegate get() = playback
+        override val mediaSessionDelegate: MediaSession.Delegate get() = mediaDelegate
 
-        internal fun open() {
-            if (browser != null) return
-            val opened = profiles.openPersonal(renderingContext, if (restoration == null) initialAddress else "about:blank", this)
+        internal fun open(navigation: String? = null, configure: ((Page, Boolean) -> Unit)? = null) {
+            if (browser != null) {
+                configure?.invoke(this, true)
+                navigation?.let(::navigate)
+                return
+            }
+            val address = navigation ?: initialAddress
+            // The full shell installs its site and navigation delegates before any first external load.
+            val deferLoad = configure != null || restoration != null
+            val opened = profiles.openPersonal(renderingContext, if (deferLoad) "about:blank" else address, this)
+            browser = opened
             try {
                 val gecko = opened.view as GeckoView
                 AndroidPasswordFilling.configure(gecko, personal = true)
                 inlineDocument = inlineMedia?.observe(checkNotNull(gecko.session), initialAddress, playback::inlineVideo)
-                restoration?.let(opened::restoreState)
+                configure?.invoke(this, false)
+                val checkpoint = restoration
+                if (checkpoint != null && navigation == null) opened.restoreState(checkpoint)
+                else if (deferLoad && address != "about:blank") navigate(address)
             } catch (failure: RuntimeException) {
-                inlineDocument?.close()
-                inlineDocument = null
-                opened.close()
+                close()
                 throw failure
             }
-            browser = opened
             restoration = null
         }
 
-        internal fun attach(activity: Activity, events: BrowserPage.Events) {
+        internal fun attach(activity: Activity, events: BrowserPage.Events, rules: BrowserNavigationRules, replay: Boolean) {
             // A borrowed session is still owned by the registry and rendered only by the mini kit.
-            val session = fullView.session ?: return
+            val session = checkNotNull(fullView.session) { "The mini window still owns this view" }
             (fullView.parent as? ViewGroup)?.removeView(fullView)
             renderingContext.baseContext = activity
             ownEvents = events
+            navigationRules = rules
             session.promptDelegate = events.promptDelegate
             session.permissionDelegate = events.permissionDelegate
-            events.onTitle(title)
-            address?.let(events::onLocation)
+            if (replay) {
+                events.onTitle(title)
+                address?.let(events::onLocation)
+            }
         }
 
         internal fun detach(events: BrowserPage.Events) {
@@ -189,6 +243,11 @@ class SharedPersonalTabs(
         internal fun navigate(target: String) {
             reusableStart = false
             browser?.navigate(target)
+        }
+
+        internal fun setRetainedForUndo(retained: Boolean) {
+            mediaDelegate.setRetained(retained)
+            if (retained) (browser?.view as? GeckoView)?.session?.setActive(false)
         }
 
         internal fun suspend(state: GeckoSession.SessionState) {
@@ -217,7 +276,7 @@ class SharedPersonalTabs(
             address = geckoWebAddress(location)?.toASCIIString()
             inlineDocument?.locationChanged(address)
             visits.onLocation(location)
-            if (location != "about:blank") runCatching { tabs.remember(id, store.addressFor(location)) }
+            if (ownEvents == null && location != "about:blank") runCatching { tabs.remember(id, store.addressFor(location)) }
             ownEvents?.onLocation(location)
         }
 
@@ -237,7 +296,13 @@ class SharedPersonalTabs(
         }
 
         override fun onFullScreen(fullScreen: Boolean) { ownEvents?.onFullScreen(fullScreen) }
-        override fun onLoadRequest(request: GeckoSession.NavigationDelegate.LoadRequest) = ownEvents?.onLoadRequest(request)
+        override fun onLoadRequest(request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny>? {
+            ownEvents?.let { return it.onLoadRequest(request) }
+            val rules = navigationRules ?: return null
+            if (request.uri == "about:blank") return null
+            val target = geckoWebAddress(request.uri)?.toASCIIString() ?: return GeckoResult.deny()
+            return if (rules.denialReason(target) != null) GeckoResult.deny() else null
+        }
         override fun onExternalResponse(response: WebResponse) = ownEvents?.onExternalResponse(response) == true
         override fun onPopup(location: String, create: (BrowserPage.Events) -> BrowserPage) = ownEvents?.onPopup(location, create)
         override fun onCloseRequest() { ownEvents?.onCloseRequest() }
