@@ -79,9 +79,15 @@ object SiteAccessBinding {
         check(accounts.putIfAbsent(connection, account) == null)
         return try {
             account.attach()
-            AutoCloseable {
-                accounts.remove(connection, account)
-                account.close()
+            object : AndroidLifeGateway.SiteAccessAttachment {
+                override fun approvalChanged(registration: ApprovalKeyGateway.Registration) {
+                    account.rotate(enrollment(connection, registration), registration)
+                }
+
+                override fun close() {
+                    accounts.remove(connection, account)
+                    account.close()
+                }
             }
         } catch (failure: Exception) {
             accounts.remove(connection, account)
@@ -154,9 +160,16 @@ object SiteAccessBinding {
         if (!gateway.current(connection)) return null
         val account = accounts[connection]?.takeIf(AccountAccess::current) ?: return null
         check(account.defaults.revision == defaults.revision)
-        val signer = AndroidSiteGrantSigner(activity, account.pin, checkNotNull(account.approvalRegistration), worker)
-        return Binding(account, sessionId, ends, localRules, task, canRequest, current, Signer(signer::sign),
-            signer::ownsPromptFocus, NativeApproval(activity, account.clock), BrowserSafetySettings.featureEnabled(activity))
+        var signing: AndroidSiteGrantSigner? = null
+        val signer = Signer { statement ->
+            val key = account.approvalKey
+            AndroidSiteGrantSigner(activity, key.pin, checkNotNull(key.registration), worker).let {
+                signing = it
+                it.sign(statement)
+            }
+        }
+        return Binding(account, sessionId, ends, localRules, task, canRequest, current, signer,
+            { signing?.ownsPromptFocus() == true }, NativeApproval(activity, account.clock), BrowserSafetySettings.featureEnabled(activity))
     }
 
     private fun enrollment(connection: Connection, approval: ApprovalKeyGateway.Registration): SiteGrantStore.Enrollment {
@@ -170,18 +183,22 @@ object SiteAccessBinding {
     internal class AccountAccess(
         context: Context,
         val transport: SiteAccessTransport,
-        val pin: SiteGrantStore.Enrollment,
+        initialPin: SiteGrantStore.Enrollment,
         val defaults: RuleDefaults,
         private val installedSince: Instant,
         val worker: Executor,
         val rules: SiteAccessRuleEngine?,
-        val approvalRegistration: ApprovalKeyGateway.Registration? = null,
+        approvalRegistration: ApprovalKeyGateway.Registration? = null,
     ) : AutoCloseable {
         private class RevokeReceipt(val selector: Revocation, val expires: Instant) {
             val confirmed = CompletableFuture<Void>()
             @Volatile var settingsPending = false
         }
 
+        class ApprovalKey(val pin: SiteGrantStore.Enrollment, val registration: ApprovalKeyGateway.Registration?)
+        @Volatile var approvalKey = ApprovalKey(initialPin, approvalRegistration)
+            private set
+        val pin get() = approvalKey.pin
         val connection = transport.connection
         val owner: UUID = connection.phone().owner()
         val phone: UUID = connection.phone().device()
@@ -213,6 +230,14 @@ object SiteAccessBinding {
             SiteAccessCoordinator.forSettings(pin.ownerId(), pin.phoneId(), policy(engine), store, mutations, audit, clock, worker)
         }
 
+        fun rotate(pin: SiteGrantStore.Enrollment, registration: ApprovalKeyGateway.Registration) {
+            store.useApprovalKey(pin.approvalKeyId(), pin.approvalSpki())
+            approvalKey = ApprovalKey(pin, registration)
+            val attached = window.get()
+            attached?.cancelPending()
+            (attached?.coordinator ?: settings).synchronize(attached?.session)
+        }
+
         fun current() = !closed.get() && transport.current()
 
         fun attach() {
@@ -221,7 +246,7 @@ object SiteAccessBinding {
             settings.synchronize(null)
         }
 
-        fun engine(passkeyEnabled: Boolean = false): RuleEngine {
+        fun engine(passkeyEnabled: Boolean = false, pin: SiteGrantStore.Enrollment = this.pin): RuleEngine {
             val authority = checkNotNull(PhoneAuthority.fromPinnedKey(pin.ownerId(), pin.phoneId(), pin.rulesKeyId(),
                 pin.rulesSpki())?.withPinnedPasskey(pin.approvalKeyId(), pin.approvalSpki()))
             return RuleEngine(defaults, authority, passkeyEnabled = passkeyEnabled)
@@ -398,7 +423,7 @@ object SiteAccessBinding {
         signer: Signer,
         private val ownsPromptFocus: () -> Boolean,
         private val approval: NativeApproval,
-        passkeyEnabled: Boolean = false,
+        private val passkeyEnabled: Boolean = false,
     ) : AutoCloseable {
         private class RequestDelivery(val command: Queued, val request: Request, @Volatile var claim: SiteAccessTransport.Claim) {
             var decision: CompletableFuture<Result>? = null
@@ -415,7 +440,8 @@ object SiteAccessBinding {
         internal val session = Session(sessionId.toString(), ends) { !ended.get() && account.current() && current() }
         private val main = Handler(Looper.getMainLooper())
         private var receiver: AutoCloseable? = null
-        val engine = account.engine(passkeyEnabled)
+        private val initialKey = account.approvalKey
+        val engine = account.engine(passkeyEnabled, initialKey.pin)
         internal val coordinator = SiteAccessCoordinator(account.owner.toString(), account.phone.toString(),
             account.policy(engine), account.store, signer, approval, account.mutations(localRules, this), account.audit,
             account.clock, Executor { main.post(it) }, account.worker)
@@ -513,7 +539,9 @@ object SiteAccessBinding {
             val rules = account.rules ?: return engine.evaluate(request, site, sessionRule, relaxation)
             val snapshot = try { coordinator.snapshot(session) } catch (_: IllegalStateException) { return Decision.BLOCKED }
             if (account.tightening(request.origin.value, snapshot.grants())) return Decision.BLOCKED
-            val evaluation = rules.evaluate(engine, request, site, sessionRule, relaxation, snapshot.grants(), snapshot.revokedGrantIds())
+            val key = account.approvalKey
+            val grantEngine = if (key === initialKey) engine else account.engine(passkeyEnabled, key.pin)
+            val evaluation = rules.evaluate(grantEngine, request, site, sessionRule, relaxation, snapshot.grants(), snapshot.revokedGrantIds())
             if (canRequest && forStep && evaluation.unlisted && session.current().asBoolean) requestForStep(request.origin.value)
             return evaluation.decision
         }

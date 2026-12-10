@@ -226,6 +226,11 @@ public final class SiteGrantStoreTest {
         generator.initialize(new ECGenParameterSpec("secp256r1"));
         var replacement = new SiteGrantStore.Enrollment(OWNER, PHONE, RULES_KEY, fixtures.enrollment.rulesSpki(),
                 "replacement-approval-key", generator.generateKeyPair().getPublic().getEncoded());
+        check(store.canJournal(delivery, REVISION, NOW), "old live key can journal its pending delivery");
+        store.useApprovalKey(replacement.approvalKeyId(), replacement.approvalSpki());
+        check(!store.canJournal(delivery, REVISION, NOW), "a live store must retire a replaced Drive approval key");
+        store.useApprovalKey(fixtures.enrollment.approvalKeyId(), fixtures.enrollment.approvalSpki());
+        check(store.canJournal(delivery, REVISION, NOW), "the same store must accept the newly installed verifier");
         var rotated = open(path, keys, replacement);
         var snapshot = rotated.snapshot(null, REVISION, NOW);
         check(snapshot.grants().isEmpty() && snapshot.revokedGrantIds().contains(tombstone)

@@ -14,7 +14,7 @@ public final class SmsCodeExtractor {
     private static final String REFERENCE_LABEL = "(?:awb|booking|invoice|order|package|parcel|pnr|ref(?:erence)?"
             + "|shipment|ticket|tracking|train|transaction|ट्रेन|टिकट|बुकिंग|ऑर्डर|पैकेज|पार्सल|खेप|संदर्भ)";
     private static final String NUMBER_ABBREVIATION = "(?:no|नं)";
-    private static final String ABBREVIATED_REFERENCE = REFERENCE_LABEL + "\\h+" + NUMBER_ABBREVIATION + "\\.\\h*\\p{Nd}+";
+    private static final String ABBREVIATED_REFERENCE = "(?:" + REFERENCE_LABEL + "|a\\h*/\\h*c|account|acct)\\h+" + NUMBER_ABBREVIATION + "\\.\\h*\\p{Nd}+";
     private static final String OTHER_CODE_TYPE = "(?:area|country|coupon|discount|error|hsn|ifsc|postal(?:\\h+pin)?"
             + "|product|promo|referral|upi\\h+pin|zip|कूपन|छूट|डाक(?:\\h+पिन)?|यूपीआई\\h+पिन|उत्पाद)";
     private static final int IGNORE_CASE = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
@@ -41,16 +41,20 @@ public final class SmsCodeExtractor {
     private static final Pattern SENTENCE_PUNCTUATION = Pattern.compile("(?<=\\p{Nd})\\.(?=\\p{Nd})"
             + "|(?<![\\p{L}\\p{M}\\p{N}_])" + RUPEE_ABBREVIATION + "\\.(?=\\h*\\p{Nd})"
             + "|([.!?;।॥])", IGNORE_CASE);
+    private static final Pattern CODE_NUMBER = Pattern.compile("\\h+" + NUMBER_ABBREVIATION + "\\.\\h*", IGNORE_CASE);
+    private static final Pattern ONE_TIME_PIN = Pattern.compile("\\h+pin(?:\\h+is)?[\\h:=]*", IGNORE_CASE);
+    private static final Pattern AFTER_CODE_DIGITS = Pattern.compile("\\p{Nd}[.]\\h+this\\h+\\z", IGNORE_CASE);
+    private static final Pattern VALIDITY_LABEL = Pattern.compile("\\h+is\\h+valid\\h+for\\h+\\p{Nd}", IGNORE_CASE);
     // Cross a reference abbreviation only when the whole clause identifies the candidate as the code.
     private static final Pattern CODE_AFTER_REFERENCE = Pattern.compile(
-            "\\h+(?:for\\h+(?:(?:your|the|this)\\h+)?" + ABBREVIATED_REFERENCE + "\\h+is\\h*[:=]?\\h*"
+            "\\h+(?:for\\h+(?:(?:your|the|this)\\h+)?" + ABBREVIATED_REFERENCE + "(?:\\h+is\\h*[:=]?|\\h*:)\\h*"
             + "|" + ABBREVIATED_REFERENCE + "\\h+के\\h+लिए\\h+(?=\\p{Nd}+\\h+है(?!" + LETTER + ")))", IGNORE_CASE);
     // A code on the immediately following line can follow a complete instruction.
     // Never cross an arbitrary sentence or accept a labelled reference number as that code.
     private static final Pattern NEXT_CODE_LINE = Pattern.compile("[^\\r\\n.!?;।॥\\p{Nd}]*[.!?।॥]\\h*\\R\\h*");
     private static final Pattern NEXT_LINE_INSTRUCTION = Pattern.compile("(?<!" + LETTER + ")"
             + "(?:enter|use|type|below|following|डालें|दर्ज|उपयोग|इस्तेमाल|नीचे)(?!" + LETTER + ")", IGNORE_CASE);
-    private static final Pattern CODE_LINE_END = Pattern.compile("(?:[.।॥]?\\h+(?:(?:is\\h+)?valid\\h+for\\h+"
+    private static final Pattern CODE_LINE_END = Pattern.compile("(?:[.।॥]?\\h+(?:(?:(?:this\\h+code\\h+)?is\\h+)?valid\\h+for\\h+"
             + "\\p{Nd}{1,3}\\h+(?:seconds?|minutes?|hours?)"
             + "|(?:अगले\\h+)?\\p{Nd}{1,3}\\h+(?:सेकंड|मिनट|घंटे)\\h+(?:तक|के\\h+लिए)"
             + "\\h+(?:वैध|मान्य)(?:\\h+है)?))?[.!।॥]?\\h*(?:\\R|\\z)", IGNORE_CASE);
@@ -67,7 +71,9 @@ public final class SmsCodeExtractor {
         while (label.find()) {
             boolean generic = message.regionMatches(true, label.start(), "code", 0, 4)
                     || message.startsWith("कोड", label.start());
-            if (!generic || !otherCode.region(0, label.start()).find()) {
+            if (!generic || !otherCode.region(0, label.start()).find()
+                    && !(AFTER_CODE_DIGITS.matcher(message).region(0, label.start()).find()
+                        && VALIDITY_LABEL.matcher(message).region(label.end(), message.length()).lookingAt())) {
                 labels.add(new Span(label.start(), label.end()));
             }
         }
@@ -95,13 +101,16 @@ public final class SmsCodeExtractor {
                 if ((attachedBefore >= 0 && cue.end != attachedBefore)
                         || (attachedAfter >= 0 && cue.start != attachedAfter)) continue;
                 // In this payment phrase, "is" refers back to the OTP label rather than to the card.
-                if (otherNumber && (cue.end > start || !payment.region(cue.end, start).matches())) continue;
+                if (otherNumber && (cue.end > start || !(payment.region(cue.end, start).matches()
+                        || message.regionMatches(true, cue.start, "one", 0, 3)
+                            && ONE_TIME_PIN.matcher(message).region(cue.end, start).matches()))) continue;
                 int gapStart = Math.min(end, cue.end);
                 int gapEnd = Math.max(start, cue.start);
                 // An OTP mention in another sentence is not evidence that these digits are a code.
                 if (crossesSentence(punctuation, gapStart, gapEnd)
                         && !explicitNextLine(message, cue, start, end)
-                        && (cue.end >= start || !afterReference.region(cue.end, start).matches())) continue;
+                        && (cue.end >= start || !(afterReference.region(cue.end, start).matches()
+                            || CODE_NUMBER.matcher(message).region(cue.end, start).matches()))) continue;
                 long distance = gapEnd - gapStart;
                 if (distance < bestDistance) {
                     best = new Span(start, end);

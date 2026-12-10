@@ -42,6 +42,11 @@ for (const example of fixtures.cases) {
   assert.equal(status, 204, example.name);
   assert.equal(stored.p_outcome, wire.outcome);
   assert.deepEqual(stored.p_payload.results, wire.payload.results);
+  if (example.name === 'payment') {
+    assert.equal(stored.p_outcome, 'handed_over');
+    assert.deepEqual(stored.p_payload.results, [{ step_index: 0, outcome: 'your_turn_payment' }]);
+    assert.deepEqual(stored.p_payload.payment, { step_index: 0, origin: 'https://shop.example' });
+  }
   if (!wire.payload.audit) {
     assert.equal(stored.p_payload.audit, undefined);
     continue;

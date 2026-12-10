@@ -9,6 +9,7 @@ import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.SecureFillEvidence
 import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.agent.StepResult
+import org.lemma.browser.rules.Origin
 import org.lemma.browser.securefill.FillKind
 import java.security.MessageDigest
 import java.time.Instant
@@ -83,13 +84,14 @@ internal class BrowserActReceipt(private val work: Work, steps: List<DriveStep>)
     }
 
     @Synchronized
-    fun outcome(results: List<StepResult>): Outcome {
+    fun outcome(results: List<StepResult>, paymentOrigin: String? = null): Outcome {
         try {
             val rows = JSONArray()
             val audit = JSONArray()
             val active = !closed && work.active().asBoolean
             var status: String? = null
             var safety = false
+            var payment: JSONObject? = null
             results.forEachIndexed { index, result ->
                 val row = JSONObject().put("step_index", index)
                 val step = steps.getOrNull(index) ?: return Outcome.refused("offline")
@@ -119,7 +121,12 @@ internal class BrowserActReceipt(private val work: Work, steps: List<DriveStep>)
                     StepOutcome.FAILED -> row.put("outcome", "refused").put("code", "offline")
                     StepOutcome.PAUSED, StepOutcome.YOUR_TURN -> {
                         status = if (result.outcome == StepOutcome.YOUR_TURN) "handed_over" else "paused"
-                        row.put("outcome", "paused").put("reason", "owner_required")
+                        if (result.outcome == StepOutcome.YOUR_TURN && index == results.lastIndex &&
+                            paymentOrigin != null && Origin.parse(paymentOrigin) != null) {
+                            row.put("outcome", "your_turn_payment")
+                            payment = JSONObject().put("step_index", index).put("origin", paymentOrigin)
+                            safety = true
+                        } else row.put("outcome", "paused").put("reason", "owner_required")
                     }
                 }
                 rows.put(row)
@@ -128,8 +135,10 @@ internal class BrowserActReceipt(private val work: Work, steps: List<DriveStep>)
             val terminal = status ?: if (results.size < steps.size) "paused" else "done"
             if (safety) {
                 val payload = JSONObject().put("kind", "steps").put("results", rows)
-                if (audit.length() > 0) payload.put("audit", audit)
-                return Outcome(if (terminal == "handed_over") "paused" else terminal, payload)
+                payment?.let { payload.put("payment", it) }
+                val outcome = if (terminal == "handed_over" && payment == null) "paused" else terminal
+                if (audit.length() > 0) return Outcome.auditedFill(work, outcome, payload.put("audit", audit))
+                return Outcome(outcome, payload)
             }
             if (terminal == "done") {
                 return Outcome.done(JSONObject().put("kind", "steps").put("results", rows))

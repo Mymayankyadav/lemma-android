@@ -58,6 +58,11 @@ public final class AndroidLifeGateway {
                 throws IOException, GeneralSecurityException;
     }
 
+    /** The installed receiver and its live window share the same A18 enrollment. */
+    public interface SiteAccessAttachment extends AutoCloseable {
+        void approvalChanged(ApprovalKeyGateway.Registration registration);
+    }
+
     public record AccessRequest(UUID id, UUID client, String label, Mode mode, String flow, UUID session,
             List<String> sources, String task, int minutes, Instant expires) {
         public AccessRequest { sources = Collections.unmodifiableList(new ArrayList<>(sources)); }
@@ -380,6 +385,15 @@ public final class AndroidLifeGateway {
             if (!connection.phone().owner().equals(registration.accountId())
                     || !connection.phone().device().equals(registration.deviceId())) {
                 throw new GeneralSecurityException("The approval enrollment did not match the phone");
+            }
+            // Replacement has already committed in A18, even if Drive loses focus during enrollment.
+            if (current(connection)) {
+                var previous = siteAccessApproval;
+                siteAccessApproval = registration;
+                if (siteAccessAttachment instanceof SiteAccessAttachment attached
+                        && (previous == null || !previous.approvalRegistrationId().equals(registration.approvalRegistrationId()))) {
+                    attached.approvalChanged(registration);
+                }
             }
             return registration;
         });

@@ -42,23 +42,45 @@ final class ResultWire {
             var payload = result.getJSONObject("payload");
             var rows = payload.getJSONArray("results");
             var steps = claim.args().getJSONArray("steps");
-            if (payload.length() != 2 || steps.length() < 1 || steps.length() > 5 || rows.length() > steps.length()) {
+            boolean payment = "handed_over".equals(result.opt("outcome")) && "steps".equals(payload.opt("kind"))
+                    && payload.has("payment");
+            if (payload.length() != (payment ? 3 : 2) || steps.length() < 1 || steps.length() > 5 || rows.length() > steps.length()) {
                 return false;
             }
             boolean valid = switch (WireValues.text(result, "outcome")) {
                 case "done" -> "steps".equals(payload.opt("kind")) && rows.length() == steps.length();
-                case "paused", "handed_over" -> policyError(payload.opt("reason"));
+                case "paused", "handed_over" -> payment || policyError(payload.opt("reason"));
                 default -> false;
             };
             if (!valid) return false;
+            if (payment && rows.length() == 0) return false;
             for (int index = 0; index < rows.length(); index++) {
                 var row = rows.getJSONObject(index);
-                if (WireValues.integer(row, "step_index") != index || !stepRow(row, steps.getJSONObject(index))) {
+                if (WireValues.integer(row, "step_index") != index) return false;
+                if (payment && index == rows.length() - 1) {
+                    var handover = payload.getJSONObject("payment");
+                    if (row.length() != 2 || !"your_turn_payment".equals(row.opt("outcome")) || handover.length() != 2
+                            || WireValues.integer(handover, "step_index") != index
+                            || !exactOrigin(WireValues.text(handover, "origin"))) return false;
+                } else if (!stepRow(row, steps.getJSONObject(index))) {
                     return false;
                 }
             }
             return true;
         } catch (JSONException malformed) {
+            return false;
+        }
+    }
+
+    private static boolean exactOrigin(String value) {
+        try {
+            var uri = java.net.URI.create(value);
+            String host = uri.getHost();
+            int port = uri.getPort();
+            return host != null && host.contains(".") && host.equals(host.toLowerCase(java.util.Locale.ROOT))
+                    && port != 443 && port != 0 && port <= 65535
+                    && value.equals("https://" + host + (port < 0 ? "" : ":" + port));
+        } catch (IllegalArgumentException malformed) {
             return false;
         }
     }

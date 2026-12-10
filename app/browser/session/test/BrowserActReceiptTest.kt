@@ -52,6 +52,23 @@ object BrowserActReceiptTest {
             check(!ResultWire.stepReceipt(fixture.claim, wire)) { "A raw proof fit the paused receipt allowlist" }
             cases.put(fixture.wire(kind.wireName, wire))
         }
+        val payment = Fixture(FillKind.CODE)
+        val click = DriveStep.Click(payment.step.target)
+        payment.args.getJSONArray("steps").put(0, JSONObject().put("kind", "click").put("target_ref", click.target.ref))
+        fun handover(origin: String?) = BrowserActReceipt(payment.work(), listOf(click)).outcome(
+            listOf(StepResult(click.kind, StepOutcome.YOUR_TURN)), origin)
+        val handover = handover("https://shop.example")
+        val paymentWire = ResultWire.encode(payment.command, handover, now)
+        check(handover.payload().getJSONObject("payment").getString("origin") == "https://shop.example")
+        check(ResultWire.stepReceipt(payment.claim, paymentWire))
+        cases.put(payment.wire("payment", paymentWire))
+        for (origin in listOf(null, "https://shop.example/checkout?private=1")) {
+            check(!handover(origin).payload().has("payment"))
+        }
+        val unsafe = JSONObject(paymentWire.toString(Charsets.UTF_8))
+        unsafe.getJSONObject("payload").getJSONObject("payment").put("amount", "private")
+        check(!ResultWire.stepReceipt(payment.claim, unsafe.toString().toByteArray()))
+
         val fixture = Fixture(FillKind.CODE)
         for (result in listOf(StepOutcome.DECLINED, StepOutcome.EXPIRED)) {
             val outcome = fixture.receipt().outcome(fixture.result(result))
@@ -82,6 +99,8 @@ object BrowserActReceiptTest {
         check(wiped.first.frame.bytes.all { it == 0.toByte() })
         exerciseUpload(pauseBeforeUpload = false)
         exerciseUpload(pauseBeforeUpload = true)
+        exerciseUpload(pauseBeforeUpload = true, copy = true)
+        exerciseUpload(pauseBeforeUpload = true, stop = true)
         Files.writeString(Path.of(args.single()), JSONObject()
             .put("enrollment", enrollment.toString())
             .put("approval_spki", base64(publicKey.public.encoded))
@@ -145,7 +164,7 @@ object BrowserActReceiptTest {
             .put("wire", bytes.toString(Charsets.UTF_8))
     }
 
-    private fun exerciseUpload(pauseBeforeUpload: Boolean) {
+    private fun exerciseUpload(pauseBeforeUpload: Boolean, copy: Boolean = false, stop: Boolean = false) {
         val fixture = Fixture(FillKind.CODE)
         val opened = AtomicReference<Lease>()
         val installed = CountDownLatch(1)
@@ -172,20 +191,23 @@ object BrowserActReceiptTest {
         }
         CommandGateway(fixture.phone, backend, { context, bytes ->
             val result = SignedDeviceResult(context, bytes, sign(bytes))
-            if (pauseBeforeUpload) opened.get().pause()
+            if (stop) opened.get().close() else if (pauseBeforeUpload) opened.get().pause()
             signed.countDown()
             result
         }, Clock.fixed(now, ZoneOffset.UTC), {}).use { gateway ->
             val approval = gateway.beginAuthorization().complete(fixture.permit)
             gateway.open(approval, object : Recipient {
-                override fun run(work: Work) = CompletableFuture.completedFuture(fixture.filled(work))
+                override fun run(work: Work): CompletableFuture<Outcome> {
+                    val filled = fixture.filled(work)
+                    return CompletableFuture.completedFuture(if (copy) Outcome(filled.status(), filled.payload()) else filled)
+                }
                 override fun stopped() = Unit
             }).use { window ->
                 opened.set(window)
                 installed.countDown()
                 check(signed.await(3, TimeUnit.SECONDS)) { "The real gateway did not sign the active receipt" }
-                val output = uploaded.poll(if (pauseBeforeUpload) 300 else 3_000, TimeUnit.MILLISECONDS)
-                if (pauseBeforeUpload) check(output == null) { "The gateway uploaded private proof after parking" }
+                val output = uploaded.poll(if (copy || stop) 300 else 3_000, TimeUnit.MILLISECONDS)
+                if (copy || stop) check(output == null) { "A copied or stopped receipt drained" }
                 else check(JSONObject(checkNotNull(output)).getJSONObject("payload").has("audit"))
             }
         }
