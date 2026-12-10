@@ -224,9 +224,10 @@ class SharedPersonalTabs(
             navigationRules = rules
             session.promptDelegate = events.promptDelegate
             session.permissionDelegate = events.permissionDelegate
-            if (replay) {
+            if (replay) address?.let { current ->
+                // B29 checks the current location before it may persist a title.
+                events.onLocation(current)
                 events.onTitle(title)
-                address?.let(events::onLocation)
             }
         }
 
