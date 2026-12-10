@@ -1,14 +1,45 @@
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index f70ed27af55db6066bb64d589e3fccdaed44f800..5e69ac1a2158988f6d1aa0c106ebf10e65ce561e 100644
+index c070651..83c5181 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-@@ -47,4 +47,5 @@ internal class DriveScope(
+@@ -50,6 +50,7 @@ internal class DriveScope(
      val configuration: JSONObject,
      val audit: AuditChannel,
+     val observeOwnedHold: ((method: String, source: String, stage: String) -> Unit)? = null,
 +    val ownerWatching: () -> Boolean = { true },
      val evaluate: (String?, String?, String?) -> GeckoResult<Decision>,
  )
-@@ -337,4 +338,11 @@ internal class NetworkGuard private constructor(
+ 
+@@ -399,10 +400,13 @@ internal class NetworkGuard private constructor(
+         if (!REQUEST_ID.matches(id) || !REQUEST_ID.matches(revision)) return null
+         val current = acknowledged == epoch && revision == epoch.toString() && route == audit.route
+         if (current && mode == "drive" && raw.opt("type") == "hold-owned") {
++            val captured = driveScope ?: return null
+             val result = GeckoResult<Any>()
+             fun finish(allowed: Boolean) = result.complete(GeckoBundle(3).apply {
+                 putString("id", id); putString("epoch", revision)
+-                putString("decision", if (allowed) Decision.ALLOW.wireName else Decision.BLOCKED.wireName)
++                putString("decision", if (allowed && acknowledged == epoch && revision == epoch.toString() &&
++                    route == audit.route && driveScope === captured && captured.ownerWatching()
++                ) Decision.ALLOW.wireName else Decision.BLOCKED.wireName)
+             })
+             val fence = ownedWrite
+             val browserId = raw.string("browserRequestId")
+@@ -445,7 +449,11 @@ internal class NetworkGuard private constructor(
+                 }
+                 if (raw.string("reason") == "owned-write") {
+                     val fence = ownedWrite?.takeIf { it.mayAudit(id) } ?: return null
+-                    return record(raw, revision, id, phase, audit) { fence.mayAudit(id) }?.map { reply ->
++                    val captured = driveScope ?: return null
++                    return record(raw, revision, id, phase, audit) {
++                        acknowledged == epoch && revision == epoch.toString() && route == audit.route &&
++                            driveScope === captured && captured.ownerWatching() && fence.mayAudit(id)
++                    }?.map { reply ->
+                         fence.auditCompleted(id, (reply as? GeckoBundle)?.getBoolean("audited") == true)
+                         reply
+                     }
+@@ -468,6 +476,13 @@ internal class NetworkGuard private constructor(
+                 }
                  if (mode != "drive" && mode != "read-document") return null
              }
 +            if (phase == NetworkAuditPhase.PRE_RELEASE && mode == "drive") {
@@ -20,22 +51,28 @@ index f70ed27af55db6066bb64d589e3fccdaed44f800..5e69ac1a2158988f6d1aa0c106ebf10e
 +            }
              return record(raw, revision, id, phase, auditChannels[route] ?: return null)
          }
-@@ -349,5 +357,6 @@ internal class NetworkGuard private constructor(
+         if (!current || raw.opt("type") != "hold") return null
+@@ -486,7 +501,9 @@ internal class NetworkGuard private constructor(
+             GeckoBundle(3).apply {
                  putString("id", id)
                  putString("epoch", revision)
 -                putString("decision", (value ?: Decision.BLOCKED).wireName)
 +                putString("decision", (if (acknowledged == epoch && revision == epoch.toString() &&
-+                    driveScope?.ownerWatching?.invoke() == true) value ?: Decision.BLOCKED else Decision.BLOCKED).wireName)
++                    (mode == "read-document" || mode == "drive" && driveScope?.ownerWatching?.invoke() == true))
++                    value ?: Decision.BLOCKED else Decision.BLOCKED).wireName)
              }
          }
+     }
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 48a3771a155c3dc5a7bd270d906ce085ccfdf93f..8cfeeddf455b97d597d7883e7f3cf0c0e362209f 100644
+index 48a3771..8cfeedd 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-@@ -46,4 +46,6 @@ class DrivePolicy(
+@@ -45,6 +45,8 @@ class DrivePolicy(
+         require(gateways.all { it.length <= 253 && gatewayName.matches(it) }) { "Invalid gateway host" }
      }
-
+ 
 +    internal fun ownerWatching(): Boolean = InstalledRuleEvaluation.ownerWatching(rules)
 +
      internal fun evaluate(initiator: String?, destination: String?, wireAction: String?): Decision {
          if (initiator != site || destination != site) return Decision.BLOCKED
+         val action = ActionClass.entries.firstOrNull { it.wireName == wireAction } ?: return Decision.BLOCKED
