@@ -1,0 +1,155 @@
+package io.github.mymayankyadav.lemma;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.net.Uri;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.ImageView;
+import android.widget.TextView;
+import androidx.core.content.FileProvider;
+import io.github.mymayankyadav.lemma.browser.A23BrowserKitAdapter;
+import io.github.mymayankyadav.lemma.browser.BrowserActivity;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
+
+/** Exercise the real share Activity, then inspect the argument array at the actual reflective Kit call. */
+final class A27PhotoShareDevice {
+    private static final String CAPTION = " A∩B  +  α\nsecond line ";
+    private static final String SHELL = "org.lemma.browser.shell.ManualTabView";
+
+    static boolean run(MiniPlaybackInstrumentation test, String address) throws Exception {
+        var context = test.getTargetContext();
+        Class<?> shellType = Class.forName(SHELL);
+        var source = File.createTempFile("a27-preview-", ".png", context.getCacheDir());
+        BrowserActivity browser = null;
+        AskClaudeShareActivity share = null;
+        try {
+            writePhoto(source);
+            var full = (BrowserActivity) test.startActivitySync(new Intent(Intent.ACTION_VIEW, Uri.parse(address))
+                .setClass(context, BrowserActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            browser = full;
+            var shell = test.await("Personal shell did not open", () -> full.hasWindowFocus()
+                ? find(full.getWindow().getDecorView(), View.class, shellType::isInstance) : null);
+            var uri = FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", source);
+            var incoming = new Intent(Intent.ACTION_SEND).setClass(context, AskClaudeShareActivity.class)
+                .setType("image/png").putExtra(Intent.EXTRA_TEXT, CAPTION).putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            incoming.setClipData(ClipData.newRawUri("A27 test image", uri));
+            var previewActivity = (AskClaudeShareActivity) test.startActivitySync(incoming);
+            share = previewActivity;
+            var shown = test.await("Photo was not prepared", () ->
+                (AskSharePreview.Attachment) previewActivity.onRetainNonConfigurationInstance());
+            byte[] jpeg = shown.jpeg();
+            require(CAPTION.equals(shown.text()) && jpeg != null && jpeg.length > 2
+                && jpeg[0] == (byte) 0xff && jpeg[1] == (byte) 0xd8, "Expected the caption and a prepared JPEG");
+            test.ui(() -> {
+                var root = previewActivity.getWindow().getDecorView();
+                require(find(root, TextView.class, v -> shown.text().contentEquals(v.getText()) && v.isShown()) != null,
+                    "Prepared caption was not displayed");
+                require(find(root, ImageView.class, v -> v.getDrawable() != null && v.isShown()) != null,
+                    "Prepared image was not displayed");
+                var button = find(root, Button.class, v -> previewActivity.getText(R.string.ask_claude_continue)
+                    .toString().contentEquals(v.getText()) && v.isShown());
+                require(button != null && button.performClick(), "Owner could not continue the share");
+                return null;
+            });
+
+            Method kit;
+            try {
+                kit = shellType.getMethod("openCompanionHandoff", String.class, byte[].class);
+            } catch (NoSuchMethodException beforeB41) {
+                test.await("Missing Kit method must leave the actual preview available", () -> {
+                    var root = previewActivity.getWindow().getDecorView();
+                    String message = previewActivity.getString(R.string.ask_claude_companion_unavailable);
+                    return find(root, TextView.class, v -> message.contentEquals(v.getText()) && v.isShown());
+                });
+                require(test.ui(previewActivity::onRetainNonConfigurationInstance) == shown
+                    && Arrays.equals(jpeg, shown.jpeg()), "Refusal changed the preview");
+                return false;
+            }
+            int panelId = context.getResources().getIdentifier("companion_panel", "id", context.getPackageName());
+            require(panelId != 0, "Installed Kit lacks its Companion panel");
+            test.await("B41 did not acknowledge the owner's share and open its draft", () -> {
+                View panel = full.findViewById(panelId);
+                return previewActivity.isFinishing() && full.hasWindowFocus() && panel != null && panel.isShown()
+                    ? panel : null;
+            });
+            Object wrapper = test.ui(shell::getParent);
+            Method back = wrapper.getClass().getMethod("back");
+            require(Boolean.TRUE.equals(test.ui(() -> invoke(back, wrapper))), "Could not close the first Kit draft");
+
+            // The Kit may encode a staged photo again. Check the actual invocation arguments before Kit processing.
+            Method open = A23BrowserKitAdapter.class.getMethod("openCompanion", shellType, String.class, byte[].class,
+                A23BrowserKitAdapter.HandoffInvocation.class);
+            var observed = new AtomicBoolean();
+            A23BrowserKitAdapter.HandoffInvocation invokeKit = (method, receiver, arguments) -> {
+                require(method.equals(kit) && receiver == shell, "Expected the installed B41 method on the Personal shell");
+                require(arguments.length == 2 && shown.text().equals(arguments[0])
+                    && Arrays.equals(jpeg, (byte[]) arguments[1]), "Kit received different text or JPEG bytes");
+                observed.set(true);
+                return invoke(method, receiver, arguments);
+            };
+            test.ui(() -> {
+                var preview = new AskSharePreview((text, image, current, delivered) -> {
+                    require(current.getAsBoolean(), "Owner continuation expired before invocation");
+                    delivered.accept(Boolean.TRUE.equals(invoke(open, A23BrowserKitAdapter.INSTANCE,
+                        shell, text, image, invokeKit)));
+                });
+                preview.show(shown);
+                var acknowledged = new AtomicBoolean();
+                require(preview.ownerContinues(acknowledged::set) && observed.get(), "Preview never invoked B41");
+                require(acknowledged.get() && preview.attachment() == null, "Kit refused the observed invocation");
+                return null;
+            });
+            return true;
+        } finally {
+            Activity preview = share;
+            Activity full = browser;
+            test.ui(() -> {
+                if (preview != null && !preview.isDestroyed()) preview.finish();
+                if (full != null && !full.isDestroyed()) full.finish();
+                return null;
+            });
+            source.delete();
+        }
+    }
+
+    private static void writePhoto(File file) throws Exception {
+        Bitmap pixels = Bitmap.createBitmap(24, 15, Bitmap.Config.ARGB_8888);
+        try (var output = new FileOutputStream(file)) {
+            pixels.eraseColor(0xff187c52);
+            pixels.setPixel(4, 7, 0xffd33426);
+            require(pixels.compress(Bitmap.CompressFormat.PNG, 100, output), "Could not create test photo");
+        } finally {
+            pixels.recycle();
+        }
+    }
+
+    private static Object invoke(Method method, Object receiver, Object... arguments) {
+        try { return method.invoke(receiver, arguments); }
+        catch (ReflectiveOperationException failure) { throw new AssertionError("Invocation failed", failure); }
+    }
+
+    private static <T extends View> T find(View view, Class<T> type, Predicate<T> matches) {
+        if (type.isInstance(view) && matches.test(type.cast(view))) return type.cast(view);
+        if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                T found = find(group.getChildAt(i), type, matches);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void require(boolean value, String message) {
+        if (!value) throw new AssertionError(message);
+    }
+}
