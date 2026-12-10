@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.gateway.keys;
 
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.security.keystore.UserNotAuthenticatedException;
 
 import java.io.IOException;
 import java.net.SocketTimeoutException;
@@ -11,6 +12,7 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.KeyPairGenerator;
+import java.security.SignatureException;
 import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -32,10 +34,24 @@ public final class ApprovalTest {
         var vectors = Path.of(args[0]);
         for (String line : Files.readAllLines(vectors)) checkVector(line.split("\\t"));
         checkCancellation();
+        checkFreshAuthenticationRefusal();
         checkBiometricAvailability();
         checkRegistration(Files.createDirectory(vectors.resolveSibling("enrollment")));
         RegistrationInstrumentationChecks.checkApprovalTransport();
         System.out.println("A18 host checks passed for canonical frames, tampering, cancellation and OS-L40 registration");
+    }
+
+    private static void checkFreshAuthenticationRefusal() throws Exception {
+        var unrelated = new SignatureException("User authentication required", new IOException("provider offline"));
+        try {
+            ApprovalInstrumentation.requireFreshAuthentication(() -> { throw unrelated; });
+            throw new AssertionError("unrelated provider failure counted as fresh-authentication refusal");
+        } catch (SignatureException failure) {
+            check(failure == unrelated, "lost the original signing failure");
+        }
+        var auth = new UserNotAuthenticatedException();
+        ApprovalInstrumentation.requireFreshAuthentication(() -> { throw auth; });
+        ApprovalInstrumentation.requireFreshAuthentication(() -> { throw new SignatureException(auth); });
     }
 
     private static void checkBiometricAvailability() throws Exception {
@@ -55,7 +71,12 @@ public final class ApprovalTest {
                 "legacy guard accepted a confirmed empty enrollment");
             check(AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> true),
                 "legacy sensor outage rejected a measured enrollment");
-            expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> false));
+            check(!AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> false),
+                "legacy sensor outage with confirmed removal must retire the guarded key on API " + sdk);
+            expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, false, sdk, () -> false));
+            expectInvalid(() -> AndroidApprovalKeys.needsGuard(unavailable, true, sdk, () -> {
+                throw new InvalidKeyException("Biometric enrollment probe failed");
+            }));
         }
         for (int status : new int[]{BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT,
                 BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS}) {
