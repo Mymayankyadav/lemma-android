@@ -3,15 +3,17 @@ package io.github.mymayankyadav.lemma.browser
 import android.content.Context
 import org.json.JSONArray
 import org.lemma.browser.shell.ManualTabView
+import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.omnibox.Suggestion
 import org.lemma.browser.shell.omnibox.SuggestionAction
 import org.lemma.browser.shell.omnibox.SuggestionProvider
 import org.lemma.browser.shell.omnibox.SuggestionScope
+import org.lemma.browser.shell.settings.BrowserPreferences
+import org.lemma.browser.shell.settings.SearchEngine
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
-import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
@@ -46,26 +48,31 @@ internal object A23BrowserKitAdapter {
         null
     }
 
-    // These storage names and migrations are the B32 BrowserPreferences contract.
-    private const val PREFERENCES = "browser_preferences"
-    private const val PREFIX = "browser.preference."
-    private const val CHROME_PREFERENCES = "lemma.browser.chrome"
+    // Older installations may still carry an explicit opt-out in the separate B32 preference file.
+    private fun legacyPreferences(context: Context) = context.getSharedPreferences("browser_preferences", Context.MODE_PRIVATE).all
 
     fun suggestionsEnabled(context: Context): Boolean {
-        val values = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).all
-        val stored = values[PREFIX + "searchSuggestions"] ?: values["searchSuggestions"] ?: values["suggestionsEnabled"]
-        val chrome = context.getSharedPreferences(CHROME_PREFERENCES, Context.MODE_PRIVATE).all["search_suggestions"]
-        return NativeSearchPolicy.suggestionsEnabled(stored, chrome)
+        val enabled = BrowserPreferences.from(context)[BrowserPreferences.SearchSuggestions]
+        val legacy = legacyPreferences(context)
+        val stored = legacy["browser.preference.searchSuggestions"] ?: legacy["searchSuggestions"] ?: legacy["suggestionsEnabled"]
+        return NativeSearchPolicy.suggestionsEnabled(stored, enabled)
+    }
+
+    fun suggestionEngine(context: Context): String? {
+        val selected = BrowserPreferences.from(context)[BrowserPreferences.SearchEngine] as? SearchEngine.BuiltIn ?: return null
+        val chrome = context.getSharedPreferences(BrowserChromePreferences.FILE_NAME, Context.MODE_PRIVATE)
+        val stored = chrome.all[BrowserChromePreferences.KEY_SEARCH_ENGINE] ?: legacyPreferences(context).let {
+            it["browser.preference.searchEngine"] ?: it["searchEngine"]
+        }
+        // The Kit defaults an unrecognized engine to Google for navigation. Never send suggestions for that choice.
+        return selected.engine.name.takeIf { stored == null || (stored as? String)?.trim().equals(it, ignoreCase = true) }
     }
 
     fun engineSuggestions(
         context: Context, query: String, limit: Int, budget: BrowserSearchBudget, reply: (Result<List<String>>) -> Unit,
     ) {
-        val values = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).all
-        val chrome = context.getSharedPreferences(CHROME_PREFERENCES, Context.MODE_PRIVATE).all
-        val stored = (values[PREFIX + "searchEngine"] ?: values["searchEngine"] ?: chrome["search_engine"]) as? String
-        val engine = stored?.trim()?.uppercase(Locale.ROOT) ?: "GOOGLE"
-        val provider = EngineSuggestions(engine, budget) { suggestionsEnabled(context) }
+        val engine = suggestionEngine(context) ?: return reply(Result.success(emptyList()))
+        val provider = EngineSuggestions(engine, budget) { suggestionsEnabled(context) && suggestionEngine(context) == engine }
         suspend { provider.suggest(query, limit) }.startCoroutine(object : Continuation<List<Suggestion>> {
             override val context = EmptyCoroutineContext
             override fun resumeWith(result: Result<List<Suggestion>>) = reply(result.map { rows ->
