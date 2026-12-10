@@ -333,11 +333,7 @@ object SiteAccessBinding {
             val engine = engine(pin = enrollment)
             val verifier = checkNotNull(rules)
             val before = permanentRules.observe()
-            val fresh = gateway.rules(connection)
-            // Keep this observation paired with the exact verified permanent and group edits we imported.
-            val (policy, observation) = synchronized(rulePersistence.transactionLock()) {
-                BrowserRuleSnapshot.importPolicy(fresh, null, defaults.revision, permanentRules, before) to permanentRules.observe()
-            }
+            val initial = gateway.rules(connection)
             val sites = CompanionGrantReads.sites(core, connection)
             val local = settings.snapshot(null)
             val proofs = origins.associateWith { origin ->
@@ -354,6 +350,12 @@ object SiteAccessBinding {
                     check(CompanionGrantReads.mirrored(core, connection, proof, enrollment.rulesKeyId(), enrollment.approvalKeyId()))
                     proof
                 }
+            }
+            // Core advances revision on membership edits. Refuse a site or group change during grant reads.
+            val fresh = gateway.rules(connection)
+            CompanionGrantReads.requireSamePolicy(initial.policy(), fresh.policy())
+            val (policy, observation) = synchronized(rulePersistence.transactionLock()) {
+                BrowserRuleSnapshot.importPolicy(fresh, null, defaults.revision, permanentRules, before) to permanentRules.observe()
             }
             return BooleanSupplier {
                 if (!current() || pin !== enrollment || window.get() != null || history.get() != null ||

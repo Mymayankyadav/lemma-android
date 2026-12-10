@@ -19,6 +19,15 @@ public final class CompanionGrantReads {
         return response.getJSONArray("sites");
     }
 
+    public static void requireSamePolicy(JSONObject first, JSONObject last) throws JSONException, IOException {
+        String initial = WireValues.text(first, "revision");
+        if (!initial.matches("[a-f0-9]{64}") || !initial.equals(WireValues.text(last, "revision"))
+                || !WireValues.text(first, "defaultsRevision").equals(WireValues.text(last, "defaultsRevision"))
+                || first.get("sessionId") != JSONObject.NULL || last.get("sessionId") != JSONObject.NULL) {
+            throw new IOException("Personal source rules changed while checking site grants");
+        }
+    }
+
     public static boolean mirrored(CoreAccess core, AndroidLifeGateway.Connection connection, SignedSiteGrant proof,
             String rulesKey, String approvalKey) throws IOException, JSONException {
         var grant = proof.statement();
@@ -30,8 +39,13 @@ public final class CompanionGrantReads {
                 + "&phone_id=eq." + phone.device() + "&grant_id=eq." + grant.grantId() + "&limit=2";
         var rows = core.array(connection.binding(), query);
         if (rows.length() != 1) return false;
-        var row = rows.getJSONObject(0);
-        return JSONObject.NULL.equals(row.get("revoked_at")) && JSONObject.NULL.equals(row.get("session_id"))
+        return matchesProof(rows.getJSONObject(0), proof, rulesKey, approvalKey);
+    }
+
+    static boolean matchesProof(JSONObject row, SignedSiteGrant proof, String rulesKey, String approvalKey)
+            throws JSONException {
+        var grant = proof.statement();
+        return row.get("revoked_at") == JSONObject.NULL && row.get("session_id") == JSONObject.NULL
                 && "until-revoked".equals(row.get("duration")) && grant.grantId().equals(row.get("grant_id"))
                 && grant.origin().equals(row.get("origin")) && rulesKey.equals(row.get("rules_key_id"))
                 && approvalKey.equals(row.get("approval_key_id"))
