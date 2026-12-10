@@ -1,17 +1,21 @@
 package io.github.mymayankyadav.lemma.browser
 
+import android.accessibilityservice.AccessibilityService
 import android.app.Instrumentation
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuAskRequest
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuIds
 import org.lemma.browser.shell.MenuTarget
+import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.R as KitR
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.companion.CompanionBrowser
@@ -58,6 +62,9 @@ object CompanionHostInstrumentation {
                     check(wrapper.back())
                     borrowedShellRestoresItsSlot(activity, wrapper)
                     coldPersonalTabKeepsItsIdentity(activity, address)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    privatePageOffersNoCompanion(instrumentation, activity, address)
                 }
             } finally {
                 onUi(instrumentation) { activity.finish() }
@@ -127,6 +134,66 @@ object CompanionHostInstrumentation {
             page.removeView(column)
             page.addView(shell, slot, pageLayout)
         }
+    }
+
+    private fun privatePageOffersNoCompanion(test: Instrumentation, activity: BrowserActivity, address: String) {
+        // The actual private Activity owns a separate process. Interact with its public UI there.
+        val privateTab = activity.getString(KitR.string.browser_new_private_tab)
+        val menu = activity.getString(KitR.string.page_menu)
+        val menuTitle = activity.getString(KitR.string.browser_menu_title)
+        onUi(test) { PrivateTabsActivity.open(activity, address) }
+        awaitNode(test, privateTab)
+        var menuOpened = false
+        try {
+            check(awaitNode(test, menu).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            awaitNode(test, menuTitle)
+            menuOpened = true
+            checkPrivateMenu(test)
+        } finally {
+            if (menuOpened || node(test, menuTitle) != null) {
+                check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+                awaitNode(test, privateTab)
+            }
+            check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+        }
+    }
+
+    private fun checkPrivateMenu(test: Instrumentation) {
+        fun scrollable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (node.isScrollable) return node
+            for (index in 0 until node.childCount) {
+                node.getChild(index)?.let { scrollable(it) }?.let { return it }
+            }
+            return null
+        }
+        repeat(20) {
+            val sheet = checkNotNull(test.uiAutomation.rootInActiveWindow)
+            for (label in listOf("Ask about this page", "Draw to ask")) {
+                check(sheet.findAccessibilityNodeInfosByText(label).none {
+                    it.text?.toString() == label || it.contentDescription?.toString() == label
+                }) { "Private menu exposed $label" }
+            }
+            if (scrollable(sheet)?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) != true) return
+            test.uiAutomation.waitForIdle(150, 3_000)
+        }
+        error("Could not inspect the end of the Private menu")
+    }
+
+    private fun node(test: Instrumentation, label: String): AccessibilityNodeInfo? {
+        val root = test.uiAutomation.rootInActiveWindow ?: return null
+        if (root.packageName?.toString() != test.targetContext.packageName) return null
+        return root.findAccessibilityNodeInfosByText(label).firstOrNull {
+            it.isVisibleToUser && (it.text?.toString() == label || it.contentDescription?.toString() == label)
+        }
+    }
+
+    private fun awaitNode(test: Instrumentation, label: String): AccessibilityNodeInfo {
+        val deadline = SystemClock.uptimeMillis() + 20_000
+        do {
+            node(test, label)?.let { return it }
+            SystemClock.sleep(100)
+        } while (SystemClock.uptimeMillis() < deadline)
+        throw AssertionError("Private browser did not show $label")
     }
 
     private fun coldPersonalTabKeepsItsIdentity(activity: BrowserActivity, address: String) {
