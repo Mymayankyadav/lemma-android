@@ -48,12 +48,26 @@ function fixture(t) {
   assert.equal(window.eval(`${observer}(${JSON.stringify(token)})`), true);
   window.dispatchEvent(new window.MessageEvent('message', { data: token, ports: [port] }));
   assert.equal(reports.length, 1, 'the native channel must receive an initial workspace report');
-  return { document, reports, settle: () => new Promise(resolve => window.queueMicrotask(resolve)) };
+  return { document, reports, place, settle: () => new Promise(resolve => window.queueMicrotask(resolve)) };
 }
 
 test('the permanent Core dock and a nonmodal choice leave Capture and the mini browser available', t => {
   const { reports } = fixture(t);
   assert.deepEqual(reports.at(-1), { obscured: false, bounds: captureBounds });
+});
+
+test('a gallery specimen before the dock never supplies Capture bounds', async t => {
+  const { document, reports, place, settle } = fixture(t);
+  const specimen = document.createElement('span');
+  specimen.className = 'v7-capture v7-capture-static';
+  place(specimen, 40, 80, 48, 48);
+  document.body.prepend(specimen);
+  await settle();
+  assert.deepEqual(reports.at(-1), { obscured: false, bounds: captureBounds });
+
+  document.querySelector('.v7-dock').remove();
+  await settle();
+  assert.deepEqual(reports.at(-1), { obscured: false, bounds: null });
 });
 
 test('open Core approval and payment dialogs obscure the browser until the last dialog closes', async t => {
