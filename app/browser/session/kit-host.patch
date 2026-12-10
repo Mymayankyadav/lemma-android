@@ -10,9 +10,9 @@ index 66af683..52d3b5e 100644
 +    // The installed host keeps strict Gradle dependency verification enabled.
 +    api 'com.google.android.gms:play-services-auth-api-phone:18.2.0'
  }
-
+ 
  apply from: 'lookup-profiles.gradle'
-
+ 
 -apply from: rootProject.file('guard-extension/guard/browser-host.gradle')
 +apply from: new File(projectDir.parentFile, 'guard-extension/guard/browser-host.gradle')
 +apply from: new File(projectDir.parentFile, 'secure-fill/build.gradle')
@@ -33,10 +33,10 @@ index d30cef2..aedb850 100644
          if (missingAdapters) {
              throw new GradleException("Lookup adapters missing from production scan: ${missingAdapters.join(', ')}")
 diff --git a/browser-shell/build.gradle b/browser-shell/build.gradle
-index 20624c8..8dc12fb 100644
+index 4816df4..b762ef8 100644
 --- a/browser-shell/build.gradle
 +++ b/browser-shell/build.gradle
-@@ -21,8 +21,8 @@ android {
+@@ -24,8 +24,8 @@ android {
                  java.srcDir "${feature}/src/main/java"
                  res.srcDir "${feature}/src/main/res"
              }
@@ -44,26 +44,26 @@ index 20624c8..8dc12fb 100644
 -            res.srcDir rootProject.file('memory-signals/src/main/res')
 +            java.srcDir new File(projectDir.parentFile, 'memory-signals/src/main/java')
 +            res.srcDir new File(projectDir.parentFile, 'memory-signals/src/main/res')
+             assets.srcDir 'pagetools/src/main/assets'
          }
      }
-     compileOptions {
 diff --git a/guard-extension/guard/browser-host.gradle b/guard-extension/guard/browser-host.gradle
 index 16a2eb3..b08bcb8 100644
 --- a/guard-extension/guard/browser-host.gradle
 +++ b/guard-extension/guard/browser-host.gradle
 @@ -1,7 +1,7 @@
  // SPDX-License-Identifier: MPL-2.0
-
+ 
 -def guard = rootProject.file('guard-extension/guard/src')
 -def lookups = rootProject.file('lookups/src')
 +def guard = new File(projectDir.parentFile, 'guard-extension/guard/src')
 +def lookups = new File(projectDir.parentFile, 'lookups/src')
-
+ 
  android {
      sourceSets {
 @@ -27,16 +27,18 @@ android {
  }
-
+ 
  dependencies {
 -    api project(':rules')
 +    // The embedding Android host compiles the unchanged rules sources in browser-core.
@@ -71,7 +71,7 @@ index 16a2eb3..b08bcb8 100644
          fileTree(sdk.dir('platforms/android-36/optional')) { include 'android.test.*.jar' }
      })
  }
-
+ 
  // The sample's existing CI entry points also build and run the isolated BF3 test APK.
 -project(':sample').tasks.matching { it.name == 'assembleDebugAndroidTest' }.configureEach {
 -    dependsOn ':browser-core:assembleDebugAndroidTest'
@@ -87,12 +87,12 @@ index 16a2eb3..b08bcb8 100644
 +    }
  }
 diff --git a/secure-fill/build.gradle b/secure-fill/build.gradle
-index 48ec146..896e9b9 100644
+index a1adb38..1c8880b 100644
 --- a/secure-fill/build.gradle
 +++ b/secure-fill/build.gradle
-@@ -51,25 +51,32 @@ abstract class SecureFillPageMapAssets extends DefaultTask {
+@@ -50,25 +50,32 @@ abstract class SecureFillPageMapAssets extends DefaultTask {
  }
-
+ 
  def core = project
 -def browserAssets = rootProject.file('guard-extension/pagemap')
 +def kit = projectDir.parentFile
@@ -106,7 +106,7 @@ index 48ec146..896e9b9 100644
 +    pageMapOverrides.set(new File(kit, 'secure-fill/page-map-overrides.json'))
      outputDirectory.set(layout.buildDirectory.dir('generated/b23/assets'))
  }
-
+ 
  plugins.withId('com.android.library') {
 -    android.sourceSets.main.java.srcDirs(rootProject.file('secure-fill/src/main/kotlin'),
 -        rootProject.file('secure-fill/src/main/java'))
@@ -123,17 +123,17 @@ index 48ec146..896e9b9 100644
          variant.sources.assets.addGeneratedSourceDirectory(pageMapTask) { it.outputDirectory }
      })
  }
-
+ 
  // BF2 registers its original asset directory from :testing. Bundle the same inputs once.
 -project(':testing').afterEvaluate { testing ->
 +testing?.afterEvaluate {
      def assets = core.android.sourceSets.main.assets
      assets.setSrcDirs(assets.srcDirs - browserAssets)
      // B24 compiles the shared runner in a filtered, Android-free source set.
-@@ -78,8 +85,8 @@ project(':testing').afterEvaluate { testing ->
+@@ -77,8 +84,8 @@ project(':testing').afterEvaluate { testing ->
      paymentKotlin.include('DriveRulePolicy.kt', 'SecureFill.kt', 'SecureFillRun.kt', 'org/lemma/browser/rules/*.kt')
  }
-
+ 
 -project(':sample').afterEvaluate {
 -    def sample = project(':sample').android
 +findProject(':sample')?.afterEvaluate { project ->
