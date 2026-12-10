@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.TextView;
 import androidx.core.content.FileProvider;
@@ -25,19 +26,27 @@ final class A27PhotoShareDevice {
     private static final String CAPTION = " A∩B  +  α\nsecond line ";
     private static final String SHELL = "org.lemma.browser.shell.ManualTabView";
 
-    static boolean run(MiniPlaybackInstrumentation test, String address) throws Exception {
+    static void run(MiniPlaybackInstrumentation test, boolean requireDelivery) throws Exception {
         var context = test.getTargetContext();
         Class<?> shellType = Class.forName(SHELL);
+        Method kit = handoffMethod(shellType);
+        require((kit != null) == requireDelivery, requireDelivery
+            ? "Strict delivery requires a Kit with openCompanionHandoff(String, byte[])"
+            : "The unavailable-preview fixture requires a Kit without the B41 entry");
         var source = File.createTempFile("a27-preview-", ".png", context.getCacheDir());
         BrowserActivity browser = null;
         AskClaudeShareActivity share = null;
         try {
             writePhoto(source);
-            var full = (BrowserActivity) test.startActivitySync(new Intent(Intent.ACTION_VIEW, Uri.parse(address))
-                .setClass(context, BrowserActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            browser = full;
-            var shell = test.await("Personal shell did not open", () -> full.hasWindowFocus()
-                ? find(full.getWindow().getDecorView(), View.class, shellType::isInstance) : null);
+            // B41 requires an eligible HTTPS Personal page. Older Kits refuse before launching the browser.
+            if (requireDelivery) {
+                browser = (BrowserActivity) test.startActivitySync(new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.org/"))
+                    .setClass(context, BrowserActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }
+            BrowserActivity full = browser;
+            View shell = full == null ? null : test.await("B41 needs the HTTPS Example Domain page to finish loading", () ->
+                full.hasWindowFocus() && "Example Domain".contentEquals(full.getTitle())
+                    ? find(full.getWindow().getDecorView(), View.class, shellType::isInstance) : null);
             var uri = FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", source);
             var incoming = new Intent(Intent.ACTION_SEND).setClass(context, AskClaudeShareActivity.class)
                 .setType("image/png").putExtra(Intent.EXTRA_TEXT, CAPTION).putExtra(Intent.EXTRA_STREAM, uri)
@@ -62,10 +71,7 @@ final class A27PhotoShareDevice {
                 return null;
             });
 
-            Method kit;
-            try {
-                kit = shellType.getMethod("openCompanionHandoff", String.class, byte[].class);
-            } catch (NoSuchMethodException beforeB41) {
+            if (kit == null) {
                 test.await("Missing Kit method must leave the actual preview available", () -> {
                     var root = previewActivity.getWindow().getDecorView();
                     String message = previewActivity.getString(R.string.ask_claude_companion_unavailable);
@@ -73,14 +79,17 @@ final class A27PhotoShareDevice {
                 });
                 require(test.ui(previewActivity::onRetainNonConfigurationInstance) == shown
                     && Arrays.equals(jpeg, shown.jpeg()), "Refusal changed the preview");
-                return false;
+                return;
             }
-            int panelId = context.getResources().getIdentifier("companion_panel", "id", context.getPackageName());
-            require(panelId != 0, "Installed Kit lacks its Companion panel");
-            test.await("B41 did not acknowledge the owner's share and open its draft", () -> {
-                View panel = full.findViewById(panelId);
-                return previewActivity.isFinishing() && full.hasWindowFocus() && panel != null && panel.isShown()
-                    ? panel : null;
+            int composeId = context.getResources().getIdentifier("companion_compose", "id", context.getPackageName());
+            int photoId = context.getResources().getIdentifier("companion_photo_thumbnail", "id", context.getPackageName());
+            require(composeId != 0 && photoId != 0, "Installed Kit lacks the B41 composer or photo thumbnail");
+            test.await("B41 needs a signed-in owner transport and an allowed Personal page to open the draft", () -> {
+                EditText compose = full.findViewById(composeId);
+                ImageView photo = full.findViewById(photoId);
+                return previewActivity.isFinishing() && full.hasWindowFocus() && compose != null && compose.isShown()
+                    && shown.text().contentEquals(compose.getText()) && photo != null && photo.isShown()
+                    && photo.getDrawable() != null ? true : null;
             });
             Object wrapper = test.ui(shell::getParent);
             Method back = wrapper.getClass().getMethod("back");
@@ -109,7 +118,6 @@ final class A27PhotoShareDevice {
                 require(acknowledged.get() && preview.attachment() == null, "Kit refused the observed invocation");
                 return null;
             });
-            return true;
         } finally {
             Activity preview = share;
             Activity full = browser;
@@ -120,6 +128,11 @@ final class A27PhotoShareDevice {
             });
             source.delete();
         }
+    }
+
+    private static Method handoffMethod(Class<?> shellType) {
+        try { return shellType.getMethod("openCompanionHandoff", String.class, byte[].class); }
+        catch (NoSuchMethodException beforeB41) { return null; }
     }
 
     private static void writePhoto(File file) throws Exception {

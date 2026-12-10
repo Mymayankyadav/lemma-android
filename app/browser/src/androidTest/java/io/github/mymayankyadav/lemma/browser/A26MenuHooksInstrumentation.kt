@@ -17,6 +17,7 @@ import org.lemma.browser.shell.MenuMiniBrowserRequest
 import org.lemma.browser.shell.MenuQuote
 import org.lemma.browser.shell.MenuRegistry
 import org.lemma.browser.shell.MenuTarget
+import java.util.concurrent.FutureTask
 import java.util.function.Supplier
 
 /** Exercise the Kit's B30 resolution and the actual Personal handoff without opening an external site. */
@@ -116,7 +117,7 @@ object A26MenuHooksInstrumentation {
         val title = "Proof & counterexample #1"
         instrumentation.addMonitor(monitor)
         try {
-            instrumentation.runOnMainSync {
+            val exercise = FutureTask<Unit> {
                 LemmaCaptures.makeCard(activity, quote, address, title)
                 check(LemmaCaptures.saveToNotes(activity, quote, address, title))
                 check(!LemmaCaptures.saveToNotes(activity, "  ", address, title))
@@ -124,6 +125,8 @@ object A26MenuHooksInstrumentation {
                 refuse = true
                 check(!LemmaCaptures.saveToNotes(activity, quote, address, title))
             }
+            instrumentation.runOnMainSync(exercise)
+            exercise.get()
             check(requests.size == 2)
             val routes = requests.map { intent ->
                 check(intent.action == Intent.ACTION_VIEW)

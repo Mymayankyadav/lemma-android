@@ -39,23 +39,25 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
     private static final String AUDIO_TITLE = "A24 audio playing";
     private static final String BASE_PAGE = "https://localhost/lemma/a24-playback";
 
-    private boolean photoOnly;
+    private String selectedTest;
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
-        photoOnly = args != null && A27PhotoShareDevice.class.getName().equals(args.getString("class"));
+        selectedTest = args == null ? null : args.getString("class");
         start();
     }
 
     @Override public void onStart() {
         var result = new Bundle();
+        String photoTest = A27PhotoShareDevice.class.getName();
+        boolean requireDelivery = photoTest.equals(selectedTest);
+        boolean requireRefusal = (photoTest + "#retainsUnavailablePreview").equals(selectedTest);
         try {
-            if (photoOnly) {
-                try (var fixture = new PlaybackServer()) {
-                    check(A27PhotoShareDevice.run(this, fixture.address("a26-destination")),
-                        "Exact B41 handoff requires the Kit's openCompanionHandoff(String, byte[])");
-                }
-                result.putString(REPORT_KEY_STREAMRESULT, "A27_PHOTO_PASS exact preview text and JPEG at the B41 entry");
+            if (requireDelivery || requireRefusal) {
+                A27PhotoShareDevice.run(this, requireDelivery);
+                result.putString(REPORT_KEY_STREAMRESULT, requireDelivery
+                    ? "A27_PHOTO_PASS exact preview text and JPEG at the B41 entry"
+                    : "A27_PHOTO_REFUSAL_PASS preview retained on a Kit without the B41 entry");
                 finish(Activity.RESULT_OK, result);
                 return;
             }
@@ -72,18 +74,14 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 "Use a device with system picture-in-picture support");
             runPlayback(geckoView, false);
             runPlayback(geckoView, true);
-            boolean photoDelivered;
             try (var fixture = new PlaybackServer()) {
                 A26MenuMiniDevice.run(this, fixture.address("a26-menu"), fixture.address("a26-destination"));
-                photoDelivered = A27PhotoShareDevice.run(this, fixture.address("a26-destination"));
             }
             result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_PASS inline and embedded video Home PiP, same tab, and audio notification without PiP"
-                + "\nA26_MENU_PASS cold Preview and warm Open in mini browser on a long-pressed Personal link"
-                + (photoDelivered ? "\nA27_PHOTO_PASS exact preview text and JPEG at the B41 entry"
-                    : "\nA27_PHOTO_REFUSAL_PASS preview retained on a Kit without the B41 entry"));
+                + "\nA26_MENU_PASS cold Preview and warm Open in mini browser on a long-pressed Personal link");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
-            result.putString(REPORT_KEY_STREAMRESULT, (photoOnly ? "A27_PHOTO_FAIL " : "A24_MEDIA_FAIL ")
+            result.putString(REPORT_KEY_STREAMRESULT, (requireDelivery || requireRefusal ? "A27_PHOTO_FAIL " : "A24_MEDIA_FAIL ")
                 + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
         }
