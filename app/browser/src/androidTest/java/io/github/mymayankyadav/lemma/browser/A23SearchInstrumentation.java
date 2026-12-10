@@ -47,7 +47,7 @@ final class A23SearchInstrumentation {
         Context context = instrumentation.getTargetContext();
         verifySuggestionPreferences(instrumentation.getContext());
         var snapshot = context.getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1");
-        Files.deleteIfExists(snapshot);
+        BrowserEntryInstrumentation.resetFixturePersonalTabs(context);
         try (var server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
             var fixture = new Thread(() -> serve(server), "a23-search-fixture");
             fixture.setDaemon(true);
@@ -102,7 +102,7 @@ final class A23SearchInstrumentation {
                 instrumentation.waitForIdleSync();
             }
         } finally {
-            Files.deleteIfExists(snapshot);
+            BrowserEntryInstrumentation.resetFixturePersonalTabs(context);
         }
     }
 

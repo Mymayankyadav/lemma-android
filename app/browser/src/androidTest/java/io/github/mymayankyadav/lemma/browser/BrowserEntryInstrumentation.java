@@ -2,8 +2,10 @@ package io.github.mymayankyadav.lemma.browser;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.sqlite.SQLiteDatabase;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -15,6 +17,7 @@ import android.widget.EditText;
 import android.widget.TextView;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniKitInstrumentation;
+import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost;
 import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway;
@@ -40,6 +43,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import org.lemma.browser.shell.ManualTabView;
+import org.lemma.browser.shell.tabs.TabDatabase;
 
 /** Exercises Android's real filters and the Kit instance that receives each launch. */
 public final class BrowserEntryInstrumentation extends Instrumentation {
@@ -118,8 +122,19 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         }
     }
 
+    /** B29 imports the B7 file on the first Room open. Reset both between isolated fixture launches. */
+    static void resetFixturePersonalTabs(Context context) throws IOException {
+        require(FIXTURE_PACKAGE.equals(context.getPackageName()), "Expected the dedicated test package");
+        // The standalone browser fixture runs before MiniKitInstrumentation enables its in-process registry.
+        require(PersonalBrowserSession.INSTANCE.activeRegistry() == null, "A live mini registry owns the fixture tabs");
+        var directory = context.getNoBackupFilesDir().toPath();
+        var room = directory.resolve(TabDatabase.FILE_NAME).toFile();
+        if (room.exists() && !SQLiteDatabase.deleteDatabase(room)) throw new IOException("Could not reset fixture tab database");
+        Files.deleteIfExists(directory.resolve("manual-personal-tabs.v1"));
+    }
+
     private void missingLifeContractKeepsTheMountedBrowserManual() throws IOException {
-        Files.deleteIfExists(getTargetContext().getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1"));
+        resetFixturePersonalTabs(getTargetContext());
         var launcher = new Intent(getTargetContext(), BrowserActivity.class).setAction(Intent.ACTION_MAIN)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         var activity = (BrowserActivity) startActivitySync(launcher);
@@ -195,7 +210,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
 
     private void linksPreservePersonalTabs() throws IOException {
         Path tabs = getTargetContext().getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1");
-        Files.deleteIfExists(tabs);
+        resetFixturePersonalTabs(getTargetContext());
         try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
             Thread fixture = new Thread(() -> serveFixture(server), "browser-entry-fixture");
             fixture.setDaemon(true);
@@ -204,7 +219,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             coldAndWarmLinksPreservePersonalTabs(tabs, origin);
             linksAtCapacityReuseTheSelectedTab(tabs, origin);
         } finally {
-            Files.deleteIfExists(tabs);
+            resetFixturePersonalTabs(getTargetContext());
         }
     }
 
@@ -252,6 +267,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             rows.add(new UUID(0, index) + "\t" + origin + "/saved/" + index);
         }
         String seeded = "lemma-tabs-v1\t1\t" + selectedId + "\t" + MAX_TABS + "\n" + String.join("\n", rows) + "\n";
+        resetFixturePersonalTabs(getTargetContext());
         Files.write(tabs, seeded.getBytes(StandardCharsets.UTF_8));
 
         Intent launcher = new Intent(getTargetContext(), BrowserActivity.class)
