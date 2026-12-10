@@ -4,37 +4,51 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.PersistableBundle
 import android.widget.Toast
 
 internal object LemmaCaptures {
-    private const val CAPTURE_URL = "https://mymayankyadav.github.io/lemma/#/?capture=1"
+    private const val APP_LINK = "https://mymayankyadav.github.io/lemma/#"
+    // Core's first-party App Link parser bounds the encoded route before dispatch.
+    private const val MAX_ROUTE_LENGTH = 2048
     internal const val WORKSPACE_ACTIVITY = "io.github.mymayankyadav.lemma.MainActivity"
 
     fun makeCard(activity: Activity, text: String, address: String, title: String) {
-        val clipboard = activity.getSystemService(ClipboardManager::class.java)
-        if (text.isBlank() || clipboard == null) return
-        val clip = cardClip(text, address, title)
-        try {
-            clipboard.setPrimaryClip(clip)
-        } catch (_: RuntimeException) {
-            Toast.makeText(activity, "Couldn’t copy the text for a card.", Toast.LENGTH_LONG).show()
-            return
+        if (text.isBlank()) return
+        val route = Uri.Builder().path("/cards")
+            .appendQueryParameter("new", "1")
+            .appendQueryParameter("front", text)
+            .appendQueryParameter("back", "")
+        if (!openDraft(activity, route, address, title)) {
+            Toast.makeText(activity, "Couldn’t open the card draft.", Toast.LENGTH_LONG).show()
         }
-        // The Capture tile and launcher shortcut use this exact first-party App Link.
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(CAPTURE_URL))
+    }
+
+    fun saveToNotes(activity: Activity, text: String, address: String, title: String): Boolean {
+        if (text.isBlank()) return false
+        val route = Uri.Builder().path("/notes/new").appendQueryParameter("text", text)
+        return openDraft(activity, route, address, title)
+    }
+
+    private fun openDraft(activity: Activity, route: Uri.Builder, address: String, title: String): Boolean {
+        if (activity.baseContext == null || activity.isFinishing || activity.isDestroyed) return false
+        val fragment = route.appendQueryParameter("source", address)
+            .appendQueryParameter("title", title).build().toString()
+        if (fragment.length > MAX_ROUTE_LENGTH) return false
+        // Keep auth and navigation in the same first-party App Link handler used by Capture.
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(APP_LINK + fragment))
             .setClassName(activity.packageName, WORKSPACE_ACTIVITY)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val message = try {
+        return try {
             activity.startActivity(intent)
-            "Copied for your card. Choose Card in Capture, then paste."
+            true
         } catch (_: ActivityNotFoundException) {
-            "Copied for your card. Open Capture, choose Card, then paste."
+            false
+        } catch (_: SecurityException) {
+            false
         }
-        Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
     }
 
     internal fun cardClip(text: String, address: String, title: String): ClipData {
@@ -43,8 +57,4 @@ internal object LemmaCaptures {
             description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
         }
     }
-
-    // Native text shares open an editable Capture draft. They cannot confirm a saved note.
-    @Suppress("UNUSED_PARAMETER")
-    fun saveToNotes(activity: Activity, text: String, address: String, title: String): Boolean = false
 }
