@@ -23,6 +23,11 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    lint {
+        // androidx.lifecycle 2.9.4, raised by the browser Kit pin (A25), ships this Compose-only detector, and it
+        // crashes with a NullPointerException inside lint on SiteAccessBinding.kt. This module has no Compose code.
+        disable 'ViewModelConstructorInComposable'
+    }
 }
 
 kotlin {
