@@ -4,6 +4,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
+import io.github.mymayankyadav.lemma.browser.session.SessionPage
 import io.github.mymayankyadav.lemma.browser.session.SiteAccessBinding
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.CoreAccess
@@ -15,8 +16,6 @@ import org.lemma.browser.shell.companion.CompanionAttachment
 import org.lemma.browser.shell.companion.CompanionEvent
 import org.lemma.browser.shell.companion.CompanionSendAuthority
 import org.lemma.browser.shell.companion.CompanionTransport
-import java.net.URI
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -34,13 +33,16 @@ internal class CompanionRelay private constructor(
         val authSession: UUID, val intent: BooleanSupplier)
 
     private data class Send(val gesture: Gesture, val connection: AndroidLifeGateway.Connection,
-        val authority: CompanionSendAuthority)
+        val authority: CompanionSendAuthority, val captures: MutableMap<UUID, Set<Origin>> = mutableMapOf())
+
+    private data class Reservation(val gesture: Gesture, val session: UUID)
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor { work -> Thread(work, "lemma-companion-send") }
     private var visible = false
     private var observed = false
     private var send: Send? = null
+    private var reservation: Reservation? = null
     private var cancelPending: (() -> Unit)? = null
 
     override fun observe(receive: (CompanionEvent) -> Unit): AutoCloseable {
@@ -73,6 +75,7 @@ internal class CompanionRelay private constructor(
     }
 
     private fun invalidate() {
+        reservation = null
         send = null
         cancelPending?.invoke()
     }
@@ -85,10 +88,10 @@ internal class CompanionRelay private constructor(
             val identity = checkNotNull(core.current())
             // Capture the account-wide Stop fence on the owner gesture before queueing enrollment or I/O.
             val gesture = Gesture(group, page, identity.owner(), identity.sessionId(), gateway.beginOwnerIntent())
-            val previous = send
-            val session = previous?.takeIf { it.gesture.group == group && it.gesture.page == page &&
+            val session = reservation?.takeIf { it.gesture.group == group && it.gesture.page == page &&
                 it.gesture.owner == gesture.owner && it.gesture.authSession == gesture.authSession &&
-                it.gesture.intent.asBoolean }?.authority?.sessionId ?: UUID.randomUUID()
+                it.gesture.intent.asBoolean }?.session ?: UUID.randomUUID()
+            reservation = Reservation(gesture, session)
             send = null
             submit(gesture) { request ->
                 val connection = gateway.connect()
@@ -129,22 +132,37 @@ internal class CompanionRelay private constructor(
             val capture = if (item.kind == "capture") JSONObject(exact).getJSONObject("capture") else null
             val source = capture?.getString("url")?.takeIf(String::isNotEmpty)
             check(capture == null || source != null || capture.getString("kind") == "file")
-            val active = { allowed(current.gesture, current.connection, request, source) }
+            val sources = mutableSetOf(checkNotNull(origin(current.gesture.page.second)))
+            if (source != null) sources.add(checkNotNull(origin(source)))
+            if (item.kind == "handoff_turn") {
+                val label = JSONObject(exact).getJSONObject("turn").getString("url")
+                if (label.isNotEmpty()) sources.add(checkNotNull(origin(label)))
+            }
+            if (item.kind != "capture") {
+                val parent = if (item.kind == "owner_message") "message" else "turn"
+                val captures = JSONObject(exact).getJSONObject(parent).getJSONArray("capture_ids")
+                for (index in 0 until captures.length()) {
+                    val id = UUID.fromString(captures.getString(index))
+                    sources.addAll(checkNotNull(current.captures[id]) { "Capture was not committed in this Send" })
+                }
+            }
+            fun policy(): BooleanSupplier {
+                check(allowed(current.gesture, current.connection, request))
+                return SiteAccessBinding.companionRead(core, gateway, current.connection, authority.sessionId, sources)
+            }
+            var read = policy()
+            val active = { allowed(current.gesture, current.connection, request) && read.asBoolean }
             check(active())
             val signature = CompanionUploadSigner.sign(activity.applicationContext, gateway, current.connection,
                 item.id, authority.sessionId, exact, BooleanSupplier(active))
+            // Signing can outlive a revision or grant. Reacquire the verified policy before opening the edge socket.
+            read = policy()
             request.upload(core, authority.ownerId, current.gesture.authSession, exact, signature, item.kind, active)
+                .also { if (item.kind == "capture") current.captures[item.id] = sources.toSet() }
         }
 
-    private fun allowed(gesture: Gesture, connection: AndroidLifeGateway.Connection, request: CompanionRequest,
-                        source: String? = null): Boolean {
+    private fun allowed(gesture: Gesture, connection: AndroidLifeGateway.Connection, request: CompanionRequest): Boolean {
         if (!request.current || !gesture.intent.asBoolean || !gateway.current(connection)) return false
-        val page = origin(gesture.page.second) ?: return false
-        if (!SiteAccessBinding.allowsCompanionSend(connection, page)) return false
-        if (source != null) {
-            val target = origin(source) ?: return false
-            if (target != page && !SiteAccessBinding.allowsCompanionSend(connection, target)) return false
-        }
         // UI state belongs to the Activity thread. Never read the view tree from the network worker.
         val visiblePage = FutureTask { visible && observed && activity.companionPage(context) == gesture.page }
         main.post(visiblePage)
@@ -199,14 +217,7 @@ internal class CompanionRelay private constructor(
             return CompanionRelay(c, activity, gateway, core)
         }
 
-        private fun origin(address: String): Origin? {
-            val uri = runCatching { URI(address) }.getOrNull() ?: return null
-            val scheme = uri.scheme?.lowercase(Locale.ROOT)
-            val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return null
-            if (scheme !in setOf("https", "http") || uri.rawUserInfo != null || uri.port !in -1..65535) return null
-            val port = uri.port.takeIf { it > 0 && it != 443 && !(scheme == "http" && it == 80) }
-            return Origin.parse("https://" + host + (port?.let { ":" + it } ?: ""))
-        }
+        private fun origin(address: String): Origin? = SessionPage.selected(address)?.let(SessionPage::origin)
 
         private fun <T> failed(error: Throwable) = CompletableFuture<T>().apply { completeExceptionally(error) }
     }
