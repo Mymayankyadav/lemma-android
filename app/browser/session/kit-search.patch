@@ -1,186 +1,69 @@
 diff --git a/browser-shell/history/src/main/java/org/lemma/browser/shell/history/HistoryStore.kt b/browser-shell/history/src/main/java/org/lemma/browser/shell/history/HistoryStore.kt
-index cf284e4..1430787 100644
+index 1defbdc..840e27e 100644
 --- a/browser-shell/history/src/main/java/org/lemma/browser/shell/history/HistoryStore.kt
 +++ b/browser-shell/history/src/main/java/org/lemma/browser/shell/history/HistoryStore.kt
-@@ -41,6 +41,10 @@ class HistoryStore private constructor(private val dao: HistoryDao) {
+@@ -52,6 +52,10 @@ class HistoryStore private constructor(private val database: HistoryDatabase) {
      fun recent(since: Long, limit: Int, finished: (Result<List<HistoryEntry>>) -> Unit) =
          query({ recent(since, limit) }, finished)
-
-+    /** Host queries share the Personal Room writer queue and skip work if the request has expired. */
+ 
++    /** Host queries share the Personal writer queue and stop work after the request expires. */
 +    fun searchPersonal(text: String, limit: Int, current: () -> Boolean, finished: (Result<List<HistorySuggestion>>) -> Unit) =
 +        query({ if (current()) suggestions(this, text, limit, current) else emptyList() }, finished)
 +
-     companion object {
-         @Volatile private var instance: HistoryStore? = null
-
-@@ -56,9 +60,11 @@ class HistoryStore private constructor(private val dao: HistoryDao) {
-
- internal fun historyAddress(address: String): String? = geckoWebAddress(address)?.toASCIIString()?.takeIf { it.length <= 8192 }
-
+     fun historyEntries(text: String, finished: (Result<List<HistoryEntry>>) -> Unit) =
+         historyPage(text, 0) { finished(it.map { page -> page.entries }) }
+ 
+@@ -250,9 +254,11 @@ internal fun historyAddress(address: String): String? = geckoWebAddress(address)
+ private fun requireWebAddress(address: String): String =
+     requireNotNull(historyAddress(address.trim())) { "Use an HTTP or HTTPS address" }
+ 
 -internal fun suggestions(dao: HistoryDao, text: String, limit: Int): List<HistorySuggestion> {
 +internal fun suggestions(
 +    dao: HistoryDao, text: String, limit: Int, current: () -> Boolean = { true },
 +): List<HistorySuggestion> {
-     val bookmarks = dao.bookmarks(text, limit).map { HistorySuggestion(it.address, it.title, true) }
+     val bookmarks = dao.suggestBookmarks(text, limit).map { HistorySuggestion(it.address, it.title, true) }
 -    if (bookmarks.size >= limit) return bookmarks
 +    if (bookmarks.size >= limit || !current()) return bookmarks
      val visits = dao.suggest(text, limit).map { HistorySuggestion(it.address, it.title, false) }
      return (bookmarks + visits).distinctBy(HistorySuggestion::address).take(limit)
  }
-diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-index fb761d1..56af811 100644
---- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-+++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-@@ -3,6 +3,7 @@ package org.lemma.browser.shell
-
- import android.app.Activity
- import android.content.ActivityNotFoundException
-+import android.content.Context
- import android.content.Intent
- import android.graphics.Rect
- import android.os.Build
-@@ -173,6 +174,34 @@ class ManualTabView private constructor(
-         return SelectedTab(page.tabId ?: return null, page.location ?: return null)
-     }
-
-+    data class PersonalSearchTab(val address: String, val title: String)
-+
-+    /** Snapshot only regular Personal tabs, including lazily restored tabs. */
-+    fun personalSearchTabs(): List<PersonalSearchTab> {
-+        if (closed) return emptyList()
-+        return tabs.personalSearchTabs(privateMode).mapNotNull { tab ->
-+            val page = pages[tab.id]
-+            val address = page?.location ?: pendingTabAddresses[tab.id] ?: tab.address
-+            address?.let { PersonalSearchTab(it, page?.title.orEmpty()) }
-+        }
-+    }
-+
-+    /** A background tab is stored without changing the selected session or opening a popup. */
-+    fun openHostTab(address: String, background: Boolean): Boolean {
-+        val target = geckoWebAddress(address)?.toASCIIString() ?: return false
-+        val personal = store ?: return false
-+        if (closed || (!background && (suspending || suspended))) return false
-+        if (background && tabs.snapshot.tabs.size + popups.size >= MAX_TABS) return false
-+        if (!appendHostTab(tabs, personal, target, background)) return false
-+        if (background) {
-+            renderTray(tabs.snapshot)
-+        } else {
-+            popups.firstOrNull()?.let(::dismissPopup)
-+            update { }
-+        }
-+        return true
-+    }
-+
-     /** Load an Android link using the ordinary personal-tab navigation rules. */
-     fun openExternalAddress(address: String) {
-         val target = webAddress(address)?.toASCIIString() ?: return
-@@ -247,6 +276,7 @@ class ManualTabView private constructor(
-     }
-
-     private fun update(change: () -> Unit) {
-+        val previous = tabs.snapshot
-         try {
-             change()
-             notices.visibility = GONE
-@@ -255,6 +285,7 @@ class ManualTabView private constructor(
-         }
-         val state = tabs.snapshot
-         val surviving = state.tabs.mapTo(mutableSetOf(), ManualTab::id)
-+        previous.tabs.filterNot { it.id in surviving }.forEach { pendingTabAddresses.remove(it.id) }
-         (pages.keys - surviving).forEach { id ->
-             pages.remove(id)?.let(::closePage)
-         }
-@@ -264,7 +295,9 @@ class ManualTabView private constructor(
-         }
-         renderTray(state)
-         val selected = state.tabs.first { it.id == state.selected }
--        showPage(pages.getOrPut(selected.id) { Page(selected.id, selected.address ?: startPage) })
-+        showPage(pages.getOrPut(selected.id) {
-+            Page(selected.id, pendingTabAddresses.remove(selected.id) ?: selected.address ?: startPage)
-+        })
-     }
-
-     private fun renderTray(snapshot: TabSnapshot) {
-@@ -705,6 +738,37 @@ class ManualTabView private constructor(
-     }
-
-     companion object {
-+        // B7 never persists the query or fragment of an address. Retain it in memory until the tab is first selected.
-+        private val pendingTabAddresses = java.util.concurrent.ConcurrentHashMap<String, String>()
-+
-+        /** The host can append to the B7 snapshot before an Activity exists, without bringing it forward. */
-+        fun storeBackgroundPersonalTab(context: Context, address: String): Boolean = try {
-+            val target = geckoWebAddress(address)?.toASCIIString()
-+            val store = personalStore(context)
-+            target != null && appendHostTab(ManualTabs(store.load(), retainLastTab = true, save = store::save),
-+                store, target, background = true)
-+        } catch (_: IOException) {
-+            false
-+        }
-+
-+        /** Read-only cold path. The host calls this off the UI thread. */
-+        fun storedPersonalSearchTabs(context: Context): List<PersonalSearchTab> =
-+            personalStore(context).load()?.tabs.orEmpty().mapNotNull { tab ->
-+                (pendingTabAddresses[tab.id] ?: tab.address)?.let { PersonalSearchTab(it, "") }
-+            }
-+
-+        private fun appendHostTab(tabs: ManualTabs, store: PersonalTabStore, target: String, background: Boolean): Boolean = try {
-+            val saved = store.addressFor(target)
-+            val id = tabs.open(saved, background)
-+            if (id != null && saved == null) pendingTabAddresses[id] = target
-+            id != null
-+        } catch (_: IOException) {
-+            false
-+        }
-+
-+        private fun personalStore(context: Context, startPage: String = "about:blank") =
-+            PersonalTabStore(File(context.noBackupFilesDir, "manual-personal-tabs.v1"), startPage)
-+
-         fun personal(
-             activity: Activity,
-             startPage: String,
-@@ -712,7 +776,7 @@ class ManualTabView private constructor(
-             extraControls: List<View> = emptyList(),
-         ): ManualTabView = ManualTabView(
-             activity, startPage, false,
--            PersonalTabStore(File(activity.noBackupFilesDir, "manual-personal-tabs.v1"), startPage),
-+            personalStore(activity, startPage),
-             openPrivate, extraControls,
-         )
-
 diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabs.kt b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabs.kt
-index 113d970..fbd3bba 100644
+index ad79e6e..d9874bf 100644
 --- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabs.kt
 +++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabs.kt
-@@ -22,13 +22,17 @@ internal class ManualTabs(
-         if (snapshot.revision == 0L) commit(snapshot.tabs, snapshot.selected)
+@@ -87,17 +87,23 @@ internal class ManualTabs(
+         insert(listOf(NATIVE_NEW_TAB_ADDRESS.takeIf { nativeHome }))
      }
-
--    fun open() {
--        if (snapshot.tabs.size >= MAX_TABS) return
--        val tab = ManualTab(newId())
+ 
 +    fun personalSearchTabs(privateMode: Boolean): List<ManualTab> =
 +        if (privateMode) emptyList() else snapshot.tabs
 +
-+    fun open(address: String? = null, background: Boolean = false): String? {
-+        if (snapshot.tabs.size >= MAX_TABS) return null
-+        val tab = ManualTab(newId(), address)
++    fun open(address: String?, background: Boolean = false): String? =
++        insert(listOf(address), background).singleOrNull()?.id
++
+     /** Returns accepted input indices so the sending Personal tray can remove exactly those tabs. */
+     fun openAddresses(addresses: List<String>): Set<Int> = insert(addresses).indices.toSet()
+ 
+-    private fun insert(addresses: List<String?>): List<ManualTab> {
++    private fun insert(addresses: List<String?>, background: Boolean = false): List<ManualTab> {
+         val batch = addresses.take(MAX_TABS - snapshot.tabs.size).map { ManualTab(newId(), it, lastTouchedAt = now()) }
+         if (batch.isEmpty()) return batch
          val ordered = snapshot.tabs.toMutableList()
-         val index = ordered.indexOfFirst { it.id == snapshot.selected }
-         ordered.add(index + 1, tab)
--        commit(ordered, tab.id)
-+        commit(ordered, if (background) snapshot.selected else tab.id)
-+        return tab.id
+         val selectedIndex = ordered.indexOfFirst { it.id == snapshot.selected }
+         val pinnedCount = ordered.count(ManualTab::pinned)
+         ordered.addAll(maxOf(selectedIndex + 1, pinnedCount), batch)
+-        commit(snapshot.copy(tabs = ordered, selected = batch.last().id))
++        commit(snapshot.copy(tabs = ordered, selected = if (background) snapshot.selected else batch.last().id))
+         return batch
      }
-
-     fun select(id: String) {
+ 
 diff --git a/browser-shell/src/test/java/org/lemma/browser/shell/ManualTabsTest.kt b/browser-shell/src/test/java/org/lemma/browser/shell/ManualTabsTest.kt
-index bf562b6..d2bf0c7 100644
+index 510480e..3b72fba 100644
 --- a/browser-shell/src/test/java/org/lemma/browser/shell/ManualTabsTest.kt
 +++ b/browser-shell/src/test/java/org/lemma/browser/shell/ManualTabsTest.kt
 @@ -9,6 +9,29 @@ import org.junit.Assert.assertThrows
  import org.junit.Test
-
+ 
  class ManualTabsTest {
 +    @Test fun hostBackgroundTabPersistsWithoutSelectingOrReplacingTheForeground() {
 +        var saved: TabSnapshot? = null
@@ -205,6 +88,118 @@ index bf562b6..d2bf0c7 100644
 +        assertEquals(listOf(BOOK), personalTray.personalSearchTabs(privateMode = false).mapNotNull(ManualTab::address))
 +    }
 +
-     @Test fun adjacentOpenAndSameAddressHaveDistinctIds() {
-         val tray = ManualTabs(retainLastTab = true, newId = (1..5).map(Int::toString).iterator()::next)
-         tray.open()
+     @Test fun standalonePagesInstallSitePolicyBeforeTheirOnlyExternalNavigation() {
+         for (privateMode in listOf(true, false)) {
+             for (start in listOf(BOOK, "about:blank")) {
+diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+index 63e0ade..524d976 100644
+--- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
++++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+@@ -9,6 +9,7 @@ import android.app.AlertDialog
+ import android.app.Dialog
+ import android.content.ActivityNotFoundException
+ import android.content.ClipData
++import android.content.Context
+ import android.content.ClipboardManager
+ import android.content.Intent
+ import android.content.pm.PackageManager
+@@ -500,6 +501,34 @@ class ManualTabView private constructor(
+         browserSettingsDialog = dialog
+     }
+ 
++    data class PersonalSearchTab(val address: String, val title: String)
++
++    /** Snapshot regular Personal pages, including background tabs that have no Gecko session yet. */
++    fun personalSearchTabs(): List<PersonalSearchTab> {
++        if (closed) return emptyList()
++        return tabs.personalSearchTabs(privateMode).mapNotNull { tab ->
++            val page = pages[tab.id]
++            val address = page?.actionAddress ?: pendingTabAddresses[tab.id] ?: tab.address
++            searchableAddress(address)?.let { PersonalSearchTab(it, page?.title ?: tab.title) }
++        }
++    }
++
++    fun openHostTab(address: String, background: Boolean): Boolean {
++        val target = geckoWebAddress(address)?.toASCIIString() ?: return false
++        val personal = store ?: return false
++        if (closed || privateMode || (!background && (suspending || suspended))) return false
++        if (background && tabs.snapshot.tabs.size + popups.size >= MAX_TABS) return false
++        if (!appendHostTab(tabs, personal, target, background)) return false
++        if (background) {
++            renderWideTabs(tabs.snapshot)
++            if (switcherOpen) switcher.refresh()
++        } else {
++            popups.firstOrNull()?.let(::dismissPopup)
++            closeSwitcher()
++        }
++        return true
++    }
++
+     fun pageBounds(out: Rect): Boolean = viewport.getGlobalVisibleRect(out)
+ 
+     /** An Android VIEW intent reuses an unused start tab or the selected tab at capacity. */
+@@ -858,6 +887,7 @@ class ManualTabView private constructor(
+ 
+     private fun change(action: () -> Unit): Boolean {
+         if (closed || privateLocked) return false
++        val previous = tabs.snapshot
+         val saved = try {
+             action()
+             notices.visibility = GONE
+@@ -866,6 +896,8 @@ class ManualTabView private constructor(
+             showNotice(R.string.tab_save_failed)
+             false
+         }
++        previous.tabs.filter { old -> tabs.snapshot.tabs.none { it.id == old.id } }
++            .forEach { pendingTabAddresses.remove(it.id) }
+         syncViews()
+         return saved
+     }
+@@ -891,7 +923,7 @@ class ManualTabView private constructor(
+             browserChrome.visibility = VISIBLE
+             val selected = snapshot.tabs.firstOrNull { it.id == snapshot.selected }
+             val page = popups.lastOrNull() ?: selected?.let { tab ->
+-                pages.getOrPut(tab.id) { Page(tab.id, tabStartAddress(tab), tab.title) }
++                pages.getOrPut(tab.id) { Page(tab.id, pendingTabAddresses.remove(tab.id) ?: tabStartAddress(tab), tab.title) }
+             }
+             if (page != null) showPage(page)
+         }
+@@ -3725,6 +3757,38 @@ class ManualTabView private constructor(
+         private const val BLANK = "about:blank"
+         // The tab store persists web addresses and uses an empty address for the host's start page.
+         private const val BLANK_TAB_ADDRESS = "https://blank-tab.lemma.invalid/"
++        // A query or fragment must stay in memory until its background tab is first selected.
++        private val pendingTabAddresses = java.util.concurrent.ConcurrentHashMap<String, String>()
++
++        private fun searchableAddress(address: String?): String? =
++            address?.takeUnless { it == NATIVE_NEW_TAB_ADDRESS || it == BLANK_TAB_ADDRESS }
++
++        fun storeBackgroundPersonalTab(context: Context, address: String): Boolean = try {
++            val target = geckoWebAddress(address)?.toASCIIString()
++            target != null && PersonalTabStore.personal(context, BLANK).use { store ->
++                val tabs = ManualTabs(store.load(), retainLastTab = true, save = store::save, now = System::currentTimeMillis)
++                appendHostTab(tabs, store, target, background = true)
++            }
++        } catch (_: IOException) {
++            false
++        }
++
++        fun storedPersonalSearchTabs(context: Context): List<PersonalSearchTab> =
++            PersonalTabStore.personal(context, BLANK).use { store ->
++                store.load()?.tabs.orEmpty().mapNotNull { tab ->
++                    searchableAddress(pendingTabAddresses[tab.id] ?: tab.address)?.let { PersonalSearchTab(it, tab.title) }
++                }
++            }
++
++        private fun appendHostTab(tabs: ManualTabs, store: PersonalTabStore, target: String, background: Boolean): Boolean = try {
++            val saved = store.addressFor(target)
++            val id = tabs.open(saved, background)
++            if (id != null && saved == null) pendingTabAddresses[id] = target
++            id != null
++        } catch (_: IOException) {
++            false
++        }
++
+         private const val ASK_PREFIX = "@ask "
+         private const val WIDE_DP = 700
+         private const val SLOW_LOAD_MS = 8_000L
