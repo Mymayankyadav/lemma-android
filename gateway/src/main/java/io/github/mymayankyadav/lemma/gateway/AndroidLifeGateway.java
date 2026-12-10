@@ -44,7 +44,6 @@ public final class AndroidLifeGateway {
     private final OwnerIntentFence ownerIntents = new OwnerIntentFence();
     private final AtomicBoolean restoringSiteAccess = new AtomicBoolean();
     private AutoCloseable siteAccessAttachment;
-    private ApprovalKeyGateway.Registration siteAccessApproval;
 
     public interface NoticeSink {
         void show(AccessRequest request);
@@ -58,18 +57,18 @@ public final class AndroidLifeGateway {
                 throws IOException, GeneralSecurityException;
     }
 
-    /** The installed receiver and its live window share the same A18 enrollment. */
-    public interface SiteAccessAttachment extends AutoCloseable {
-        void approvalChanged(ApprovalKeyGateway.Registration registration);
-    }
-
     public record AccessRequest(UUID id, UUID client, String label, Mode mode, String flow, UUID session,
             List<String> sources, String task, int minutes, Instant expires) {
         public AccessRequest { sources = Collections.unmodifiableList(new ArrayList<>(sources)); }
     }
 
     public record Connection(Phone phone, CommandGateway commands, CoreAccess.Credentials binding,
-            LifeDeviceEnrollment.Enrolled keys, String defaultsRevision) {}
+            LifeDeviceEnrollment.Enrolled keys, String defaultsRevision, ApprovalRegistrations<ApprovalKeyGateway.Registration> approvals) {
+        public Connection(Phone phone, CommandGateway commands, CoreAccess.Credentials binding,
+                LifeDeviceEnrollment.Enrolled keys, String defaultsRevision) {
+            this(phone, commands, binding, keys, defaultsRevision, new ApprovalRegistrations<>(ApprovalKeyGateway.Registration::approvalRegistrationId));
+        }
+    }
 
     public record BrowserAttachment(String code, String reference, Instant expires) {}
     public record BrowserWindow(CommandGateway.AuthorizedPermit approval, BrowserAttachment attachment) {}
@@ -164,7 +163,13 @@ public final class AndroidLifeGateway {
         var phone = new Phone(binding.owner(), keys.device(), keys.deviceKey(), binding.sessionId());
         var backend = new CoreCommandBackend(core, binding);
         var commands = new CommandGateway(phone, backend, keys.signer()::sign, clock, refusal -> {},
-                ownerIntents::revoke);
+                ownerIntents::revoke, (id, key, frame, signature) -> {
+                    var connection = active.get();
+                    var approval = connection == null ? null : connection.approvals().current();
+                    return approval != null && approval.accountId().equals(phone.owner()) && approval.deviceId().equals(phone.device())
+                            && approval.approvalRegistrationId().equals(id) && approval.keyId().equals(key)
+                            && approval.verifies(frame, signature);
+                });
         var connected = new Connection(phone, commands, binding, keys, defaults);
         // Only the enrollment handle is persisted. A push cannot restore permits or start a session.
         app.getSharedPreferences(ENROLLMENT, Context.MODE_PRIVATE).edit()
@@ -209,7 +214,6 @@ public final class AndroidLifeGateway {
         if (!active.compareAndSet(connection, null)) return false;
         var attachment = siteAccessAttachment;
         siteAccessAttachment = null;
-        siteAccessApproval = null;
         connection.commands().close();
         if (attachment != null) {
             try { attachment.close(); }
@@ -366,14 +370,14 @@ public final class AndroidLifeGateway {
             throws IOException, GeneralSecurityException {
         requireCurrent(connection);
         if (!siteAccessEnabled()) throw new IOException("Site access is unavailable");
-        if (siteAccessApproval == null) {
+        if (connection.approvals().current() == null) {
             var binding = core.current(connection.phone().owner(), connection.phone().authSession());
             if (binding == null) throw new IOException("The app session has changed");
             var approval = connection.keys().approval().enroll(app, binding.token());
             requireCurrent(connection);
-            siteAccessApproval = approval;
+            connection.approvals().publish(approval);
         }
-        return siteAccessApproval;
+        return connection.approvals().current();
     }
 
     /** Enroll or replace A18 for the current Drive binding on its worker, independently of Site access. */
@@ -386,17 +390,8 @@ public final class AndroidLifeGateway {
                     || !connection.phone().device().equals(registration.deviceId())) {
                 throw new GeneralSecurityException("The approval enrollment did not match the phone");
             }
-            // Replacement has already committed in A18, even if Drive loses focus during enrollment.
-            if (current(connection)) {
-                var previous = siteAccessApproval;
-                siteAccessApproval = registration;
-                if (siteAccessAttachment instanceof SiteAccessAttachment attached
-                        && (previous == null || !previous.approvalRegistrationId().equals(registration.approvalRegistrationId()))) {
-                    attached.approvalChanged(registration);
-                }
-            }
             return registration;
-        });
+        }, connection.approvals());
     }
 
     @FunctionalInterface
@@ -405,7 +400,7 @@ public final class AndroidLifeGateway {
     }
 
     static <T> T enrollDriveApproval(CoreAccess core, Supplier<Connection> active, Connection connection,
-            boolean replace, BooleanSupplier authorized, DriveApprovalEnrollment<T> enrollment)
+            boolean replace, BooleanSupplier authorized, DriveApprovalEnrollment<T> enrollment, ApprovalRegistrations<T> registrations)
             throws IOException, GeneralSecurityException {
         if (connection == null || connection != active.get() || !authorized.getAsBoolean()) {
             throw new IOException("The Drive approval session has changed");
@@ -420,7 +415,12 @@ public final class AndroidLifeGateway {
             throw new IOException("The Drive approval session has changed");
         }
         var result = enrollment.enroll(credentials.token(), replace);
-        if (!authorized.getAsBoolean() || !matches(connection, core.current()) || connection != active.get()) {
+        if (!matches(connection, core.current()) || connection != active.get()) {
+            throw new IOException("The Drive approval session has changed");
+        }
+        // A18 has committed. Losing Drive focus does not undo rotation for the same account and phone.
+        registrations.publish(result);
+        if (!authorized.getAsBoolean()) {
             throw new IOException("The Drive approval session has changed");
         }
         return result;

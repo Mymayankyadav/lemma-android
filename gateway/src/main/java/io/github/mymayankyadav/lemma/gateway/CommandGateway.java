@@ -286,6 +286,11 @@ public final class CommandGateway implements AutoCloseable {
     private final Object lock = new Object();
     private final Phone phone;
     private final Backend backend;
+    interface FillVerifier {
+        boolean verifies(UUID enrollment, String keyId, byte[] frame, byte[] signature);
+    }
+
+    private final FillVerifier fillVerifier;
     private final Signer signer;
     private final Clock clock;
     private final Consumer<Refusal> rejected;
@@ -330,6 +335,12 @@ public final class CommandGateway implements AutoCloseable {
 
     CommandGateway(Phone phone, Backend backend, Signer signer, Clock clock, Consumer<Refusal> rejected,
             Runnable revokeOwnerIntents) {
+        this(phone, backend, signer, clock, rejected, revokeOwnerIntents, (id, key, frame, signature) -> false);
+    }
+
+    CommandGateway(Phone phone, Backend backend, Signer signer, Clock clock, Consumer<Refusal> rejected,
+            Runnable revokeOwnerIntents, FillVerifier fillVerifier) {
+        this.fillVerifier = Objects.requireNonNull(fillVerifier);
         this.phone = Objects.requireNonNull(phone);
         this.backend = Objects.requireNonNull(backend);
         this.signer = Objects.requireNonNull(signer);
@@ -855,6 +866,7 @@ public final class CommandGateway implements AutoCloseable {
                     command.id(), command.session());
             byte[] bytes = ResultWire.encode(command, outcome, clock.instant());
             boolean steps = act && ResultWire.stepReceipt(claim, bytes);
+            boolean fill = outcome.completedFill == work && ResultWire.fillReceipt(claim, bytes, fillVerifier);
             if (!canFinish(window, command, steps)) return;
             SignedDeviceResult signed = signer.sign(context, bytes);
             if (signed == null || !context.equals(signed.context()) || !Arrays.equals(bytes, signed.resultUtf8())) {
@@ -862,7 +874,7 @@ public final class CommandGateway implements AutoCloseable {
                 return;
             }
             // Only an exact, already signed native fill may finish this upload after parking.
-            upload(window, command, signed, steps || outcome.completedFill == work);
+            upload(window, command, signed, steps || fill);
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
             rejected.accept(Refusal.RESULT);
         }

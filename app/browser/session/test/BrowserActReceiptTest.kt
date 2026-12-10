@@ -101,6 +101,10 @@ object BrowserActReceiptTest {
         exerciseUpload(pauseBeforeUpload = true)
         exerciseUpload(pauseBeforeUpload = true, copy = true)
         exerciseUpload(pauseBeforeUpload = true, stop = true)
+        exerciseUpload(pauseBeforeUpload = true, forge = "arbitrary")
+        exerciseUpload(pauseBeforeUpload = true, forge = "extra")
+        exerciseUpload(pauseBeforeUpload = true, forge = "signature")
+        exerciseUpload(pauseBeforeUpload = true, forge = "field")
         Files.writeString(Path.of(args.single()), JSONObject()
             .put("enrollment", enrollment.toString())
             .put("approval_spki", base64(publicKey.public.encoded))
@@ -164,7 +168,7 @@ object BrowserActReceiptTest {
             .put("wire", bytes.toString(Charsets.UTF_8))
     }
 
-    private fun exerciseUpload(pauseBeforeUpload: Boolean, copy: Boolean = false, stop: Boolean = false) {
+    private fun exerciseUpload(pauseBeforeUpload: Boolean, copy: Boolean = false, stop: Boolean = false, forge: String? = null) {
         val fixture = Fixture(FillKind.CODE)
         val opened = AtomicReference<Lease>()
         val installed = CountDownLatch(1)
@@ -194,20 +198,42 @@ object BrowserActReceiptTest {
             if (stop) opened.get().close() else if (pauseBeforeUpload) opened.get().pause()
             signed.countDown()
             result
-        }, Clock.fixed(now, ZoneOffset.UTC), {}).use { gateway ->
+        }, Clock.fixed(now, ZoneOffset.UTC), {}, {}, { id, key, frame, der ->
+            id == enrollment && key == sha256(publicKey.public.encoded) && Signature.getInstance("SHA256withECDSA").run {
+                initVerify(publicKey.public)
+                update(frame)
+                verify(der)
+            }
+        }).use { gateway ->
             val approval = gateway.beginAuthorization().complete(fixture.permit)
             gateway.open(approval, object : Recipient {
                 override fun run(work: Work): CompletableFuture<Outcome> {
                     val filled = fixture.filled(work)
-                    return CompletableFuture.completedFuture(if (copy) Outcome(filled.status(), filled.payload()) else filled)
+                    val payload = filled.payload()
+                    val approval = payload.getJSONArray("audit").getJSONObject(0).getJSONObject("approval")
+                    when (forge) {
+                        "arbitrary" -> return CompletableFuture.completedFuture(Outcome.auditedFill(work, "done",
+                            JSONObject().put("private", "fixture-page-text")))
+                        "extra" -> payload.put("private", "fixture-page-text")
+                        "signature" -> approval.put("signature_der_base64", base64(sign("different".toByteArray())))
+                        "field" -> {
+                            val frame = approval.getString("frame_json").replace("\"field\":\"e1\"", "\"field\":\"e2\"")
+                            approval.put("frame_json", frame).put("signature_der_base64", base64(sign(frame.toByteArray())))
+                        }
+                    }
+                    return CompletableFuture.completedFuture(when {
+                        copy -> Outcome(filled.status(), payload)
+                        forge != null -> Outcome.auditedFill(work, filled.status(), payload)
+                        else -> filled
+                    })
                 }
                 override fun stopped() = Unit
             }).use { window ->
                 opened.set(window)
                 installed.countDown()
                 check(signed.await(3, TimeUnit.SECONDS)) { "The real gateway did not sign the active receipt" }
-                val output = uploaded.poll(if (copy || stop) 300 else 3_000, TimeUnit.MILLISECONDS)
-                if (copy || stop) check(output == null) { "A copied or stopped receipt drained" }
+                val output = uploaded.poll(if (copy || stop || forge != null) 300 else 3_000, TimeUnit.MILLISECONDS)
+                if (copy || stop || forge != null) check(output == null) { "A copied or stopped receipt drained" }
                 else check(JSONObject(checkNotNull(output)).getJSONObject("payload").has("audit"))
             }
         }
