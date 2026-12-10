@@ -11,7 +11,7 @@ note-creation method or saved-note acknowledgement. A23's Ask handoff targets a
 Companion draft.
 
 Make a card copies the quote, title, and source address, marks the clip sensitive,
-opens the existing Capture shortcut, and prompts the owner to choose Card and paste.
+opens the existing Capture sheet through its shortcut route, and prompts the owner to choose Card and paste.
 Save to notes returns false. Control needs a typed Core draft handoff for automatic
 card prefill and a confirmed note-write result for Save to notes.
 
@@ -23,8 +23,9 @@ Preview uses A24 Float. Both enter `MiniBrowserLayer.peek`, which validates work
 lifecycle/lock state and delegates to the existing mini adapter and Personal registry.
 
 A24's existing full-to-mini transfer takes an already-open tab ID and restores its
-previous mode. The menu instead brings MainActivity forward with a single-use local
-Binder. MainActivity waits for both resume and A24 readiness. The Binder carries the
+previous mode. The menu asks BrowserActivity to release the selected Personal view and close its
+feature attachments before starting MainActivity with a single-use local Binder.
+A refused start restores the full shell; a successful start finishes its Activity. MainActivity waits for both resume and A24 readiness. The Binder carries the
 address in memory, accepts the Personal registry's current display permission, and is
 consumed even if guarded browsing has since taken over. The exported Activity accepts
 only a local ticket with the menu descriptor. Pause or another intent clears the request.

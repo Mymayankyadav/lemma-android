@@ -6,7 +6,7 @@ import android.content.ClipDescription
 import android.content.Intent
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
 import io.github.mymayankyadav.lemma.browser.features.bindMenuHooks
-import io.github.mymayankyadav.lemma.browser.features.openMenuMini
+import io.github.mymayankyadav.lemma.browser.features.menuMiniIntent
 import org.json.JSONObject
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuHost
@@ -29,23 +29,22 @@ object A26MenuHooksInstrumentation {
         val cards = mutableListOf<MenuQuote>()
         val launches = mutableListOf<Intent>()
         var canDisplay = true
-        val owner = object : Activity() {
-            override fun getPackageName() = instrumentation.targetContext.packageName
-            override fun startActivity(intent: Intent) { launches += intent }
-        }
-        val attachment = bindMenuHooks(host, { cards += it }, { openMenuMini(owner, it) { canDisplay } })
+        val packageName = instrumentation.targetContext.packageName
+        val attachment = bindMenuHooks(host, { cards += it }, { request ->
+            menuMiniIntent(packageName, request) { canDisplay }?.let(launches::add)
+        })
         check(registry.perform(MenuIds.MakeCard, quote))
         val card = cards.single()
         check(card == MenuQuote("Selected text", "https://example.org/page", "Source title"))
         val clip = LemmaCaptures.cardClip(card.quote, card.url, card.title)
         check(clip.getItemAt(0).text.toString() == "Selected text\n\nSource title\n\nhttps://example.org/page")
         check(clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
-        check(!LemmaCaptures.saveToNotes(owner, card.quote, card.url, card.title))
+        check(!LemmaCaptures.saveToNotes(Activity(), card.quote, card.url, card.title))
 
         fun takeTicket(): Supplier<*> {
             val intent = launches.single()
             launches.clear()
-            check(intent.component?.packageName == owner.packageName)
+            check(intent.component?.packageName == packageName)
             check(intent.component?.className == LemmaCaptures.WORKSPACE_ACTIVITY)
             val action = checkNotNull(intent.action)
             check(intent.data == null && intent.extras?.keySet() == setOf(action))

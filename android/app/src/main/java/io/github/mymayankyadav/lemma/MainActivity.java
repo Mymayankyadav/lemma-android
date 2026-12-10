@@ -177,7 +177,7 @@ public class MainActivity extends BridgeActivity {
         var ticket = pendingMenuMini;
         pendingMenuMini = null;
         if (!(ticket.get() instanceof JSONObject request)) return;
-        if (miniBrowser == null) {
+        if (!Boolean.TRUE.equals(miniBrowserReady.getNow(false)) || miniBrowser == null) {
             Toast.makeText(this, "The mini browser is unavailable.", Toast.LENGTH_SHORT).show();
             return;
         }
