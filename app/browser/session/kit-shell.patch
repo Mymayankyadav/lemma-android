@@ -1,101 +1,115 @@
-diff --git a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-index 83d8778..fb761d1 100644
---- a/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-+++ b/browser-shell/src/main/java/org/lemma/browser/shell/ManualTabView.kt
-@@ -4,6 +4,7 @@ package org.lemma.browser.shell
- import android.app.Activity
- import android.content.ActivityNotFoundException
- import android.content.Intent
+diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+index b2a7a47..63e0ade 100644
+--- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
++++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+@@ -15,6 +15,7 @@ import android.content.pm.PackageManager
+ import android.content.res.Configuration
+ import android.graphics.Bitmap
+ import android.graphics.Color
 +import android.graphics.Rect
- import android.os.Build
- import android.text.Editable
- import android.text.InputType
-@@ -11,6 +12,7 @@ import android.text.TextWatcher
- import android.text.TextUtils
+ import android.graphics.drawable.Drawable
+ import android.net.ConnectivityManager
+ import android.net.Uri
+@@ -27,6 +28,7 @@ import android.text.TextUtils
+ import android.util.Base64
  import android.view.Gravity
  import android.view.KeyEvent
 +import android.view.MotionEvent
  import android.view.View
  import android.view.ViewGroup.LayoutParams.MATCH_PARENT
  import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-@@ -44,6 +46,8 @@ import org.lemma.browser.shell.history.HistoryVisits
- import org.lemma.browser.shell.memory.KeptMemorySink
- import org.lemma.browser.shell.memory.MemoryInboxControls
- import org.mozilla.geckoview.GeckoView
-+import org.mozilla.geckoview.GeckoSession
-+import java.util.concurrent.CompletableFuture
- import java.io.File
+@@ -47,6 +49,7 @@ import java.io.FileOutputStream
  import java.io.IOException
-
-@@ -87,6 +91,8 @@ class ManualTabView private constructor(
-         save = { before, after -> store?.save(before, after) },
-     )
+ import java.io.InputStream
+ import java.lang.ref.WeakReference
++import java.util.concurrent.CompletableFuture
+ import java.util.concurrent.Executors
+ import org.json.JSONObject
+ import org.lemma.browser.core.BrowserPage
+@@ -238,6 +241,8 @@ class ManualTabView private constructor(
+     private var iconExtension: WebExtension? = null
+     private var iconInstallStarted = false
      private val pages = mutableMapOf<String, Page>()
 +    private var suspending = false
 +    private var suspended = false
+     private class CitedPages(val addresses: List<String>, var readingTab: String? = null)
+     private val citedGroups = mutableMapOf<String, CitedPages>()
      private val popups = mutableListOf<Page>()
-     private val viewport = FrameLayout(activity)
-     private val pageTitle = TextView(activity).apply {
-@@ -167,6 +173,21 @@ class ManualTabView private constructor(
-         return SelectedTab(page.tabId ?: return null, page.location ?: return null)
+@@ -495,21 +500,24 @@ class ManualTabView private constructor(
+         browserSettingsDialog = dialog
      }
-
-+    /** Load an Android link using the ordinary personal-tab navigation rules. */
-+    fun openExternalAddress(address: String) {
-+        val target = webAddress(address)?.toASCIIString() ?: return
-+        if (privateMode || closed) return
-+        val selected = tabs.snapshot.selected
-+        if (pages[selected]?.canReuseStartPage != true && tabs.snapshot.tabs.size < MAX_TABS) {
-+            update { tabs.open() }
-+            if (tabs.snapshot.selected == selected) return
-+        }
-+        popups.firstOrNull()?.let(::dismissPopup)
-+        navigate(target)
-+    }
-+
+ 
+-    /** An Android VIEW intent opens its validated address in a new Personal tab. */
 +    fun pageBounds(out: Rect): Boolean = viewport.getGlobalVisibleRect(out)
 +
-     /** The phone supplies the transport for an already-attached owner-visible chat on the UI thread. */
-     fun setAttachedAskChat(chat: AskChatTransport?) {
-         if (privateMode || closed) return
-@@ -339,7 +360,7 @@ class ManualTabView private constructor(
-         hideFind()
-         clearAddressFocus()
-         attached?.features?.unselect()
--        attached?.browser?.navigate(target)
-+        attached?.navigateTo(target)
++    /** An Android VIEW intent reuses an unused start tab or the selected tab at capacity. */
+     override fun openExternalAddress(location: String) {
+-        if (closed || privateMode) return
++        if (closed || privateMode || suspending || suspended) return
+         val target = webAddress(location)?.toASCIIString() ?: return
+-        if (tabs.snapshot.tabs.size >= MAX_TABS) {
+-            showNotice(R.string.popup_capacity)
+-            return
+-        }
+         browserSettingsDialog?.dismiss()
+         siteInformationDialog?.dismiss()
+         navigationDialog?.dismiss()
+         dismissMenuSurfaces()
+         omnibox.dismiss()
+         popups.firstOrNull()?.let(::dismissPopup)
+-        if (change { tabs.openAddresses(listOf(target)) }) closeSwitcher()
++        val selected = tabs.snapshot.selected
++        if (pages[selected]?.canReuseStartPage != true && tabs.snapshot.tabs.size < MAX_TABS) {
++            if (!change { tabs.open(nativeHome = true) } || tabs.snapshot.selected == selected) return
++        }
++        closeSwitcher()
++        navigate(target)
      }
-
-     private fun editingAddress() = address.hasFocus() || ask.actions.hasFocus()
-@@ -524,6 +545,45 @@ class ManualTabView private constructor(
-         setOnClickListener { action() }
+ 
+     /** Presents an already-denied native navigation together with its technical rule reason. */
+@@ -1091,6 +1099,7 @@ class ManualTabView private constructor(
      }
-
-+    /** Suspend only after every live personal tab has a fresh in-memory Gecko checkpoint. */
+ 
+     private fun renderPage(page: Page) {
++        if (suspending || suspended) return
+         viewport.removeAllViews()
+         val failure = page.failure
+         when {
+@@ -2133,7 +2142,7 @@ class ManualTabView private constructor(
+     }
+ 
+     private fun openPopup(opener: Page, location: String, create: (BrowserPage.Events) -> BrowserPage): BrowserPage? {
+-        if (closed || privateLocked || switcherOpen || attached !== opener || !activity.hasWindowFocus()) return null
++        if (closed || suspending || suspended || privateLocked || switcherOpen || attached !== opener || !activity.hasWindowFocus()) return null
+         if (opener.navigation.atNativeHome || opener.failure != null) return null
+         if (location.isNotEmpty() && location != BLANK && webAddress(location) == null) return null
+         if (tabs.snapshot.tabs.size + popups.size >= MAX_TABS) {
+@@ -2289,6 +2298,42 @@ class ManualTabView private constructor(
+         }
+     }
+ 
++    /** Release Personal sessions only after every live Gecko page supplies a fresh checkpoint. */
 +    fun suspendForSession(): CompletableFuture<Unit> {
 +        check(!closed && !privateMode && !suspending && !suspended && popups.isEmpty())
 +        suspending = true
 +        hideFind()
 +        leaveFullscreen()
 +        val live = pages.values.mapNotNull { page -> page.browser?.let { page to it } }
-+        val captured = live.map { (_, browser) -> browser.captureState() }
-+        val result = CompletableFuture<Unit>()
-+        CompletableFuture.allOf(*captured.toTypedArray()).whenComplete { _, failure ->
-+            suspending = false
-+            if (failure != null || closed || popups.isNotEmpty() || live.any { (page, browser) -> page.browser !== browser }) {
-+                result.completeExceptionally(failure ?: IllegalStateException("Personal tabs changed"))
-+            } else {
-+                live.forEachIndexed { index, (page, browser) ->
-+                    page.restoration = captured[index].join()
-+                    page.features.unselect()
-+                    page.browser = null
-+                    browser.close()
++        val captures = live.map { (_, browser) -> browser.captureState() }
++        return CompletableFuture.allOf(*captures.toTypedArray()).handle { _, failure ->
++            try {
++                if (failure != null) throw failure
++                check(!closed && popups.isEmpty() && live.all { (page, browser) -> page.browser === browser }) {
++                    "Personal tabs changed during checkpoint"
 +                }
++                live.forEachIndexed { index, (page, _) -> page.suspendBrowser(captures[index].join()) }
++                viewport.removeAllViews()
 +                suspended = true
-+                result.complete(Unit)
++                Unit
++            } finally {
++                suspending = false
 +            }
 +        }
-+        return result
 +    }
 +
 +    fun resumeAfterSession() {
@@ -113,48 +127,72 @@ index 83d8778..fb761d1 100644
      override fun close() {
          if (closed) return
          closed = true
-@@ -548,20 +608,34 @@ class ManualTabView private constructor(
-         override val permissionDelegate get() = features.permissions
-         override val mediaSessionDelegate get() = features.media
+@@ -2358,6 +2403,9 @@ class ManualTabView private constructor(
+         val scroll = ChromeScroll(dp(16))
          var browser: BrowserPage? = null
-+        var restoration: GeckoSession.SessionState? = null
-         private val visits = history?.let { store ->
-             HistoryVisits(store) { if (!closed) showNotice(R.string.history_unavailable) }
-         }
-         var title: String = resources.getString(R.string.tab_loading)
-         var location: String? = null
              private set
-+        var canReuseStartPage = initialAddress == startPage
++        private var restoration: GeckoSession.SessionState? = null
++        var canReuseStartPage = initialAddress == null || initialAddress == startPage
 +            private set
-+
-+        fun navigateTo(address: String) {
-+            val opened = browser ?: return
-+            canReuseStartPage = false
-+            opened.navigate(address)
-+        }
-
-         fun open(): BrowserPage? = try {
-             val page = if (privateMode) {
-                 profiles.openPrivate(activity, initialAddress, this)
-             } else {
--                profiles.openPersonal(activity, initialAddress, this)
-+                profiles.openPersonal(activity, if (restoration == null) initialAddress else "about:blank", this)
-+            }
-+            page.also {
-+                browser = it
-+                restoration?.let(it::restoreState)
-+                restoration = null
-+                configureAutofill(it)
-             }
--            page.also { browser = it; configureAutofill(it) }
-         } catch (_: IllegalStateException) {
-             null
-         } catch (_: IOException) {
-@@ -575,6 +649,7 @@ class ManualTabView private constructor(
+         var tools: PageTools.Document? = null
+             private set
+         private var gecko: GeckoChromeSession? = null
+@@ -3006,7 +3054,7 @@ class ManualTabView private constructor(
          }
-
+ 
+         private fun ownsVisiblePage(): Boolean = isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
+-            !closed && !privateLocked && !switcherOpen &&
++            !closed && !suspending && !suspended && !privateLocked && !switcherOpen &&
+             !released && !retainedForUndo && !pictureInPicture && !omnibox.isShowing && attached === this &&
+             !navigation.atNativeHome && failure == null && !activity.isFinishing && !activity.isDestroyed
+ 
+@@ -3058,13 +3106,18 @@ class ManualTabView private constructor(
+         }
+ 
+         fun open(): BrowserPage? {
++            if (suspending || suspended) return null
+             val address = initialAddress ?: return null
++            val checkpoint = restoration
+             loadAfterBind = false
+             return try {
+                 val page = if (privateMode) profiles.openPrivate(activity, address, this)
+-                    else profiles.openPersonal(activity, address, this)
++                    else profiles.openPersonal(activity, if (checkpoint == null) address else BLANK, this)
+                 bind(page, address)
+-                if (loadAfterBind) page.navigate(address)
++                if (checkpoint != null) {
++                    page.restoreState(checkpoint)
++                    restoration = null
++                } else if (loadAfterBind) page.navigate(address)
+                 page
+             } catch (_: IllegalStateException) {
+                 closeBrowser()
+@@ -3140,6 +3193,7 @@ class ManualTabView private constructor(
+         }
+ 
+         fun navigate(address: String, checkInitialAttachment: Boolean) {
++            canReuseStartPage = false
+             this.checkInitialAttachment = checkInitialAttachment
+             val wasHome = navigation.atNativeHome
+             val hadFailure = failure != null
+@@ -3262,6 +3316,12 @@ class ManualTabView private constructor(
+             removeCallbacks(slowNotice)
+         }
+ 
++        fun suspendBrowser(checkpoint: GeckoSession.SessionState) {
++            restoration = checkpoint
++            cancelOwnerInteraction()
++            closeBrowser()
++        }
++
+         fun closeBrowser() {
+             tabId?.let(::returnMiniTab)
+             removeMenuDelegates()
+@@ -3308,6 +3368,7 @@ class ManualTabView private constructor(
+         }
+ 
          override fun onLocation(location: String) {
 +            if (location != startPage) canReuseStartPage = false
+             if (location == GeckoChromeSession.ERROR_DOCUMENT || failure != null) return
              val address = geckoWebAddress(location)?.toASCIIString()
-             val changed = this.location != address
-             this.location = address
+                 ?: location.takeIf { it.startsWith("file:") }
