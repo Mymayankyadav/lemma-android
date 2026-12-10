@@ -1,9 +1,9 @@
 ## A27 Companion transport
 
-Agent: chat-273491#ct27  
-Branch: `a27/companion-transport`  
-Android base: `8154113c78bec6326d642c1c2545574da52096cf`  
-Kit pin: `03b8c589770f35c6279b848e1e17c4f6595daad1`
+- Agent: chat-273491#ct27
+- Branch: `a27/companion-transport`
+- Android base: `8154113c78bec6326d642c1c2545574da52096cf`
+- Kit pin: `03b8c589770f35c6279b848e1e17c4f6595daad1`
 
 ### Delivered
 
@@ -36,7 +36,7 @@ The OS-L59 owner-message wire is implemented behind a matching confirmed session
 
 At source head `0b82eb61be3253f9a1a9aae0ecc7d4463c1bb7e3`, **all four committed JVM test methods passed** in an isolated OpenJDK 21 host harness using JUnit 4.13.2 assertions and JSON-Java 20240303. An annotation-based runner executed the actual test methods. Android/Keystore, gateway connection and HTTP linkage used throw-only host substitutes. Production frame, A5 primitives, signed grant records, wire readers and proof matching ran on the JVM. No HTTP, enrolled hardware signing, Android SDK build, Gradle task, Kotlin compilation or device test ran in that harness.
 
-The independent Core frame calculation and JVM output match all 143 bytes for exact UTF-8 input including multibyte scalars and a terminal LF. The tests verify an actual P-256 signature and reject changed bytes, exchanged identifiers and malformed Unicode. They also reject a changed rule revision, defaults revision, borrowed supervised session, revoked grant or changed source/statement/signatures/pins. The browser-host on-device fixture additionally covers owner-message bounds, wrong authority, idempotent bytes and response shapes. Independent source review found no remaining source-policy blocker on the reviewed checkpoint. Root separately ran nine source-manifest checks on the earlier installed-transport checkpoint `5925ff8`.
+The independent Core frame calculation and JVM output match all 143 bytes for exact UTF-8 input including multibyte scalars and a terminal LF. The tests verify an actual P-256 signature and reject changed bytes, exchanged identifiers and malformed Unicode. They also reject a changed rule revision, defaults revision, borrowed supervised session, revoked grant or changed source/statement/signatures/pins. The browser-host on-device fixture additionally covers owner-message bounds, wrong authority, idempotent bytes and response shapes. Independent source review found no remaining source-policy blocker on the reviewed checkpoint. The complete source diff passed `git diff --check`. Root separately ran nine source-manifest checks on the earlier installed-transport checkpoint `5925ff8`.
 
 Control should run the normal Canary app JVM tests and browser-host device runner with its Android SDK and installed test artifacts:
 
