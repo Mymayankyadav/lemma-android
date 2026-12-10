@@ -2,7 +2,7 @@
 // when, on the current head H:
 //   1. a `Ready · Head: H` comment (next line `Agent: <name>`) exists;
 //   2. the required approvals exist: 2 for a task with lock: true, else 1. An approval is `Approve` then
-//      `Order: <id> · Head: H · Agent: codex-<id>`, from an order-reviewer issue in lemma-control, by an agent with no
+//      `Order: <id> · Head: H · Agent: codex-<id>` (or `claude-<id>`), from an order-reviewer issue in lemma-control, by an agent with no
 //      `Agent:` commit trailer in the PR, one per order; no standing Rework or Spec question on H;
 //   3. `gate` and `pr-gate` are green on H, and the commit status `full-e2e` is success on H. When 1-2 hold and the
 //      once-per-PR full run has not started for H, the bot dispatches full-e2e.yml for H;

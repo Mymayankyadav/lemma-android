@@ -95,6 +95,8 @@ test('helpers: globs, names, line 1', () => {
   assert.ok(!matches('a/b', 'b/**'));
   for (const n of ['chat-2#k7q3', 'codex-B-A9-1', 'codex-R-B11-b08f629-2', 'codex-C-OS-L6-1']) assert.ok(validAgentName(n), n);
   for (const n of ['lemma-1', 'chat-2', 'codex-x', 'priority']) assert.ok(!validAgentName(n), n);
+  for (const n of ['claude-R-BF2-5a47d52-1', 'claude-C-OS-L28-1']) assert.ok(validAgentName(n), n);
+  for (const n of ['claude', 'claude-x', 'claude-Z-A9-1']) assert.ok(!validAgentName(n), n);
   assert.deepEqual(parseLine1('Task: B11 · Agent: chat-2#k7q3\nx'), { task: 'B11', agent: 'chat-2#k7q3' });
   assert.deepEqual(parseLine1('Agent: chat-438003#abf8 · Item: B11'), { task: 'B11', agent: 'chat-438003#abf8', legacy: true });
   assert.equal(parseLine1('## Scope'), null);
