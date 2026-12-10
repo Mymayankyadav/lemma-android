@@ -1,0 +1,5 @@
+## A26 Personal browser media and provenance
+
+B36 uses the pinned Kit's MediaSaveAttachment and MediaSaveHooks on the Personal shell. The host supplies foreground state so the Kit can bind to the visible Gecko session and invalidate a pending save when the Activity stops. The Kit owns eligibility, confirmation and the download.
+
+**B37 is blocked.** BrowserSessionPolicy.load creates the Drive/Watch redacted network audit and verified rule inputs for an approved window, owner, phone, session and preset. Its BrowserSessionAudit is private. AndroidLifeGateway.rules can read the account policy, but the existing Personal host has no adapter that binds current signed grants, revocations and site restrictions at each Kit READ or UPLOAD decision. SiteAccessBinding.openAudit opens the owner history UI. AndroidSiteAccessAudit accepts only request, grant, refusal and revocation events. A provenance network event does not fit those records. This branch leaves the image-source hook unset. Control must supply an owner-scoped Personal audit writer and live rule binding before enabling it.
