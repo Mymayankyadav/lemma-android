@@ -195,8 +195,11 @@ object BrowserActReceiptTest {
                 val payload = JSONObject(sent).getJSONObject("payload")
                 check(payload.has("audit")) { "The active gateway upload lost its secure-fill audit" }
                 val audit = payload.getJSONArray("audit")
-                check(audit.length() == 1 && audit.getJSONObject(0).getString("performed_at") == now.toString()) {
-                    "The uploaded receipt changed or omitted the precise secure-fill audit time"
+                check(audit.length() == 2
+                    && audit.getJSONObject(0).getString("event") == "approved_with_passkey"
+                    && audit.getJSONObject(1).getString("event") == "code_filled"
+                    && (0 until audit.length()).all { audit.getJSONObject(it).getString("performed_at") == now.toString() }) {
+                    "The uploaded receipt changed or omitted the precise secure-fill audit markers"
                 }
                 return fixture.wire("gateway audit after clock rollover", sent.toByteArray(Charsets.UTF_8))
             }
