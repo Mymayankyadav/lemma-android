@@ -70,6 +70,18 @@ public final class SmsCodeExtractorTest {
         code("attached hyphenated label", "057429", "OTP-057429 is valid for 5 minutes.");
         code("repeated code with both digit scripts", "2468", "2468 OTP २४६८");
 
+        code("full validity sentence", "048215", "The OTP is below.\n048215. This code is valid for 5 minutes.");
+        code("validity attached to a code label", "048215", "Your code is valid for 5 minutes: 048215.");
+        code("order reference before colon", "048215", "Your OTP for order no. 902847: 048215.");
+        code("English code number abbreviation", "048215", "Your delivery code no. 048215.");
+        code("Hindi code number abbreviation", "048215", "आपका कोड नं. ०४८२१५ है।");
+        code("explicit one-time PIN", "0794", "AWB 51420413. Your one-time PIN is 0794.");
+        code("abbreviated account reference", "048215", "Your OTP for A/C no. 2281 is 048215.");
+        absent("a decoy PIN is still excluded", "Your one-time delivery update: your ATM PIN is 0794.");
+        absent("a coupon code abbreviation is not an OTP", "Coupon code no. 482910.");
+        absent("account reference without a code", "Your OTP for A/C no. 2281.");
+        absent("additional digits after full validity sentence", "The OTP is below.\n482910. This code is valid for 5 minutes 583912.");
+
         absent("missing label", "Account 1834. Booking 482910.");
         absent("postal and promo labels", "Postal code 6142. Promo code 462819.");
         absent("explicitly decoy numbers", "Account 4481. OTP requested for phone 5555-3333.");

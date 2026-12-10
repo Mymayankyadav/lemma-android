@@ -214,7 +214,7 @@ class GeckoKitSeat(
         }
         try {
             val running = seat.run(steps)
-            val reply = running.thenApply(capture::outcome)
+            val reply = running.thenApply { results -> capture.outcome(results, InstalledDriveRuntime.paymentOrigin(seat)) }
             reply.whenComplete { _, _ ->
                 release()
                 if (reply.isCancelled) running.cancel(false)

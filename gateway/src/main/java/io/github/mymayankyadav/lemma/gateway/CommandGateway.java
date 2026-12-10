@@ -136,7 +136,39 @@ public final class CommandGateway implements AutoCloseable {
     public record Authority(Policy policy, Session session, Grant grant) {}
     public record Work(Queued command, Claimed claim, Permit permit, BooleanSupplier active) {}
     public record SiteAccessWork(Queued command, Claimed claim, BooleanSupplier current) {}
-    public record Outcome(String status, JSONObject payload) {
+    public static final class Outcome {
+        private final String status;
+        private final JSONObject payload;
+        private final Work completedFill;
+        private final String frozenPayload;
+
+        public Outcome(String status, JSONObject payload) {
+            this(status, payload, null);
+        }
+
+        private Outcome(String status, JSONObject payload, Work completedFill) {
+            this.status = status;
+            this.completedFill = completedFill;
+            this.frozenPayload = completedFill == null ? null : payload.toString();
+            this.payload = completedFill == null ? payload : null;
+        }
+
+        /** Called by the native ACT receipt after it joined each filled step to its verified A18 proof. */
+        public static Outcome auditedFill(Work work, String status, JSONObject payload) {
+            if (work.command().kind() != Kind.ACT || !work.active().getAsBoolean()) return refused("offline");
+            return new Outcome(status, payload, work);
+        }
+
+        public String status() { return status; }
+        public JSONObject payload() {
+            if (frozenPayload == null) return payload;
+            try {
+                return new JSONObject(frozenPayload);
+            } catch (JSONException malformed) {
+                throw new IllegalStateException("Invalid audited receipt", malformed);
+            }
+        }
+
         public static Outcome refused(String code) {
             return new Outcome("refused", json("code", code));
         }
@@ -254,6 +286,11 @@ public final class CommandGateway implements AutoCloseable {
     private final Object lock = new Object();
     private final Phone phone;
     private final Backend backend;
+    interface FillVerifier {
+        boolean verifies(UUID enrollment, String keyId, byte[] frame, byte[] signature);
+    }
+
+    private final FillVerifier fillVerifier;
     private final Signer signer;
     private final Clock clock;
     private final Consumer<Refusal> rejected;
@@ -298,6 +335,12 @@ public final class CommandGateway implements AutoCloseable {
 
     CommandGateway(Phone phone, Backend backend, Signer signer, Clock clock, Consumer<Refusal> rejected,
             Runnable revokeOwnerIntents) {
+        this(phone, backend, signer, clock, rejected, revokeOwnerIntents, (id, key, frame, signature) -> false);
+    }
+
+    CommandGateway(Phone phone, Backend backend, Signer signer, Clock clock, Consumer<Refusal> rejected,
+            Runnable revokeOwnerIntents, FillVerifier fillVerifier) {
+        this.fillVerifier = Objects.requireNonNull(fillVerifier);
         this.phone = Objects.requireNonNull(phone);
         this.backend = Objects.requireNonNull(backend);
         this.signer = Objects.requireNonNull(signer);
@@ -803,10 +846,11 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     private void finishResult(Window window, Queued command, Claimed claim, boolean act) throws IOException {
+        var work = new Work(command, claim, window.permit, () -> live(window, command));
         Outcome outcome;
         CompletableFuture<Outcome> result = null;
         try {
-            result = window.recipient.run(new Work(command, claim, window.permit, () -> live(window, command)));
+            result = window.recipient.run(work);
             outcome = await(window, command, result, act);
         } catch (ExecutionException | RuntimeException failed) {
             outcome = Outcome.refused("offline");
@@ -822,13 +866,15 @@ public final class CommandGateway implements AutoCloseable {
                     command.id(), command.session());
             byte[] bytes = ResultWire.encode(command, outcome, clock.instant());
             boolean steps = act && ResultWire.stepReceipt(claim, bytes);
+            boolean fill = outcome.completedFill == work && ResultWire.fillReceipt(claim, bytes, fillVerifier);
             if (!canFinish(window, command, steps)) return;
             SignedDeviceResult signed = signer.sign(context, bytes);
             if (signed == null || !context.equals(signed.context()) || !Arrays.equals(bytes, signed.resultUtf8())) {
                 rejected.accept(Refusal.RESULT);
                 return;
             }
-            upload(window, command, signed, steps);
+            // Only an exact, already signed native fill may finish this upload after parking.
+            upload(window, command, signed, steps || fill);
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
             rejected.accept(Refusal.RESULT);
         }

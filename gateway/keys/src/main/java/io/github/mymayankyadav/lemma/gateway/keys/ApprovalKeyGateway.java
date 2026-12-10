@@ -39,6 +39,9 @@ public final class ApprovalKeyGateway {
         public long revision() { return revision; }
         public byte[] publicKeySpki() { return publicKey.getEncoded(); }
         public String keyId() { return keyId; }
+        public boolean verifies(byte[] bytes, byte[] signature) {
+            return LocalKeyRegistration.verifySignature(publicKey, bytes, signature);
+        }
         ECPublicKey publicKey() { return publicKey; }
     }
 

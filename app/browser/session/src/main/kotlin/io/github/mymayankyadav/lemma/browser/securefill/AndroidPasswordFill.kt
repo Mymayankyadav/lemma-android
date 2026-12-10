@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.view.View
 import android.view.autofill.AutofillManager
 import io.github.mymayankyadav.lemma.browser.session.TrustedBrowserPrompt
+import org.lemma.browser.agent.DriveGeckoView
 import org.mozilla.geckoview.Autofill
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoView
@@ -56,6 +57,9 @@ internal class AndroidPasswordFill(
                 val gecko = view() ?: return@runCatching false
                 val session = tab(tabId) ?: return@runCatching false
                 val field = focusedPassword(gecko, session, virtualId) ?: return@runCatching false
+                val platformId = if (gecko is DriveGeckoView) {
+                    gecko.platformPasswordId(virtualId) ?: return@runCatching false
+                } else virtualId
                 val manager = gecko.context.getSystemService(AutofillManager::class.java)
                     ?.takeIf { it.isEnabled } ?: return@runCatching false
 
@@ -69,7 +73,7 @@ internal class AndroidPasswordFill(
                 gecko.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
                 request.callback = object : AutofillManager.AutofillCallback() {
                     override fun onAutofillEvent(view: View, childId: Int, event: Int) {
-                        if (pending !== request || view !== gecko || childId != virtualId) return
+                        if (pending !== request || view !== gecko || childId != platformId) return
                         when (event) {
                             EVENT_INPUT_SHOWN -> request.gate.inputShown()
                             EVENT_INPUT_HIDDEN -> request.gate.inputHidden()
@@ -83,7 +87,7 @@ internal class AndroidPasswordFill(
                 ) {
                     return@runCatching false
                 }
-                manager.requestAutofill(gecko, virtualId, bounds)
+                manager.requestAutofill(gecko, platformId, bounds)
                 pending === request && authority.canMaintainPrompt()
             }.getOrDefault(false)
             if (!dispatched) {
