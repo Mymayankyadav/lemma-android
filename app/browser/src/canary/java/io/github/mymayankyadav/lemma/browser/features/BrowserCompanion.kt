@@ -1,0 +1,36 @@
+package io.github.mymayankyadav.lemma.browser.features
+
+import android.widget.Toast
+import org.lemma.browser.shell.companion.CompanionBrowser
+import org.lemma.browser.shell.companion.CompanionDefault
+import org.lemma.browser.shell.companion.CompanionHost
+import org.lemma.browser.shell.companion.companionTabs
+import org.lemma.browser.shell.settings.AskSharing
+import org.lemma.browser.shell.settings.BrowserPreferences
+
+internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
+    val preferences = c.shell.browserPreferences
+    val host = CompanionHost(
+        transport = null,
+        contextDefault = {
+            when (preferences[BrowserPreferences.AskShares]) {
+                AskSharing.NOTHING -> CompanionDefault.NOTHING
+                AskSharing.SELECTION -> CompanionDefault.SELECTION
+                AskSharing.VISIBLE_TEXT -> CompanionDefault.VISIBLE_TEXT
+                AskSharing.PAGE_MAP -> CompanionDefault.PAGE_MAP
+            }
+        },
+        personalTabs = c.personalTabs?.let { it::companionTabs },
+        selectPersonalTab = c.personalTabs?.let { c.shell::selectSharedTab },
+        pickFile = c.pickFile,
+        // A23 accepts incoming share drafts only. A turn from Companion needs an outbound chat route.
+        openChat = { false },
+        makeCard = { tab, text -> LemmaCaptures.makeCard(c.activity, text, tab.address, tab.title) },
+        saveToNotes = { tab, text ->
+            if (!LemmaCaptures.saveToNotes(c.activity, text, tab.address, tab.title)) {
+                Toast.makeText(c.activity, "Could not save to notes.", Toast.LENGTH_SHORT).show()
+            }
+        },
+    )
+    return CompanionBrowser.mountExisting(c.activity, c.shell, host)
+}

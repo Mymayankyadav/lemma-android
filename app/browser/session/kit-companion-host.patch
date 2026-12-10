@@ -1,0 +1,158 @@
+diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt
+index 012535ff..5f92cf04 100644
+--- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt
++++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt
+@@ -13,7 +13,10 @@ import org.lemma.browser.shell.R
+ import org.lemma.browser.shell.PrivateTabsActivity
+ import org.lemma.browser.shell.companion.CompanionBrowser
+ 
+-internal data class CompanionEntry(val canSend: Boolean, val open: (String) -> Unit, val canOpenDraft: () -> Boolean)
++internal data class CompanionEntry(
++    val canSend: Boolean, val open: (String) -> Unit, val opensFromToolbar: Boolean = canSend,
++    val canOpenDraft: () -> Boolean,
++)
+ 
+ internal var View.companionEntry: CompanionEntry?
+     get() = getTag(R.id.companion_entry) as? CompanionEntry
+diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt
+index 60bf28f1..faf3708a 100644
+--- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt
++++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt
+@@ -172,7 +172,7 @@ internal class BrowserToolbar(
+     }
+     private val bookmark = iconButton(R.id.browser_bookmark) { actions.bookmark() }
+     private val ask = iconButton(R.id.browser_ask) { button ->
+-        val entry = button.companionEntry?.takeIf { !privateMode && it.canSend }
++        val entry = button.companionEntry?.takeIf { !privateMode && it.opensFromToolbar }
+         if (entry == null) actions.ask() else entry.open("")
+     }.also { button ->
+         if (!privateMode && context is Activity) CompanionBrowser.mountDefaultOnAttach(button, context)
+diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
+index 98273aab..48016805 100644
+--- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
++++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
+@@ -43,6 +43,7 @@ import org.lemma.browser.shell.MenuContext
+ import org.lemma.browser.shell.MenuIds
+ import org.lemma.browser.shell.MenuQuote
+ import org.lemma.browser.shell.MenuTarget
++import org.lemma.browser.shell.SharedPersonalTabs
+ import org.lemma.browser.shell.PersonalTabStore
+ import org.lemma.browser.shell.R
+ import org.lemma.browser.shell.ask.AskSayAnswer
+@@ -70,6 +71,7 @@ class CompanionBrowser private constructor(
+     val browser: ManualTabView,
+     private val host: CompanionHost,
+     private val ownsBrowser: Boolean,
++    private val explicitHost: Boolean = false,
+ ) : FrameLayout(activity), AutoCloseable {
+     private data class Session(val bridge: CompanionGecko, var tab: CompanionTab? = null)
+     private data class AlternateRead(val origin: CompanionTab, val target: String)
+@@ -120,7 +122,7 @@ class CompanionBrowser private constructor(
+         ?.getTag(R.id.companion_omnibox) as? OmniboxOverlay
+     private val groupStore = if (omnibox != null && host.groupForTab == null) PersonalTabStore.personal(activity, "") else null
+     private val toolbarAsk = browser.findViewById<View>(R.id.browser_ask)
+-    private val askEntry = CompanionEntry(host.transport != null, ::open) {
++    private val askEntry = CompanionEntry(host.transport != null, ::open, opensFromToolbar = explicitHost || host.transport != null) {
+         syncPage()
+         access.refusal(tab) != CaptureRefusal.NEVER_ASK
+     }
+@@ -1187,6 +1189,7 @@ class CompanionBrowser private constructor(
+     }
+ 
+     private fun layoutPanel() {
++        if (closed) return
+         if (!expanded || drawingFromPanel) {
+             panel.visibility = GONE
+             browser.setEndMargin(0)
+@@ -1325,6 +1328,52 @@ class CompanionBrowser private constructor(
+     }
+ 
+     companion object {
++        // A host that explicitly manages this shell also owns when to remount it after close.
++        private val managed = java.util.WeakHashMap<ManualTabView, Boolean>()
++
++        /** Borrow a mounted personal shell on the UI thread. Close the handle before transferring it. */
++        fun mountExisting(activity: Activity, browser: ManualTabView, host: CompanionHost): AutoCloseable {
++            check(Looper.myLooper() == Looper.getMainLooper())
++            val parent = browser.parent as? ViewGroup ?: return AutoCloseable {}
++            fun eligible() = browser.context === activity && browser.acceptsCompanionHost &&
++                !activity.isFinishing && !activity.isDestroyed && browser.parent === parent &&
++                parent !is CompanionBrowser && browser.menuHost.askAbout == null
++            if (!eligible() || managed[browser] == true) return AutoCloseable {}
++            managed[browser] = true
++
++            var released = false
++            var mounted: CompanionBrowser? = null
++            val attach = Runnable {
++                if (released || !eligible() || !browser.isAttachedToWindow) return@Runnable
++                val index = parent.indexOfChild(browser)
++                val layout = browser.layoutParams
++                parent.removeViewAt(index)
++                val wrapper = CompanionBrowser(activity, browser, host, ownsBrowser = false, explicitHost = true)
++                mounted = wrapper
++                parent.addView(wrapper, index, layout)
++            }
++            if (browser.isAttachedToWindow) attach.run() else browser.post(attach)
++            return AutoCloseable {
++                if (released) return@AutoCloseable
++                released = true
++                browser.removeCallbacks(attach)
++                mounted?.let { wrapper ->
++                    wrapper.close()
++                    if (browser.parent === wrapper) {
++                        wrapper.removeView(browser)
++                        (wrapper.parent as? ViewGroup)?.let { container ->
++                            val index = container.indexOfChild(wrapper)
++                            val layout = wrapper.layoutParams
++                            container.removeViewAt(index)
++                            container.addView(browser, index, layout)
++                        }
++                    }
++                }
++                mounted = null
++                managed[browser] = false
++            }
++        }
++
+         /** A bare personal shell gets the default Companion unless its host already handles Ask. */
+         internal fun mountDefaultOnAttach(anchor: View, activity: Activity) {
+             anchor.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+@@ -1332,10 +1381,10 @@ class CompanionBrowser private constructor(
+                 override fun onViewAttachedToWindow(view: View) {
+                     val browser = generateSequence(view.parent) { it.parent }.filterIsInstance<ManualTabView>().firstOrNull() ?: return
+                     val content = activity.findViewById<ViewGroup>(android.R.id.content)
+-                    if (browser.parent !== content) return
++                    if (browser.parent !== content || managed.containsKey(browser)) return
+                     view.post {
+                         if (activity.isFinishing || activity.isDestroyed || !browser.isAttachedToWindow ||
+-                            browser.parent !== content || browser.menuHost.askAbout != null
++                            browser.parent !== content || managed.containsKey(browser) || browser.menuHost.askAbout != null
+                         ) return@post
+                         val position = content.indexOfChild(browser)
+                         val layout = browser.layoutParams
+@@ -1357,3 +1406,13 @@ class CompanionBrowser private constructor(
+         )
+     }
+ }
++
++/** Ordinary tab identities for the Companion chooser, including tabs without a live Gecko page. */
++fun SharedPersonalTabs.companionTabs(): List<CompanionTab> {
++    if (!canDisplay) return emptyList()
++    return tabs.snapshot.tabs.mapNotNull { tab ->
++        val live = knownPage(tab.id)
++        val address = live?.address ?: ManualTabView.pendingHostAddress(tab.id) ?: tab.address ?: return@mapNotNull null
++        CompanionTab(tab.id, tab.groupId ?: "ungrouped", address, live?.title?.ifBlank { tab.title } ?: tab.title)
++    }
++}
+diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+index 5807d9fe..0a61b1f0 100644
+--- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
++++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+@@ -307,6 +307,7 @@ class ManualTabView private constructor(
+     )
+ 
+     /** Register owner-supplied menu capabilities on the main thread. */
++    internal val acceptsCompanionHost get() = !closed && !privateMode
+     val menuHost = MenuHost()
+     val menuRegistry = MenuRegistry(menuHost)
+     private var menuSheet: BrowserMenuSheet? = null
