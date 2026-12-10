@@ -27,7 +27,8 @@ mapfile -d '' -t main_sources < <(find "$test_root/../src/main/java" -name '*.ja
     "$sources"/org/json/{JSON,JSONArray,JSONException,JSONObject,JSONStringer,JSONTokener}.java \
     "$sources/android/annotation/SystemApi.java" "$sources/android/compat/annotation/UnsupportedAppUsage.java" \
     "$sources/libcore/api/IntraCoreApi.java" "$sources"/libcore/util/{NonNull,Nullable}.java \
-    "$fixture_sources/RegistrationInstrumentationChecks.java" "$test_root/host/ApprovalTest.java"
+    "$sources/android/security/keystore/UserNotAuthenticatedException.java" \
+    "$fixture_sources"/*.java "$test_root/host/ApprovalTest.java"
 "$JAVA_HOME/bin/java" -cp "$work:$platform" io.github.mymayankyadav.lemma.gateway.keys.ApprovalTest \
     "$work/approval.tsv"
 

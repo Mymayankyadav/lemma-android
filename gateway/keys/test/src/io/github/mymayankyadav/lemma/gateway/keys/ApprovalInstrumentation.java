@@ -9,7 +9,6 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
-import android.security.keystore.UserNotAuthenticatedException;
 import android.view.KeyEvent;
 
 import java.io.BufferedReader;
@@ -19,7 +18,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
-import java.security.SignatureException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
@@ -249,14 +247,23 @@ public final class ApprovalInstrumentation extends Instrumentation {
         AndroidDeviceKeys.checkedSigningKey(key, APPROVAL_ALIAS, authentication);
         check(key.getEncoded() == null && key.getFormat() == null, "exportable approval private key");
         var signer = java.security.Signature.getInstance(LocalKeyRegistration.SIGNATURE);
-        try {
+        requireFreshAuthentication(() -> {
             signer.initSign(key);
             signer.update(new byte[]{1});
             signer.sign();
-            throw new AssertionError("Approval key signed without fresh authentication");
-        } catch (UserNotAuthenticatedException | SignatureException expected) {
-            // A new operation cannot use a previous approval's authentication.
+        });
+    }
+
+    static void requireFreshAuthentication(Attempt sign) throws Exception {
+        try {
+            sign.run();
+        } catch (GeneralSecurityException failure) {
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (KeyInstrumentation.authenticationRequired(cause)) return;
+            }
+            throw failure;
         }
+        throw new AssertionError("Approval key signed without fresh authentication");
     }
 
     private static boolean sameEnrollment(ApprovalKeyGateway.Registration first, ApprovalKeyGateway.Registration second) {
@@ -274,7 +281,7 @@ public final class ApprovalInstrumentation extends Instrumentation {
         return UUID.nameUUIDFromBytes((approvalKey + ":" + revision).getBytes(UTF_8));
     }
 
-    @FunctionalInterface private interface Attempt { void run() throws Exception; }
+    @FunctionalInterface interface Attempt { void run() throws Exception; }
 
     private static void expect(Class<? extends Exception> type, Attempt attempt) throws Exception {
         try {
