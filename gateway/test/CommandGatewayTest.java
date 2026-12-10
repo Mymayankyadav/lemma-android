@@ -47,6 +47,7 @@ public final class CommandGatewayTest {
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
         signedCompletionUsesCoreTime();
+        transientClaimClockReadDoesNotLoseOrRepeatAnAction();
         overlappingLookupsRouteByGrant();
         heldLookupDoesNotDelayBrowser();
         lookupSignsThePerCommandSession();
@@ -282,6 +283,19 @@ public final class CommandGatewayTest {
             var wire = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
             var completed = Instant.parse(wire.getString("completed_at"));
             check(completed.equals(NOW), "completion fell outside Core's claim-to-upload second: " + completed);
+        }
+    }
+
+    static void transientClaimClockReadDoesNotLoseOrRepeatAnAction() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueTwoStepAct(fixture);
+            fixture.result = CompletableFuture.completedFuture(partialAct());
+            fixture.core.loseFirstClockRead = true;
+            fixture.open();
+            var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null && fixture.ran.get() == 1 && fixture.core.claims.get() == 1
+                    && fixture.core.clockReads.get() == 2,
+                    "losing the first clock read lost or repeated a claimed ACT");
         }
     }
 
@@ -909,7 +923,12 @@ public final class CommandGatewayTest {
             claims.incrementAndGet();
             return claim.apply(command);
         }
-        public Instant claimedAt(Phone phone, Queued command) { return NOW; }
+        final AtomicInteger clockReads = new AtomicInteger();
+        volatile boolean loseFirstClockRead;
+        public Instant claimedAt(Phone phone, Queued command) throws IOException {
+            if (clockReads.incrementAndGet() == 1 && loseFirstClockRead) throw new IOException("clock read lost");
+            return NOW;
+        }
         public void upload(Phone phone, SignedDeviceResult result) throws IOException {
             if (attempts.incrementAndGet() == 1) {
                 firstReceipt = result;

@@ -825,8 +825,20 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     private void finishResult(Window window, Queued command, Claimed claim, boolean act) throws IOException {
-        // Core bounds the signed time between its claim and its upload clock. Measure only
-        // work after the claim response, so transit time cannot put the receipt in the future.
+        // Fetch the claim clock before the recipient can change the page. Core bounds the signed
+        // time by its claim and upload clocks. Transit time must not put the result in the future.
+        Instant claimedAt;
+        try {
+            claimedAt = backend.claimedAt(phone, command);
+        } catch (IOException unavailable) {
+            if (!retryable(unavailable) || !live(window, command)) throw unavailable;
+            claimedAt = backend.claimedAt(phone, command);
+        }
+        if (claimedAt.isBefore(command.issued()) || !claimedAt.isBefore(command.expires())) {
+            rejected.accept(Refusal.RESULT);
+            return;
+        }
+        if (!live(window, command)) return;
         long started = System.nanoTime();
         Outcome outcome;
         CompletableFuture<Outcome> result = null;
@@ -846,11 +858,6 @@ public final class CommandGateway implements AutoCloseable {
             SignedDeviceResult.Context context = new SignedDeviceResult.Context(phone.owner(), phone.device(),
                     command.id(), command.session());
             long executionNanos = System.nanoTime() - started;
-            Instant claimedAt = backend.claimedAt(phone, command);
-            if (claimedAt.isBefore(command.issued()) || !claimedAt.isBefore(command.expires())) {
-                rejected.accept(Refusal.RESULT);
-                return;
-            }
             byte[] bytes = ResultWire.encode(command, outcome, claimedAt.plusNanos(executionNanos));
             boolean steps = act && ResultWire.stepReceipt(claim, bytes);
             if (!canFinish(window, command, steps)) return;
@@ -871,11 +878,14 @@ public final class CommandGateway implements AutoCloseable {
                 backend.upload(phone, receipt);
                 return;
             } catch (IOException unavailable) {
-                if (attempt == 1 || unavailable instanceof CoreAccess.Unavailable response
-                        && response.status < 500 && response.status != 408) throw unavailable;
+                if (attempt == 1 || !retryable(unavailable)) throw unavailable;
                 // Core accepts the same result and signature if the original response was lost.
             }
         }
+    }
+
+    private static boolean retryable(IOException failure) {
+        return !(failure instanceof CoreAccess.Unavailable response) || response.status >= 500 || response.status == 408;
     }
 
     private Outcome await(Window window, Queued command, CompletableFuture<Outcome> result, boolean act)
