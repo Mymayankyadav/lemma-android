@@ -371,6 +371,7 @@ public final class LookupWindowTest {
             var args = put(put(new JSONObject(), "recipe_id", RECIPE), "inputs", new JSONArray());
             return new Claimed(task, phone.device(), task, 2, Kind.LOOKUP, NOW, command.expires(), command.nonce(), args);
         }
+        @Override public Instant claimedAt(Phone expected, Queued selected) { return NOW; }
         @Override public void upload(Phone expected, SignedDeviceResult signed) { uploads.add(signed); }
         @Override public AutoCloseable subscribe(Phone expected, Runnable wake) { return () -> {}; }
     }

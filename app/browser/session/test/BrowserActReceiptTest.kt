@@ -165,6 +165,7 @@ object BrowserActReceiptTest {
                 Grant(local.grant(), local.client(), local.mode().scope, local.epoch(), now.minusSeconds(1), local.ends(), false),
             )
             override fun claim(phone: Phone, command: Queued) = fixture.claim
+            override fun claimedAt(phone: Phone, command: Queued) = now
             override fun upload(phone: Phone, result: SignedDeviceResult) {
                 uploaded.add(result.resultUtf8().toString(Charsets.UTF_8))
             }

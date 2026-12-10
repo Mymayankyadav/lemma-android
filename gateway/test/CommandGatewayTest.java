@@ -46,6 +46,9 @@ public final class CommandGatewayTest {
         watchRejectsWritesBeforeClaim();
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
+        signedCompletionUsesCoreTime();
+        overlappingLookupsRouteByGrant();
+        heldLookupDoesNotDelayBrowser();
         lookupSignsThePerCommandSession();
         lookupAndTabRefusalsHaveTheirContractFields();
         lostResponseRetriesExactSignedResult();
@@ -267,6 +270,74 @@ public final class CommandGatewayTest {
             fixture.core.broadcast();
             fixture.refused(Refusal.NONCE);
             check(fixture.ran.get() == 1 && fixture.core.claims.get() == 1, "command ran twice");
+        }
+    }
+
+    static void signedCompletionUsesCoreTime() throws Exception {
+        try (var fixture = new Fixture(Clock.fixed(NOW.plusSeconds(2), ZoneOffset.UTC))) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.open();
+            var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null, "missing completion");
+            var wire = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
+            var completed = Instant.parse(wire.getString("completed_at"));
+            check(completed.equals(NOW), "completion fell outside Core's claim-to-upload second: " + completed);
+        }
+    }
+
+    static Queued lookup(UUID grant) {
+        return new Queued(id(101), OWNER, DEVICE, KEY, id(102), grant, 2, 1, 2, Kind.LOOKUP,
+                GOOD.issued(), GOOD.expires(), "lookup-nonce");
+    }
+
+    static Authority lookupAuthority(Queued lookup) {
+        return new Authority(GOOD_POLICY, new Session(lookup.session(), DEVICE, KEY, CLIENT, Mode.LOOKUP,
+                2, "active", GOOD_SESSION.ends()), new Grant(lookup.grant(), CLIENT, "life.lookup", 2,
+                GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
+    }
+
+    static void overlappingLookupsRouteByGrant() throws Exception {
+        try (var fixture = new Fixture()) {
+            var older = new Permit(Mode.LOOKUP, null, CLIENT, GRANT, 2, NOW.plusSeconds(3600));
+            var newer = new Permit(Mode.LOOKUP, null, CLIENT, OTHER, 2, NOW.plusSeconds(900));
+            var first = fixture.open(older, fixture.recipient);
+            var second = fixture.open(newer, fixture.recipient);
+            var lookup = lookup(OTHER);
+            fixture.core.authority = lookupAuthority(lookup);
+            fixture.core.commands = List.of(lookup);
+            fixture.gateway.wake();
+            var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null && fixture.work.remove().permit().equals(newer), "new grant missed its own command");
+            second.close();
+            check(first.active() && !second.active(), "closing the short grant ended the 60-minute window");
+            fixture.gateway.stopLocal();
+            check(!first.active(), "Stop left the 60-minute window open");
+        }
+    }
+
+    static void heldLookupDoesNotDelayBrowser() throws Exception {
+        try (var fixture = new Fixture()) {
+            var lookup = lookup(OTHER);
+            fixture.core.authority = lookupAuthority(lookup);
+            fixture.core.commands = List.of(lookup);
+            fixture.result = new CompletableFuture<>();
+            fixture.open(new Permit(Mode.LOOKUP, null, CLIENT, OTHER, 2, DRIVE.ends()), fixture.recipient);
+            check(fixture.work.poll(2, TimeUnit.SECONDS) != null, "lookup did not enter the renderer");
+            fixture.core.authority = new Authority(GOOD_POLICY, GOOD_SESSION, GOOD_GRANT);
+            fixture.core.commands = List.of(GOOD);
+            fixture.open(DRIVE, new Recipient() {
+                public CompletableFuture<Outcome> run(Work work) {
+                    return CompletableFuture.completedFuture(Outcome.refused("unsupported"));
+                }
+                public void stopped() {}
+            });
+            var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(receipt != null && receipt.context().commandId().equals(COMMAND) && !fixture.result.isDone(),
+                    "browser command waited for an independent lookup renderer");
+            fixture.result.complete(Outcome.refused("unsupported"));
+            var lookupResult = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+            check(lookupResult != null && lookupResult.context().commandId().equals(lookup.id()),
+                    "lookup receipt was lost after browser completion");
         }
     }
 
@@ -838,6 +909,7 @@ public final class CommandGatewayTest {
             claims.incrementAndGet();
             return claim.apply(command);
         }
+        public Instant claimedAt(Phone phone, Queued command) { return NOW; }
         public void upload(Phone phone, SignedDeviceResult result) throws IOException {
             if (attempts.incrementAndGet() == 1) {
                 firstReceipt = result;

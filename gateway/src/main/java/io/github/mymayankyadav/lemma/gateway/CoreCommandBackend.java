@@ -5,6 +5,7 @@ import static io.github.mymayankyadav.lemma.gateway.WireValues.*;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -141,6 +142,19 @@ final class CoreCommandBackend implements Backend {
                     kind(row), time(row, "issued_at"), time(row, "expires_at"), text(row, "correlation_id"),
                     row.getJSONObject("args"));
         } catch (JSONException | RuntimeException malformed) {
+            throw invalid(malformed);
+        }
+    }
+
+    @Override
+    public Instant claimedAt(Phone phone, Queued command) throws IOException {
+        var row = first("life_device_commands?select=claimed_at&user_id=eq." + phone.owner()
+                + "&device_id=eq." + phone.device() + "&device_key_id=eq." + phone.key()
+                + "&id=eq." + command.id() + "&status=eq.claimed");
+        if (row == null) throw new IOException("The command is no longer claimed");
+        try {
+            return time(row, "claimed_at");
+        } catch (JSONException | java.time.DateTimeException malformed) {
             throw invalid(malformed);
         }
     }

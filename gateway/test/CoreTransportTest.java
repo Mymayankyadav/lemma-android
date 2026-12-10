@@ -150,6 +150,15 @@ public final class CoreTransportTest {
                 && request.getLong("p_expected_version") == GOOD.version(), "atomic claim fields changed");
         check(f.last().getURL().getPath().equals("/rest/v1/rpc/life_phone_command"), "claim endpoint changed");
 
+        f.body = new JSONArray().put(new JSONObject().put("claimed_at", NOW.toString())).toString();
+        check(backend.claimedAt(PHONE, GOOD).equals(NOW), "Core claim timestamp lost");
+        String clockRead = f.last().getURL().getQuery();
+        check(clockRead.contains("select=claimed_at") && clockRead.contains("id=eq." + COMMAND)
+                && clockRead.contains("device_key_id=eq." + KEY) && clockRead.contains("status=eq.claimed"),
+                "result clock must belong to the claimed command");
+        f.body = "[]";
+        fails(() -> backend.claimedAt(PHONE, GOOD), "a missing claim supplied a completion time");
+
         // Preserve the signed text exactly, including whitespace and non-ASCII content.
         String resultJson = "{ \"protocol_version\":1, \"command_id\":\"" + COMMAND
                 + "\", \"completed_at\":\"" + NOW + "\", \"outcome\":\"done\", \"payload\":{\"text\":\"α\"} }";

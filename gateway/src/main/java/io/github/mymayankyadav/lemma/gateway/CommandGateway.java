@@ -159,6 +159,7 @@ public final class CommandGateway implements AutoCloseable {
         }
         Authority authority(Phone phone, Queued command, Permit local) throws IOException;
         Claimed claim(Phone phone, Queued command) throws IOException;
+        Instant claimedAt(Phone phone, Queued command) throws IOException;
         void upload(Phone phone, SignedDeviceResult result) throws IOException;
         AutoCloseable subscribe(Phone phone, Runnable wake);
     }
@@ -269,6 +270,9 @@ public final class CommandGateway implements AutoCloseable {
         thread.setDaemon(true);
         return thread;
     });
+    // Claim and nonce bookkeeping stays on the drain thread. Only one lookup result can be outstanding.
+    private final ExecutorService lookupWorker = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean lookupRunning = new AtomicBoolean();
     private final AtomicBoolean dirty = new AtomicBoolean();
     private final AtomicBoolean draining = new AtomicBoolean();
     private final AtomicBoolean stopPending = new AtomicBoolean();
@@ -333,7 +337,8 @@ public final class CommandGateway implements AutoCloseable {
                 throw new IllegalStateException("Phone access is unavailable");
             }
             if (windows.stream().anyMatch(existing -> existing.permit.mode() == Mode.LOOKUP
-                    ? permit.mode() == Mode.LOOKUP : permit.mode() != Mode.LOOKUP)) {
+                    ? existing.permit.grant().equals(permit.grant()) && permit.mode() == Mode.LOOKUP
+                    : permit.mode() != Mode.LOOKUP)) {
                 throw new IllegalStateException("A phone window is already open");
             }
             windows.add(window);
@@ -499,6 +504,7 @@ public final class CommandGateway implements AutoCloseable {
         }
         stopLocal();
         worker.shutdownNow();
+        lookupWorker.shutdownNow();
         siteWorker.shutdownNow();
         timers.shutdownNow();
     }
@@ -753,7 +759,7 @@ public final class CommandGateway implements AutoCloseable {
     private Window choose(Queued command, List<Window> active) {
         for (Window window : active) {
             Permit permit = window.permit;
-            if (command.kind() == Kind.LOOKUP ? permit.mode() == Mode.LOOKUP
+            if (command.kind() == Kind.LOOKUP ? permit.mode() == Mode.LOOKUP && permit.grant().equals(command.grant())
                     : permit.mode() != Mode.LOOKUP && (command.kind() == Kind.ATTACH
                     || Objects.equals(command.session(), permit.session()))) return window;
         }
@@ -767,6 +773,8 @@ public final class CommandGateway implements AutoCloseable {
             rejected.accept(refusal);
             return;
         }
+        boolean lookup = command.kind() == Kind.LOOKUP;
+        if (lookup && lookupRunning.get()) return;
         Authority authority = backend.authority(phone, command, permit);
         refusal = checkAuthority(window, command, authority);
         if (refusal != null) {
@@ -783,6 +791,20 @@ public final class CommandGateway implements AutoCloseable {
         boolean act = command.kind() == Kind.ACT;
         if (!startResult(window, command, act)) {
             rejected.accept(Refusal.STOPPED);
+            return;
+        }
+        if (lookup) {
+            lookupRunning.set(true);
+            lookupWorker.execute(() -> {
+                try {
+                    if (live(window, command)) finishResult(window, command, claim, false);
+                } catch (IOException | RuntimeException unavailable) {
+                    rejected.accept(Refusal.UNAVAILABLE);
+                } finally {
+                    lookupRunning.set(false);
+                    wakeWindows();
+                }
+            });
             return;
         }
         try {
@@ -803,6 +825,9 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     private void finishResult(Window window, Queued command, Claimed claim, boolean act) throws IOException {
+        // Core bounds the signed time between its claim and its upload clock. Measure only
+        // work after the claim response, so transit time cannot put the receipt in the future.
+        long started = System.nanoTime();
         Outcome outcome;
         CompletableFuture<Outcome> result = null;
         try {
@@ -820,7 +845,13 @@ public final class CommandGateway implements AutoCloseable {
         try {
             SignedDeviceResult.Context context = new SignedDeviceResult.Context(phone.owner(), phone.device(),
                     command.id(), command.session());
-            byte[] bytes = ResultWire.encode(command, outcome, clock.instant());
+            long executionNanos = System.nanoTime() - started;
+            Instant claimedAt = backend.claimedAt(phone, command);
+            if (claimedAt.isBefore(command.issued()) || !claimedAt.isBefore(command.expires())) {
+                rejected.accept(Refusal.RESULT);
+                return;
+            }
+            byte[] bytes = ResultWire.encode(command, outcome, claimedAt.plusNanos(executionNanos));
             boolean steps = act && ResultWire.stepReceipt(claim, bytes);
             if (!canFinish(window, command, steps)) return;
             SignedDeviceResult signed = signer.sign(context, bytes);
