@@ -17,8 +17,7 @@ internal object LemmaCaptures {
     fun makeCard(activity: Activity, text: String, address: String, title: String) {
         val clipboard = activity.getSystemService(ClipboardManager::class.java)
         if (text.isBlank() || clipboard == null) return
-        val clip = ClipData.newPlainText("Lemma card", listOf(text, title, address).filter(String::isNotBlank).joinToString("\n\n"))
-        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        val clip = cardClip(text, address, title)
         try {
             clipboard.setPrimaryClip(clip)
         } catch (_: RuntimeException) {
@@ -36,6 +35,13 @@ internal object LemmaCaptures {
             "Copied for your card. Open Capture, choose Card, then paste."
         }
         Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+    }
+
+    internal fun cardClip(text: String, address: String, title: String): ClipData {
+        val content = listOf(text, title, address).filter(String::isNotBlank).joinToString("\n\n")
+        return ClipData.newPlainText("Lemma card", content).apply {
+            description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        }
     }
 
     // Native text shares open an editable Capture draft. They cannot confirm a saved note.
