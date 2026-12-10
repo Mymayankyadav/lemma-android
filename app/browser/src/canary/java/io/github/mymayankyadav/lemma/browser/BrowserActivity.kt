@@ -93,8 +93,7 @@ class BrowserActivity : Activity() {
     private var featureContext: BrowserFeatureContext? = null
     private var started = false
     private var menuMiniWhenFocused: Runnable? = null
-    private var pickerOpen = false
-    private var fileResult: ((Uri?) -> Unit)? = null
+    private lateinit var fileRequests: BrowserFileRequests
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
     private var guardMode = DriveMode.STOPPED
@@ -112,7 +111,8 @@ class BrowserActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pickerOpen = savedInstanceState?.getBoolean(STATE_FILE_PICKER) == true
+        fileRequests = BrowserFileRequests(savedInstanceState?.getInt(STATE_FILE_PICKER, BrowserFileRequests.FIRST)
+            ?: BrowserFileRequests.FIRST)
         val launch = BrowserIntent.parse(intent?.action, intent?.dataString)
         if (launch == null || !BrowserEntry.isAvailable(this)) {
             finish()
@@ -289,7 +289,7 @@ class BrowserActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (hostRequests.isNotEmpty()) outState.putStringArrayList(STATE_HOST_REQUESTS, ArrayList(hostRequests))
-        outState.putBoolean(STATE_FILE_PICKER, pickerOpen)
+        outState.putInt(STATE_FILE_PICKER, fileRequests.nextCode)
         outState.putBoolean(RETURN_TO_MINI, fromMini)
         if (fromMini) outState.putString(MINI_RETURN_TAB, incomingPersonalTab ?: browser?.selectedOrdinaryTabId())
     }
@@ -305,16 +305,18 @@ class BrowserActivity : Activity() {
             if (::accessDelivery.isInitialized) accessDelivery.close()
             if (::pane.isInitialized) pane.close()
             cancelGuarded()
-            try {
-                closeFeatures()
-            } finally {
-                try { browser?.close() } finally { parkedBrowser?.close() }
-                parkedBrowser = null
-                browser = null
-            }
         } finally {
-            if (::gateway.isInitialized) gateway.close()
-            super.onDestroy()
+            try {
+                try { closeFeatures() } finally {
+                    val active = browser
+                    val parked = parkedBrowser
+                    browser = null
+                    parkedBrowser = null
+                    try { active?.close() } finally { parked?.close() }
+                }
+            } finally {
+                try { if (::gateway.isInitialized) gateway.close() } finally { super.onDestroy() }
+            }
         }
     }
 
@@ -377,7 +379,7 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private fun attachFeatures(shell: ManualTabView) {
+    internal fun attachFeatures(shell: ManualTabView) {
         if (featureContext?.shell === shell) return
         check(features == null)
         val context = BrowserFeatureContext(this, shell, ::pickFile, personalTabs)
@@ -386,22 +388,21 @@ class BrowserActivity : Activity() {
         context.mediaForeground?.invoke(started)
     }
 
-    private fun closeFeatures() {
+    internal fun closeFeatures() {
         menuMiniWhenFocused = null
-        fileResult = null
+        fileRequests.abandon()
         featureContext = null
         val previous = features
         features = null
         previous?.close()
     }
 
-    private fun pickFile(kind: CompanionFilePicker, receive: (Uri?) -> Unit) {
-        if (pickerOpen || features == null || openingGuard || destroyed || isFinishing) {
+    internal fun pickFile(kind: CompanionFilePicker, receive: (Uri?) -> Unit) {
+        if (features == null || openingGuard || destroyed || isFinishing) {
             receive(null)
             return
         }
-        pickerOpen = true
-        fileResult = receive
+        val requestCode = fileRequests.begin(receive) ?: return receive(null)
         val photo = kind == CompanionFilePicker.PHOTO
         val mime = if (photo) "image/*" else "application/pdf"
         try {
@@ -409,34 +410,25 @@ class BrowserActivity : Activity() {
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                     SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2)) {
                 try {
-                    startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES).setType(mime), PICK_FILE)
+                    startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES).setType(mime), requestCode)
                     return
                 } catch (_: ActivityNotFoundException) {
                     // Fall back to the Storage Access Framework on devices without a photo picker.
                 }
             }
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType(mime), PICK_FILE)
+                .setType(mime), requestCode)
         } catch (_: ActivityNotFoundException) {
-            finishPicking(null)
+            fileRequests.deliver(requestCode, null)
         } catch (_: SecurityException) {
-            finishPicking(null)
+            fileRequests.deliver(requestCode, null)
         }
     }
 
     @Deprecated("Platform Activity result delivery")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == PICK_FILE) {
-            finishPicking(data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" })
-        }
-    }
-
-    private fun finishPicking(uri: Uri?) {
-        pickerOpen = false
-        val receive = fileResult
-        fileResult = null
-        receive?.invoke(uri)
+        fileRequests.deliver(requestCode, data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" })
     }
 
     private fun openIncomingTab() {
@@ -468,7 +460,7 @@ class BrowserActivity : Activity() {
         val mount = features ?: return false
         val selected = shell.selectedPersonalTab() ?: return false
         fun current() = !destroyed && !isFinishing && !openingGuard && guarded == null && mounting == null &&
-            personalTabs != null && features === mount && browser === shell && shell.selectedPersonalTab() == selected &&
+            personalTabs?.canDisplay == true && features === mount && browser === shell && shell.selectedPersonalTab() == selected &&
             !gateway.siteAccessObscuresPage()
         if (!current()) return false
         if (pane.visibleAndUnlocked()) return transferToMini(shell, selected.id, startWorkspace)
@@ -485,9 +477,14 @@ class BrowserActivity : Activity() {
     }
 
     private fun transferToMini(shell: ManualTabView?, id: String, startWorkspace: () -> Boolean): Boolean {
-        closeFeatures()
-        shell?.prepareMiniTransfer(id)
-        if (!startWorkspace()) {
+        val launched = try {
+            closeFeatures()
+            shell?.prepareMiniTransfer(id)
+            startWorkspace()
+        } catch (_: Exception) {
+            false
+        }
+        if (!launched) {
             shell?.refreshSharedTabs()
             if (shell != null) attachFeatures(shell)
             return false
@@ -726,7 +723,6 @@ class BrowserActivity : Activity() {
         private const val START_PAGE = "about:blank"
         private const val RETURN_TO_MINI = "return-to-mini"
         private const val MINI_RETURN_TAB = "mini-return-tab"
-        private const val PICK_FILE = 2601
         private const val STATE_FILE_PICKER = "lemma.browser.filePicker"
         private const val STATE_HOST_REQUESTS = "lemma.browser.hostRequests"
         private var activeBrowser = WeakReference<BrowserActivity>(null)
@@ -742,5 +738,39 @@ class BrowserActivity : Activity() {
         /** Opens the same task as the launcher and the Android default-browser intent. */
         @JvmStatic
         fun open(context: Context, url: String?): Boolean = BrowserEntry.open(context, url)
+    }
+}
+
+/** A late result from a parked shell or a destroyed Activity cannot claim a new mount's callback. */
+internal class BrowserFileRequests(firstCode: Int) {
+    var nextCode = firstCode
+        private set
+    private var pendingCode: Int? = null
+    private var receiver: ((Uri?) -> Unit)? = null
+
+    fun begin(receive: (Uri?) -> Unit): Int? {
+        if (pendingCode != null) return null
+        val code = nextCode
+        nextCode = if (code == 0xffff) FIRST else code + 1
+        pendingCode = code
+        receiver = receive
+        return code
+    }
+
+    fun deliver(code: Int, uri: Uri?) {
+        if (code != pendingCode) return
+        val receive = receiver
+        abandon()
+        receive?.invoke(uri)
+    }
+
+    fun abandon() {
+        pendingCode = null
+        receiver = null
+    }
+
+    companion object {
+        // The lower range includes the Kit browser-role request (0x4B32).
+        const val FIRST = 0x8000
     }
 }

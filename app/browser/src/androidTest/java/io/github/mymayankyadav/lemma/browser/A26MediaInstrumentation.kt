@@ -1,19 +1,28 @@
 package io.github.mymayankyadav.lemma.browser
 
+import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
+import android.net.Uri
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.view.View
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuIds
 import org.lemma.browser.shell.MenuTarget
+import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.mozilla.geckoview.GeckoView
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.FutureTask
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** Verifies the installed Activity actually owns the B36 menu on its nested Personal shell. */
 object A26MediaInstrumentation {
@@ -34,6 +43,8 @@ object A26MediaInstrumentation {
                 check(shell.menuRegistry.isAvailable(MenuIds.PageSaveOptions, page))
                 check(!shell.menuRegistry.isAvailable(MenuIds.MediaSaveOptions, video.copy(isPrivate = true)))
                 check(!shell.menuRegistry.isAvailable(MenuIds.PageSaveOptions, page.copy(isPrivate = true)))
+                // The installed Personal host has no approved provenance audit/rules binding.
+                check(shell.menuHost.findImageSource == null)
                 checkNotNull(shell.menuHost.saveOptions)
             }
             verifyLicensedFile(instrumentation, activity, shell)
@@ -42,13 +53,72 @@ object A26MediaInstrumentation {
             instrumentation.waitForIdleSync()
             ui(instrumentation) {
                 check(shell.isAttachedToWindow && shell.menuHost.saveOptions === save)
-                activity.finish()
             }
+            verifyPickers(instrumentation, activity)
+            verifyParkedShell(instrumentation, activity, shell)
+            ui(instrumentation) { activity.finish() }
             await(instrumentation, "media handle released on Activity destruction") {
                 true.takeIf { activity.isDestroyed && shell.menuHost.saveOptions == null }
             }
         } finally {
             ui(instrumentation) { if (!activity.isFinishing && !activity.isDestroyed) activity.finish() }
+        }
+    }
+
+    private fun verifyPickers(instrumentation: Instrumentation, activity: BrowserActivity) {
+        val launches = LinkedBlockingQueue<Intent>()
+        val content = Uri.parse("content://a26.fixture/selected")
+        val answer = AtomicReference(Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(content)))
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_OPEN_DOCUMENT && intent.action != MediaStore.ACTION_PICK_IMAGES) return null
+                launches.add(intent)
+                return answer.get()
+            }
+        }
+        instrumentation.addMonitor(monitor)
+        try {
+            for (kind in CompanionFilePicker.entries) {
+                val received = CompletableFuture<Uri?>()
+                ui(instrumentation) { activity.pickFile(kind) { received.complete(it) } }
+                val request = checkNotNull(launches.poll(5, TimeUnit.SECONDS))
+                if (kind == CompanionFilePicker.PHOTO) {
+                    check(request.type == "image/*")
+                    check(!request.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
+                } else {
+                    check(request.action == Intent.ACTION_OPEN_DOCUMENT && request.type == "application/pdf")
+                    check(request.hasCategory(Intent.CATEGORY_OPENABLE))
+                }
+                check(received.get(5, TimeUnit.SECONDS) == content)
+            }
+            answer.set(Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null))
+            val canceled = CompletableFuture<Uri?>()
+            ui(instrumentation) { activity.pickFile(CompanionFilePicker.PDF) { canceled.complete(it) } }
+            check(canceled.get(5, TimeUnit.SECONDS) == null)
+        } finally {
+            instrumentation.removeMonitor(monitor)
+        }
+    }
+
+    private fun verifyParkedShell(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView) {
+        val previous = ui(instrumentation) { checkNotNull(shell.menuHost.saveOptions) }
+        val parked = ui(instrumentation) {
+            activity.closeFeatures()
+            check(shell.menuHost.saveOptions == null)
+            shell.suspendForSession()
+        }
+        parked.get(10, TimeUnit.SECONDS)
+        ui(instrumentation) {
+            val page = shell.parent as ViewGroup
+            val layout = shell.layoutParams
+            page.removeView(shell)
+            shell.resumeAfterSession()
+            page.addView(shell, layout)
+            activity.attachFeatures(shell)
+            val restored = checkNotNull(shell.menuHost.saveOptions)
+            check(restored !== previous)
+            activity.attachFeatures(shell)
+            check(shell.menuHost.saveOptions === restored)
         }
     }
 

@@ -72,18 +72,35 @@ internal class A26MediaLoopback(private val video: ByteArray) : AutoCloseable {
                     client.soTimeout = 2_000
                     val headers = client.getInputStream().bufferedReader()
                     val request = headers.readLine().orEmpty().split(" ")
-                    while (!headers.readLine().isNullOrEmpty()) { /* consume the headers */ }
+                    var range: String? = null
+                    while (true) {
+                        val header = headers.readLine()?.takeIf { it.isNotEmpty() } ?: break
+                        if (header.startsWith("Range:", ignoreCase = true)) range = header.substringAfter(':').trim()
+                    }
                     val path = request.getOrNull(1)
                     val (mime, bytes) = when (path) {
                         "/lecture" -> "text/html;charset=utf-8" to page
                         "/lecture.mp4" -> "video/mp4" to video
                         else -> "text/plain" to byteArrayOf()
                     }
-                    val status = if (bytes.isEmpty()) "404 Not Found" else "200 OK"
+                    val partial = if (path == "/lecture.mp4" && range != null) {
+                        Regex("bytes=([0-9]+)-([0-9]*)").matchEntire(range)?.let { match ->
+                            val start = match.groupValues[1].toIntOrNull()
+                            val end = match.groupValues[2].toIntOrNull()?.coerceAtMost(bytes.lastIndex) ?: bytes.lastIndex
+                            if (start != null && start in 0..end) start..end else null
+                        }
+                    } else null
+                    val status = when {
+                        bytes.isEmpty() -> "404 Not Found"
+                        partial != null -> "206 Partial Content"
+                        else -> "200 OK"
+                    }
+                    val body = if (partial == null) bytes else bytes.copyOfRange(partial.first, partial.last + 1)
+                    val limits = partial?.let { "Content-Range: bytes ${it.first}-${it.last}/${bytes.size}\r\n" }.orEmpty()
                     client.getOutputStream().apply {
-                        write(("HTTP/1.1 $status\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\n" +
-                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray())
-                        if (request.firstOrNull() == "GET") write(bytes)
+                        write(("HTTP/1.1 $status\r\nContent-Type: $mime\r\nContent-Length: ${body.size}\r\n" +
+                            "${limits}Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray())
+                        if (request.firstOrNull() == "GET") write(body)
                         flush()
                     }
                 }
@@ -102,6 +119,8 @@ internal class A26MediaLoopback(private val video: ByteArray) : AutoCloseable {
                 if (uri != fixturePage || error.code != WebRequestError.ERROR_SECURITY_BAD_CERT) {
                     return previous.onLoadError(session, uri, error)
                 }
+                // The ordinary tab resumes its own navigation handling for the reload.
+                session.navigationDelegate = previous
                 val html = """<script>const failed = document.getFailedCertSecurityInfo();
                     if (failed?.errorIsOverridable && failed.certChainStrings[0] === "$leaf") {
                         document.addCertException(true).then(() => location.reload());
