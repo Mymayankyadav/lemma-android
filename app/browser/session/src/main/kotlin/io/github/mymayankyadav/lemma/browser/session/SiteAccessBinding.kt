@@ -145,6 +145,10 @@ object SiteAccessBinding {
         }
     }
 
+    /** An explicit Personal Send grants no exemption from an installed block or an in-progress revocation. */
+    internal fun allowsCompanionSend(connection: Connection, origin: Origin): Boolean =
+        accounts[connection]?.allowsCompanionSend(origin) == true
+
     internal interface InstalledRules {
         fun blockSite(origin: String)
         fun siteBlocked(origin: String): Boolean
@@ -203,6 +207,7 @@ object SiteAccessBinding {
         private val history = AtomicReference<Dialog?>()
         private var receiver: AutoCloseable? = null
         private val installed = installedSites(defaults)
+        private val companionRules = RuleEngine(defaults)
 
         private val settings = run {
             val engine = engine()
@@ -311,6 +316,10 @@ object SiteAccessBinding {
             reply.whenComplete { _, _ -> main.removeCallbacks(timeout) }
             return reply
         }
+
+        fun allowsCompanionSend(origin: Origin): Boolean =
+            current() && history.get() == null && window.get()?.obscuresPage() != true &&
+                companionRules.requestable(origin) && !tightening(origin.value) && !settings.installedSiteBlocked(origin.value)
 
         fun tightening(origin: String, grants: List<SignedSiteGrant> = emptyList()): Boolean {
             val now = clock.instant()

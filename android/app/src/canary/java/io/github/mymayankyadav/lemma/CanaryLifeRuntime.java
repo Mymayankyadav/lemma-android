@@ -11,6 +11,7 @@ import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
 import com.google.firebase.messaging.FirebaseMessaging;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.features.CompanionCore;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
@@ -50,6 +51,7 @@ public final class CanaryLifeRuntime {
         AndroidLifeGateway.install(app, this::session, () -> BuildConfig.LIFE_DEFAULTS_REVISION,
                 new Notices(), lifeConfigured(), this::refreshNotificationToken);
         gateway = AndroidLifeGateway.instance();
+        CompanionCore.install(this::session);
         LemmaMessagingService.installLifeReceiver(AndroidLifeGateway::onMessage, this::refreshNotificationToken);
         LookupPhoneRuntime.install(gateway, io);
         if (gateway.notificationsConfigured()) tokens.start(Duration.ofMinutes(15));

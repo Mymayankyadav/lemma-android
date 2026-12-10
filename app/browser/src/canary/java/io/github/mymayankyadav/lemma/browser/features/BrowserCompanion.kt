@@ -12,7 +12,7 @@ import org.lemma.browser.shell.settings.BrowserPreferences
 internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
     val preferences = c.shell.browserPreferences
     val host = CompanionHost(
-        transport = null,
+        transport = CompanionRelay.forPersonal(c),
         contextDefault = {
             when (preferences[BrowserPreferences.AskShares]) {
                 AskSharing.NOTHING -> CompanionDefault.NOTHING
