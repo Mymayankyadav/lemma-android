@@ -4,10 +4,14 @@ import android.app.Instrumentation
 import android.content.Intent
 import android.os.SystemClock
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuIds
 import org.lemma.browser.shell.MenuTarget
+import org.mozilla.geckoview.GeckoView
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
 
@@ -32,6 +36,7 @@ object A26MediaInstrumentation {
                 check(!shell.menuRegistry.isAvailable(MenuIds.PageSaveOptions, page.copy(isPrivate = true)))
                 checkNotNull(shell.menuHost.saveOptions)
             }
+            verifyLicensedFile(instrumentation, activity, shell)
             // A warm singleTask launch reaches the mounted shell without replacing its handle.
             instrumentation.targetContext.startActivity(launch)
             instrumentation.waitForIdleSync()
@@ -45,6 +50,59 @@ object A26MediaInstrumentation {
         } finally {
             ui(instrumentation) { if (!activity.isFinishing && !activity.isDestroyed) activity.finish() }
         }
+    }
+
+    private fun verifyLicensedFile(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView) {
+        val bytes = instrumentation.context.assets.open("a26/lecture.mp4").use { it.readBytes() }
+        A26MediaLoopback(bytes).use { fixture ->
+            ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
+                val bootstrap = "http://127.0.0.1:${server.localPort}/start"
+                Thread({ BrowserEntryInstrumentation.serveFixture(server) }, "A26 media bootstrap")
+                    .apply { isDaemon = true; start() }
+                ui(instrumentation) { shell.openExternalAddress(bootstrap) }
+                val session = await(instrumentation, "fixture Gecko session") {
+                    if (shell.selectedPersonalTab()?.address != bootstrap) null else {
+                        BrowserEntryInstrumentation.find(shell, GeckoView::class.java, View::isShown)?.session
+                    }
+                }
+                val restoration = ui(instrumentation) { fixture.load(session) }
+                try {
+                    val context = MenuContext(MenuTarget.PAGE, isPrivate = false, url = fixture.address)
+                    val options = await(instrumentation, "visible licensed video's Save options") {
+                        if (activity.title.toString() != "A26 media ready" || shell.selectedPersonalTab()?.address != fixture.address) {
+                            null
+                        } else shell.menuRegistry.actions(context).singleOrNull { it.id == "media.page-options" }
+                    }
+                    ui(instrumentation) { options.handler(context) }
+                    val save = awaitNode(instrumentation, activity.getString(org.lemma.browser.shell.R.string.browser_media_save_video_file))
+                    click(save)
+                    awaitNode(instrumentation, activity.getString(org.lemma.browser.shell.R.string.browser_media_confirm_save))
+                    click(awaitNode(instrumentation, activity.getString(android.R.string.cancel)))
+                } finally {
+                    ui(instrumentation) { restoration.close() }
+                }
+            }
+        }
+    }
+
+    private fun awaitNode(instrumentation: Instrumentation, label: String): AccessibilityNodeInfo {
+        val deadline = SystemClock.uptimeMillis() + 20_000
+        do {
+            val nodes = ArrayDeque<AccessibilityNodeInfo>()
+            instrumentation.uiAutomation.rootInActiveWindow?.let(nodes::addLast)
+            while (nodes.isNotEmpty()) {
+                val node = nodes.removeFirst()
+                if (node.isVisibleToUser && node.text?.toString().equals(label, ignoreCase = true)) return node
+                for (index in 0 until node.childCount) node.getChild(index)?.let(nodes::addLast)
+            }
+            SystemClock.sleep(50)
+        } while (SystemClock.uptimeMillis() < deadline)
+        error("The media sheet did not show $label")
+    }
+
+    private fun click(node: AccessibilityNodeInfo) {
+        val target = generateSequence(node) { it.parent }.first { it.isClickable }
+        check(target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
     private fun <T : Any> await(instrumentation: Instrumentation, description: String, read: () -> T?): T {

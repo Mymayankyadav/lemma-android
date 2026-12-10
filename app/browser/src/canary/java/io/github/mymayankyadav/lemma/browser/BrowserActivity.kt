@@ -92,6 +92,7 @@ class BrowserActivity : Activity() {
     private var features: AutoCloseable? = null
     private var featureContext: BrowserFeatureContext? = null
     private var started = false
+    private var menuMiniWhenFocused: Runnable? = null
     private var pickerOpen = false
     private var fileResult: ((Uri?) -> Unit)? = null
     private var parkedBrowser: ManualTabView? = null
@@ -175,6 +176,7 @@ class BrowserActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        menuMiniWhenFocused = null
         if (!::pane.isInitialized) return
         val launch = BrowserIntent.parse(intent.action, intent.dataString) ?: return
         setIntent(intent)
@@ -229,6 +231,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        menuMiniWhenFocused = null
         if (::pane.isInitialized) pane.setResumed(false)
         super.onPause()
     }
@@ -249,6 +252,9 @@ class BrowserActivity : Activity() {
         if (hasFocus && ::pane.isInitialized) main.post {
             deliverAccessRequest()
             deliverHostRequests()
+            val pending = menuMiniWhenFocused
+            menuMiniWhenFocused = null
+            pending?.run()
         }
     }
 
@@ -381,6 +387,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun closeFeatures() {
+        menuMiniWhenFocused = null
         fileResult = null
         featureContext = null
         val previous = features
@@ -453,9 +460,34 @@ class BrowserActivity : Activity() {
         if (destroyed || isFinishing || openingGuard || guarded != null) return false
         val shell = browser
         if (shell == null && incomingPersonalTab != id) return false
+        return transferToMini(shell, id) { PersonalBrowserSession.returnWorkspace(this, id) }
+    }
+
+    internal fun openMenuMini(startWorkspace: () -> Boolean): Boolean {
+        val shell = browser ?: return false
+        val mount = features ?: return false
+        val selected = shell.selectedPersonalTab() ?: return false
+        fun current() = !destroyed && !isFinishing && !openingGuard && guarded == null && mounting == null &&
+            personalTabs != null && features === mount && browser === shell && shell.selectedPersonalTab() == selected &&
+            !gateway.siteAccessObscuresPage()
+        if (!current()) return false
+        if (pane.visibleAndUnlocked()) return transferToMini(shell, selected.id, startWorkspace)
+        if (hasWindowFocus()) return false
+
+        // The Kit dismisses its menu dialog immediately before invoking the row. Wait for the
+        // Activity's own window to regain focus, while this exact page and mount remain current.
+        val pending = Runnable {
+            if (current() && pane.visibleAndUnlocked()) transferToMini(shell, selected.id, startWorkspace)
+        }
+        menuMiniWhenFocused = pending
+        main.postDelayed({ if (menuMiniWhenFocused === pending) menuMiniWhenFocused = null }, 1_000L)
+        return true
+    }
+
+    private fun transferToMini(shell: ManualTabView?, id: String, startWorkspace: () -> Boolean): Boolean {
         closeFeatures()
         shell?.prepareMiniTransfer(id)
-        if (!PersonalBrowserSession.returnWorkspace(this, id)) {
+        if (!startWorkspace()) {
             shell?.refreshSharedTabs()
             if (shell != null) attachFeatures(shell)
             return false
