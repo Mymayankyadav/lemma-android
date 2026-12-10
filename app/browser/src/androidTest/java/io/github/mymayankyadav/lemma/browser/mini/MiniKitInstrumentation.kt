@@ -4,6 +4,7 @@ import android.app.Instrumentation
 import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -37,6 +38,8 @@ import org.lemma.browser.rules.RuleDefaults
 import org.lemma.browser.rules.RuleEngine
 import org.lemma.browser.rules.RuleRequest
 import org.lemma.browser.shell.ManualTabView
+import org.lemma.browser.shell.SharedPersonalTabs
+import org.lemma.browser.shell.tabs.TabDatabase
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
@@ -94,6 +97,7 @@ object MiniKitInstrumentation {
             check(full.selectSharedTab(ids.first())) { "The ordinary full switcher lost the evicted tab" }
             check(full.selectSharedTab(selected.id)) { "The full shell could not show the transferred tab" }
             check(selected.fullView.session === original) { "The full shell reconstructed the Personal session" }
+            reattachingSensitiveTabKeepsItsTitleOutOfRoom(activity, full, selected)
             full.prepareMiniTransfer(selected.id)
         }
         check(adapter.restore(selected.id) && gecko.session === original) { "Returning to mini changed the Personal session" }
@@ -105,6 +109,49 @@ object MiniKitInstrumentation {
                 "A non-Personal session changed one of the views: ${profile.first}"
             }
             owner.releaseSession()
+        }
+    }
+
+    /** Observe transient Room writes as well as the final row when the same Gecko tab changes owners. */
+    private fun reattachingSensitiveTabKeepsItsTitleOutOfRoom(
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, full: ManualTabView, page: SharedPersonalTabs.Page,
+    ) {
+        val original = checkNotNull(page.address)
+        val originalTitle = page.title
+        val safe = "https://example.invalid/a25-title-replay"
+        val marker = "A25 synthetic replay title"
+        val file = activity.noBackupFilesDir.resolve(TabDatabase.FILE_NAME)
+        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.execSQL("CREATE TABLE a25_title_probe (seen INTEGER NOT NULL)")
+            try {
+                db.execSQL("CREATE TRIGGER a25_title_write AFTER INSERT ON tab_details " +
+                    "WHEN NEW.title = 'A25 synthetic replay title' BEGIN INSERT INTO a25_title_probe VALUES (1); END")
+                fun writes() = db.rawQuery("SELECT COUNT(*) FROM a25_title_probe", null).use {
+                    check(it.moveToFirst())
+                    it.getInt(0)
+                }
+                page.onLocation(safe)
+                page.onTitle(marker)
+                check(writes() > 0) { "The probe did not observe the safe Personal title write" }
+                db.execSQL("DELETE FROM a25_title_probe")
+                page.onTitle("Public fixture title")
+                full.prepareMiniTransfer(page.id)
+                page.onLocation("$safe?private=1#fragment")
+                page.onTitle(marker)
+                check(full.selectSharedTab(page.id))
+                check(writes() == 0) { "Reattaching persisted a query-bearing tab's title" }
+                db.rawQuery("SELECT t.address, d.title FROM open_tabs t JOIN tab_details d ON d.id=t.id WHERE t.id=?",
+                    arrayOf(page.id)).use {
+                    check(it.moveToFirst() && it.isNull(0) && it.getString(1).isEmpty()) {
+                        "Room retained a sensitive URL or associated title"
+                    }
+                }
+            } finally {
+                db.execSQL("DROP TRIGGER IF EXISTS a25_title_write")
+                db.execSQL("DROP TABLE a25_title_probe")
+                page.onLocation(original)
+                page.onTitle(originalTitle)
+            }
         }
     }
 

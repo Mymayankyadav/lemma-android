@@ -3,22 +3,36 @@ package io.github.mymayankyadav.lemma.browser.mini
 import android.app.Activity
 import android.app.KeyguardManager
 import android.view.KeyEvent
-import android.view.View
 import io.github.mymayankyadav.lemma.browser.BrowserEntry
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Frame
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Snapshot
-import org.json.JSONObject
+import org.lemma.browser.agent.watch.WatchSession
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.PersonalAddressOverlay
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.SharedPersonalTabs
-import org.mozilla.geckoview.GeckoView
-import java.lang.reflect.InvocationHandler
+import org.lemma.browser.shell.mini.HandOffToFullDrive
+import org.lemma.browser.shell.mini.MiniAction
+import org.lemma.browser.shell.mini.MiniBounds
+import org.lemma.browser.shell.mini.MiniBrowserController
+import org.lemma.browser.shell.mini.MiniBrowserHost
+import org.lemma.browser.shell.mini.MiniBrowserSnapshot
+import org.lemma.browser.shell.mini.MiniBrowserView
+import org.lemma.browser.shell.mini.MiniLinkResult
+import org.lemma.browser.shell.mini.MiniPlaybackState
+import org.lemma.browser.shell.mini.MiniState
+import org.lemma.browser.shell.mini.MiniTabPlayback
+import org.lemma.browser.shell.mini.MiniTabPresentation
+import org.lemma.browser.shell.mini.attachGeckoWatch
+import org.lemma.browser.shell.omnibox.OmniboxTab
+import org.lemma.browser.shell.tabs.MiniPersonalTab
+import org.lemma.browser.shell.tabs.MiniTabOpenResult
+import org.lemma.browser.shell.tabs.geckoPersonalTab
+import org.mozilla.geckoview.GeckoSession
 import java.util.UUID
-import java.util.concurrent.CompletionStage
 import java.util.function.Consumer
 
 /** The Android host owns the tab list, the Activity transitions, and the authorized Watch attachment. */
@@ -26,18 +40,10 @@ internal class MiniBrowserKitAdapter private constructor(
     private val activity: Activity,
     private val host: MiniBrowserKit.Host,
 ) : MiniBrowserKit {
-    /** B34's relay boundary for owner messages, audited replies, and OS-L46 uploads. */
-    internal interface CompanionTransport {
-        fun sendOwnerMessage(session: UUID, question: String, captures: List<UUID>): CompletionStage<Unit>
-        fun observeSay(session: UUID, receive: (JSONObject) -> Unit): AutoCloseable
-        fun uploadCapture(capture: JSONObject, jpeg: ByteArray?): CompletionStage<UUID>
-        fun createTurn(turn: JSONObject): CompletionStage<String>
-    }
-
     private val tabs = PersonalBrowserSession.registry(activity)
     private var selectedPageId: String? = null
-    private var page: Any? = null
-    private var selectedSnapshot: Any? = null
+    private var page: MiniTabPresentation? = null
+    private var selectedSnapshot: MiniBrowserSnapshot? = null
     private var fullId: String? = null
     private var returnMode = Mode.DOCK_BOTTOM
     private var adjacent = false
@@ -60,61 +66,41 @@ internal class MiniBrowserKitAdapter private constructor(
     private val drive: MiniDriveHandoff = MiniDriveHandoff(
         activity, ::selectedAddress, ::watchVisible, ::currentMiniId,
     ) { watch.end() }
-    private val kitHost = InvocationHandler { proxy, method, raw ->
-        val args = raw ?: emptyArray()
-        when (method.name) {
-            "equals" -> proxy === args.firstOrNull()
-            "hashCode" -> System.identityHashCode(proxy)
-            "toString" -> "Android Personal browser host"
-            "createPersonalTab" -> tabs.create(args[0] as String)?.let(::handle)
-            "openPrivateLink" -> PrivateTabsActivity.open(activity, args[0] as String)
-            "openInFull" -> openFull(tabId(args[0]))
-            "onMiniPageChanged" -> {
-                val nextId = args[0] as String?
-                invalidateSelectionOnPageChange(nextId, args[1])
-                selectedPageId = nextId
-                page = args[1]
-                publish()
-            }
-            "onMiniTabEvicted" -> Unit // B39 has already returned it to the ordinary full view.
-            "onMiniLayoutChanged" -> Unit // The controller snapshot includes the same layout.
-            "onMiniPictureInPictureChanged" -> host.onPictureInPictureChanged(args[0] as Boolean)
-            "focusWorkspace" -> host.focusWorkspace()
-            "presentationFor" -> presentation(tabs.page(tabId(args[0])))
-            "playbackFor" -> playback(tabs.page(tabId(args[0])))
-            "getAskTutor" -> if (host.canFocusTutor()) host::focusTutor else null
-            "getOpenFullDrive" -> { handoff: Any -> drive.open(B39.call(handoff, "getTaskId") as String) }
-            "driveTaskFor" -> tabs.page(tabId(args[0]))?.let { entry ->
-                entry.id.takeIf { entry.address?.startsWith("https://") == true }
-            }
-            else -> error("Unknown B39 host callback ${method.name}")
+    private val kitHost = object : MiniBrowserHost {
+        override fun createPersonalTab(address: String) = tabs.create(address)?.let(::handle)
+        override fun openPrivateLink(address: String) { PrivateTabsActivity.open(activity, address) }
+        override fun openInFull(tab: MiniPersonalTab<GeckoSession>) = openFull(tab.id)
+        override fun onMiniPageChanged(tabId: String?, page: MiniTabPresentation?) {
+            invalidateSelectionOnPageChange(tabId, page)
+            selectedPageId = tabId
+            this@MiniBrowserKitAdapter.page = page
+            publish()
         }
+        override fun onMiniPictureInPictureChanged(inPictureInPicture: Boolean) = host.onPictureInPictureChanged(inPictureInPicture)
+        override fun focusWorkspace() = host.focusWorkspace()
+        override fun presentationFor(tab: MiniPersonalTab<GeckoSession>) = presentation(tabs.page(tab.id))
+        override fun playbackFor(tab: MiniPersonalTab<GeckoSession>) = playback(tabs.page(tab.id))
+        override val askTutor: (() -> Unit)? get() = if (host.canFocusTutor()) host::focusTutor else null
+        override val openFullDrive: (HandOffToFullDrive) -> Unit = { handoff -> drive.open(handoff.taskId) }
+        override fun driveTaskFor(tab: MiniPersonalTab<GeckoSession>) =
+            tabs.page(tab.id)?.let { entry -> entry.id.takeIf { entry.address?.startsWith("https://") == true } }
     }
-    private val kit: View = B39.view(activity, kitHost, { parent, request ->
-        B39.sharedOmnibox(activity, parent, request) {
-            members().mapNotNull { id -> tabs.knownPage(id)?.let { B39.OmniboxTab(id, it.address.orEmpty(), it.title) } }
-        } ?: run {
-            @Suppress("UNCHECKED_CAST")
-            val navigate = B39.call(request, "getNavigate") as (String) -> Boolean
-            PersonalAddressOverlay.open(activity, parent, B39.call(request, "getAddress") as String, navigate)
+    private val kit: MiniBrowserView = MiniBrowserView(activity, kitHost, omnibox = { _, parent, request ->
+        PersonalAddressOverlay.open(activity, parent, request) {
+            members().mapNotNull { id -> tabs.knownPage(id)?.let { OmniboxTab(id, it.address.orEmpty(), it.title) } }
         }
-    }, { request ->
-        @Suppress("UNCHECKED_CAST")
-        val close = B39.call(request, "getClose") as () -> Unit
-        val id = tabId(checkNotNull(B39.call(request, "getTab")))
-        watch.companion(id, close)
-    })
-    private val controller = checkNotNull(B39.call(kit, "getController"))
+    }, companion = { _, request -> watch.companion(request.tab.id, request.close) })
+    private val controller: MiniBrowserController<GeckoSession> = kit.controller
     private val subscription: AutoCloseable
     private val playbackSubscription = tabs.observePlayback { page ->
-        if (!closed) B39.updatePlayback(kit, page.id, page.media, page.playing, page.video)
+        if (!closed) kit.updateTabPlayback(page.id, page.media, MiniPlaybackState(page.playing, page.video))
     }
 
     init {
-        call("setAppVisible", false)
+        kit.setAppVisible(false)
         tabs.setMiniHooks(::removeMiniMember, ::hasMiniBadge)
         PersonalBrowserSession.register(this, activity)
-        subscription = B39.observe(controller) { snapshot ->
+        subscription = controller.observe { snapshot ->
             val lastMode = mode()
             selectedSnapshot = snapshot
             if (!rebuilding && lastMode != Mode.FULL && mode() == Mode.FULL) membershipBeforeFull = previousMembers
@@ -142,7 +128,7 @@ internal class MiniBrowserKitAdapter private constructor(
         } else {
             rememberReturnMode()
         }
-        val id = B39.personalId(call("openLink", target, B39.mode(mode), B39.origin())) ?: return null
+        val id = (kit.openLink(target, MiniState.valueOf(mode.name)) as? MiniLinkResult.Personal)?.tabId ?: return null
         return id.takeIf { mode != Mode.FULL || fullLaunchOk }
     }
 
@@ -151,16 +137,20 @@ internal class MiniBrowserKitAdapter private constructor(
             fullLaunchOk = false
             if (fullId != null) return true
             rememberReturnMode()
-            call("show", B39.mode(mode))
+            kit.show(MiniState.valueOf(mode.name))
             return fullLaunchOk
         }
         if (!restoreParkedMembers()) return false
         val returned = fullId
         fullId = null
         membershipBeforeFull = null
-        if (returned == null) call("show", B39.mode(mode))
-        else if (!mount(returned, mode)) call("show", B39.mode(mode))
-        if (size != null) B39.call(controller, "perform", B39.action("SIZE_${size.name}"))
+        if (returned == null) kit.show(MiniState.valueOf(mode.name))
+        else if (!mount(returned, mode)) kit.show(MiniState.valueOf(mode.name))
+        if (size != null) controller.perform(when (size) {
+            Size.SMALL -> MiniAction.SIZE_SMALL
+            Size.MEDIUM -> MiniAction.SIZE_MEDIUM
+            Size.LARGE -> MiniAction.SIZE_LARGE
+        })
         return currentMiniId() != null
     }
 
@@ -174,17 +164,17 @@ internal class MiniBrowserKitAdapter private constructor(
             val ids = parked?.ids ?: members()
             val active = (parked?.active ?: currentMiniId())?.takeIf { it in ids } ?: ids.lastOrNull()
             parked = ids.takeIf { it.isNotEmpty() }?.let { Parked(it, active, closed = true) }
-            B39.call(controller, "returnTabsToFull")
+            controller.returnTabsToFull()
         } else {
             parked = parked?.copy(closed = true)
-            B39.call(controller, "perform", B39.action("CLOSE"))
+            controller.perform(MiniAction.CLOSE)
         }
         watch.end()
         publish()
     }
 
     override fun restore(tabId: String) = mount(tabId, Mode.BUBBLE)
-    override fun select(tabId: String) = B39.call(controller, "selectTab", tabId) == true
+    override fun select(tabId: String) = controller.selectTab(tabId)
 
     override fun takeReturnedTab(): Boolean {
         if (!tabs.canDisplay) return false
@@ -217,37 +207,37 @@ internal class MiniBrowserKitAdapter private constructor(
 
     override fun selection(tabId: String): String? {
         if (!watchVisible()) return null
-        val tab = B39.call(controller, "getSelectedTab") ?: return null
-        val session = geckoView().session ?: return null
-        if (this.tabId(tab) != tabId || B39.call(tab, "getSession") !== session) return null
+        val tab = controller.selectedTab ?: return null
+        val session = kit.geckoView.session ?: return null
+        if (tab.id != tabId || tab.session !== session) return null
         return selectionReader.read(session)
     }
 
     override fun setObscured(obscured: Boolean) {
         this.obscured = obscured
-        call("setObscured", obscured)
+        kit.setObscured(obscured)
         if (obscured) {
             drive.cancelPending()
             watch.pause()
         } else watch.visibilityChanged()
     }
 
-    override fun setWorkspaceKeyboardVisible(visible: Boolean) { call("setWorkspaceKeyboardVisible", visible) }
+    override fun setWorkspaceKeyboardVisible(visible: Boolean) { kit.setWorkspaceKeyboardVisible(visible) }
 
     override fun setAppVisible(visible: Boolean) {
         this.visible = visible
-        if (!visible) selectionReader.invalidate(geckoView().session)
+        if (!visible) selectionReader.invalidate(kit.geckoView.session)
         if (!visible) drive.cancelPending()
-        call("setAppVisible", visible)
+        kit.setAppVisible(visible)
         if (!visible) watch.pause()
         else watch.visibilityChanged()
     }
 
     override fun setPhoneLocked(locked: Boolean) {
         this.locked = locked
-        if (locked) selectionReader.invalidate(geckoView().session)
+        if (locked) selectionReader.invalidate(kit.geckoView.session)
         if (locked) drive.cancelPending()
-        call("setPhoneLocked", locked)
+        kit.setPhoneLocked(locked)
         if (locked) watch.pause(locked = true)
         else watch.visibilityChanged()
     }
@@ -257,21 +247,21 @@ internal class MiniBrowserKitAdapter private constructor(
         watch.ownerFocusChanged(focused)
     }
 
-    override fun setWideLayout(wide: Boolean) { call("setWideLayout", wide) }
+    override fun setWideLayout(wide: Boolean) { kit.setWideLayout(wide) }
     override fun onOwnerInput() { watch.ownerInput() }
     override fun onHostUserLeaveHint() {
-        selectionReader.invalidate(geckoView().session)
-        call("onHostUserLeaveHint")
+        selectionReader.invalidate(kit.geckoView.session)
+        kit.onHostUserLeaveHint()
         watch.pause()
     }
-    override fun onPictureInPictureModeChanged(enabled: Boolean) { call("onPictureInPictureModeChanged", enabled) }
-    override fun handleKeyEvent(event: KeyEvent): Boolean = call("handleKeyEvent", event) == true
+    override fun onPictureInPictureModeChanged(enabled: Boolean) { kit.onPictureInPictureModeChanged(enabled) }
+    override fun handleKeyEvent(event: KeyEvent): Boolean = kit.handleKeyEvent(event)
 
     /** Ordinary launcher/start routes also park the selected mini surface before attaching a full view. */
     fun parkForOrdinaryBrowser() {
         if (parked == null && members().isNotEmpty()) {
-            parked = Parked(members(), currentMiniId(), selectedSnapshot?.let { B39.call(it, "getClosed") == true } ?: true)
-            B39.call(controller, "returnTabsToFull")
+            parked = Parked(members(), currentMiniId(), selectedSnapshot?.closed ?: true)
+            controller.returnTabsToFull()
         }
         watch.pause()
     }
@@ -291,7 +281,7 @@ internal class MiniBrowserKitAdapter private constructor(
         } finally {
             playbackSubscription.close()
             subscription.close()
-            call("close")
+            kit.close()
         }
     }
 
@@ -315,12 +305,12 @@ internal class MiniBrowserKitAdapter private constructor(
 
     private fun mount(id: String, mode: Mode): Boolean {
         val tab = tabs.page(id) ?: return false
-        return B39.miniOpened(call("openTab", handle(tab), B39.mode(mode)))
+        return kit.openTab(handle(tab), MiniState.valueOf(mode.name)) is MiniTabOpenResult.Opened
     }
 
-    private fun handle(tab: SharedPersonalTabs.Page): Any {
-        val member = kitMembers().firstOrNull { tabId(it) == tab.id }
-        return member ?: B39.tab(tab.id, tab.browserPage)
+    private fun handle(tab: SharedPersonalTabs.Page): MiniPersonalTab<GeckoSession> {
+        val member = controller.miniTabs.firstOrNull { it.id == tab.id }
+        return member ?: geckoPersonalTab(tab.id, tab.browserPage)
     }
 
     private fun restoreParkedMembers(): Boolean {
@@ -345,10 +335,10 @@ internal class MiniBrowserKitAdapter private constructor(
     private fun rebuildMembership(ids: List<String>, active: String?, opened: Boolean) {
         rebuilding = true
         try {
-            B39.call(controller, "returnTabsToFull")
+            controller.returnTabsToFull()
             ids.forEach { mount(it, Mode.BUBBLE) }
             if (active != null) select(active)
-            if (!opened) B39.call(controller, "perform", B39.action("CLOSE"))
+            if (!opened) controller.perform(MiniAction.CLOSE)
         } finally {
             rebuilding = false
             publish()
@@ -356,16 +346,9 @@ internal class MiniBrowserKitAdapter private constructor(
     }
 
     private fun hasMiniBadge(id: String) = id in (parked?.ids ?: members())
-    private fun members() = kitMembers().map(::tabId)
-
-    private fun kitMembers(): List<Any> {
-        @Suppress("UNCHECKED_CAST")
-        return B39.call(controller, "getMiniTabs") as List<Any>
-    }
-
-    private fun tabId(tab: Any) = B39.call(tab, "getId") as String
-    private fun currentMiniId() = selectedSnapshot?.let { B39.call(it, "getSelectedTabId") as String? }
-    private fun mode() = selectedSnapshot?.let { Mode.valueOf((B39.call(it, "getState") as Enum<*>).name) } ?: Mode.BUBBLE
+    private fun members() = controller.miniTabs.map { it.id }
+    private fun currentMiniId() = selectedSnapshot?.selectedTabId
+    private fun mode() = selectedSnapshot?.state?.let { Mode.valueOf(it.name) } ?: Mode.BUBBLE
 
     private fun selectedAddress(): String? = currentMiniId()?.let { tabs.knownPage(it)?.address }
 
@@ -374,65 +357,59 @@ internal class MiniBrowserKitAdapter private constructor(
 
     private fun watchVisible(): Boolean = watchWorkspacePresent() && focused && activity.hasWindowFocus() &&
         (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE) &&
-        selectedSnapshot?.let { B39.call(it, "getPageVisible") == true } == true
+        selectedSnapshot?.pageVisible == true
 
     private fun watchMayRead(): Boolean = !drive.takingOver() && watchVisible()
 
-    private fun bindWatch(binding: MiniWatchConnection.Binding): Any {
-        return B39.attachWatch(controller, geckoView(), binding.extension, binding.audit, binding.policy, ::watchMayRead)
-    }
+    private fun bindWatch(binding: MiniWatchConnection.Binding): WatchSession =
+        controller.attachGeckoWatch(kit.geckoView, binding.extension, binding.audit, binding.policy, ::watchMayRead)
 
-    private fun geckoView() = B39.call(kit, "getGeckoView") as GeckoView
-
-    private fun invalidateSelectionOnPageChange(tabId: String?, next: Any?) {
+    private fun invalidateSelectionOnPageChange(tabId: String?, next: MiniTabPresentation?) {
         if (selectedSnapshot == null) return
         if (tabId != selectedPageId) {
-            selectionReader.invalidate(geckoView().session)
+            selectionReader.invalidate(kit.geckoView.session)
             return
         }
         val previous = page ?: return
         if (next == null) return
-        val loadingStarted = B39.call(next, "getLoading") == true && B39.call(previous, "getLoading") != true
-        if (loadingStarted || B39.call(next, "getAddress") != B39.call(previous, "getAddress")) {
-            selectionReader.invalidate(geckoView().session)
+        val loadingStarted = next.loading && !previous.loading
+        if (loadingStarted || next.address != previous.address) {
+            selectionReader.invalidate(kit.geckoView.session)
         }
     }
 
-    private fun pauseKitWatch() { B39.call(controller, "pauseWatch") }
-    private fun resumeKitWatch() = B39.call(controller, "resumeWatchFromOwner") == true
-    private fun detachKitWatch() { B39.call(controller, "detachWatch") }
+    private fun pauseKitWatch() { controller.pauseWatch() }
+    private fun resumeKitWatch() = controller.resumeWatchFromOwner()
+    private fun detachKitWatch() { controller.detachWatch() }
 
     private fun publish() {
         val state = selectedSnapshot ?: return
         if (closed || rebuilding) return
-        val layout = checkNotNull(B39.call(state, "getLayout"))
+        val layout = state.layout
         val id = fullId ?: currentMiniId() ?: parked?.active
         val info = if (id != null && id == selectedPageId) page else null
         val known = id?.let(tabs::knownPage)
         val tabIds = if (fullId != null) membershipBeforeFull ?: parked?.ids ?: members() else parked?.ids ?: members()
         host.onSnapshot(Snapshot(fullId?.let { Mode.FULL } ?: mode(),
-            fullId == null && (parked?.closed ?: (B39.call(state, "getClosed") == true)), id,
-            info?.let { B39.call(it, "getTitle") as String } ?: known?.title.orEmpty(),
-            info?.let { B39.call(it, "getAddress") as String } ?: known?.address.orEmpty(),
-            info?.let { B39.call(it, "getLoading") == true } ?: known?.loading ?: false,
-            B39.call(state, "getWatchAttached") == true, tabIds, Layout(
-                frame(B39.call(layout, "getBounds")), frame(B39.call(layout, "getWorkspaceBounds")),
-                B39.call(layout, "getDockCollapsed") == true, B39.call(layout, "getOmniboxOverWorkspace") == true,
+            fullId == null && (parked?.closed ?: state.closed), id,
+            info?.title ?: known?.title.orEmpty(),
+            info?.address ?: known?.address.orEmpty(),
+            info?.loading ?: known?.loading ?: false,
+            state.watchAttached, tabIds, Layout(
+                frame(layout.bounds), frame(layout.workspaceBounds),
+                layout.dockCollapsed, layout.omniboxOverWorkspace,
             )))
     }
 
-    private fun frame(bounds: Any?): Frame? = bounds?.let { Frame(
-        B39.call(it, "getLeft") as Float, B39.call(it, "getTop") as Float,
-        B39.call(it, "getWidth") as Float, B39.call(it, "getHeight") as Float,
-    ) }
+    private fun frame(bounds: MiniBounds?): Frame? = bounds?.let { Frame(it.left, it.top, it.width, it.height) }
 
-    private fun presentation(tab: SharedPersonalTabs.Page?) = B39.presentation(tab?.title.orEmpty(), tab?.address.orEmpty(), tab?.loading ?: false)
-    private fun playback(tab: SharedPersonalTabs.Page?) = B39.playback(tab?.media, tab?.playing ?: false, tab?.video)
-    private fun call(name: String, vararg args: Any?) = B39.call(kit, name, *args)
+    private fun presentation(tab: SharedPersonalTabs.Page?) = MiniTabPresentation(
+        title = tab?.title.orEmpty(), address = tab?.address.orEmpty(), loading = tab?.loading ?: false,
+        progress = if (tab?.loading == true) 0 else 100,
+    )
+    private fun playback(tab: SharedPersonalTabs.Page?) = MiniTabPlayback(tab?.media, MiniPlaybackState(tab?.playing ?: false, tab?.video))
 
     companion object {
-        internal fun available() = B39.available()
-
         @JvmStatic fun ownsWatchSession(session: UUID?) = PersonalBrowserSession.ownsWatchSession(session)
 
         @JvmStatic fun prepare(activity: Activity, ready: Consumer<Boolean>) {

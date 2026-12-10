@@ -3,52 +3,31 @@ package io.github.mymayankyadav.lemma.browser
 import android.content.Context
 import org.json.JSONArray
 import org.lemma.browser.shell.ManualTabView
+import org.lemma.browser.shell.omnibox.BrowserChromePreferences
+import org.lemma.browser.shell.omnibox.Suggestion
+import org.lemma.browser.shell.omnibox.SuggestionAction
+import org.lemma.browser.shell.omnibox.SuggestionProvider
+import org.lemma.browser.shell.omnibox.SuggestionScope
+import org.lemma.browser.shell.settings.BrowserPreferences
+import org.lemma.browser.shell.settings.SearchEngine
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
-import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
 
-/** B28/B34 contracts used by the host while its Kit pin is on main. */
 internal object A23BrowserKitAdapter {
-    // B28 PR #25 at 40b0c5a. Drop these declarations for its imports when the Kit pin moves.
-    private enum class SuggestionScope { ALL, CLIPBOARD, TABS, BOOKMARKS, HISTORY, LEMMA, MONEY, WEB, ANSWERS, ASK, COMMANDS }
-
-    private interface SuggestionProvider {
-        val id: String
-        val scope: SuggestionScope
-        suspend fun suggest(query: String, limit: Int): List<Suggestion>
-    }
-
-    private data class Suggestion(
-        val id: String, val title: String, val action: SuggestionAction, val subtitle: String? = null,
-        val score: Double = 0.0, val updatedAtMillis: Long? = null,
-    )
-
-    private sealed interface SuggestionAction {
-        data class Navigate(val address: String) : SuggestionAction
-        data class SwitchTab(val tabId: String, val address: String) : SuggestionAction
-        data class Search(val query: String) : SuggestionAction
-        data class Ask(val question: String) : SuggestionAction
-        data object SearchImage : SuggestionAction
-        data class Host(val open: () -> Unit) : SuggestionAction
-    }
-
     // The B34 entry only opens a Hand-off draft. Its own Send control owns transport.
     private fun interface CompanionHandoff {
         fun open(text: String?, jpeg: ByteArray?): Boolean
     }
 
     private val companion by lazy { shellMethod("openCompanionHandoff", String::class.java, ByteArray::class.java) }
-    // B32 publishes this native host entry point for A23.
-    private val settings by lazy { shellMethod("showBrowserSettings") }
 
     val hasCompanion: Boolean get() = companion != null
-    val hasSettings: Boolean get() = settings != null
 
     fun openCompanion(shell: ManualTabView, text: String?, jpeg: ByteArray?): Boolean {
         val entry = companion ?: return false
@@ -59,8 +38,7 @@ internal object A23BrowserKitAdapter {
     }
 
     fun openSettings(shell: ManualTabView): Boolean {
-        val entry = settings ?: return false
-        entry.invoke(shell)
+        shell.showBrowserSettings()
         return true
     }
 
@@ -70,26 +48,31 @@ internal object A23BrowserKitAdapter {
         null
     }
 
-    // These storage names and migrations are the B32 BrowserPreferences contract.
-    private const val PREFERENCES = "browser_preferences"
-    private const val PREFIX = "browser.preference."
-    private const val CHROME_PREFERENCES = "lemma.browser.chrome"
+    // Older installations may still carry an explicit opt-out in the separate B32 preference file.
+    private fun legacyPreferences(context: Context) = context.getSharedPreferences("browser_preferences", Context.MODE_PRIVATE).all
 
     fun suggestionsEnabled(context: Context): Boolean {
-        val values = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).all
-        val stored = values[PREFIX + "searchSuggestions"] ?: values["searchSuggestions"] ?: values["suggestionsEnabled"]
-        val chrome = context.getSharedPreferences(CHROME_PREFERENCES, Context.MODE_PRIVATE).all["search_suggestions"]
-        return NativeSearchPolicy.suggestionsEnabled(stored, chrome)
+        val enabled = BrowserPreferences.from(context)[BrowserPreferences.SearchSuggestions]
+        val legacy = legacyPreferences(context)
+        val stored = legacy["browser.preference.searchSuggestions"] ?: legacy["searchSuggestions"] ?: legacy["suggestionsEnabled"]
+        return NativeSearchPolicy.suggestionsEnabled(stored, enabled)
+    }
+
+    fun suggestionEngine(context: Context): String? {
+        val selected = BrowserPreferences.from(context)[BrowserPreferences.SearchEngine] as? SearchEngine.BuiltIn ?: return null
+        val chrome = context.getSharedPreferences(BrowserChromePreferences.FILE_NAME, Context.MODE_PRIVATE)
+        val stored = chrome.all[BrowserChromePreferences.KEY_SEARCH_ENGINE] ?: legacyPreferences(context).let {
+            it["browser.preference.searchEngine"] ?: it["searchEngine"]
+        }
+        // The Kit defaults an unrecognized engine to Google for navigation. Never send suggestions for that choice.
+        return selected.engine.name.takeIf { stored == null || (stored as? String)?.trim().equals(it, ignoreCase = true) }
     }
 
     fun engineSuggestions(
         context: Context, query: String, limit: Int, budget: BrowserSearchBudget, reply: (Result<List<String>>) -> Unit,
     ) {
-        val values = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).all
-        val chrome = context.getSharedPreferences(CHROME_PREFERENCES, Context.MODE_PRIVATE).all
-        val stored = (values[PREFIX + "searchEngine"] ?: values["searchEngine"] ?: chrome["search_engine"]) as? String
-        val engine = stored?.trim()?.uppercase(Locale.ROOT) ?: "GOOGLE"
-        val provider = EngineSuggestions(engine, budget) { suggestionsEnabled(context) }
+        val engine = suggestionEngine(context) ?: return reply(Result.success(emptyList()))
+        val provider = EngineSuggestions(engine, budget) { suggestionsEnabled(context) && suggestionEngine(context) == engine }
         suspend { provider.suggest(query, limit) }.startCoroutine(object : Continuation<List<Suggestion>> {
             override val context = EmptyCoroutineContext
             override fun resumeWith(result: Result<List<Suggestion>>) = reply(result.map { rows ->

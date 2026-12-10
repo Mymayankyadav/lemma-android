@@ -23,6 +23,11 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    lint {
+        // androidx.lifecycle 2.9.4, raised by the browser Kit pin (A25), ships this Compose-only detector, and it
+        // crashes with a NullPointerException inside lint on SiteAccessBinding.kt. This module has no Compose code.
+        disable 'ViewModelConstructorInComposable'
+    }
 }
 
 kotlin {
@@ -30,12 +35,58 @@ kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
 }
 
+def browserCore = project(':browser-core')
 def browserShell = project(':browser-shell')
 def androidShellSources = file('kit-host/src/main')
 browserShell.plugins.withId('com.android.library') {
     browserShell.android.sourceSets.main {
         java.srcDir new File(androidShellSources, 'kotlin')
         res.srcDir new File(androidShellSources, 'res')
+        // The standalone Kit registers these production roots from its sample and testing projects.
+        ['media', 'marks', 'companion', 'research'].each { feature ->
+            java.srcDir browserShell.file("${feature}/src/main/java")
+        }
+        java.srcDir browserShell.file('provenance/src/main/kotlin')
+        assets.srcDir browserShell.file('menu/src/main/assets')
+    }
+}
+
+browserCore.plugins.withId('com.android.library') {
+    browserCore.android.sourceSets.main {
+        java.srcDir browserShell.file('provenance/src/engine/kotlin')
+        java.srcDir browserShell.file('research/gecko/src/main/kotlin')
+    }
+}
+
+// B35's standalone testing/build.gradle extends the production B23 task after its secure-fill overrides.
+// Keep the same document scope, media masks and invalidation callback in the installed page map.
+def drawingGeometry = browserShell.file('../guard-extension/view/companion-drawing-geometry.js')
+browserCore.tasks.matching { it.name == 'secureFillPageMapAssets' }.configureEach {
+    inputs.file(drawingGeometry)
+    doLast {
+        def directory = outputDirectory.get().dir('lemma-page-map')
+        def addHook = { name, marker, replacement ->
+            def script = directory.file(name).asFile
+            def source = script.getText('UTF-8')
+            if (source.count(marker) != 1) throw new GradleException("Update the drawing hook in ${name}")
+            script.setText(source.replace(marker, replacement), 'UTF-8')
+        }
+        def exports = '  return { mediaInfo, mediaDownloadProof,'
+        addHook('page-map.js', exports, drawingGeometry.getText('UTF-8') + '\n  return { drawingGeometry, mediaInfo, mediaDownloadProof,')
+        // Only the internal geometry call requests placement. Every screenshot keeps B34's media masks.
+        addHook('page-map.js', 'function companionPlan(options) {', 'function companionPlan(options, forViewPlacement = false) {')
+        addHook('page-map.js', 'screenshotMask(null, undefined, { rect, media })',
+            'screenshotMask(null, undefined, { rect, media, forViewPlacement })')
+        addHook('page-map.js', 'const disclosedMedia = companion?.media === node;',
+            '''const disclosedMedia = companion?.media === node ||
+        (companion?.forViewPlacement === true && node.localName === 'img' && node.namespaceURI === 'http://www.w3.org/1999/xhtml');''')
+        def picker = "        case 'picker':"
+        addHook('bridge.js', picker, '''        case 'drawing-geometry':
+          data = await lemmaPageMap.drawingGeometry(() => {
+            if (shown && companionPort === port) postPageMessage(port, { event: 'drawing-invalidated' });
+          });
+          break;
+''' + picker)
     }
 }
 

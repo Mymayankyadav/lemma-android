@@ -2,7 +2,9 @@ package io.github.mymayankyadav.lemma.browser;
 
 import android.app.Instrumentation;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.SystemClock;
@@ -30,6 +32,10 @@ import org.lemma.browser.shell.PrivateTabsActivity;
 import org.lemma.browser.shell.history.Bookmark;
 import org.lemma.browser.shell.history.HistoryDatabase;
 import org.lemma.browser.shell.history.HistoryEntry;
+import org.lemma.browser.shell.omnibox.BrowserChromePreferences;
+import org.lemma.browser.shell.settings.BrowserPreferences;
+import org.lemma.browser.shell.settings.BuiltInSearchEngine;
+import org.lemma.browser.shell.settings.SearchEngine;
 
 /** Probes the actual installed B7 tab snapshot, B8 Room DAO and Strict private activity. */
 final class A23SearchInstrumentation {
@@ -39,8 +45,9 @@ final class A23SearchInstrumentation {
 
     static void run(Instrumentation instrumentation) throws Exception {
         Context context = instrumentation.getTargetContext();
+        verifySuggestionPreferences(instrumentation.getContext());
         var snapshot = context.getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1");
-        Files.deleteIfExists(snapshot);
+        BrowserEntryInstrumentation.resetFixturePersonalTabs(context);
         try (var server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
             var fixture = new Thread(() -> serve(server), "a23-search-fixture");
             fixture.setDaemon(true);
@@ -95,7 +102,36 @@ final class A23SearchInstrumentation {
                 instrumentation.waitForIdleSync();
             }
         } finally {
-            Files.deleteIfExists(snapshot);
+            BrowserEntryInstrumentation.resetFixturePersonalTabs(context);
+        }
+    }
+
+    private static void verifySuggestionPreferences(Context context) {
+        String prefix = "a25-suggestions-" + UUID.randomUUID();
+        Context isolated = new ContextWrapper(context) {
+            @Override public Context getApplicationContext() { return this; }
+            @Override public SharedPreferences getSharedPreferences(String name, int mode) {
+                return super.getSharedPreferences(prefix + name, mode);
+            }
+        };
+        try {
+            var adapter = A23BrowserKitAdapter.INSTANCE;
+            var settings = BrowserPreferences.from(isolated);
+            var suggestions = BrowserPreferences.Companion.getSearchSuggestions();
+            require(!adapter.suggestionsEnabled(isolated), "Fresh browser settings must keep native suggestions off");
+            settings.set(suggestions, true);
+            require(adapter.suggestionsEnabled(isolated), "The browser opt-in did not enable suggestions");
+            var legacy = isolated.getSharedPreferences("browser_preferences", Context.MODE_PRIVATE);
+            legacy.edit().putBoolean("suggestionsEnabled", false).putString("browser.preference.searchEngine", "BING").apply();
+            require(!adapter.suggestionsEnabled(isolated), "Native suggestions ignored a legacy opt-out");
+            settings.set(BrowserPreferences.Companion.getSearchEngine(), new SearchEngine.BuiltIn(BuiltInSearchEngine.BRAVE));
+            require("BRAVE".equals(adapter.suggestionEngine(isolated)), "The current browser engine lost to a stale setting");
+            isolated.getSharedPreferences(BrowserChromePreferences.FILE_NAME, Context.MODE_PRIVATE).edit()
+                    .putString(BrowserChromePreferences.KEY_SEARCH_ENGINE, "unknown").apply();
+            require(adapter.suggestionEngine(isolated) == null, "Unknown engines must not send suggestions to a fallback");
+        } finally {
+            context.deleteSharedPreferences(prefix + "browser_preferences");
+            context.deleteSharedPreferences(prefix + BrowserChromePreferences.FILE_NAME);
         }
     }
 

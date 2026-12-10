@@ -105,7 +105,15 @@ object A20B27Interop {
         check(engine.evaluate(request, grants = listOf(tampered)) == Decision.BLOCKED)
         check(engine.evaluate(request, grants = listOf(supplied.single().copy(passkeySignatureBase64 = null))) ==
             Decision.BLOCKED)
-        println("A20_B27_INTEROP_PASS")
+        if (args.singleOrNull() == "installed") {
+            // A signed site grant cannot turn an ordinary site's unlicensed media into an approved save.
+            val save = everyday.copy(action = ActionClass.valueOf("MEDIA_SAVE"))
+            check(installed.evaluate(engine, save, null, null, null, listOf(signedPersistent), emptySet()).decision ==
+                Decision.BLOCKED)
+            println("A25_INSTALLED_GRANT_INTEROP_PASS")
+        } else {
+            println("A20_B27_INTEROP_PASS")
+        }
     }
 
     private fun claim(id: String, origin: String, group: String, persistent: Boolean = false) = SiteGrant(

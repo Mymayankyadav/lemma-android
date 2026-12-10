@@ -1,22 +1,27 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index 25236943a74ab87954699f0cd5f15c7686a9b585..f579d4df89b500a8aacd0aea12434b8999a4447e 100644
+index b1e0d3d..717be2a 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
-@@ -50,4 +50,6 @@ class GeckoDriveBrowser(
+@@ -53,6 +53,8 @@ class GeckoDriveBrowser(
+     private val allowOwnedPopups: Boolean,
      private val onTabSession: (String, GeckoSession) -> Unit = { _, _ -> },
  ) : DriveBrowser, AutoCloseable {
 +    var onBlockedDestination: (URI) -> Unit = {}
 +
-     private inner class Tab(val id: String, val chat: Boolean, val session: GeckoSession, val mapper: PageMapper) {
-         var uri: URI? = null
-@@ -466,5 +468,5 @@ class GeckoDriveBrowser(
+     constructor(
+         view: DriveGeckoView,
+         runtime: GeckoRuntime,
+@@ -492,7 +494,7 @@ class GeckoDriveBrowser(
+             DriveStep.Forward -> source.historyTarget(1) ?: return done(null)
              else -> null
          }
 -        if (destination != null && (!destination.isWebUri() || !allowsUri(destination))) return done(null)
 +        if (destination != null && !destination.isWebUri()) return done(null)
          val target = when (step) {
              is DriveStep.Click -> step.target
-@@ -482,4 +484,8 @@ class GeckoDriveBrowser(
+             is DriveStep.Type -> step.target
+@@ -508,6 +510,10 @@ class GeckoDriveBrowser(
+             return source.mapper.input("origins", origins).handle { reply, _ ->
                  if (source.navigation != revision || source.uri != page || initial.id != activeId) return@handle null
                  val proof = reply?.optJSONObject("data")
 +                if (destination != null && !allowsUri(destination)) {
@@ -25,48 +30,58 @@ index 25236943a74ab87954699f0cd5f15c7686a9b585..f579d4df89b500a8aacd0aea12434b89
 +                }
                  val context = StepContext(step, tabId, page, destination,
                      displaySourceOrigin = page.screenedDriveOrigin(proof?.optBoolean("source") == true),
-@@ -496,7 +502,10 @@ class GeckoDriveBrowser(
-             val data = answer.optJSONObject("data") ?: return@thenApply null
-             val metadata = parseTarget(target, data) ?: return@thenApply null
+                     displayDestinationOrigin = destination?.screenedDriveOrigin(proof?.optBoolean("destination") == true))
+@@ -522,9 +528,12 @@ class GeckoDriveBrowser(
+         return source.mapper.input("prepare", options).thenCompose { answer ->
+             val data = answer.optJSONObject("data") ?: return@thenCompose done(null)
+             val metadata = parseTarget(target, data) ?: return@thenCompose done(null)
 -            if (source.navigation != revision || initial.id != activeId ||
 -                metadata.destination?.let { !allowsUri(it) } == true
--            ) return@thenApply null
-+            if (source.navigation != revision || source.uri != page || initial.id != activeId) return@thenApply null
+-            ) return@thenCompose done(null)
++            if (source.navigation != revision || source.uri != page || initial.id != activeId) return@thenCompose done(null)
 +            val denied = metadata.destination?.takeUnless(allowsUri)
 +            if (denied != null) {
 +                if (metadata.displayAddress?.driveOrigin() == denied.driveOrigin()) onBlockedDestination(denied)
-+                return@thenApply null
++                return@thenCompose done(null)
 +            }
-             Prepared(StepContext(step, tabId, page, metadata.destination, metadata), source, initial.id, revision, data)
-         }
+             val uri = metadata.destination
+             val evidence = if (step is DriveStep.Download && uri != null && MediaSource.isDirectPath(uri)) {
+                 source.mapper.mediaDownloadProof(uri)
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index f49f9f95b644a0c048226cfbde26212bc2cfba36..4dd0dda03a48c9c2045ec2f37c7234f2da99943e 100644
+index 04a1124..4eb8208 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -88,4 +88,5 @@ class GeckoDriveSeat(
+@@ -87,6 +87,7 @@ class GeckoDriveSeat(
+     paymentHandover: PaymentHandover?,
      private val deferOwnerPage: Boolean = false,
      private val supervisedAutofill: Boolean = false,
 +    onBlockedDestination: (URI) -> Unit = {},
  ) : AutoCloseable {
      constructor(
-@@ -147,5 +148,5 @@ class GeckoDriveSeat(
+         activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
+@@ -146,7 +147,7 @@ class GeckoDriveSeat(
+         { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
          onTabSession(id, session)
          payment?.bind(session)
 -    }
 +    }.also { it.onBlockedDestination = onBlockedDestination }
      private var endAt = 0L
      private var started = false
+     private var expiry: AutoCloseable? = null
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index be2e13f20ff040f7d16d176e3e16c8579e5ebf50..880e5b7dc53aeefec768883e995c358597c0beb8 100644
+index fd361c3..25a4c98 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-@@ -56,4 +56,5 @@ function normalizePolicy(message) {
+@@ -80,6 +80,7 @@ function normalizePolicy(message) {
+   if (new Set(guarded.map(route => route.method + ' ' + route.url)).size !== guarded.length) {
      throw new Error('Duplicate guarded route');
    }
 +  if (message.siteAccess != null && typeof message.siteAccess !== 'boolean') throw new Error('Invalid site access mode');
    if (message.strictGet != null && typeof message.strictGet !== 'boolean') throw new Error('Invalid strict GET mode');
    if (message.ownerPaymentParked != null && (message.ownerPaymentParked !== true ||
-@@ -74,5 +75,6 @@ function decideDrive(details, url, policy) {
+       !message.strictGet || message.ownerBootstrap != null)) throw new Error('Invalid parked payment scope');
+@@ -98,18 +99,21 @@ function decideDrive(details, url, policy) {
+   if (url.protocol === 'ws:' || url.protocol === 'wss:' || details.type === 'websocket') {
      return ['block', 'websocket'];
    }
 -  const attributed = fromSite(details, policy.site);
@@ -74,7 +89,8 @@ index be2e13f20ff040f7d16d176e3e16c8579e5ebf50..880e5b7dc53aeefec768883e995c3585
 +  const attributed = source != null && fromSite(details, source);
    const matches = policy.guarded.filter(route => matchesGuardedRoute(route, url, details.method));
    if (matches.length > 1) return ['block', 'guarded-overlap'];
-@@ -81,9 +83,11 @@ function decideDrive(details, url, policy) {
+   const [guarded] = matches;
+   if (guarded) return [attributed ? 'hold' : 'hold-unattributed', guarded.action];
    if (details.method === 'GET') {
      if (!policy.strictGet) return ['allow', 'get'];
 -    return attributed && url.protocol === 'https:' && url.origin === policy.site &&
@@ -88,25 +104,41 @@ index be2e13f20ff040f7d16d176e3e16c8579e5ebf50..880e5b7dc53aeefec768883e995c3585
 +  if (!policy.siteAccess && attributed && policy.safe.some(route => matchesRoute(route, url, details.method))) return ['allow', 'safe-list'];
    return [attributed ? 'hold' : 'hold-unattributed', 'form.submit'];
  }
-@@ -356,4 +360,6 @@ export function installGuard(api, {
+ 
+@@ -397,6 +401,8 @@ export function installGuard(api, {
+       return finish(false, 'owner-payment-parked');
      }
      if (decision === 'allow' || decision === 'block') return finish(decision === 'allow', value);
 +    // Preserve the trusted native classification for the final revoke/visibility check after audit.
 +    event.action = value;
-     const ruleEvent = decision === 'hold' ? event : { ...event, initiator: null };
-     return hold(connection.port, scope, ruleEvent, value, started).then(([allow, reason]) =>
+     const topLevel = Number.isInteger(details.tabId) && details.tabId >= 0 && details.frameId === 0;
+     const signedRoute = topLevel && routes.length === 1 && routes[0].configuredUrl === url.href &&
+       (details.documentUrl == null || originOf(details.documentUrl) === scope.site) &&
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index 5e69ac1a2158988f6d1aa0c106ebf10e65ce561e..c628ea3ad027f072169b3334bd5465f4df56efc7 100644
+index 83c5181..ac9a20a 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-@@ -48,4 +48,6 @@ internal class DriveScope(
+@@ -51,6 +51,8 @@ internal class DriveScope(
      val audit: AuditChannel,
+     val observeOwnedHold: ((method: String, source: String, stage: String) -> Unit)? = null,
      val ownerWatching: () -> Boolean = { true },
 +    val safeRead: (String?, String?) -> Boolean = { _, _ -> false },
 +    val allowsRelease: (String?, String?, String?) -> Boolean = { _, _, _ -> true },
      val evaluate: (String?, String?, String?) -> GeckoResult<Decision>,
  )
-@@ -342,5 +344,6 @@ internal class NetworkGuard private constructor(
+ 
+@@ -452,7 +454,8 @@ internal class NetworkGuard private constructor(
+                     val captured = driveScope ?: return null
+                     return record(raw, revision, id, phase, audit) {
+                         acknowledged == epoch && revision == epoch.toString() && route == audit.route &&
+-                            driveScope === captured && captured.ownerWatching() && fence.mayAudit(id)
++                            driveScope === captured && captured.ownerWatching() && fence.mayAudit(id) &&
++                            captured.allowsRelease(raw.string("initiator"), raw.string("destination"), raw.string("action"))
+                     }?.map { reply ->
+                         fence.auditCompleted(id, (reply as? GeckoBundle)?.getBoolean("audited") == true)
+                         reply
+@@ -480,7 +483,8 @@ internal class NetworkGuard private constructor(
+                 val captured = driveScope ?: return null
                  return record(raw, revision, id, phase, audit) {
                      acknowledged == epoch && revision == epoch.toString() && route == audit.route &&
 -                        driveScope === captured && captured.ownerWatching()
@@ -114,29 +146,33 @@ index 5e69ac1a2158988f6d1aa0c106ebf10e65ce561e..c628ea3ad027f072169b3334bd5465f4
 +                        captured.allowsRelease(raw.string("initiator"), raw.string("destination"), raw.string("action"))
                  }
              }
-@@ -349,5 +352,9 @@ internal class NetworkGuard private constructor(
-         if (!current || mode != "drive" || raw.opt("type") != "hold") return null
+             return record(raw, revision, id, phase, auditChannels[route] ?: return null)
+@@ -488,6 +492,10 @@ internal class NetworkGuard private constructor(
+         if (!current || raw.opt("type") != "hold") return null
          val decision = try {
--            driveScope?.evaluate?.invoke(raw.string("initiator"), raw.string("destination"), raw.string("action"))
-+            if (raw.string("action") == "a20.safe-read") {
-+                GeckoResult.fromValue(if (raw.string("method") == "GET" && raw.string("source") == "tab" &&
-+                    driveScope?.safeRead?.invoke(raw.string("initiator"), raw.string("destination")) == true)
-+                    Decision.ALLOW else Decision.BLOCKED)
-+            } else driveScope?.evaluate?.invoke(raw.string("initiator"), raw.string("destination"), raw.string("action"))
-         } catch (_: RuntimeException) {
-             null
+             when {
++                mode == "drive" && raw.string("action") == "a20.safe-read" ->
++                    GeckoResult.fromValue(if (raw.string("method") == "GET" && raw.string("source") == "tab" &&
++                        driveScope?.safeRead?.invoke(raw.string("initiator"), raw.string("destination")) == true)
++                        Decision.ALLOW else Decision.BLOCKED)
+                 mode == "drive" ->
+                     driveScope?.evaluate?.invoke(raw.string("initiator"), raw.string("destination"), raw.string("action"))
+                 mode == "read-document" && raw.string("action") == "lookup-redirect" && raw.string("method") == "GET" ->
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 8cfeeddf455b97d597d7883e7f3cf0c0e362209f..3fee1660a98fcf73e1e3e9788987ce0de85a0c05 100644
+index 8cfeedd..3fee166 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-@@ -4,4 +4,5 @@ package org.lemma.browser.guard
+@@ -3,6 +3,7 @@ package org.lemma.browser.guard
+ 
  import java.net.URI
  import org.lemma.browser.core.InstalledRuleEvaluation
 +import org.lemma.browser.rules.Origin
  import org.lemma.browser.rules.ActionClass
  import org.lemma.browser.rules.Decision
-@@ -47,8 +48,36 @@ class DrivePolicy(
-
+ import org.lemma.browser.rules.RuleEngine
+@@ -46,10 +47,38 @@ class DrivePolicy(
+     }
+ 
      internal fun ownerWatching(): Boolean = InstalledRuleEvaluation.ownerWatching(rules)
 +    internal fun siteAccessEnabled(): Boolean = InstalledRuleEvaluation.siteAccessEnabled(rules)
 +
@@ -154,7 +190,7 @@ index 8cfeeddf455b97d597d7883e7f3cf0c0e362209f..3fee1660a98fcf73e1e3e9788987ce0d
 +            action == "a20.safe-read" -> allowsSafeRead(initiator, destination)
 +            else -> evaluate(initiator, destination, action) == Decision.ALLOW
 +        }
-
+ 
      internal fun evaluate(initiator: String?, destination: String?, wireAction: String?): Decision {
 -        if (initiator != site || destination != site) return Decision.BLOCKED
          val action = ActionClass.entries.firstOrNull { it.wireName == wireAction } ?: return Decision.BLOCKED
@@ -173,3 +209,4 @@ index 8cfeeddf455b97d597d7883e7f3cf0c0e362209f..3fee1660a98fcf73e1e3e9788987ce0d
 +        if (initiator != site || destination != site) return Decision.BLOCKED
          return InstalledRuleEvaluation.evaluate(rules, session.copy(action = action), siteRule(action),
              sessionRule(action), relaxation(action))
+     }

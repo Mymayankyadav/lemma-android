@@ -20,7 +20,7 @@ internal object PersonalBrowserSession {
     private var workspace: ComponentName? = null
     @Volatile private var mini: MiniBrowserKitAdapter? = null
 
-    fun enabled(activity: Activity) = activity.resources.getBoolean(R.bool.lemma_mini_browser_enabled) && MiniBrowserKitAdapter.available()
+    fun enabled(activity: Activity) = activity.resources.getBoolean(R.bool.lemma_mini_browser_enabled)
 
     fun registry(activity: Activity): SharedPersonalTabs = registry ?: SharedPersonalTabs(
         activity, "about:blank", runtime = InstalledDriveRuntime.personalRuntime(activity),

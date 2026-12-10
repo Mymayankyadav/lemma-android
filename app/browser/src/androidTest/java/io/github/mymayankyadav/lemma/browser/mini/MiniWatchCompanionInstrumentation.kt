@@ -28,6 +28,11 @@ import org.json.JSONObject
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.guard.NetworkAudit
 import org.lemma.browser.rules.Origin
+import org.lemma.browser.agent.watch.LiveWatchInput
+import org.lemma.browser.agent.watch.WatchAction
+import org.lemma.browser.agent.watch.WatchAudit
+import org.lemma.browser.agent.watch.WatchPolicy
+import org.lemma.browser.agent.watch.WatchSession
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoView
@@ -72,7 +77,7 @@ internal object MiniWatchCompanionInstrumentation {
                 val binding = MiniWatchConnection.Binding(extension, { event ->
                     check(B39.call(event, "getApplied") == true)
                     audits += B39.call(event, "getCount") as Int
-                }, { origin, action -> origin.value == FIXTURE_ORIGIN && action == "READ" })
+                }, { origin, action -> origin.value == FIXTURE_ORIGIN && action == WatchAction.READ })
                 fixture.mountAuthorizedWatch(B39.call(tab, "getId") as String, current, binding)
             }
             val savedWatch = ui(instrumentation) {
@@ -424,24 +429,20 @@ internal object MiniWatchCompanionInstrumentation {
 
     /** Exact BF4 fixture scope: the only HTTP document admitted is the disposable localhost fixture. */
     private fun attachLoopbackWatch(controller: Any, mini: View, binding: MiniWatchConnection.Binding, page: URI,
-                                    owner: () -> Boolean): Any {
-        val watchType = Class.forName(WATCH + "WatchSession")
-        val watchView = Class.forName(WATCH + "WatchGeckoView")
-        val auditType = Class.forName(WATCH + "WatchAudit")
-        val policyType = Class.forName(WATCH + "WatchPolicy")
+                                    owner: () -> Boolean): WatchSession {
         val bindingType = Class.forName("org.lemma.browser.shell.mini.MiniWatchBinding")
         val gecko = B39.call(mini, "getGeckoView") as GeckoView
         val attach = controller.javaClass.methods.single { it.name.startsWith("attachWatch$") && it.parameterCount == 1 }
-        val audit = proxy(auditType) { _, args -> binding.audit(args[0]); null }
-        val policy = proxy(policyType) { _, args ->
-            Origin.parse(args[0] as String)?.let { binding.policy(it, (args[1] as Enum<*>).name) } ?: false
-        }
-        var session: Any? = null
+        var session: WatchSession? = null
         val make: (() -> Boolean) -> Any = { available ->
             val actualOwner = { owner() && available() }
             val origin: (URI) -> Origin? = { address -> Origin.parse(FIXTURE_ORIGIN).takeIf { address == page } }
-            val watch = watchType.getConstructor(watchView, WebExtension::class.java, Function0::class.java,
-                auditType, policyType, Function1::class.java).newInstance(gecko, binding.extension, actualOwner, audit, policy, origin)
+            // The Kit's internal constructor lets the device fixture admit only its exact loopback address.
+            val watch = WatchSession::class.java.getConstructor(
+                GeckoView::class.java, WebExtension::class.java, Function0::class.java, WatchAudit::class.java,
+                WatchPolicy::class.java, Function1::class.java, android.view.Window::class.java, View::class.java,
+                Function0::class.java, LiveWatchInput::class.java,
+            ).newInstance(gecko, binding.extension, actualOwner, binding.audit, binding.policy, origin, null, null, { false }, null)
             session = watch
             proxy(bindingType) { method, _ -> B39.call(watch, method.name) }
         }

@@ -10,7 +10,7 @@ import org.lemma.browser.rules.ScopedRule
 import org.lemma.browser.rules.SignedRelaxation
 import org.lemma.browser.rules.SiteGroup
 
-/** The installed Kit pin can predate B27. Bind only to B27's actual grant-aware rules API. */
+/** Binds only the grant-aware Kit API, retaining the reviewed B27 binary contract. */
 internal interface SiteAccessRuleEngine {
     data class Evaluation(val decision: Decision, val unlisted: Boolean = false)
 
@@ -31,8 +31,17 @@ internal interface SiteAccessRuleEngine {
             it.name.substringBefore('-') == "requestable" &&
                 it.parameterTypes.contentEquals(arrayOf(String::class.java)) && it.returnType == Boolean::class.javaPrimitiveType
         } ?: throw NoSuchMethodException("RuleEngine.requestable")
-        private val evaluate = engineType.getMethod("evaluateStep", RuleRequest::class.java, ByteArray::class.java,
-            ScopedRule::class.java, ScopedRule::class.java, SignedRelaxation::class.java, List::class.java, Set::class.java)
+        private val evaluate = run {
+            val parameters = arrayOf(RuleRequest::class.java, ByteArray::class.java, ScopedRule::class.java,
+                ScopedRule::class.java, SignedRelaxation::class.java, List::class.java, Set::class.java)
+            try {
+                engineType.getMethod("evaluateStep", *parameters, java.lang.Boolean.TYPE)
+            } catch (_: NoSuchMethodException) {
+                engineType.getMethod("evaluateStep", *parameters)
+            }
+        }
+        // A site grant conveys no media licence. The original B27 signature has no hint argument.
+        private val mediaLicenceHint = if (evaluate.parameterCount == 8) arrayOf(false) else emptyArray()
         private val decision = evaluate.returnType.getMethod("getDecision")
         private val blockedReason = evaluate.returnType.getMethod("getBlockedReason")
         private val grant = rulesType("SiteGrant")
@@ -49,7 +58,7 @@ internal interface SiteAccessRuleEngine {
 
         override fun evaluate(engine: RuleEngine, request: RuleRequest, site: ScopedRule?, session: ScopedRule?,
                               relaxation: SignedRelaxation?, grants: List<SignedSiteGrant>, revoked: Set<String>): Evaluation {
-            val result = evaluate.invoke(engine, request, null, site, session, relaxation, grants.map(::toKit), revoked)
+            val result = evaluate.invoke(engine, request, null, site, session, relaxation, grants.map(::toKit), revoked, *mediaLicenceHint)
             return Evaluation(decision.invoke(result) as Decision,
                 (blockedReason.invoke(result) as? Enum<*>)?.name == "NOT_LISTED")
         }
