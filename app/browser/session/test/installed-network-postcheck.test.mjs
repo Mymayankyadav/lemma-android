@@ -96,10 +96,11 @@ function transport(installGuard, auditStorage, nativeAudit) {
       });
       return ready;
     },
-    request(path) {
+    request(path, fields = {}) {
       return requests.emit({
         requestId: path, type: 'xmlhttprequest', method: 'GET', tabId: 1, url: site + path,
         originUrl: site + '/login', documentUrl: site + '/login',
+        ...fields,
       });
     },
     check(id, fields = {}) {
@@ -120,6 +121,19 @@ test('installed secure-fill post-check uses actual guarded request decisions', {
   const kit = execFileSync('bash', [preparer, cache, '--offline'], { encoding: 'utf8' }).trim();
   const { installGuard } = await import(pathToFileURL(join(kit, 'guard-extension/guard/src/main/assets/lemma-guard/guard.mjs')));
   const { auditStorage } = await import(pathToFileURL(join(kit, 'testing/guard/test-bridge.mjs')));
+
+  await t.test('cookie-free document reads fail closed without a request-header hook', async () => {
+    const audits = [];
+    const guard = transport(installGuard, auditStorage, async message => {
+      audits.push(message);
+      return auditReceipt(message);
+    });
+    await guard.configure({ mode: 'read-document', document: site + '/document', omitCookies: true });
+    assert.deepEqual(await guard.request('/document', { type: 'main_frame' }), { cancel: true });
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].type, 'audit-denial');
+    assert.equal(audits[0].reason, 'lookup-cookie-hook');
+  });
 
   await t.test('a denied focus request changes the proof before the owner sink records the staged denial', async () => {
     const entered = deferred();
