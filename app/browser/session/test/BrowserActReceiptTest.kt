@@ -191,7 +191,14 @@ object BrowserActReceiptTest {
                     check(output == null) { "The gateway uploaded private proof after parking" }
                     return null
                 }
-                return fixture.wire("gateway audit after clock rollover", checkNotNull(output).toByteArray(Charsets.UTF_8))
+                val sent = checkNotNull(output)
+                val payload = JSONObject(sent).getJSONObject("payload")
+                check(payload.has("audit")) { "The active gateway upload lost its secure-fill audit" }
+                val audit = payload.getJSONArray("audit")
+                check(audit.length() == 1 && audit.getJSONObject(0).getString("performed_at") == now.toString()) {
+                    "The uploaded receipt changed or omitted the precise secure-fill audit time"
+                }
+                return fixture.wire("gateway audit after clock rollover", sent.toByteArray(Charsets.UTF_8))
             }
         }
     }
