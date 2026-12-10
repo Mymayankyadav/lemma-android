@@ -80,6 +80,7 @@ android {
         canary.assets.srcDir 'src/community/assets'
         test.java.srcDir rootProject.file('../tests/android/java')
         testCanary.java.srcDir rootProject.file('../tests/android/canary/java')
+        testCanary.java.srcDir rootProject.file('../gateway/test')
         testCanary.java.srcDir 'src/canary/test/java'
         androidTestCanary {
             java.srcDir rootProject.file('../tests/android/mini-playback/java')

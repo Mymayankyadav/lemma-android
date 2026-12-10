@@ -49,6 +49,12 @@ public final class CommandGatewayTest {
         signedCompletionUsesCoreTime();
         transientClaimClockReadDoesNotLoseOrRepeatAnAction();
         repeatedClockFailuresResumeTheAcquiredAction();
+        rateLimitedClockReadResumesTheAcquiredAction();
+        terminalClockRejectionDoesNotExecuteAnAction();
+        completedAuditDoesNotWaitForAnOldClaimClock();
+        futureAuditRetriesOnlyTheExactSignedReceipt();
+        stopCancelsFutureAuditRetry();
+        ordinaryResultConflictRemainsTerminal();
         recoveredClockCannotRunARevokedAction();
         stopCancelsClaimClockRecovery();
         overlappingLookupsRouteByGrant();
@@ -338,6 +344,155 @@ public final class CommandGatewayTest {
             check("handed_over".equals(wire.getString("outcome")), "the ACT step receipt was lost");
             check(Instant.parse(wire.getString("completed_at")).equals(NOW), "recovery used the handset clock");
         }
+    }
+
+    static void rateLimitedClockReadResumesTheAcquiredAction() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueTwoStepAct(fixture);
+            fixture.result = CompletableFuture.completedFuture(partialAct());
+            var claim = fixture.core.claim;
+            fixture.core.claim = command -> {
+                fixture.core.commands = List.of();
+                return claim.apply(command);
+            };
+            fixture.core.unavailableClockReads = 1;
+            fixture.core.clockFailureStatus = 429;
+            fixture.open();
+            var receipt = fixture.core.uploads.poll(3, TimeUnit.SECONDS);
+            check(receipt != null && fixture.core.commands.isEmpty()
+                    && fixture.core.clockReads.get() == 2 && fixture.core.claims.get() == 1
+                    && fixture.ran.get() == 1 && fixture.signed.get() == 1,
+                    "rate limiting the clock stranded or repeated an acquired ACT");
+        }
+    }
+
+    static void terminalClockRejectionDoesNotExecuteAnAction() throws Exception {
+        for (int status : List.of(403, 409)) {
+            try (var fixture = new Fixture()) {
+                queueTwoStepAct(fixture);
+                fixture.core.unavailableClockReads = Integer.MAX_VALUE;
+                fixture.core.clockFailureStatus = status;
+                fixture.open();
+                fixture.refused(Refusal.UNAVAILABLE);
+                check(fixture.work.poll(350, TimeUnit.MILLISECONDS) == null
+                        && fixture.core.clockReads.get() == 1 && fixture.core.uploads.isEmpty(),
+                        "a terminal clock response was retried or executed an ACT: " + status);
+            }
+        }
+    }
+
+    static void completedAuditDoesNotWaitForAnOldClaimClock() throws Exception {
+        // The claim's clock is old after network transit and a long owner interaction.
+        // The synchronized phone has already performed the fill, 1.5 seconds before expiry.
+        Clock current = tickingFrom(NOW.plusMillis(18_500));
+        try (var fixture = new Fixture(current)) {
+            Instant performed = current.instant();
+            queueAuditedAct(fixture, performed);
+            fixture.core.uploadCheck = receipt -> {
+                Instant completed = completion(receipt);
+                check(!completed.isBefore(performed.truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
+                        && !completed.isAfter(current.instant())
+                        && current.instant().isBefore(GOOD.expires()),
+                        "the receipt fell outside Core's audit/completion/expiry bounds");
+            };
+            fixture.open();
+            var receipt = fixture.core.uploads.poll(3, TimeUnit.SECONDS);
+            check(receipt != null && fixture.ran.get() == 1 && fixture.signed.get() == 1
+                    && fixture.core.attempts.get() == 1,
+                    "waiting for the old claim clock lost a completed near-expiry ACT");
+            var wire = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
+            check(wire.getJSONObject("payload").getJSONArray("audit").getJSONObject(0)
+                    .getString("performed_at").equals(performed.toString()), "the precise audit time was changed");
+        }
+    }
+
+    static void futureAuditRetriesOnlyTheExactSignedReceipt() throws Exception {
+        for (boolean delayedConflict : List.of(false, true)) {
+            try (var fixture = new Fixture(Clock.fixed(NOW.plusSeconds(2), ZoneOffset.UTC))) {
+                queueAuditedAct(fixture, NOW.plusSeconds(1));
+                Clock server = tickingFrom(NOW);
+                fixture.core.uploadCheck = receipt -> {
+                    if (fixture.core.attempts.get() == 1) {
+                        check(completion(receipt).equals(NOW.plusSeconds(1)), "audit second was lost");
+                        if (delayedConflict) {
+                            try {
+                                Thread.sleep(1_100);
+                            } catch (InterruptedException stopped) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException(stopped);
+                            }
+                        }
+                        throw new CoreAccess.Unavailable(409);
+                    }
+                    check(receipt == fixture.core.firstReceipt, "clock recovery re-signed the ACT");
+                    check(!completion(receipt).isAfter(server.instant()),
+                            "the future receipt was retried before Core could accept it");
+                };
+                fixture.open();
+                var receipt = fixture.core.uploads.poll(4, TimeUnit.SECONDS);
+                check(receipt != null && fixture.core.attempts.get() == 2
+                        && fixture.core.claims.get() == 1 && fixture.ran.get() == 1 && fixture.signed.get() == 1,
+                        "future audit recovery lost or repeated the ACT; delayed conflict=" + delayedConflict);
+            }
+        }
+    }
+
+    static void stopCancelsFutureAuditRetry() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueAuditedAct(fixture, NOW.plusSeconds(1));
+            var conflict = new CountDownLatch(1);
+            fixture.core.uploadCheck = receipt -> {
+                conflict.countDown();
+                throw new CoreAccess.Unavailable(409);
+            };
+            fixture.open();
+            check(conflict.await(2, TimeUnit.SECONDS), "the audit conflict was not reached");
+            fixture.gateway.stopLocal();
+            check(fixture.core.uploads.poll(1_200, TimeUnit.MILLISECONDS) == null
+                    && fixture.core.attempts.get() == 1 && fixture.ran.get() == 1 && fixture.signed.get() == 1,
+                    "Stop allowed a pending audit receipt to be uploaded again");
+        }
+    }
+
+    static void ordinaryResultConflictRemainsTerminal() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(GOOD);
+            fixture.core.uploadCheck = receipt -> { throw new CoreAccess.Unavailable(409); };
+            fixture.open();
+            fixture.refused(Refusal.UNAVAILABLE);
+            fixture.gateway.wake();
+            fixture.refused(Refusal.NONCE);
+            check(fixture.core.attempts.get() == 1 && fixture.ran.get() == 1 && fixture.signed.get() == 1,
+                    "an ordinary terminal conflict was retried");
+        }
+    }
+
+    private static void queueAuditedAct(Fixture fixture, Instant performed) {
+        var step = put(put(put(new JSONObject(), "kind", "secure_fill"), "target_ref", "field"), "fill_kind", "code");
+        var args = put(put(new JSONObject(), "snapshot_ref", "drive-snapshot"), "steps", new JSONArray().put(step));
+        fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, Kind.ACT,
+                GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+        fixture.core.mutate = claim -> new Claimed(claim.id(), claim.device(), claim.session(), claim.protocol(),
+                claim.kind(), claim.issued(), claim.expires(), claim.nonce(), args);
+        var row = put(put(new JSONObject(), "step_index", 0), "outcome", "filled");
+        var audit = put(put(put(put(new JSONObject(), "step_index", 0), "event", "code_filled"),
+                "origin", "https://example.invalid"), "performed_at", performed.toString());
+        var payload = put(put(put(new JSONObject(), "kind", "steps"), "results", new JSONArray().put(row)),
+                "audit", new JSONArray().put(audit));
+        fixture.result = CompletableFuture.completedFuture(Outcome.done(payload));
+    }
+
+    private static Instant completion(SignedDeviceResult receipt) throws IOException {
+        try {
+            return Instant.parse(new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8))
+                    .getString("completed_at"));
+        } catch (org.json.JSONException malformed) {
+            throw new IOException(malformed);
+        }
+    }
+
+    private static Clock tickingFrom(Instant start) {
+        return Clock.offset(Clock.systemUTC(), java.time.Duration.between(Instant.now(), start));
     }
 
     static void recoveredClockCannotRunARevokedAction() throws Exception {
@@ -945,6 +1100,8 @@ public final class CommandGatewayTest {
     static final class FakeCore implements Backend {
         @FunctionalInterface
         interface PolicyRead { Policy read() throws IOException; }
+        @FunctionalInterface
+        interface UploadCheck { void check(SignedDeviceResult receipt) throws IOException; }
 
         volatile List<Queued> commands = List.of();
         volatile Policy policy = GOOD_POLICY;
@@ -961,6 +1118,7 @@ public final class CommandGatewayTest {
         final AtomicInteger attempts = new AtomicInteger();
         volatile SignedDeviceResult firstReceipt;
         volatile boolean loseFirstResponse;
+        volatile UploadCheck uploadCheck = receipt -> {};
         final LinkedBlockingQueue<SignedDeviceResult> uploads = new LinkedBlockingQueue<>();
         final LinkedBlockingQueue<Boolean> polls = new LinkedBlockingQueue<>();
         public boolean signedIn(Phone phone) { return signedIn && PHONE.equals(phone); }
@@ -981,13 +1139,14 @@ public final class CommandGatewayTest {
         }
         final AtomicInteger clockReads = new AtomicInteger();
         volatile int unavailableClockReads;
+        volatile int clockFailureStatus = 503;
         final CountDownLatch failedClockRead = new CountDownLatch(1);
         final CountDownLatch clockOutages = new CountDownLatch(2);
         public Instant claimedAt(Phone phone, Queued command) throws IOException {
             if (clockReads.incrementAndGet() <= unavailableClockReads) {
                 failedClockRead.countDown();
                 clockOutages.countDown();
-                throw new CoreAccess.Unavailable(503);
+                throw new CoreAccess.Unavailable(clockFailureStatus);
             }
             return NOW;
         }
@@ -996,6 +1155,7 @@ public final class CommandGatewayTest {
                 firstReceipt = result;
                 if (loseFirstResponse) throw new IOException("fixture lost the upload acknowledgment");
             }
+            uploadCheck.check(result);
             uploads.add(result);
         }
         public AutoCloseable subscribe(Phone phone, Runnable wake) {

@@ -868,7 +868,7 @@ public final class CommandGateway implements AutoCloseable {
             }
             claimedAt = backend.claimedAt(phone, command);
         } catch (IOException unavailable) {
-            if (!retryable(unavailable)) throw unavailable;
+            if (!retryableClockRead(unavailable)) throw unavailable;
             // Core's pending feed no longer includes this command. Keep its exact, unused claim
             // on this lease; the periodic window check also wakes the drain without another push.
             synchronized (lock) {
@@ -904,17 +904,12 @@ public final class CommandGateway implements AutoCloseable {
                     command.id(), command.session());
             Instant completedAt = claimedAt.plusNanos(System.nanoTime() - started);
             if (act) {
-                // Core also requires each precise audit time to fall in or before the completion
-                // second. Let the conservative Core clock reach that second before signing.
+                // Keep the precise audit intact. The claim clock is a conservative lower bound:
+                // time spent receiving the claim or recovering its clock can make it lag Core.
                 Instant auditSecond = ResultWire.latestAuditSecond(outcome);
                 if (auditSecond.isAfter(completedAt)) {
                     if (!auditSecond.isBefore(command.expires())) return;
-                    while (completedAt.isBefore(auditSecond)) {
-                        if (!live(window, command)) return;
-                        TimeUnit.NANOSECONDS.sleep(Math.min(Duration.between(completedAt, auditSecond).toNanos(),
-                                TimeUnit.MILLISECONDS.toNanos(100)));
-                        completedAt = claimedAt.plusNanos(System.nanoTime() - started);
-                    }
+                    completedAt = auditSecond;
                 }
             }
             byte[] bytes = ResultWire.encode(command, outcome, completedAt);
@@ -925,7 +920,23 @@ public final class CommandGateway implements AutoCloseable {
                 rejected.accept(Refusal.RESULT);
                 return;
             }
-            upload(window, command, signed, steps);
+            boolean aheadOfCoreEstimate = completedAt.isAfter(claimedAt.plusNanos(System.nanoTime() - started));
+            try {
+                // Core may already accept the audit. Waiting first can lose a near-expiry receipt.
+                upload(window, command, signed, steps);
+            } catch (CoreAccess.Unavailable conflict) {
+                if (conflict.status != 409 || !aheadOfCoreEstimate) throw conflict;
+                Instant coreEstimate = claimedAt.plusNanos(System.nanoTime() - started);
+                while (coreEstimate.isBefore(completedAt)) {
+                    if (!canFinish(window, command, steps)) return;
+                    TimeUnit.NANOSECONDS.sleep(Math.min(Duration.between(coreEstimate, completedAt).toNanos(),
+                            TimeUnit.MILLISECONDS.toNanos(100)));
+                    coreEstimate = claimedAt.plusNanos(System.nanoTime() - started);
+                }
+                // Retry only these identical signed bytes, even if the first 409 arrived late.
+                // The normal terminal-conflict path and every Stop/privacy fence still apply.
+                upload(window, command, signed, steps);
+            }
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
@@ -943,6 +954,10 @@ public final class CommandGateway implements AutoCloseable {
                 // Core accepts the same result and signature if the original response was lost.
             }
         }
+    }
+
+    private static boolean retryableClockRead(IOException failure) {
+        return retryable(failure) || failure instanceof CoreAccess.Unavailable response && response.status == 429;
     }
 
     private static boolean retryable(IOException failure) {
