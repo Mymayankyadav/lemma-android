@@ -1,15 +1,18 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index f579d4df89b500a8aacd0aea12434b8999a4447e..5eb2e5cce43d10e745cd34f63ce93e574955f48d 100644
+index 717be2a..777873e 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
-@@ -40,4 +40,6 @@ import kotlin.math.abs
+@@ -42,6 +42,8 @@ import kotlin.math.abs
+ /** A refreshed approval, with the verified crop included for a held request. */
  class ApprovalPreview(val bitmap: Bitmap?)
-
+ 
 +internal typealias OwnerOpenAuthorization = (Int, URI, URI, () -> Boolean) -> GuardLease?
 +
  /** The activity owns a private Gecko seat and supplies its foreground and origin checks. */
  class GeckoDriveBrowser(
-@@ -51,4 +53,18 @@ class GeckoDriveBrowser(
+     val view: DriveGeckoView,
+@@ -54,6 +56,20 @@ class GeckoDriveBrowser(
+     private val onTabSession: (String, GeckoSession) -> Unit = { _, _ -> },
  ) : DriveBrowser, AutoCloseable {
      var onBlockedDestination: (URI) -> Unit = {}
 +    var onOwnerOpen: ((OwnerOpen) -> Unit)? = null
@@ -26,41 +29,55 @@ index f579d4df89b500a8aacd0aea12434b8999a4447e..5eb2e5cce43d10e745cd34f63ce93e57
 +            return load(authorize, ownerPresent)
 +        }
 +    }
-
-     private inner class Tab(val id: String, val chat: Boolean, val session: GeckoSession, val mapper: PageMapper) {
-@@ -266,4 +282,7 @@ class GeckoDriveBrowser(
-
+ 
+     constructor(
+         view: DriveGeckoView,
+@@ -281,6 +297,9 @@ class GeckoDriveBrowser(
+     }
+ 
      private inner class Opening(val tab: Tab, val previous: Tab)
 +    private inner class OwnerNavigation(val tab: Tab, val address: URI) {
 +        var valid = true
 +    }
-
+ 
      private data class FormCrop(val tabId: String, val target: ElementRef, val request: RequestApprovalLease, val bitmap: Bitmap)
-@@ -292,4 +311,6 @@ class GeckoDriveBrowser(
+     private data class StagedRequest(val step: Prepared, val lease: RequestApprovalLease)
+@@ -315,6 +334,8 @@ class GeckoDriveBrowser(
+     private val downloadChecks = java.util.concurrent.Executors.newSingleThreadExecutor()
      private var elementOperation: ElementOperation? = null
      private var agentLoad: GeckoSession? = null
 +    private var ownerNavigation: OwnerNavigation? = null
 +    private var driveGeneration = 0L
      private var opening: Opening? = null
      private var formCrop: FormCrop? = null
-@@ -438,4 +459,5 @@ class GeckoDriveBrowser(
-
+     private var stagedRequest: StagedRequest? = null
+@@ -464,6 +485,7 @@ class GeckoDriveBrowser(
+ 
      override fun onDriveModeChanged(mode: DriveMode) {
+         this.mode = mode
 +        driveGeneration++
          view.updateKeyboardMode(mode)
      }
-@@ -508,5 +530,7 @@ class GeckoDriveBrowser(
-                 return@thenApply null
+ 
+@@ -540,8 +562,12 @@ class GeckoDriveBrowser(
+             } else done(null)
+             evidence.thenApply { media ->
+                 if (source.navigation != revision || source.uri != page || initial.id != activeId) null
+-                else Prepared(StepContext(step, tabId, page, uri, metadata, mediaDownload = media),
+-                    source, initial.id, revision, data)
++                else {
++                    val prepared = Prepared(StepContext(step, tabId, page, uri, metadata, mediaDownload = media),
++                        source, initial.id, revision, data)
++                    if (step is DriveStep.Click) onOwnerOpen?.let { offerOwnerOpen(prepared, metadata, it) }
++                    prepared
++                }
              }
--            Prepared(StepContext(step, tabId, page, metadata.destination, metadata), source, initial.id, revision, data)
-+            val prepared = Prepared(StepContext(step, tabId, page, metadata.destination, metadata), source, initial.id, revision, data)
-+            if (step is DriveStep.Click) onOwnerOpen?.let { offerOwnerOpen(prepared, metadata, it) }
-+            prepared
          }
      }
-@@ -541,4 +565,68 @@ class GeckoDriveBrowser(
+@@ -575,6 +601,70 @@ class GeckoDriveBrowser(
+         }
      }
-
+ 
 +    private fun offerOwnerOpen(prepared: Prepared, target: StepTarget, offer: (OwnerOpen) -> Unit) {
 +        val address = target.destination ?: return
 +        val page = prepared.context.page
@@ -127,51 +144,62 @@ index f579d4df89b500a8aacd0aea12434b8999a4447e..5eb2e5cce43d10e745cd34f63ce93e57
 +
      override fun holdRequest(
          step: PreparedBrowserStep,
-@@ -930,4 +1018,5 @@ class GeckoDriveBrowser(
+         network: GuardLease,
+@@ -1075,15 +1165,19 @@ class GeckoDriveBrowser(
+                 if (tab.id == activeId) seatEpoch++
                  tab.location++
                  tab.uri = parseUri(url)
 +                ownerNavigation?.takeIf { it.tab === tab && it.address != tab.uri }?.valid = false
              }
-
-@@ -935,6 +1024,11 @@ class GeckoDriveBrowser(
+ 
+             override fun onLoadRequest(
                  session: GeckoSession,
                  request: GeckoSession.NavigationDelegate.LoadRequest,
 -            ): GeckoResult<AllowOrDeny> =
--                GeckoResult.fromValue(if (parseUri(request.uri)?.let(allowsUri) == true) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+-                GeckoResult.fromValue(if (!closed && tabs[id] === tab && parseUri(request.uri)?.let(allowsUri) == true) {
+-                    AllowOrDeny.ALLOW
+-                } else AllowOrDeny.DENY)
 +            ): GeckoResult<AllowOrDeny> {
 +                val address = parseUri(request.uri)
 +                val opening = ownerNavigation?.takeIf { it.tab === tab }
 +                if (opening != null && (!opening.valid || request.isRedirect || !request.isDirectNavigation ||
 +                    opening.address != address)) return GeckoResult.deny()
-+                return GeckoResult.fromValue(if (address?.let(allowsUri) == true) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
++                return GeckoResult.fromValue(if (!closed && tabs[id] === tab && address?.let(allowsUri) == true) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
 +            }
-         }
-         session.progressDelegate = object : GeckoSession.ProgressDelegate {
-@@ -944,4 +1038,5 @@ class GeckoDriveBrowser(
+ 
+             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
+                 if (!allowOwnedPopups) return null
+@@ -1104,12 +1198,14 @@ class GeckoDriveBrowser(
+                 tab.navigation++
                  tab.loading = true
                  tab.loaded = false
 +                ownerNavigation?.takeIf { it.tab === tab && it.address != parseUri(url) }?.valid = false
                  tab.mapper.invalidateDocument()
              }
-@@ -950,4 +1045,5 @@ class GeckoDriveBrowser(
+ 
+             override fun onPageStop(session: GeckoSession, success: Boolean) {
                  tab.loading = false
                  tab.loaded = success
 +                if (!success) ownerNavigation?.takeIf { it.tab === tab }?.valid = false
                  if (agentLoad === session) agentLoad = null
              }
-@@ -1018,4 +1114,5 @@ class GeckoDriveBrowser(
-
+         }
+@@ -1208,6 +1304,7 @@ class GeckoDriveBrowser(
+     }
+ 
      override fun cancelInput() {
 +        ownerNavigation?.valid = false
          clearFormCrop()
          stagedRequest = null
+         requestTransports.keys.toList().forEach { lease -> runCatching { lease.cancel() } }
 diff --git a/agent/PageMapper.kt b/agent/PageMapper.kt
-index ef9f2f685265fbb370e5c918f4489dfa8b8c3e06..9f892734e33b35db1f43eed2faad7e6ef4d48b0d 100644
+index e35f98c..d516a4f 100644
 --- a/agent/PageMapper.kt
 +++ b/agent/PageMapper.kt
-@@ -269,4 +269,12 @@ class PageMapper(
+@@ -296,6 +296,14 @@ class PageMapper(
+         return send(active, "hold-request", JSONObject().put("token", token).put("target", display)).thenApply { it.optBoolean("data") }
      }
-
+ 
 +    internal fun ownerOpenTab(): CompletableFuture<Int?> {
 +        val active = port ?: return CompletableFuture.completedFuture(null)
 +        return send(active, "owner-open-tab").handle { reply, failure ->
@@ -182,8 +210,9 @@ index ef9f2f685265fbb370e5c918f4489dfa8b8c3e06..9f892734e33b35db1f43eed2faad7e6e
 +
      internal fun crop(view: GeckoView, target: ElementRef, rect: TargetRect, request: RequestApprovalLease? = null): CompletableFuture<Bitmap?> {
          val active = port ?: return CompletableFuture.completedFuture(null)
+         val coordinates = JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom))
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 4dd0dda03a48c9c2045ec2f37c7234f2da99943e..b548eeef84ba4bb1f50411370b25096afdf0b87e 100644
+index 4eb8208..6cd8140 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -76,7 +76,7 @@ class GeckoDriveSeat(
@@ -195,13 +224,16 @@ index 4dd0dda03a48c9c2045ec2f37c7234f2da99943e..b548eeef84ba4bb1f50411370b25096a
      private val guard: DriveGuard,
      private val audit: DriveAudit,
      allowsUri: (URI) -> Boolean,
-@@ -89,4 +89,5 @@ class GeckoDriveSeat(
+@@ -88,6 +88,7 @@ class GeckoDriveSeat(
+     private val deferOwnerPage: Boolean = false,
      private val supervisedAutofill: Boolean = false,
      onBlockedDestination: (URI) -> Unit = {},
 +    onOwnerOpen: ((GeckoDriveBrowser.OwnerOpen) -> Unit)? = null,
  ) : AutoCloseable {
      constructor(
-@@ -148,5 +149,8 @@ class GeckoDriveSeat(
+         activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
+@@ -147,7 +148,10 @@ class GeckoDriveSeat(
+         { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
          onTabSession(id, session)
          payment?.bind(session)
 -    }.also { it.onBlockedDestination = onBlockedDestination }
@@ -211,11 +243,13 @@ index 4dd0dda03a48c9c2045ec2f37c7234f2da99943e..b548eeef84ba4bb1f50411370b25096a
 +    }
      private var endAt = 0L
      private var started = false
+     private var expiry: AutoCloseable? = null
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index 880e5b7dc53aeefec768883e995c358597c0beb8..8a31c58d0467beecffdb58687cb8fbc4e222ddd8 100644
+index 25a4c98..f7738ed 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-@@ -75,5 +75,6 @@ function decideDrive(details, url, policy) {
+@@ -99,7 +99,8 @@ function decideDrive(details, url, policy) {
+   if (url.protocol === 'ws:' || url.protocol === 'wss:' || details.type === 'websocket') {
      return ['block', 'websocket'];
    }
 -  const source = policy.siteAccess ? originOf(details.originUrl) : policy.site;
@@ -223,7 +257,9 @@ index 880e5b7dc53aeefec768883e995c358597c0beb8..8a31c58d0467beecffdb58687cb8fbc4
 +  const source = siteAccess ? originOf(details.originUrl) : policy.site;
    const attributed = source != null && fromSite(details, source);
    const matches = policy.guarded.filter(route => matchesGuardedRoute(route, url, details.method));
-@@ -83,11 +84,11 @@ function decideDrive(details, url, policy) {
+   if (matches.length > 1) return ['block', 'guarded-overlap'];
+@@ -107,13 +108,13 @@ function decideDrive(details, url, policy) {
+   if (guarded) return [attributed ? 'hold' : 'hold-unattributed', guarded.action];
    if (details.method === 'GET') {
      if (!policy.strictGet) return ['allow', 'get'];
 -    if (policy.siteAccess && attributed && url.protocol === 'https:' &&
@@ -238,40 +274,53 @@ index 880e5b7dc53aeefec768883e995c358597c0beb8..8a31c58d0467beecffdb58687cb8fbc4
 +  if (!siteAccess && attributed && policy.safe.some(route => matchesRoute(route, url, details.method))) return ['allow', 'safe-list'];
    return [attributed ? 'hold' : 'hold-unattributed', 'form.submit'];
  }
-@@ -104,4 +105,5 @@ export function installGuard(api, {
+ 
+@@ -129,6 +130,7 @@ export function installGuard(api, {
    const startupRoute = new Promise(resolve => { resolveStartupRoute = resolve; });
    const documents = new Map();
+   const canStripCookies = typeof api.webRequest.onBeforeSendHeaders?.addListener === 'function';
 +  const ownerOpened = new Set();
    const auditStorage = api.storage.local;
    const auditGeneration = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-@@ -269,5 +271,5 @@ export function installGuard(api, {
+     byte => byte.toString(16).padStart(2, '0')).join('');
+@@ -295,7 +297,7 @@ export function installGuard(api, {
+       destination: originOf(details.url),
      };
-
+ 
 -    async function finish(allow, reason, owner, paymentFrom) {
 +    async function finish(allow, reason, owner, paymentFrom, ownerOpen) {
        const message = {
          ...event, auditId: `${auditGeneration}-${event.id}-${allow ? 'a' : 'd'}`,
-@@ -285,5 +287,6 @@ export function installGuard(api, {
+         type: 'audit', allow, reason, elapsedMs: Math.floor(now() - started),
+@@ -312,7 +314,9 @@ export function installGuard(api, {
        }
        if (allow) {
--        const acknowledged = await acknowledgedAudit(message, started);
+         // Human consent is the only extended wait. The durable release audit keeps its own B13 budget.
+-        const acknowledged = await acknowledgedAudit(message, reason === 'owned-write' ? now() : started);
 +        // Send the exact address only to check this live release. Denials and their retry store carry origins.
-+        const acknowledged = await acknowledgedAudit(ownerOpen ? { ...message, ownerOpen } : message, started);
++        const acknowledged = await acknowledgedAudit(ownerOpen ? { ...message, ownerOpen } : message,
++          reason === 'owned-write' ? now() : started);
          if (scope !== active?.scope || scope.abort.signal.aborted) return finish(false, 'scope-ended');
          if (owner && (!acknowledged || owner !== connection.paymentOwner)) {
-@@ -319,4 +322,5 @@ export function installGuard(api, {
+           return reason === 'owner-payment-merchant' ? finish(false, 'owner-payment-parked') : denyPayment();
+@@ -346,6 +350,7 @@ export function installGuard(api, {
+ 
      if (!connection) return finish(false, 'guard-offline');
      if (!url || url.username || url.password || !event.method) return finish(false, 'invalid-request');
 +    const hasFragment = url.hash !== '';
      // Fragments are never sent, and cannot distinguish a safe endpoint from a guarded one.
      url.hash = '';
-@@ -343,4 +347,5 @@ export function installGuard(api, {
+     if (scope.mode === 'read-document') {
+@@ -384,6 +389,7 @@ export function installGuard(api, {
+       return denyPayment();
      }
      if (scope.mode !== 'drive') return finish(false, 'stopped');
 +    if (ownerOpened.has(details.requestId)) return finish(false, 'owner-open-redirect');
      // The native owner explicitly opens this exact page once. It is never a reusable read classification.
      if (scope.strictGet && routes.length === 0 && !scope.bootstrapAdmitted && scope.ownerBootstrap &&
-@@ -350,4 +355,15 @@ export function installGuard(api, {
+         event.method === 'GET' && details.type === 'main_frame' && Number.isInteger(details.tabId) && details.tabId >= 0 &&
+@@ -391,6 +397,17 @@ export function installGuard(api, {
+       scope.bootstrapAdmitted = true;
        return finish(true, 'owner-bootstrap');
      }
 +    // Only native direct loads can present an owner-open ticket. Payment and guarded routes take precedence.
@@ -287,8 +336,10 @@ index 880e5b7dc53aeefec768883e995c358597c0beb8..8a31c58d0467beecffdb58687cb8fbc4
 +    }
      const [decision, value] = decideDrive(details, url, scope);
      if (scope.ownerPaymentParked && (event.method !== 'GET' || decision !== 'allow')) {
-@@ -401,5 +417,8 @@ export function installGuard(api, {
-   }, { urls: ['https://*/*'], types: ['main_frame'] }, ['blocking', 'responseHeaders']);
+       const owner = connection.paymentOwner;
+@@ -466,7 +483,10 @@ export function installGuard(api, {
+     ] };
+   }, documentFilter, ['blocking', 'responseHeaders']);
    for (const event of [api.webRequest.onCompleted, api.webRequest.onErrorOccurred]) {
 -    event.addListener(details => documents.delete(details.requestId), { urls: ['https://*/*'] });
 +    event.addListener(details => {
@@ -296,24 +347,30 @@ index 880e5b7dc53aeefec768883e995c358597c0beb8..8a31c58d0467beecffdb58687cb8fbc4
 +      ownerOpened.delete(details.requestId);
 +    }, { urls: ['<all_urls>'] });
    }
-
+ 
+   function connect() {
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index c628ea3ad027f072169b3334bd5465f4df56efc7..2f3996589b1fba5c729a408eed8b1104c3ce9b51 100644
+index ac9a20a..1e883c0 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-@@ -13,4 +13,5 @@ import java.util.concurrent.atomic.AtomicBoolean
+@@ -14,6 +14,7 @@ import org.lemma.browser.agent.OwnedWriteFence
+ import org.lemma.browser.agent.RequestEndpoint
  import org.json.JSONArray
  import org.json.JSONObject
 +import org.lemma.browser.agent.GuardLease
  import org.lemma.browser.rules.Decision
  import org.mozilla.gecko.util.GeckoBundle
-@@ -50,4 +51,5 @@ internal class DriveScope(
+ import org.mozilla.geckoview.AllowOrDeny
+@@ -53,6 +54,7 @@ internal class DriveScope(
+     val ownerWatching: () -> Boolean = { true },
      val safeRead: (String?, String?) -> Boolean = { _, _ -> false },
      val allowsRelease: (String?, String?, String?) -> Boolean = { _, _, _ -> true },
 +    val ownerOpen: (String, String) -> Boolean = { _, _ -> false },
      val evaluate: (String?, String?, String?) -> GeckoResult<Decision>,
  )
-@@ -78,4 +80,19 @@ internal class NetworkGuard private constructor(
+ 
+@@ -83,6 +85,21 @@ internal class NetworkGuard private constructor(
+     private var acknowledged = 0L
      private var mode = "stopped"
      private var driveScope: DriveScope? = null
 +    private class OwnerOpen(val scope: DriveScope, val tabId: Int, val address: String,
@@ -333,9 +390,11 @@ index c628ea3ad027f072169b3334bd5465f4df56efc7..2f3996589b1fba5c729a408eed8b1104
 +    private var ownerOpen: OwnerOpen? = null
      private var audit = initialAudit
      private val auditCheckpoint = AuditCheckpoint(journal)
-@@ -112,4 +129,22 @@ internal class NetworkGuard private constructor(
-         configure("drive", JSONObject(scope.configuration.toString()), scope, scope.audit)
-
+     private val auditChannels = linkedMapOf(initialAudit.route to initialAudit)
+@@ -168,6 +185,24 @@ internal class NetworkGuard private constructor(
+         return fence
+     }
+ 
 +    /** A native owner action reserves one direct main-frame load in the live Drive scope. */
 +    internal fun authorizeOwnerOpen(tabId: Int, source: URI, address: URI, current: () -> Boolean): GuardLease? {
 +        uiThread()
@@ -356,19 +415,25 @@ index c628ea3ad027f072169b3334bd5465f4df56efc7..2f3996589b1fba5c729a408eed8b1104
 +
      internal fun watchPaymentGateways(hosts: Set<String>, sink: AuditChannel = initialAudit): GeckoResult<Unit> {
          check(paymentOnly)
-@@ -229,4 +264,5 @@ internal class NetworkGuard private constructor(
+         return configure("watch-payment", JSONObject().put("gatewayHosts", JSONArray(hosts.toList())), auditChannel = sink)
+@@ -294,6 +329,7 @@ internal class NetworkGuard private constructor(
+         pending = result
          mode = newMode
          driveScope = scope
 +        ownerOpen = null
          audit = auditChannel
          auditChannels[audit.route] = audit
-@@ -300,4 +336,5 @@ internal class NetworkGuard private constructor(
+         epoch += 1
+@@ -383,6 +419,7 @@ internal class NetworkGuard private constructor(
+         acknowledged = 0L
          mode = "stopped"
          driveScope = null
 +        ownerOpen = null
          epoch += 1
          val reading = documentAudit
-@@ -339,4 +376,15 @@ internal class NetworkGuard private constructor(
+         documentAudit = null
+@@ -478,6 +515,17 @@ internal class NetworkGuard private constructor(
+                     }
                  }
                  if (mode != "drive" && mode != "read-document") return null
 +                if (raw.string("reason") == "owner-open") {
@@ -384,24 +449,27 @@ index c628ea3ad027f072169b3334bd5465f4df56efc7..2f3996589b1fba5c729a408eed8b1104
 +                }
              }
              if (phase == NetworkAuditPhase.PRE_RELEASE && mode == "drive") {
-@@ -352,5 +400,9 @@ internal class NetworkGuard private constructor(
-         if (!current || mode != "drive" || raw.opt("type") != "hold") return null
+                 val captured = driveScope ?: return null
+@@ -492,6 +540,11 @@ internal class NetworkGuard private constructor(
+         if (!current || raw.opt("type") != "hold") return null
          val decision = try {
--            if (raw.string("action") == "a20.safe-read") {
-+            if (raw.string("action") == "a20.owner-open") {
-+                val open = ownerOpen?.takeIf { it.request == null && driveScope === it.scope && it.matches(raw) && it.live() }
-+                if (open != null) open.request = id
-+                GeckoResult.fromValue(if (open == null) Decision.BLOCKED else Decision.ALLOW)
-+            } else if (raw.string("action") == "a20.safe-read") {
-                 GeckoResult.fromValue(if (raw.string("method") == "GET" && raw.string("source") == "tab" &&
-                     driveScope?.safeRead?.invoke(raw.string("initiator"), raw.string("destination")) == true)
+             when {
++                mode == "drive" && raw.string("action") == "a20.owner-open" -> {
++                    val open = ownerOpen?.takeIf { it.request == null && driveScope === it.scope && it.matches(raw) && it.live() }
++                    if (open != null) open.request = id
++                    GeckoResult.fromValue(if (open == null) Decision.BLOCKED else Decision.ALLOW)
++                }
+                 mode == "drive" && raw.string("action") == "a20.safe-read" ->
+                     GeckoResult.fromValue(if (raw.string("method") == "GET" && raw.string("source") == "tab" &&
+                         driveScope?.safeRead?.invoke(raw.string("initiator"), raw.string("destination")) == true)
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 3fee1660a98fcf73e1e3e9788987ce0de85a0c05..cdee7365a3c2e2c2c06a9e54e392b2284fbae606 100644
+index 3fee166..cdee736 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-@@ -58,4 +58,14 @@ class DrivePolicy(
+@@ -57,6 +57,16 @@ class DrivePolicy(
+             InstalledRuleEvaluation.allowsSetupRead(rules, to, session)
      }
-
+ 
 +    internal fun allowsOwnerOpen(initiator: String, destination: String): Boolean {
 +        if (!allowsSafeRead(initiator, destination)) return false
 +        val from = Origin.parse(initiator) ?: return false
@@ -414,21 +482,25 @@ index 3fee1660a98fcf73e1e3e9788987ce0de85a0c05..cdee7365a3c2e2c2c06a9e54e392b228
 +
      internal fun allowsRelease(initiator: String?, destination: String?, action: String?): Boolean =
          when {
+             !siteAccessEnabled() || action == null -> true
 diff --git a/guard-extension/pagemap/lemma-page-map/bridge.js b/guard-extension/pagemap/lemma-page-map/bridge.js
-index a4d639783fe30b0efe13bb071efb7b761d868d0c..0cf811f5bf49c113fd68f461e8601e4454e5dce8 100644
+index 7638e60..be762f5 100644
 --- a/guard-extension/pagemap/lemma-page-map/bridge.js
 +++ b/guard-extension/pagemap/lemma-page-map/bridge.js
-@@ -162,4 +162,5 @@ function connectLemmaPage() {
-       if (operation === 'read') data = await lemmaPageMap.read(options);
+@@ -187,6 +187,7 @@ function connectLemmaPage() {
+       }
+       else if (operation === 'read-review') data = await lemmaPageMap.review();
        else if (operation === 'read-validate') data = lemmaPageMap.validateRead(options.snapshot);
 +      else if (operation === 'owner-open-tab') data = await browser.runtime.sendMessage({ type: 'lemma-owner-open-tab', page: location.href });
        else if (operation === 'screenshot-mask') data = lemmaPageMap.screenshotMask();
        else if (operation === 'capture-begin') data = options.requestCrop === true ? await beginRequestCrop(options.crop) :
+         await lemmaPageCapture.begin(options.crop, options.readSnapshot);
 diff --git a/guard-extension/pagemap/lemma-page-map/owned-request.js b/guard-extension/pagemap/lemma-page-map/owned-request.js
-index 8db5194901efaa1a705ee130d3f40533a0012bb9..dd80b656cc1aac4ae9f0326438d89d7000687d20 100644
+index 8b10d8c..2717332 100644
 --- a/guard-extension/pagemap/lemma-page-map/owned-request.js
 +++ b/guard-extension/pagemap/lemma-page-map/owned-request.js
-@@ -225,4 +225,7 @@ function installOwnedRequestHold(api) {
+@@ -274,6 +274,9 @@ function installOwnedRequestHold(api) {
+ 
    api.runtime.onMessage.addListener((message, sender) => {
      const tab = sender.tab?.id;
 +    if (message?.type === 'lemma-owner-open-tab') {
@@ -436,3 +508,4 @@ index 8db5194901efaa1a705ee130d3f40533a0012bb9..dd80b656cc1aac4ae9f0326438d89d70
 +    }
      if (message?.type === 'lemma-request-click') {
        const session = sessions.get(tab);
+       // Gecko stamps webRequest events with integer Date.now(). An event in
