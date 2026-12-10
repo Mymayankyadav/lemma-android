@@ -159,6 +159,7 @@ public final class CommandGateway implements AutoCloseable {
         }
         Authority authority(Phone phone, Queued command, Permit local) throws IOException;
         Claimed claim(Phone phone, Queued command) throws IOException;
+        /** Returns null when Core no longer exposes an active claim for this command. */
         Instant claimedAt(Phone phone, Queued command) throws IOException;
         void upload(Phone phone, SignedDeviceResult result) throws IOException;
         AutoCloseable subscribe(Phone phone, Runnable wake);
@@ -829,11 +830,12 @@ public final class CommandGateway implements AutoCloseable {
         // time by its claim and upload clocks. Transit time must not put the result in the future.
         Instant claimedAt;
         try {
-            claimedAt = backend.claimedAt(phone, command);
-        } catch (IOException unavailable) {
-            if (!retryable(unavailable) || !live(window, command)) throw unavailable;
-            claimedAt = backend.claimedAt(phone, command);
+            claimedAt = readClaimClock(window, command);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return;
         }
+        if (claimedAt == null) return;
         if (claimedAt.isBefore(command.issued()) || !claimedAt.isBefore(command.expires())) {
             rejected.accept(Refusal.RESULT);
             return;
@@ -857,8 +859,22 @@ public final class CommandGateway implements AutoCloseable {
         try {
             SignedDeviceResult.Context context = new SignedDeviceResult.Context(phone.owner(), phone.device(),
                     command.id(), command.session());
-            long executionNanos = System.nanoTime() - started;
-            byte[] bytes = ResultWire.encode(command, outcome, claimedAt.plusNanos(executionNanos));
+            Instant completedAt = claimedAt.plusNanos(System.nanoTime() - started);
+            if (act) {
+                // Core also requires each precise audit time to fall in or before the completion
+                // second. Let the conservative Core clock reach that second before signing.
+                Instant auditSecond = ResultWire.latestAuditSecond(outcome);
+                if (auditSecond.isAfter(completedAt)) {
+                    if (!auditSecond.isBefore(command.expires())) return;
+                    while (completedAt.isBefore(auditSecond)) {
+                        if (!live(window, command)) return;
+                        TimeUnit.NANOSECONDS.sleep(Math.min(Duration.between(completedAt, auditSecond).toNanos(),
+                                TimeUnit.MILLISECONDS.toNanos(100)));
+                        completedAt = claimedAt.plusNanos(System.nanoTime() - started);
+                    }
+                }
+            }
+            byte[] bytes = ResultWire.encode(command, outcome, completedAt);
             boolean steps = act && ResultWire.stepReceipt(claim, bytes);
             if (!canFinish(window, command, steps)) return;
             SignedDeviceResult signed = signer.sign(context, bytes);
@@ -867,9 +883,26 @@ public final class CommandGateway implements AutoCloseable {
                 return;
             }
             upload(window, command, signed, steps);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
         } catch (GeneralSecurityException | IllegalArgumentException invalid) {
             rejected.accept(Refusal.RESULT);
         }
+    }
+
+    private Instant readClaimClock(Window window, Queued command) throws IOException, InterruptedException {
+        // Core already owns this claim. Keep it until the read succeeds or local authority ends.
+        long retryMillis = 100;
+        while (live(window, command)) {
+            try {
+                return backend.claimedAt(phone, command);
+            } catch (IOException unavailable) {
+                if (!retryable(unavailable)) throw unavailable;
+                Thread.sleep(retryMillis);
+                retryMillis = Math.min(retryMillis * 2, 1_000);
+            }
+        }
+        return null;
     }
 
     private void upload(Window window, Queued command, SignedDeviceResult receipt, boolean steps) throws IOException {

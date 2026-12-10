@@ -35,6 +35,19 @@ final class ResultWire {
         return result.toString().getBytes(StandardCharsets.UTF_8);
     }
 
+    static Instant latestAuditSecond(CommandGateway.Outcome outcome) {
+        var audit = outcome.payload().optJSONArray("audit");
+        Instant latest = Instant.MIN;
+        if (audit == null) return latest;
+        for (int index = 0; index < audit.length(); index++) {
+            var marker = audit.optJSONObject(index);
+            if (marker == null || !marker.has("performed_at")) continue;
+            var performed = Instant.parse(marker.optString("performed_at"));
+            if (performed.isAfter(latest)) latest = performed;
+        }
+        return latest.truncatedTo(ChronoUnit.SECONDS);
+    }
+
     /** A paused Drive can report only scoped step statuses and identifiers from the original claim. */
     static boolean stepReceipt(CommandGateway.Claimed claim, byte[] encoded) {
         try {

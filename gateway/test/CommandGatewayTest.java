@@ -48,6 +48,7 @@ public final class CommandGatewayTest {
         signsAndUploadsOnlyOnce();
         signedCompletionUsesCoreTime();
         transientClaimClockReadDoesNotLoseOrRepeatAnAction();
+        stopCancelsClaimClockRecovery();
         overlappingLookupsRouteByGrant();
         heldLookupDoesNotDelayBrowser();
         lookupSignsThePerCommandSession();
@@ -290,12 +291,26 @@ public final class CommandGatewayTest {
         try (var fixture = new Fixture()) {
             queueTwoStepAct(fixture);
             fixture.result = CompletableFuture.completedFuture(partialAct());
-            fixture.core.loseFirstClockRead = true;
+            fixture.core.clockFailures = 2;
             fixture.open();
             var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
             check(receipt != null && fixture.ran.get() == 1 && fixture.core.claims.get() == 1
-                    && fixture.core.clockReads.get() == 2,
-                    "losing the first clock read lost or repeated a claimed ACT");
+                    && fixture.core.clockReads.get() == 3,
+                    "a temporary Core outage lost or repeated a claimed ACT");
+        }
+    }
+
+    static void stopCancelsClaimClockRecovery() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueTwoStepAct(fixture);
+            fixture.result = CompletableFuture.completedFuture(partialAct());
+            fixture.core.clockFailures = Integer.MAX_VALUE;
+            fixture.open();
+            check(fixture.core.failedClockRead.await(2, TimeUnit.SECONDS), "the clock outage was not reached");
+            fixture.gateway.stopLocal();
+            fixture.core.clockFailures = 0;
+            check(fixture.work.poll(350, TimeUnit.MILLISECONDS) == null && fixture.core.uploads.isEmpty(),
+                    "the claimed ACT ran after Stop when the clock endpoint recovered");
         }
     }
 
@@ -924,9 +939,13 @@ public final class CommandGatewayTest {
             return claim.apply(command);
         }
         final AtomicInteger clockReads = new AtomicInteger();
-        volatile boolean loseFirstClockRead;
+        final CountDownLatch failedClockRead = new CountDownLatch(1);
+        volatile int clockFailures;
         public Instant claimedAt(Phone phone, Queued command) throws IOException {
-            if (clockReads.incrementAndGet() == 1 && loseFirstClockRead) throw new IOException("clock read lost");
+            if (clockReads.incrementAndGet() <= clockFailures) {
+                failedClockRead.countDown();
+                throw new CoreAccess.Unavailable(503);
+            }
             return NOW;
         }
         public void upload(Phone phone, SignedDeviceResult result) throws IOException {
