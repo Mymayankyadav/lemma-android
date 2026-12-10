@@ -21,6 +21,10 @@ async function submit(example, bytes = example.wire, approval = enrollment) {
   let stored;
   const db = {
     async rpc(name, args) {
+      // This fixture mocks result authority and persistence; it tests Core's signed-receipt
+      // verification, not the real life_phone_result_authority/live_phone_command lookup.
+      // A released waiting_for_owner call can still return HTTP 409 after Pause; that Core
+      // contract gap is tracked separately in BUG2133 (lemma #2133).
       if (name === 'life_phone_result_authority') return { data: authority, error: null };
       if (name === 'life_browser_approval_authority') {
         assert.equal(args.p_enrollment, enrollment.enrollment_id);
@@ -42,6 +46,11 @@ for (const example of fixtures.cases) {
   assert.equal(status, 204, example.name);
   assert.equal(stored.p_outcome, wire.outcome);
   assert.deepEqual(stored.p_payload.results, wire.payload.results);
+  if (example.name === 'payment') {
+    assert.equal(stored.p_outcome, 'handed_over');
+    assert.deepEqual(stored.p_payload.results, [{ step_index: 0, outcome: 'your_turn_payment' }]);
+    assert.deepEqual(stored.p_payload.payment, { step_index: 0, origin: 'https://shop.example' });
+  }
   if (!wire.payload.audit) {
     assert.equal(stored.p_payload.audit, undefined);
     continue;

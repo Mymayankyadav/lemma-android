@@ -150,6 +150,8 @@ object InstalledDriveRuntime {
 
     fun pauseSeat(seat: GeckoDriveSeat) = seat.pauseFromHost()
     fun resumeSeat(seat: GeckoDriveSeat): Boolean = seat.resumeFromHost()
+    fun paymentOrigin(seat: GeckoDriveSeat): String? = seat.publishedPaymentOrigin
+
     fun autofillView(seat: GeckoDriveSeat): GeckoView = seat.autofillView
     fun cancelOwnerPayment(seat: GeckoDriveSeat) = seat.cancelPaymentFromOwner()
 

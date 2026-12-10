@@ -109,7 +109,7 @@ public final class SiteGrantStore {
 
     private final Enrollment enrollment;
     private final SealedSiteGrantFile file;
-    private final SiteGrantSignatures signatures;
+    private SiteGrantSignatures signatures;
     private final Function<String, SiteAccessCoordinator.AuditRow> grantJournal;
     // A new store instance cannot reactivate a session proof from disk. The proof is retained for revoke metadata.
     private final Map<String, String> liveSessionGrants = new HashMap<>();
@@ -126,9 +126,13 @@ public final class SiteGrantStore {
         this.enrollment = enrollment;
         this.file = file;
         this.grantJournal = Objects.requireNonNull(grantJournal);
+        useApprovalKey(enrollment.approvalKeyId(), enrollment.approvalSpki());
+    }
+
+    /** Change only the A18 verifier. Revocations, in-flight writes and session retirement share this lock. */
+    public synchronized void useApprovalKey(String keyId, byte[] spki) {
         try {
-            signatures = new SiteGrantSignatures(enrollment.rulesSpki(), enrollment.approvalSpki(),
-                    enrollment.approvalKeyId());
+            signatures = new SiteGrantSignatures(enrollment.rulesSpki(), spki, keyId);
         } catch (GeneralSecurityException e) {
             throw new IllegalArgumentException("Invalid site-grant enrollment", e);
         }

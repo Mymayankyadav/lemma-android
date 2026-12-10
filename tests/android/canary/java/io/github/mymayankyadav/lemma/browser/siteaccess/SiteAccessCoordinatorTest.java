@@ -70,6 +70,9 @@ public final class SiteAccessCoordinatorTest {
             reconcilesExpiredCommandAndEndedSession(new Fixture(temp.resolve("expired")));
             doesNotReplayRevokedDelivery(new Fixture(temp.resolve("revoked-delivery")));
             localStepUsesSignedInventory(new Fixture(temp.resolve("local-step")));
+            localInventoryRetriesAfterQueueFailure(new Fixture(temp.resolve("local-inventory")));
+            localInventoryRetryHonorsRevocation(new Fixture(temp.resolve("local-retry-revoked")));
+            repeatedStepRecoversSealedApproval(new Fixture(temp.resolve("local-journal")));
             doesNotMirrorAfterStorageFailure(new Fixture(temp.resolve("stage-failed")));
             doesNotGrantAfterActivationFailure(new Fixture(temp.resolve("activate-failed")));
             finalReceiptNeedsNoFurtherStorageWrite(new Fixture(temp.resolve("acknowledged")));
@@ -482,6 +485,60 @@ public final class SiteAccessCoordinatorTest {
                 "a local step syncs the full signed inventory without inventing an MCP command or result");
     }
 
+    private static void repeatedStepRecoversSealedApproval(Fixture f) {
+        f.gateway.localStep = true;
+        f.failGrantAudit = true;
+        var first = f.coordinator.request(new Request("step-1", ORIGIN, Level.READ_ONLY, REASON, Source.STEP), f.session);
+        f.ui.approve(READ_FOR_SESSION);
+        f.worker.drain();
+        check(first.isCompletedExceptionally(), "the failed journal write keeps the approval unresolved");
+        requireHiddenGrant(f, "until the repeated step recovers the original journal row");
+        var sealed = f.openStore().pendingDeliveries().get(0);
+
+        var retry = f.coordinator.request(new Request("step-2", ORIGIN, Level.READ_ONLY, REASON, Source.STEP), f.session);
+        f.worker.drain();
+        check(f.ui.shows == 1 && retry.isCompletedExceptionally(), "a repeated local step must not open a second sheet");
+        requireHiddenGrant(f, "while the journal is still unavailable");
+
+        f.failGrantAudit = false;
+        var recovered = f.coordinator.request(new Request("step-3", ORIGIN, Level.READ_ONLY, REASON, Source.STEP), f.session);
+        f.worker.drain();
+        check(recovered.join().grantId().equals(sealed.proof().statement().grantId()) && f.signatures == 1 && f.ui.shows == 1
+                        && f.gateway.inventory.grants().equals(List.of(sealed.proof())) && f.openStore().pendingDeliveries().isEmpty()
+                        && f.audit.stream().filter(row -> row.event() == Event.GRANT).count() == 1,
+                "the next local step recovers, journals and delivers the original approval without another signature");
+    }
+
+    private static void localInventoryRetriesAfterQueueFailure(Fixture f) {
+        f.gateway.localStep = true;
+        f.gateway.inventoryFailures = 1;
+        var first = f.coordinator.request(new Request("step-1", ORIGIN, Level.READ_ONLY, REASON, Source.STEP), f.session);
+        f.ui.approve(READ_FOR_SESSION);
+        f.worker.tasks.removeFirst().run();
+        var sealed = f.openStore().pendingDeliveries().get(0);
+        check(f.gateway.inventory == null && f.coordinator.snapshot(f.session).grants().equals(List.of(sealed.proof())),
+                "a failed inventory queue leaves the journaled grant available locally and pending delivery");
+        check(!f.worker.tasks.isEmpty(), "the coordinator must queue inventory recovery without waiting for another step or sync");
+        f.worker.tasks.removeFirst().run();
+        check(first.isCompletedExceptionally() && f.worker.tasks.isEmpty() && f.gateway.inventoryAttempts == 2 && f.gateway.inventory.grants().equals(List.of(sealed.proof()))
+                        && f.openStore().pendingDeliveries().isEmpty() && f.ui.shows == 1 && f.signatures == 1
+                        && f.audit.stream().filter(row -> row.event() == Event.GRANT).count() == 1,
+                "automatic recovery publishes the original grant once and clears the acknowledged delivery");
+    }
+
+    private static void localInventoryRetryHonorsRevocation(Fixture f) {
+        f.gateway.localStep = true;
+        f.gateway.inventoryFailures = 1;
+        f.coordinator.request(new Request("step-1", ORIGIN, Level.READ_ONLY, REASON, Source.STEP), f.session);
+        f.ui.approve(READ_FOR_SESSION);
+        f.worker.tasks.removeFirst().run();
+        var revoke = f.coordinator.revokeFromCommand(new Revocation(f.lastSigned.grantId(), null), Source.WEB, f.session);
+        f.worker.drain();
+        check(revoke.join().revoked() && f.gateway.inventoryAttempts == 2 && f.gateway.inventory.grants().isEmpty()
+                        && f.openStore().pendingDeliveries().isEmpty(),
+                "the queued retry rebuilds the inventory after a revocation fence instead of replaying the old snapshot");
+    }
+
     private static void activatesBeforePublishingFinalResult(Fixture f) {
         f.gateway.onMirror = proof -> {
             check(f.audit.stream().anyMatch(row -> row.event() == Event.GRANT), "audit is saved before the result leaves");
@@ -798,6 +855,8 @@ public final class SiteAccessCoordinatorTest {
         boolean failMirror;
         boolean expiredCommand;
         boolean localStep;
+        int inventoryFailures;
+        int inventoryAttempts;
         Runnable onPrepare = () -> {};
         SiteGrantStore.Delivery lastDelivery;
         SiteGrantStore.Snapshot inventory;
@@ -830,7 +889,9 @@ public final class SiteAccessCoordinatorTest {
             return !expiredCommand;
         }
 
-        public void synchronizeGrants(SiteGrantStore.Snapshot grants, List<SiteEntry> installed, BooleanSupplier current) {
+        public void synchronizeGrants(SiteGrantStore.Snapshot grants, List<SiteEntry> installed, BooleanSupplier current) throws IOException {
+            inventoryAttempts++;
+            if (inventoryAttempts <= inventoryFailures) throw new IOException("inventory queue unavailable");
             check(current.getAsBoolean(), "the complete inventory is still current at release");
             inventory = grants;
         }
