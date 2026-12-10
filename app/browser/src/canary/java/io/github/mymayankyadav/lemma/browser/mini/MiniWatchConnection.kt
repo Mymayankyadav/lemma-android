@@ -39,7 +39,10 @@ import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.core.InstalledDriveRuntime
-import org.lemma.browser.rules.Origin
+import org.lemma.browser.agent.watch.WatchAction
+import org.lemma.browser.agent.watch.WatchAudit
+import org.lemma.browser.agent.watch.WatchPolicy
+import org.lemma.browser.agent.watch.WatchSession
 import org.mozilla.geckoview.WebExtension
 import java.time.Clock
 import java.time.Instant
@@ -52,13 +55,13 @@ internal class MiniWatchConnection(
     private val workspacePresent: () -> Boolean,
     private val ownerViewingPage: () -> Boolean,
     address: () -> String?,
-    private val bind: (Binding) -> Any,
+    private val bind: (Binding) -> WatchSession,
     private val resumeKit: () -> Boolean,
     private val pauseKit: () -> Unit,
     private val detachKit: () -> Unit,
     gatewayOverride: WatchGateway? = null,
 ) : BrowserSessionHost.Surface, AutoCloseable {
-    data class Binding(val extension: WebExtension, val audit: (Any) -> Unit, val policy: (Origin, String) -> Boolean)
+    data class Binding(val extension: WebExtension, val audit: WatchAudit, val policy: WatchPolicy)
 
     interface WatchGateway : BrowserSessionHost.Gateway, AutoCloseable {
         fun hasStartPage(): Boolean
@@ -76,7 +79,7 @@ internal class MiniWatchConnection(
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var tabId: String? = null
     @Volatile private var routing: Routing? = null
-    private var session: Any? = null
+    private var session: WatchSession? = null
     private var permit: Permit? = null
     private var attachment: Attach? = null
     private var serverPaused = false
@@ -302,13 +305,12 @@ internal class MiniWatchConnection(
                 return@post
             }
             try {
-                B39.installWatch(InstalledDriveRuntime.personalRuntime(activity), prepared.policy.networkAudit).accept({ extension ->
+                WatchSession.install(InstalledDriveRuntime.personalRuntime(activity), networkAudit = prepared.policy.networkAudit).accept({ extension ->
                     try {
                         val installed = checkNotNull(extension) { "Watch extension is unavailable" }
                         mountAuthorizedWatch(id, current, Binding(installed, { event ->
-                            prepared.policy.recordWatch((B39.call(event, "getPhase") as Enum<*>).name,
-                                B39.call(event, "getCount") as Int, B39.call(event, "getApplied") == true)
-                        }, { origin, action -> action == "READ" && current() && prepared.policy.permitsRead(origin) }))
+                            prepared.policy.recordWatch(event.phase.name, event.count, event.applied)
+                        }, { origin, action -> action == WatchAction.READ && current() && prepared.policy.permitsRead(origin) }))
                         result.complete(Unit)
                     } catch (failure: Exception) {
                         result.completeExceptionally(failure)
@@ -353,7 +355,7 @@ internal class MiniWatchConnection(
         if (work.command().kind() !in setOf(Kind.NEXT, Kind.SNAPSHOT) || work.claim().args().length() != 0) {
             return CompletableFuture.completedFuture(Outcome.refused("unsupported"))
         }
-        return B39.readWatch(current).handle { read, failure ->
+        return current.read().handle { read, failure ->
             when {
                 !owned() -> Outcome.refused("owner_required")
                 failure != null -> Outcome.refused("offline")
