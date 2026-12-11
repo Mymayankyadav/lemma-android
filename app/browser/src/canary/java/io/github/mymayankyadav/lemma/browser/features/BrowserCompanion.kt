@@ -1,5 +1,8 @@
 package io.github.mymayankyadav.lemma.browser.features
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.CompanionDefault
@@ -24,8 +27,7 @@ internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
         personalTabs = c.personalTabs?.let { it::companionTabs },
         selectPersonalTab = c.personalTabs?.let { c.shell::selectSharedTab },
         pickFile = c.pickFile,
-        // A23 accepts incoming share drafts only. A turn from Companion needs an outbound chat route.
-        openChat = { false },
+        openChat = c::openChat,
         makeCard = { tab, text -> LemmaCaptures.makeCard(c.activity, text, tab.address, c.sourceTitle(tab)) },
         saveToNotes = { tab, text ->
             if (!LemmaCaptures.saveToNotes(c.activity, text, tab.address, c.sourceTitle(tab))) {
@@ -34,6 +36,20 @@ internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
         },
     )
     return CompanionBrowser.mountExisting(c.activity, c.shell, host)
+}
+
+private fun BrowserFeatureContext.openChat(prompt: String): Boolean {
+    if (activity.companionPage(this) == null) return false
+    val link = Uri.parse(CompanionChatLink.forPrompt(prompt).toASCIIString())
+    val intent = Intent(Intent.ACTION_VIEW, link).addCategory(Intent.CATEGORY_BROWSABLE)
+    return try {
+        activity.startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
 }
 
 private fun BrowserFeatureContext.sourceTitle(tab: CompanionTab): String {

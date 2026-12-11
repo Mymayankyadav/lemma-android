@@ -44,6 +44,10 @@ public final class CommandGatewayTest {
         idleWindowEndsOnExpiryAndSignOut();
         rejectionsBeforeClaim();
         watchRejectsWritesBeforeClaim();
+        BrowserViewStepsTest.main(args);
+        watchViewActsRequireMatchingSessionAndLiveWindow();
+        watchViewReceiptsReachCoreOnce();
+        watchRejectsInvalidViewReceipt();
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
         signedCompletionUsesCoreTime();
@@ -203,19 +207,132 @@ public final class CommandGatewayTest {
         }
     }
 
+    private static final Permit WATCH = new Permit(Mode.WATCH, SESSION, CLIENT, GRANT, 2, GOOD_GRANT.ends());
+    private static final Authority WATCH_AUTHORITY = new Authority(GOOD_POLICY,
+            new Session(SESSION, DEVICE, KEY, CLIENT, Mode.WATCH, 2, "active", GOOD_SESSION.ends()),
+            new Grant(GRANT, CLIENT, Mode.WATCH.scope, 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
+
     static void watchRejectsWritesBeforeClaim() throws Exception {
-        var permit = new Permit(Mode.WATCH, SESSION, CLIENT, GRANT, 2, GOOD_GRANT.ends());
-        var authority = new Authority(GOOD_POLICY,
-                new Session(SESSION, DEVICE, KEY, CLIENT, Mode.WATCH, 2, "active", GOOD_SESSION.ends()),
-                new Grant(GRANT, CLIENT, Mode.WATCH.scope, 2, GOOD_GRANT.begins(), GOOD_GRANT.ends(), false));
         for (Kind kind : List.of(Kind.ACT, Kind.TAB)) {
             try (var fixture = new Fixture()) {
-                fixture.core.authority = authority;
+                fixture.core.authority = WATCH_AUTHORITY;
                 fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT,
                         2, 1, kind == Kind.TAB ? 2 : 1, kind, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
-                fixture.open(permit, fixture.recipient);
+                fixture.open(WATCH, fixture.recipient);
                 fixture.refused(Refusal.SESSION);
-                fixture.noEffects();
+                if (kind == Kind.TAB) {
+                    fixture.noEffects();
+                } else {
+                    // Steps are visible only after claiming. This original empty-args ACT is still refused.
+                    check(fixture.core.claims.get() == 1 && fixture.ran.get() == 0 && fixture.signed.get() == 0
+                            && fixture.core.uploads.isEmpty(), "empty Watch ACT escaped claim validation");
+                }
+            }
+        }
+    }
+
+    private static JSONObject viewArgs() throws Exception {
+        return new JSONObject().put("steps", new JSONArray()
+                .put(new JSONObject().put("kind", "say").put("text", "Look at the total"))
+                .put(new JSONObject().put("kind", "scroll_to").put("element_id", "pm:total")));
+    }
+
+    private static void queueWatch(Fixture fixture, UUID session, UUID claimedSession, JSONObject args) {
+        fixture.core.authority = WATCH_AUTHORITY;
+        fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, session, GRANT,
+                2, 1, 1, Kind.ACT, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+        fixture.core.claim = command -> new Claimed(COMMAND, DEVICE, claimedSession, 1, Kind.ACT,
+                command.issued(), command.expires(), command.nonce(), args);
+    }
+
+    static void watchViewActsRequireMatchingSessionAndLiveWindow() throws Exception {
+        try (var fixture = new Fixture()) {
+            var args = viewArgs();
+            args.getJSONArray("steps").put(new JSONObject().put("kind", "click").put("target_ref", "e1"));
+            queueWatch(fixture, SESSION, SESSION, args);
+            fixture.open(WATCH, fixture.recipient);
+            fixture.refused(Refusal.SESSION);
+            check(fixture.core.claims.get() == 1 && fixture.ran.get() == 0 && fixture.signed.get() == 0
+                    && fixture.core.attempts.get() == 0, "a view prefix in a mixed ACT escaped");
+        }
+        for (UUID queuedSession : new UUID[]{OTHER, SESSION}) {
+            try (var fixture = new Fixture()) {
+                queueWatch(fixture, queuedSession, OTHER, viewArgs());
+                fixture.open(WATCH, fixture.recipient);
+                fixture.refused(Refusal.SESSION);
+                check(fixture.core.claims.get() == (SESSION.equals(queuedSession) ? 1 : 0) && fixture.ran.get() == 0
+                        && fixture.signed.get() == 0 && fixture.core.attempts.get() == 0, "foreign session escaped");
+            }
+        }
+        var release = new CountDownLatch(1);
+        try (var fixture = new Fixture()) {
+            queueWatch(fixture, SESSION, SESSION, viewArgs());
+            var claim = fixture.core.claim;
+            var entered = new CountDownLatch(1);
+            fixture.core.claim = command -> {
+                entered.countDown();
+                await(release);
+                return claim.apply(command);
+            };
+            var window = fixture.open(WATCH, fixture.recipient);
+            check(entered.await(2, TimeUnit.SECONDS), "Watch claim did not start");
+            fixture.gateway.stopLocal();
+            release.countDown();
+            fixture.refused(Refusal.STOPPED);
+            check(!window.active() && fixture.ran.get() == 0 && fixture.signed.get() == 0
+                    && fixture.core.attempts.get() == 0, "a late view claim survived Stop");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    private static Outcome viewOutcome(String status, JSONArray rows) {
+        return new Outcome(status, put(put(new JSONObject(), "kind", "steps"), "results", rows));
+    }
+
+    private static JSONObject viewRow(int index, String status) {
+        return put(put(new JSONObject(), "step_index", index), "outcome", status);
+    }
+
+    static void watchViewReceiptsReachCoreOnce() throws Exception {
+        var rows = new JSONArray().put(viewRow(0, "applied")).put(viewRow(1, "applied"));
+        for (var outcome : List.of(viewOutcome("done", rows),
+                viewOutcome("refused", new JSONArray().put(put(viewRow(0, "refused"), "code", "secure_field"))),
+                viewOutcome("paused", new JSONArray().put(viewRow(0, "applied")).put(viewRow(1, "paused"))),
+                viewOutcome("stale_ref", new JSONArray().put(viewRow(0, "stale_ref"))))) {
+            try (var fixture = new Fixture()) {
+                queueWatch(fixture, SESSION, SESSION, viewArgs());
+                fixture.result = CompletableFuture.completedFuture(outcome);
+                fixture.open(WATCH, fixture.recipient);
+                var receipt = fixture.core.uploads.poll(2, TimeUnit.SECONDS);
+                var work = fixture.work.poll(2, TimeUnit.SECONDS);
+                check(receipt != null && work != null && WATCH.equals(work.permit())
+                        && ResultWire.viewReceipt(work.claim(), receipt.resultUtf8()), "Watch receipt was lost");
+                var wire = new JSONObject(new String(receipt.resultUtf8(), StandardCharsets.UTF_8));
+                check(wire.getInt("protocol_version") == 1 && wire.getString("outcome").equals(outcome.status())
+                        && wire.getString("command_id").equals(COMMAND.toString())
+                        && wire.getJSONObject("payload").toString().equals(outcome.payload().toString())
+                        && SESSION.equals(receipt.context().sessionId()), "wrong signed Watch ACT result");
+                fixture.core.broadcast();
+                fixture.refused(Refusal.NONCE);
+                check(fixture.core.claims.get() == 1 && fixture.ran.get() == 1 && fixture.signed.get() == 1
+                        && fixture.core.attempts.get() == 1, "Watch view ACT ran or uploaded twice");
+            }
+        }
+    }
+
+    static void watchRejectsInvalidViewReceipt() throws Exception {
+        for (var outcome : List.of(viewOutcome("done", new JSONArray().put(viewRow(0, "applied"))),
+                viewOutcome("refused", new JSONArray().put(viewRow(0, "applied"))),
+                viewOutcome("refused", new JSONArray().put(put(viewRow(0, "refused"), "code", "invalid_request"))),
+                viewOutcome("refused", new JSONArray().put(put(viewRow(0, "refused"), "text", "page data"))))) {
+            try (var fixture = new Fixture()) {
+                queueWatch(fixture, SESSION, SESSION, viewArgs());
+                fixture.result = CompletableFuture.completedFuture(outcome);
+                fixture.open(WATCH, fixture.recipient);
+                fixture.refused(Refusal.RESULT);
+                check(fixture.ran.get() == 1 && fixture.signed.get() == 0 && fixture.core.attempts.get() == 0,
+                        "gateway signed a malformed Watch receipt");
             }
         }
     }
