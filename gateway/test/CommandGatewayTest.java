@@ -336,6 +336,15 @@ public final class CommandGatewayTest {
                         "gateway signed a malformed Watch receipt");
             }
         }
+        try (var fixture = new Fixture()) {
+            queueWatch(fixture, SESSION, SESSION, viewArgs());
+            fixture.result = new CompletableFuture<>();
+            fixture.result.completeExceptionally(new IOException("view audit unavailable"));
+            fixture.open(WATCH, fixture.recipient);
+            fixture.refused(Refusal.RESULT);
+            check(fixture.ran.get() == 1 && fixture.signed.get() == 0 && fixture.core.attempts.get() == 0,
+                    "an unrecorded view outcome was signed");
+        }
     }
 
     static void watchPauseCancelsUnfinishedReceipt() throws Exception {
