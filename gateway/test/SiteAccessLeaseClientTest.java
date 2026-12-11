@@ -24,6 +24,7 @@ public final class SiteAccessLeaseClientTest {
         retiredSocketsAndRejoin();
         accountSessionAndEnrollmentChanges();
         failedRefreshAndSlowFetch();
+        unavailableRpcBacksOffUntilAnEpoch();
         System.out.println("A27_SITE_ACCESS_LEASE_PASS");
     }
 
@@ -34,9 +35,7 @@ public final class SiteAccessLeaseClientTest {
             check(call.thread != Thread.currentThread(), "join performed the lease RPC on its caller");
             f.elapsed.addAndGet(2_000);
             var snapshot = f.publish(call, 3);
-            var timer = (ScheduledFuture<?>) f.worker.getQueue().element();
-            long delay = timer.getDelay(TimeUnit.MILLISECONDS);
-            check(delay > 30_000 && delay <= 38_000, "refresh does not account for time spent in the RPC");
+            check(f.worker.requestedDelay == 38_000, "refresh does not account for time spent in the RPC");
             f.elapsed.set(snapshot.fetchedElapsedMs() + 60_000);
             check(f.client.current() == snapshot, "60 s elapsed is still in bounds");
             f.elapsed.incrementAndGet();
@@ -140,6 +139,31 @@ public final class SiteAccessLeaseClientTest {
         }
     }
 
+    private static void unavailableRpcBacksOffUntilAnEpoch() throws Exception {
+        try (var f = new Fixture()) {
+            f.worker.holdTimers = true;
+            var call = f.join();
+            long[] delays = {1, 2, 4, 8, 16, 32, 40, 40};
+            for (int i = 0; i < delays.length; i++) {
+                call.reply.completeExceptionally(new IOException("RPC unavailable"));
+                f.settled();
+                check(f.client.current() == null, "unavailable endpoint conferred a lease");
+                check(f.worker.requestedDelay == delays[i] * 1_000, "incorrect retry delay");
+                if (i + 1 < delays.length) {
+                    f.runTimer();
+                    call = f.next();
+                }
+            }
+            // An advancing epoch schedules an immediate fresh attempt, regardless of the backoff.
+            check(f.channel.epoch(5), "failed lease suppressed epoch notification");
+            f.next().reply.completeExceptionally(new IOException("RPC unavailable"));
+            f.settled();
+            check(f.worker.requestedDelay == 1_000, "epoch did not reset the retry delay");
+            f.runTimer();
+            f.publish(f.next(), 5);
+        }
+    }
+
     private static final class Call {
         final Thread thread = Thread.currentThread();
         final long started;
@@ -152,13 +176,27 @@ public final class SiteAccessLeaseClientTest {
         }
     }
 
+    private static final class Scheduler extends ScheduledThreadPoolExecutor {
+        volatile long requestedDelay;
+        volatile boolean holdTimers;
+        Scheduler() { super(1); }
+
+        @Override public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            if (delay > 0) {
+                requestedDelay = unit.toMillis(delay);
+                if (holdTimers) return super.schedule(command, 1, TimeUnit.DAYS);
+            }
+            return super.schedule(command, delay, unit);
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final AtomicLong elapsed = new AtomicLong(15_000);
         final AtomicLong wall = new AtomicLong(10_000);
         final AtomicLong version = new AtomicLong(2);
         final AtomicReference<Object> identity = new AtomicReference<>(new Object());
         final BlockingQueue<Call> calls = new LinkedBlockingQueue<>();
-        final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
+        final Scheduler worker = new Scheduler();
         final SiteAccessLeaseClient client = new SiteAccessLeaseClient(start -> {
             var call = new Call(start);
             calls.add(call);

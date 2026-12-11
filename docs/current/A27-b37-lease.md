@@ -15,7 +15,7 @@ The Settings receiver and active command windows share their existing private su
 | `site_access_epoch` broadcast | Immediately clear the published snapshot and refetch. Publication requires the latest broadcast epoch and unchanged fetch generation. Even a reply carrying the new epoch is discarded if its fetch started before the broadcast. |
 | Channel loss, explicit close, malformed epoch or heartbeat failure | Retire the lease before reconnecting. Late events from a replaced socket cannot affect the new one. |
 | Owner, auth session, rules key, enrollment or approval pin changes | The in-memory session/enrollment fence refuses the old snapshot immediately. A session write fences both sides of its preference update, including token refresh or sign-out. Token expiry is checked on every read. |
-| Age | Schedule refresh at 40 seconds from request start. Refuse after 60 seconds of elapsed realtime, including device sleep. Fail closed on RPC refusal or malformed reply. |
+| Age | Schedule refresh at 40 seconds from request start. Refuse after 60 seconds of elapsed realtime, including device sleep. Fail closed on RPC refusal or malformed reply. Repeated failures back off from one to 40 seconds. Each new epoch or join starts an immediate attempt. |
 
 The command receiver continues to wake on join, heartbeat and `command_pending`. Epoch messages never become command payloads. A27's browser branch owns Personal policy, grant intersection, Lens approval and owner-visible audit records.
 
@@ -25,6 +25,6 @@ The command receiver continues to wake on join, heartbeat and `command_pending`.
 - `CoreTransportTest` exercised the exact first-party HTTPS POST with a fake transport. Cases include 401, 403, 404, a changed session during the response, wrong owner/phone and revoked rows, malformed payloads, raw JSON equality, topic and join filtering, and independent command/epoch dispatch.
 - `SessionStoreTest` held a real session generation change open using a blocked preference editor. Both the pending and committed generations fenced the earlier identity.
 - The host compiled the gateway, its key module, native session storage, the gateway host tests and their Canary JUnit entry point using JDK 21's compiler module with Java 17 source and target. Compilation used standalone Android 16 framework classes and the existing JSON dependency. JUnit 4.13.2 passed all seven tests in `SessionStoreTest` and `GatewayHostSuitesTest`, including the four gateway suite mains. The pure-Java lease suite can also run alone through `gateway/test/run-site-access-lease-tests.sh` with a JDK 17+ installation.
-- Compared browser branch `13ceb45ad77f55b6ce93317f9ef0d8d7676956b2` against the RPC and private-channel contract. Its scoped lease accessor, owner/phone checks, policy revision, group data and active mirror fields match. The two branches have identical `SiteAccessLease.java` blobs.
+- Compared browser branch `611f3125d363fd994084a6c4fbca391927bae8a1` against the RPC and private-channel contract. Its scoped lease accessor, owner/phone checks, policy revision, group data and active mirror fields match. The two branches have identical `SiteAccessLease.java` blobs.
 
 Control owns the Android SDK build, installed-device checks and validation against a deployed OS-L60. No Gradle, Android build, emulator, device or deployed Core test ran here.

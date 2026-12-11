@@ -32,6 +32,7 @@ final class SiteAccessLeaseClient implements SiteAccessLease, AutoCloseable {
     private long lastEpoch;
     private long highestEpoch;
     private long generation;
+    private long retryDelay = RETRY_MS;
     private ScheduledFuture<?> pending;
     private boolean closed;
 
@@ -111,6 +112,7 @@ final class SiteAccessLeaseClient implements SiteAccessLease, AutoCloseable {
     private void invalidate() {
         published = null;
         generation++;
+        retryDelay = RETRY_MS;
         if (pending != null) pending.cancel(false);
         pending = null;
     }
@@ -133,7 +135,10 @@ final class SiteAccessLeaseClient implements SiteAccessLease, AutoCloseable {
             if (expected != generation || !joined) return;
             if (!authenticated()) { leave(); return; }
             identity = enrollment.get();
-            if (identity == null) { published = null; schedule(RETRY_MS); return; }
+            if (identity == null) {
+                retry();
+                return;
+            }
             started = elapsed.getAsLong();
         }
         Snapshot reply;
@@ -148,14 +153,21 @@ final class SiteAccessLeaseClient implements SiteAccessLease, AutoCloseable {
             long age = elapsed.getAsLong() - started;
             if (reply == null || enrollment.get() != identity || age < 0 || age > MAX_AGE_MS
                     || reply.epoch() < highestEpoch || (lastEpoch != 0 && reply.epoch() != lastEpoch)) {
-                published = null;
-                schedule(RETRY_MS);
+                retry();
                 return;
             }
             highestEpoch = reply.epoch();
+            retryDelay = RETRY_MS;
             published = new Published(reply, identity, joinedSession, expiresAtMillis);
             schedule(Math.max(0, REFRESH_MS - age));
         }
+    }
+
+    // A missing RPC or offline Core should not make an idle enrolled phone post every second.
+    private void retry() {
+        published = null;
+        schedule(retryDelay);
+        retryDelay = Math.min(2 * retryDelay, REFRESH_MS);
     }
 
     private boolean authenticated() {
