@@ -57,7 +57,11 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 "Use a device with system picture-in-picture support");
             runPlayback(geckoView, false);
             runPlayback(geckoView, true);
-            result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_PASS inline and embedded video Home PiP, same tab, and audio notification without PiP");
+            try (var fixture = new PlaybackServer()) {
+                A26MenuMiniDevice.run(this, fixture.address("a26-menu"), fixture.address("a26-destination"));
+            }
+            result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_PASS inline and embedded video Home PiP, same tab, and audio notification without PiP"
+                + "\nA26_MENU_PASS cold Preview and warm Open in mini browser on a long-pressed Personal link");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
             result.putString(REPORT_KEY_STREAMRESULT, "A24_MEDIA_FAIL " + Log.getStackTraceString(failure));
@@ -203,7 +207,7 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
         }
     }
 
-    private <T> T await(String failure, Supplier<T> action) {
+    <T> T await(String failure, Supplier<T> action) {
         long deadline = SystemClock.uptimeMillis() + 12_000;
         while (SystemClock.uptimeMillis() < deadline) {
             T value = ui(action);
@@ -213,7 +217,7 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
         throw new AssertionError(failure);
     }
 
-    private <T> T ui(Supplier<T> action) {
+    <T> T ui(Supplier<T> action) {
         var reply = new CompletableFuture<T>();
         runOnMainSync(() -> {
             try { reply.complete(action.get()); }
@@ -260,6 +264,11 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 byte[] content;
                 if (path.equals("/media.webm")) { type = "video/webm"; content = video; }
                 else if (path.equals("/tone.wav")) { type = "audio/wav"; content = tone; }
+                else if (path.equals("/a26-menu")) content = """
+                    <!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
+                    <title>A26 link menu</title><p><a href='/a26-destination'>A26 reference link</a></p>
+                    """.getBytes(StandardCharsets.UTF_8);
+                else if (path.equals("/a26-destination")) content = "<title>A26 destination</title>".getBytes(StandardCharsets.UTF_8);
                 else if (path.equals("/embedded")) content = embeddedPage().getBytes(StandardCharsets.UTF_8);
                 else content = page(path.equals("/video") || path.equals("/player"), path.equals("/player")).getBytes(StandardCharsets.UTF_8);
                 var output = request.getOutputStream();

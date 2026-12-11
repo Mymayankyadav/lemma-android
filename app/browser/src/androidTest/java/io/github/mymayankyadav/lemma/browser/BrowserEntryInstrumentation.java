@@ -66,12 +66,16 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             missingLifeContractKeepsTheMountedBrowserManual();
             linksPreservePersonalTabs();
             BrowserStateInstrumentation.run(this);
+            A26MediaInstrumentation.run(this);
+            A26MenuHooksInstrumentation.run(this);
+            CompanionHostInstrumentation.run(this);
             A23SearchInstrumentation.run(this);
             unavailableNativeGatewayCompletesWithoutMounting();
             boolean miniHostRan = MiniBrowserHostInstrumentation.run(this);
             MiniKitInstrumentation.run(this);
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
+                    + "A26_FEATURES_PASS Personal media, menu hooks and Companion host\n"
                     + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection\n"
                     + (miniHostRan ? "A24_HOST_PASS native/Capture ordering, WebView sizing, and Owner consent"
                     : "A24_HOST_B39_ABSENT the pinned build has no MiniBrowserView"));

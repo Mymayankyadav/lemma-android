@@ -2,15 +2,19 @@ package io.github.mymayankyadav.lemma.browser
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ext.SdkExtensions
+import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -21,6 +25,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
+import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
+import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
@@ -53,6 +59,7 @@ import org.lemma.browser.rules.Origin
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.SharedPersonalTabs
+import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
 import java.lang.ref.WeakReference
 import java.net.URI
@@ -82,6 +89,11 @@ class BrowserActivity : Activity() {
     private lateinit var pane: BrowserSessionPane
     private lateinit var gateway: InstalledBrowserGateway
     private var browser: ManualTabView? = null
+    private var features: AutoCloseable? = null
+    private var featureContext: BrowserFeatureContext? = null
+    private var started = false
+    private var menuMiniWhenFocused: Runnable? = null
+    private lateinit var fileRequests: BrowserFileRequests
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
     private var guardMode = DriveMode.STOPPED
@@ -99,6 +111,8 @@ class BrowserActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        fileRequests = BrowserFileRequests(savedInstanceState?.getInt(STATE_FILE_PICKER, BrowserFileRequests.FIRST)
+            ?: BrowserFileRequests.FIRST)
         val launch = BrowserIntent.parse(intent?.action, intent?.dataString)
         if (launch == null || !BrowserEntry.isAvailable(this)) {
             finish()
@@ -162,6 +176,7 @@ class BrowserActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        menuMiniWhenFocused = null
         if (!::pane.isInitialized) return
         val launch = BrowserIntent.parse(intent.action, intent.dataString) ?: return
         setIntent(intent)
@@ -189,6 +204,18 @@ class BrowserActivity : Activity() {
         deliverHostRequests()
     }
 
+    override fun onStart() {
+        super.onStart()
+        started = true
+        featureContext?.mediaForeground?.invoke(true)
+    }
+
+    override fun onStop() {
+        started = false
+        featureContext?.mediaForeground?.invoke(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         if (personalTabs != null) {
@@ -204,6 +231,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        menuMiniWhenFocused = null
         if (::pane.isInitialized) pane.setResumed(false)
         super.onPause()
     }
@@ -224,6 +252,9 @@ class BrowserActivity : Activity() {
         if (hasFocus && ::pane.isInitialized) main.post {
             deliverAccessRequest()
             deliverHostRequests()
+            val pending = menuMiniWhenFocused
+            menuMiniWhenFocused = null
+            pending?.run()
         }
     }
 
@@ -258,6 +289,7 @@ class BrowserActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (hostRequests.isNotEmpty()) outState.putStringArrayList(STATE_HOST_REQUESTS, ArrayList(hostRequests))
+        outState.putInt(STATE_FILE_PICKER, fileRequests.nextCode)
         outState.putBoolean(RETURN_TO_MINI, fromMini)
         if (fromMini) outState.putString(MINI_RETURN_TAB, incomingPersonalTab ?: browser?.selectedOrdinaryTabId())
     }
@@ -273,13 +305,18 @@ class BrowserActivity : Activity() {
             if (::accessDelivery.isInitialized) accessDelivery.close()
             if (::pane.isInitialized) pane.close()
             cancelGuarded()
-            browser?.close()
-            parkedBrowser?.close()
-            parkedBrowser = null
-            browser = null
         } finally {
-            if (::gateway.isInitialized) gateway.close()
-            super.onDestroy()
+            try {
+                try { closeFeatures() } finally {
+                    val active = browser
+                    val parked = parkedBrowser
+                    browser = null
+                    parkedBrowser = null
+                    try { active?.close() } finally { parked?.close() }
+                }
+            } finally {
+                try { if (::gateway.isInitialized) gateway.close() } finally { super.onDestroy() }
+            }
         }
     }
 
@@ -333,12 +370,65 @@ class BrowserActivity : Activity() {
                 browser = shell
                 page.removeAllViews()
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                attachFeatures(shell)
                 shell.onPictureInPictureModeChanged(isInPictureInPictureMode)
                 openIncomingTab()
                 openIncomingAddress()
                 deliverHostRequests()
             }
         }
+    }
+
+    internal fun attachFeatures(shell: ManualTabView) {
+        if (featureContext?.shell === shell) return
+        check(features == null)
+        val context = BrowserFeatureContext(this, shell, ::pickFile, personalTabs)
+        features = BrowserFeatures.attach(context)
+        featureContext = context
+        context.mediaForeground?.invoke(started)
+    }
+
+    internal fun closeFeatures() {
+        menuMiniWhenFocused = null
+        fileRequests.abandon()
+        featureContext = null
+        val previous = features
+        features = null
+        previous?.close()
+    }
+
+    internal fun pickFile(kind: CompanionFilePicker, receive: (Uri?) -> Unit) {
+        if (features == null || openingGuard || destroyed || isFinishing) {
+            receive(null)
+            return
+        }
+        val requestCode = fileRequests.begin(receive) ?: return receive(null)
+        val photo = kind == CompanionFilePicker.PHOTO
+        val mime = if (photo) "image/*" else "application/pdf"
+        try {
+            if (photo && (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ||
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2)) {
+                try {
+                    startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES).setType(mime), requestCode)
+                    return
+                } catch (_: ActivityNotFoundException) {
+                    // Fall back to the Storage Access Framework on devices without a photo picker.
+                }
+            }
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(mime), requestCode)
+        } catch (_: ActivityNotFoundException) {
+            fileRequests.deliver(requestCode, null)
+        } catch (_: SecurityException) {
+            fileRequests.deliver(requestCode, null)
+        }
+    }
+
+    @Deprecated("Platform Activity result delivery")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        fileRequests.deliver(requestCode, data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" })
     }
 
     private fun openIncomingTab() {
@@ -362,9 +452,41 @@ class BrowserActivity : Activity() {
         if (destroyed || isFinishing || openingGuard || guarded != null) return false
         val shell = browser
         if (shell == null && incomingPersonalTab != id) return false
-        shell?.prepareMiniTransfer(id)
-        if (!PersonalBrowserSession.returnWorkspace(this, id)) {
+        return transferToMini(shell, id) { PersonalBrowserSession.returnWorkspace(this, id) }
+    }
+
+    internal fun openMenuMini(startWorkspace: () -> Boolean): Boolean {
+        val shell = browser ?: return false
+        val mount = features ?: return false
+        val selected = shell.selectedPersonalTab() ?: return false
+        fun current() = !destroyed && !isFinishing && !openingGuard && guarded == null && mounting == null &&
+            personalTabs?.canDisplay == true && features === mount && browser === shell && shell.selectedPersonalTab() == selected &&
+            !gateway.siteAccessObscuresPage()
+        if (!current()) return false
+        if (pane.visibleAndUnlocked()) return transferToMini(shell, selected.id, startWorkspace)
+        if (hasWindowFocus()) return false
+
+        // The Kit dismisses its menu dialog immediately before invoking the row. Wait for the
+        // Activity's own window to regain focus, while this exact page and mount remain current.
+        val pending = Runnable {
+            if (current() && pane.visibleAndUnlocked()) transferToMini(shell, selected.id, startWorkspace)
+        }
+        menuMiniWhenFocused = pending
+        main.postDelayed({ if (menuMiniWhenFocused === pending) menuMiniWhenFocused = null }, 1_000L)
+        return true
+    }
+
+    private fun transferToMini(shell: ManualTabView?, id: String, startWorkspace: () -> Boolean): Boolean {
+        val launched = try {
+            closeFeatures()
+            shell?.prepareMiniTransfer(id)
+            startWorkspace()
+        } catch (_: Exception) {
+            false
+        }
+        if (!launched) {
             shell?.refreshSharedTabs()
+            if (shell != null) attachFeatures(shell)
             return false
         }
         incomingPersonalTab = null
@@ -432,11 +554,13 @@ class BrowserActivity : Activity() {
             val stillMounting = { mounting === reply && !reply.isDone && mayMount(current) }
             try {
                 if (personalTabs != null) PersonalBrowserSession.beforeFullGuard()
+                closeFeatures()
                 manual.suspendForSession().whenComplete { _, captureFailure -> main.post {
                     if (captureFailure != null) {
                         openingGuard = false
                         if (mounting === reply) mounting = null
                         reply.completeExceptionally(captureFailure)
+                        if (!destroyed && !isFinishing && browser === manual) attachFeatures(manual)
                         openIncomingAddress()
                         deliverHostRequests()
                     } else {
@@ -471,6 +595,7 @@ class BrowserActivity : Activity() {
                 openingGuard = false
                 if (mounting === reply) mounting = null
                 reply.completeExceptionally(failure)
+                if (!destroyed && !isFinishing && browser === manual && features == null) attachFeatures(manual)
                 restoreBrowser()
             }
         }
@@ -598,6 +723,7 @@ class BrowserActivity : Activity() {
         private const val START_PAGE = "about:blank"
         private const val RETURN_TO_MINI = "return-to-mini"
         private const val MINI_RETURN_TAB = "mini-return-tab"
+        private const val STATE_FILE_PICKER = "lemma.browser.filePicker"
         private const val STATE_HOST_REQUESTS = "lemma.browser.hostRequests"
         private var activeBrowser = WeakReference<BrowserActivity>(null)
 
@@ -612,5 +738,39 @@ class BrowserActivity : Activity() {
         /** Opens the same task as the launcher and the Android default-browser intent. */
         @JvmStatic
         fun open(context: Context, url: String?): Boolean = BrowserEntry.open(context, url)
+    }
+}
+
+/** A late result from a parked shell or a destroyed Activity cannot claim a new mount's callback. */
+internal class BrowserFileRequests(firstCode: Int) {
+    var nextCode = firstCode
+        private set
+    private var pendingCode: Int? = null
+    private var receiver: ((Uri?) -> Unit)? = null
+
+    fun begin(receive: (Uri?) -> Unit): Int? {
+        if (pendingCode != null) return null
+        val code = nextCode
+        nextCode = if (code == 0xffff) FIRST else code + 1
+        pendingCode = code
+        receiver = receive
+        return code
+    }
+
+    fun deliver(code: Int, uri: Uri?) {
+        if (code != pendingCode) return
+        val receive = receiver
+        abandon()
+        receive?.invoke(uri)
+    }
+
+    fun abandon() {
+        pendingCode = null
+        receiver = null
+    }
+
+    companion object {
+        // The lower range includes the Kit browser-role request (0x4B32).
+        const val FIRST = 0x8000
     }
 }

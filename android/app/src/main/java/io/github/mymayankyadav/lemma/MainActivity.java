@@ -4,9 +4,11 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
+import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
@@ -22,11 +24,15 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
+import org.json.JSONObject;
 
 /** N123 · the Capacitor activity: the existing React app, plus Lemma's native plugin and share intake. */
 public class MainActivity extends BridgeActivity {
     static final List<Class<? extends Plugin>> APP_PLUGINS = Collections.unmodifiableList(
         Arrays.asList(LemmaNativePlugin.class, LifeBridgeFacade.class));
+    private static final String OPEN_MENU_MINI = "io.github.mymayankyadav.lemma.browser.OPEN_MENU_MINI";
+    private Supplier<?> pendingMenuMini;
     private MiniBrowserLayer miniBrowser;
     private final CompletableFuture<Boolean> miniBrowserReady = new CompletableFuture<>();
     private UUID pendingWatchAttachment;
@@ -46,6 +52,7 @@ public class MainActivity extends BridgeActivity {
         Channels.create(this);
         ShareIntake.capture(this, getIntent());
         pendingWatchAttachment = MiniWatchNotice.takeRequest(getIntent());
+        takeMenuMini(getIntent());
         prepareMiniBrowser();
     }
 
@@ -60,11 +67,13 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         resumed = true;
         if (miniBrowser != null) miniBrowser.onResume();
+        deliverMenuMini();
     }
 
     @Override
     public void onPause() {
         resumed = false;
+        consumeMenuMini();
         if (miniBrowser != null) miniBrowser.onPause();
         super.onPause();
     }
@@ -77,6 +86,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        consumeMenuMini();
         miniBrowserReady.complete(false);
         if (miniBrowser != null) miniBrowser.close();
         miniBrowser = null;
@@ -123,6 +133,7 @@ public class MainActivity extends BridgeActivity {
                 deliverWatchAttachment();
             } finally {
                 miniBrowserReady.complete(attached);
+                deliverMenuMini();
             }
         });
     }
@@ -142,6 +153,44 @@ public class MainActivity extends BridgeActivity {
         }
         configureLabDebugging(routed);
         ShareIntake.capture(this, routed);
+        takeMenuMini(routed);
+        deliverMenuMini();
+    }
+
+    /** A browser-menu ticket holds one in-process Personal link for the existing A24 peek route. */
+    private void takeMenuMini(Intent intent) {
+        consumeMenuMini();
+        if (intent == null || !OPEN_MENU_MINI.equals(intent.getAction()) || !BrowserEntry.isAvailable(this)) return;
+        try {
+            Bundle extras = intent.getExtras();
+            var ticket = extras == null ? null : extras.getBinder(OPEN_MENU_MINI);
+            intent.removeExtra(OPEN_MENU_MINI);
+            // A binder from another UID or process arrives as a proxy and cannot supply a request.
+            if (ticket instanceof Binder binder && OPEN_MENU_MINI.equals(binder.getInterfaceDescriptor())
+                    && binder instanceof Supplier<?> local) pendingMenuMini = local;
+        } catch (RuntimeException malformed) {
+            // Ignore unreadable extras on this exported Activity.
+        }
+    }
+
+    /** Retire the ticket itself on pause or replacement, even if Android retains the launching Intent. */
+    private Object consumeMenuMini() {
+        var ticket = pendingMenuMini;
+        pendingMenuMini = null;
+        return ticket == null ? null : ticket.get();
+    }
+
+    private void deliverMenuMini() {
+        if (!resumed || !miniBrowserReady.isDone() || !(consumeMenuMini() instanceof JSONObject request)) return;
+        if (!Boolean.TRUE.equals(miniBrowserReady.getNow(false)) || miniBrowser == null) {
+            Toast.makeText(this, "The mini browser is unavailable.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        miniBrowser.peek(request, result -> {
+            if (!result.optBoolean("ok")) {
+                Toast.makeText(this, "The mini browser couldn’t open this link.", Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     private Intent routeSearchShortcut(Intent intent) {
