@@ -38,6 +38,7 @@ public final class BrowserSessionHostTest {
     static final Setup SELECTION = new Setup(Mode.DRIVE, null, null, "Find a public document", "research", false);
 
     public static void main(String[] args) throws Exception {
+        companionOfferRequiresOwnerBeforeAttach();
         delayedNotificationReadWaitsForTheVisibleOwner();
         attachNoticeSurvivesFocusLossAndExplicitResume();
         backgroundPausesAndRequiresOwnerResume();
@@ -275,6 +276,36 @@ public final class BrowserSessionHostTest {
             fake.started.complete(new Started(other, LINE));
             check(fake.sawUnavailable && fake.markedPaused && !fake.connected && fake.line == null,
                     "starting from the phone unexpectedly granted a chat access");
+        }
+    }
+
+    private static void companionOfferRequiresOwnerBeforeAttach() throws Exception {
+        var permit = new Permit(Mode.WATCH, SID, null, null, 7, NOW.plusSeconds(900));
+        var setup = new Setup(Mode.WATCH, null, null, "Watch this tab", "research", false);
+        for (boolean remainsVisible : new boolean[] { true, false }) {
+            try (var fake = new Fixture()) {
+                fake.knownChat = new CompletableFuture<>();
+                fake.host.start(setup);
+                fake.started.complete(new Started(permit, LINE));
+                check(fake.offeredPermit == permit && fake.attached == null, "an offer confirmed a chat");
+                var raw = attachment(LINE.reference());
+                var claimed = new Work(raw.command(), raw.claim(), permit, raw.active());
+                var reply = fake.recipient.run(claimed);
+                check(!reply.isDone() && fake.attached == null, "trusted chat bypassed owner confirmation");
+                if (!remainsVisible) {
+                    fake.visible = false;
+                    fake.host.pause(Pause.BACKGROUND);
+                }
+                fake.knownChat.complete(true);
+                if (remainsVisible) {
+                    check("done".equals(reply.join().status()) && fake.attached == claimed,
+                            "the owner-confirmed null-session ATTACH did not bind its WATCH permit");
+                    check("refused".equals(fake.recipient.run(claimed).join().status()), "ATTACH replay");
+                } else {
+                    check("refused".equals(reply.join().status()) && fake.attached == null && !fake.connected,
+                            "confirmation after visibility loss revived a released lease");
+                }
+            }
         }
     }
 
@@ -766,6 +797,9 @@ public final class BrowserSessionHostTest {
     private static final class Fixture implements Gateway, Surface, AutoCloseable {
         final CompletableFuture<Started> started = new CompletableFuture<>();
         CompletableFuture<Started> resumeReply = CompletableFuture.completedFuture(STARTED);
+        CompletableFuture<Boolean> knownChat;
+        Permit offeredPermit;
+        Work attached;
         final CompletableFuture<Outcome> kitWork = new CompletableFuture<>();
         final FakeClock clock = new FakeClock();
         Runnable expire;
@@ -774,6 +808,9 @@ public final class BrowserSessionHostTest {
                 kitStarted = true;
                 return kitWork;
             }
+            @Override public void offered(Permit permit, Attach line) { offeredPermit = permit; }
+            @Override public CompletableFuture<Boolean> confirmKnownAttach(Work work) { return knownChat; }
+            @Override public void attachAccepted(Work work) { attached = work; }
             @Override public void pause() { kitStopped = true; }
             @Override public void end() { kitStopped = true; kitEnded = true; }
         }, new ApprovalStore(clock), clock, Runnable::run, (delay, task) -> {

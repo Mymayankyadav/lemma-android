@@ -32,6 +32,7 @@ import java.util.concurrent.FutureTask
 object CompanionHostInstrumentation {
     @JvmStatic fun run(instrumentation: Instrumentation) {
         io.github.mymayankyadav.lemma.browser.features.CompanionWireChecks.run()
+        io.github.mymayankyadav.lemma.browser.features.CompanionLiveChecks.run()
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
             val address = "http://127.0.0.1:${server.localPort}/a26-companion"
             Thread({

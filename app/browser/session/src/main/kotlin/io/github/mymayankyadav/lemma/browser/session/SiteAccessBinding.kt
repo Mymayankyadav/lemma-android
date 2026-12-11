@@ -151,8 +151,8 @@ object SiteAccessBinding {
 
     /** Off-main admission for explicit owner capture. Never borrow a guarded session or its temporary grants. */
     internal fun companionRead(core: CoreAccess, gateway: AndroidLifeGateway, connection: Connection,
-                               session: UUID, origins: Set<Origin>): BooleanSupplier =
-        checkNotNull(accounts[connection]).companionRead(core, gateway, session, origins)
+                               session: UUID, origins: Set<Origin>, watch: InstalledBrowserGateway.BrowserBinding? = null): BooleanSupplier =
+        checkNotNull(accounts[connection]).companionRead(core, gateway, session, origins, watch)
 
     internal interface InstalledRules {
         fun blockSite(origin: String)
@@ -327,8 +327,15 @@ object SiteAccessBinding {
         }
 
         fun companionRead(core: CoreAccess, gateway: AndroidLifeGateway, session: UUID,
-                          origins: Set<Origin>): BooleanSupplier {
-            check(origins.isNotEmpty() && current() && window.get() == null)
+                          origins: Set<Origin>, watch: InstalledBrowserGateway.BrowserBinding? = null): BooleanSupplier {
+            val windowSession = watch?.permit?.session()
+            fun ownsWindow(): Boolean {
+                val installed = window.get()
+                if (watch == null) return installed == null
+                return installed != null && !installed.obscuresPage() && watch.gateway === gateway && watch.connection === connection &&
+                    CompanionGrantReads.watchWindow(session, watch.permit, installed, watch.policy.siteAccess, watch.commandsActive())
+            }
+            check(origins.isNotEmpty() && current() && ownsWindow() && history.get() == null)
             val enrollment = pin
             val engine = engine(pin = enrollment)
             val verifier = checkNotNull(rules)
@@ -353,12 +360,13 @@ object SiteAccessBinding {
             }
             // Core advances revision on membership edits. Refuse a site or group change during grant reads.
             val fresh = gateway.rules(connection)
-            CompanionGrantReads.requireSamePolicy(initial.policy(), fresh.policy())
+            check(ownsWindow() && history.get() == null)
+            CompanionGrantReads.requireSamePolicy(initial.policy(), fresh.policy(), windowSession)
             val (policy, observation) = synchronized(rulePersistence.transactionLock()) {
-                BrowserRuleSnapshot.importPolicy(fresh, null, defaults.revision, permanentRules, before) to permanentRules.observe()
+                BrowserRuleSnapshot.importPolicy(fresh, windowSession, defaults.revision, permanentRules, before) to permanentRules.observe()
             }
             return BooleanSupplier {
-                if (!current() || pin !== enrollment || window.get() != null || history.get() != null ||
+                if (!current() || pin !== enrollment || !ownsWindow() || history.get() != null ||
                     permanentRules.observe() !== observation) return@BooleanSupplier false
                 val grants = settings.snapshot(null)
                 proofs.all { (origin, proof) ->
@@ -366,6 +374,11 @@ object SiteAccessBinding {
                         proof != null && (proof !in grants.grants() || proof.statement().grantId() in grants.revokedGrantIds())) {
                         return@all false
                     }
+                    // An attached Watch can tighten an upload's READ. Session choices and temporary grants
+                    // cannot supply an allowance missing from the permanent Personal source decision below.
+                    if (windowSession != null && policy.scoped(origin.value, StoredAction.READ, true)?.let {
+                            it != StoredDecision.ALLOW && it != StoredDecision.SESSION_ONLY
+                        } == true) return@all false
                     val request = RuleRequest(owner.toString(), phone.toString(), session.toString(), policy.revision(),
                         origin, ActionClass.READ, Preset.STANDARD)
                     val site = policy.scoped(origin.value, StoredAction.READ, false)?.let { stored ->
