@@ -56,6 +56,10 @@ jobs:
       - name: Walk the app
         shell: bash
         run: |
+          # The build's Gradle and Kotlin daemons hold gigabytes; stop them so the emulator is not killed for memory.
+          pkill -f GradleDaemon || true
+          pkill -f KotlinCompileDaemon || true
+          free -m
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           export ANDROID_USER_HOME="$RUNNER_TEMP/lemma-android-user"
@@ -65,7 +69,7 @@ jobs:
           # A 1080 x 2400 phone at 420 dpi, close to the Owner's POCO.
           printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             --name lemma-phone-walk --package 'system-images;android-36;google_apis;x86_64' --device pixel_7 --path "$avd"
-          printf 'hw.ramSize=4096\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+          printf 'hw.ramSize=3072\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
           emulator="$ANDROID_HOME/emulator/emulator"
           adb="$ANDROID_HOME/platform-tools/adb"
           serial=emulator-5554
@@ -74,7 +78,13 @@ jobs:
           "$emulator" -avd lemma-phone-walk -port 5554 \
             -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$emulator_log" 2>&1 &
           emulator_pid=$!
-          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          mkdir -p build/phone-walk
+          keep_logs() {
+            tail -n 300 "$emulator_log" > build/phone-walk/emulator.log 2>/dev/null || true
+            { free -m; sudo dmesg | grep -iE 'out of memory|killed process' | tail -n 20; } > build/phone-walk/host.txt 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+          }
+          trap keep_logs EXIT
           boot_deadline=$((SECONDS + 420))
           until [[ $(timeout 5 "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
             if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then

@@ -20,6 +20,7 @@ const adbPath = join(sdk, 'platform-tools', 'adb');
 const report = {apk, startedAt: new Date().toISOString(), launchers: [], steps: []};
 let shotCount = 0;
 let current = 'setup';
+let emulatorGone = false;
 
 function adb(args, {binary = false, timeout = 120_000} = {}) {
   return execFileSync(adbPath, ['-s', serial, ...args],
@@ -184,6 +185,15 @@ async function step(name, action) {
   const entry = {step: name, ok: true, notes: [], shots: []};
   report.steps.push(entry);
   console.log(`== ${name}`);
+  if (!emulatorGone) {
+    try { adb(['get-state'], {timeout: 15_000}); } catch { emulatorGone = true; }
+  }
+  if (emulatorGone) {
+    entry.ok = false;
+    entry.error = 'skipped: the emulator is gone (see emulator.log and host.txt)';
+    console.log(`   ${entry.error}`);
+    return;
+  }
   try {
     const note = await action(entry);
     if (note) entry.notes.push(note);
@@ -216,15 +226,23 @@ await step('launcher-icons', async entry => {
   entry.notes.push(`${activities.length} launcher entries from one install: ${activities.join(', ')}`);
   key(3);
   await delay(1_500);
-  sh('input', 'swipe', '540', '2000', '540', '500', '300');
+  sh('input', 'swipe', '540', '1900', '540', '300', '700');
   await delay(2_000);
   await shot('launcher-all-apps', 'the launcher\'s app list after installing the Canary');
   key(3);
 });
 
-await step('first-launch', async () => {
+await step('first-launch', async entry => {
   await launchMain();
   await shot('first-launch', 'first launch, Beta testing as installed');
+  // A fresh install opens the native Welcome sheet; continue past it as the Owner would.
+  const welcome = findLabel(dump(), 'Continue');
+  if (welcome) {
+    tapBox(welcome.box);
+    entry.notes.push('tapped Continue on the Welcome sheet');
+    await delay(4_000);
+    await shot('after-welcome', 'after Continue on the Welcome sheet');
+  }
 });
 
 await step('beta-testing-on', async () => {
