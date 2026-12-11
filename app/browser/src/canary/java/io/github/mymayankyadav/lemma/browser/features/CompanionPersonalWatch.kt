@@ -38,6 +38,7 @@ internal class CompanionPersonalWatch(
     private val revokeSend: () -> Unit,
 ) {
     private class Offer(val group: String, val page: Pair<String, String>, val owner: UUID, val auth: UUID) {
+        val fence = CompanionWatchFence(page)
         val code = CompletableFuture<CompanionAttachOffer>()
         val confirmed = CompletableFuture<CompanionAttachment>()
         var session: BrowserBinding? = null
@@ -46,6 +47,8 @@ internal class CompanionPersonalWatch(
         var confirmationDeadline: Instant? = null
         var probe: CompanionRequest? = null
         var attachment: CompanionAttachment? = null
+        var viewWork: Work? = null
+        var viewTimedOut = false
     }
 
     val delivery = CompanionLiveDelivery()
@@ -55,11 +58,11 @@ internal class CompanionPersonalWatch(
         override fun run() {
             val started = offer ?: return
             val binding = started.session
-            val expired = started.confirmationDeadline?.let { started.attachment == null && !Instant.now().isBefore(it) }
-                ?: (started.line?.let { !Instant.now().isBefore(it.expires()) } == true)
-            val lostPage = if (started.grant != null || visible()) !sameTab(started) else false
-            if (expired || lostPage || core.current(started.owner, started.auth) == null ||
-                binding != null && (!gateway.current(binding.connection) || !binding.window.approval().current())) {
+            val deadline = started.attachment?.expiresAt ?: started.confirmationDeadline ?: started.line?.expires()
+            val authorized = core.current(started.owner, started.auth) != null &&
+                (binding == null || gateway.current(binding.connection) && binding.window.approval().current())
+            if (!started.fence.current(activity.companionPage(context), visible(), authorized, started.grant != null,
+                    started.attachment != null, deadline, Instant.now())) {
                 activity.endCompanionWatch(this@CompanionPersonalWatch)
                 return
             }
@@ -88,16 +91,15 @@ internal class CompanionPersonalWatch(
     }
 
     private fun sameTab(started: Offer): Boolean =
-        visible() && activity.companionPage(context)?.let {
-            if (started.attachment == null) it == started.page else it.first == started.page.first
-        } == true
+        visible() && started.fence.sameTab(activity.companionPage(context), started.attachment != null)
 
     private fun permitted(origin: Origin): Boolean {
         val started = offer ?: return false
         val binding = started.session ?: return false
         val state = started.attachment ?: return false
         val page = activity.companionPage(context) ?: return false
-        return visible() && page.first == started.page.first && origin(page.second) == origin &&
+        return !started.viewTimedOut && started.viewWork?.active()?.asBoolean != false &&
+            visible() && page.first == started.page.first && origin(page.second) == origin &&
             Instant.now().isBefore(state.expiresAt) && gateway.current(binding.connection) &&
             binding.window.approval().current() && binding.policy.permitsRead(origin)
     }
@@ -134,8 +136,7 @@ internal class CompanionPersonalWatch(
     fun mayAttach(work: Work): Boolean {
         val started = offer ?: return false
         val binding = started.session ?: return false
-        return started.grant == null && work.command().kind() == Kind.ATTACH && work.command().grant() != null &&
-            binding.permit == work.permit() && work.command().session() == binding.permit.session() &&
+        return started.grant == null && CompanionWatchFence.attachWork(binding.permit, work) &&
             sameTab(started) && gateway.current(binding.connection) && binding.window.approval().current()
     }
 
@@ -160,7 +161,7 @@ internal class CompanionPersonalWatch(
             if (offer !== started || started.probe !== request) return@post
             started.probe = null
             val version = authority?.attachmentVersion ?: return@post
-            if (!sameTab(started) || !gateway.current(binding.connection) || !binding.window.approval().current() ||
+            if (!Instant.now().isBefore(started.confirmationDeadline) || !sameTab(started) || !gateway.current(binding.connection) || !binding.window.approval().current() ||
                 authority.generation != binding.permit.epoch() || !Instant.now().isBefore(binding.permit.ends())) {
                 activity.endCompanionWatch(this)
                 return@post
@@ -218,15 +219,24 @@ internal class CompanionPersonalWatch(
         }
         if (work.command().kind() != Kind.ACT) return CompletableFuture.completedFuture(Outcome.refused("unsupported"))
         return started.confirmed.thenCompose {
+            // While a Kit effect is outstanding, its own last-moment policy check must see
+            // the same gateway command fence as the dispatcher.
+            started.viewWork = work
+            val deadline = work.command().expires().minusMillis(500)
             delivery.execute(work.claim().args().getJSONArray("steps"), {
                 val origin = activity.companionPage(context)?.second?.let(::origin)
-                offer === started && work.active().asBoolean && origin != null && permitted(origin)
+                offer === started && Instant.now().isBefore(deadline) && origin != null && permitted(origin)
             }, { phase, applied -> binding.policy.recordWatch(phase, 1, applied) }, { timeout ->
-                // Leave time for the existing gateway to sign and upload the terminal prefix.
-                val remaining = Duration.between(Instant.now(), work.command().expires()).toMillis()
-                main.postDelayed(timeout, (remaining - 500).coerceAtLeast(0))
-                AutoCloseable { main.removeCallbacks(timeout) }
-            })
+                val expire = Runnable {
+                    // A late Kit callback cannot run a page effect after reporting the missing result.
+                    started.viewTimedOut = true
+                    timeout.run()
+                    // Leave the gateway its signing window. The Kit policy is already closed.
+                    main.postDelayed({ if (offer === started) activity.endCompanionWatch(this) }, 500)
+                }
+                main.postDelayed(expire, Duration.between(Instant.now(), deadline).toMillis().coerceAtLeast(0))
+                AutoCloseable { main.removeCallbacks(expire) }
+            }).whenComplete { _, _ -> if (started.viewWork === work) started.viewWork = null }
         }
     }
 

@@ -43,6 +43,9 @@ internal class CompanionLiveDelivery {
         observer?.invoke(CompanionEvent.Attachment(previousGroup, null, previous))
     }
 
+    private fun refusedViewStep() = Outcome("refused", JSONObject().put("kind", "steps").put("results",
+        JSONArray().put(JSONObject().put("step_index", 0).put("outcome", "refused"))))
+
     fun execute(steps: JSONArray, live: () -> Boolean, audit: (String, Boolean) -> Unit,
                 scheduleExpiry: (Runnable) -> AutoCloseable): CompletableFuture<Outcome> {
         val sink = observer
@@ -50,7 +53,7 @@ internal class CompanionLiveDelivery {
         val route = group
         val tabId = tab
         if (sink == null || bound == null || route == null || tabId == null || cancelBatch != null ||
-            steps.length() !in 1..5) return CompletableFuture.completedFuture(Outcome.refused("owner_required"))
+            steps.length() !in 1..5) return CompletableFuture.completedFuture(refusedViewStep())
         val answer = CompletableFuture<Outcome>()
         val rows = JSONArray()
         fun finish(status: String) {
