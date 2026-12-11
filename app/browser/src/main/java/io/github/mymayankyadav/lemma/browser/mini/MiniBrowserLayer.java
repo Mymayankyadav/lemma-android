@@ -241,6 +241,22 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         return false;
     }
 
+    /**
+     * lemma-android #46: Back minimises a floating or docked mini browser to its bubble before the app handles
+     * Back, the same as Escape on a keyboard. Returns false when there is no window to minimise.
+     */
+    public boolean handleBack() {
+        if (closed || !backMinimises(snapshot, hostState.isResumed(), hostState.isLocked(),
+                hostState.isPictureInPicture())) return false;
+        long now = android.os.SystemClock.uptimeMillis();
+        return kit.handleKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE, 0));
+    }
+
+    static boolean backMinimises(MiniBrowserKit.Snapshot snapshot, boolean resumed, boolean locked, boolean pip) {
+        return resumed && !locked && !pip && snapshot != null && !snapshot.closed()
+                && snapshot.mode() != MiniBrowserKit.Mode.BUBBLE && snapshot.mode() != MiniBrowserKit.Mode.FULL;
+    }
+
     private void onOwnerInput() {
         if (kit == null || closed) return;
         if (options == null && pendingAction != null && isWatchAction(pendingAction.action())) cancelPendingAction();
