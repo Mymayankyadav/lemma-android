@@ -81,6 +81,42 @@ final class SiteAccessAuditInstrumentationChecks {
         } finally {
             context.deleteDatabase(database);
         }
+        verifyProvenanceHistory(context, owner, phone);
+    }
+
+    private static void verifyProvenanceHistory(Context context, String owner, String phone) {
+        ProvenanceAudit retired;
+        String database;
+        try (var audit = new AndroidSiteAccessAudit(context, owner, phone)) {
+            database = audit.getDatabaseName();
+            retired = audit.provenanceWriter(() -> true);
+            retired.record(false, "first-read", "GET", "https://catalogue.fixture.invalid/photo.jpg?secret=1");
+            retired.record(false, "lens-upload", "POST", "https://lens.google.com/upload");
+        }
+        String newDatabase;
+        try (var replacement = new AndroidSiteAccessAudit(context, UUID.randomUUID().toString(), phone)) {
+            newDatabase = replacement.getDatabaseName();
+            for (int attempt = 0; attempt < 2; attempt++)
+                retired.record(true, "staged-denial", null, "https://publisher.fixture.invalid/page#fragment");
+            check(replacement.historyRows(100, 0).isEmpty(), "A denial escaped its retired account");
+        }
+        try (var restored = new AndroidSiteAccessAudit(context, owner, phone)) {
+            var history = restored.historyRows(100, 0);
+            check(history.size() == 3 && restored.pendingRows(100).isEmpty(),
+                    "Retried provenance delivery duplicated a row or reached the A20 outbox");
+            check(history.get(0).row().event() == SiteAccessCoordinator.Event.PROVENANCE_DENIED
+                            && "https://publisher.fixture.invalid".equals(history.get(0).row().origin()),
+                    "Retired denial lost its redacted provenance");
+            check(history.get(1).row().event() == SiteAccessCoordinator.Event.PROVENANCE_UPLOAD
+                            && "https://lens.google.com".equals(history.get(1).row().origin()),
+                    "Upload did not reach owner-visible history");
+            check(history.get(2).row().event() == SiteAccessCoordinator.Event.PROVENANCE_READ
+                            && "https://catalogue.fixture.invalid".equals(history.get(2).row().origin()),
+                    "Read did not reach owner-visible history");
+        } finally {
+            context.deleteDatabase(database);
+            context.deleteDatabase(newDatabase);
+        }
     }
 
     private static SiteAccessCoordinator.AuditRow row(SiteAccessCoordinator.Event event, String session,
