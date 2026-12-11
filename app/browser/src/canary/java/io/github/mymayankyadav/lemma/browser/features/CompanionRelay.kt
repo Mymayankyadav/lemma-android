@@ -10,6 +10,8 @@ import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.CoreAccess
 import io.github.mymayankyadav.lemma.gateway.keys.CompanionUploadSigner
 import org.json.JSONObject
+import org.lemma.browser.agent.watch.WatchAudit
+import org.lemma.browser.agent.watch.WatchPolicy
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.shell.companion.CompanionAttachOffer
 import org.lemma.browser.shell.companion.CompanionAttachment
@@ -30,7 +32,7 @@ internal class CompanionRelay private constructor(
     private val core: CoreAccess,
 ) : CompanionTransport {
     private data class Gesture(val group: String, val page: Pair<String, String>, val owner: UUID,
-        val authSession: UUID, val intent: BooleanSupplier)
+        val authSession: UUID, val intent: BooleanSupplier, val attachment: CompanionAttachment?)
 
     private data class Send(val gesture: Gesture, val connection: AndroidLifeGateway.Connection,
         val authority: CompanionSendAuthority, val captures: MutableMap<UUID, Set<Origin>> = mutableMapOf())
@@ -45,34 +47,36 @@ internal class CompanionRelay private constructor(
     private var reservation: Reservation? = null
     private var cancelPending: (() -> Unit)? = null
 
+    private val watch = CompanionPersonalWatch(activity, context, gateway, core, io, { observed && visible }, ::invalidate)
+    val watchPolicy: WatchPolicy get() = watch.policy
+    val watchAudit: WatchAudit get() = watch.audit
+
     override fun observe(receive: (CompanionEvent) -> Unit): AutoCloseable {
         check(!observed && !io.isShutdown)
         observed = true
-        // There is no confirmed attachment to replay on a Personal shell at this Kit/gateway revision.
+        watch.delivery.observe(receive)
         return AutoCloseable {
-            observed = false
+            activity.endCompanionWatch(watch)
             ownerVisibility(false)
+            watch.delivery.unobserve()
+            observed = false
             io.shutdownNow()
         }
     }
 
     override fun ownerVisibility(visible: Boolean) {
         this.visible = visible
-        if (!visible) invalidate()
-    }
-
-    override fun offerAttachCode(group: String): CompletableFuture<CompanionAttachOffer> =
-        failed(IllegalStateException("Live Companion requires an updated phone relay"))
-
-    override fun stop(group: String, attachment: CompanionAttachment) {
-        val current = send ?: return
-        if (current.gesture.group != group || current.authority.sessionId != attachment.sessionId ||
-            current.authority.attachmentVersion != attachment.version) return
-        invalidate()
-        if (gateway.stopLocal(current.connection)) {
-            CompletableFuture.runAsync { gateway.notifyCoreOfStop(current.connection) }
+        if (!visible) {
+            watch.hidden()
+            invalidate()
         }
     }
+
+    override fun offerAttachCode(group: String): CompletableFuture<CompanionAttachOffer> = try {
+        watch.start(group)
+    } catch (failure: Exception) { failed(failure) }
+
+    override fun stop(group: String, attachment: CompanionAttachment) = watch.stop(group, attachment)
 
     private fun invalidate() {
         reservation = null
@@ -81,17 +85,19 @@ internal class CompanionRelay private constructor(
     }
 
     override fun sendAuthority(group: String, attachment: CompanionAttachment?): CompletableFuture<CompanionSendAuthority> {
-        if (attachment != null) return failed(IllegalStateException("No confirmed Personal attachment"))
+        if (attachment != null && !watch.matches(group, attachment)) {
+            return failed(IllegalStateException("No confirmed Personal attachment"))
+        }
         return try {
             val page = checkNotNull(activity.companionPage(context))
             check(visible && observed && cancelPending == null)
             val identity = checkNotNull(core.current())
             // Capture the account-wide Stop fence on the owner gesture before queueing enrollment or I/O.
-            val gesture = Gesture(group, page, identity.owner(), identity.sessionId(), gateway.beginOwnerIntent())
-            val session = reservation?.takeIf { it.gesture.group == group && it.gesture.page == page &&
+            val gesture = Gesture(group, page, identity.owner(), identity.sessionId(), gateway.beginOwnerIntent(), attachment)
+            val session = attachment?.sessionId ?: reservation?.takeIf { it.gesture.group == group && it.gesture.page == page &&
                 it.gesture.owner == gesture.owner && it.gesture.authSession == gesture.authSession &&
                 it.gesture.intent.asBoolean }?.session ?: UUID.randomUUID()
-            reservation = Reservation(gesture, session)
+            reservation = if (attachment == null) Reservation(gesture, session) else null
             send = null
             submit(gesture) { request ->
                 val connection = gateway.connect()
@@ -100,7 +106,7 @@ internal class CompanionRelay private constructor(
                 val authority = request.authority(core, gesture.owner, gesture.authSession, session, device) {
                     allowed(gesture, connection, request)
                 }
-                check(authority.attachmentVersion == null)
+                check(authority.attachmentVersion == attachment?.version)
                 Send(gesture, connection, authority)
             }.thenApply { frozen -> send = frozen; frozen.authority }
         } catch (failure: Exception) {
@@ -114,7 +120,9 @@ internal class CompanionRelay private constructor(
     }
 
     override fun ownerMessage(sessionId: UUID, eventId: UUID, eventJson: String): CompletableFuture<Unit> {
-        val current = send?.takeIf { it.authority.sessionId == sessionId && it.authority.attachmentVersion != null }
+        val current = send?.takeIf { it.authority.sessionId == sessionId && it.gesture.attachment?.let { state ->
+            watch.matches(it.gesture.group, state)
+        } == true }
             ?: return failed(IllegalStateException("No confirmed Personal attachment"))
         return try {
             val exact = CompanionUploadWire.ownerMessage(current.authority, eventId, eventJson)
@@ -164,14 +172,16 @@ internal class CompanionRelay private constructor(
     private fun allowed(gesture: Gesture, connection: AndroidLifeGateway.Connection, request: CompanionRequest): Boolean {
         if (!request.current || !gesture.intent.asBoolean || !gateway.current(connection)) return false
         // UI state belongs to the Activity thread. Never read the view tree from the network worker.
-        val visiblePage = FutureTask { visible && observed && activity.companionPage(context) == gesture.page }
+        val visiblePage = FutureTask { currentPage(gesture) }
         main.post(visiblePage)
         return runCatching { visiblePage.get(800, TimeUnit.MILLISECONDS) }.getOrDefault(false) && request.current
     }
 
+    private fun currentPage(gesture: Gesture) = visible && observed && activity.companionPage(context) == gesture.page &&
+        (gesture.attachment == null || watch.matches(gesture.group, gesture.attachment))
+
     private fun <T> submit(gesture: Gesture, work: (CompanionRequest) -> T): CompletableFuture<T> {
-        if (Looper.myLooper() != main.looper || cancelPending != null || !observed || !visible ||
-            activity.companionPage(context) != gesture.page || !gesture.intent.asBoolean) {
+        if (Looper.myLooper() != main.looper || cancelPending != null || !currentPage(gesture) || !gesture.intent.asBoolean) {
             return failed(IllegalStateException("The owner Send is no longer active"))
         }
         val result = CompletableFuture<T>()
@@ -186,7 +196,7 @@ internal class CompanionRelay private constructor(
         val watch = object : Runnable {
             override fun run() {
                 if (!request.current || result.isDone) return
-                if (!visible || !observed || activity.companionPage(context) != gesture.page || !gesture.intent.asBoolean) cancel()
+                if (!currentPage(gesture) || !gesture.intent.asBoolean) cancel()
                 else main.postDelayed(this, 200)
             }
         }
@@ -196,7 +206,7 @@ internal class CompanionRelay private constructor(
             main.post {
                 main.removeCallbacks(watch)
                 if (!result.isDone) {
-                    if (activity.companionPage(context) != gesture.page || !request.current || !gesture.intent.asBoolean) cancel()
+                    if (!currentPage(gesture) || !request.current || !gesture.intent.asBoolean) cancel()
                     else {
                         cancelPending = null
                         value.fold(result::complete, result::completeExceptionally)
