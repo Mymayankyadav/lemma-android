@@ -188,14 +188,30 @@ async function waitForResumed(part, timeout = 300_000) {
 
 /** Continue past the native Welcome sheet a fresh install shows, as the Owner would. */
 async function passWelcome(entry) {
-  const xml = dump();
-  if (!/Welcome/.test(xml)) return;
-  const button = findLabel(xml, 'Continue');
-  if (!button) return;
-  await shot('welcome', 'the native Welcome sheet');
-  tapBox(button.box);
-  entry?.notes.push('tapped Continue on the Welcome sheet');
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const xml = dump();
+    if (!xml) { await delay(2_000); continue; }
+    if (!/text="Welcome"|content-desc="Welcome"/.test(xml)) return;
+    const button = findLabel(xml, attempt < 2 ? 'Continue' : 'Close');
+    if (!button) { await delay(2_000); continue; }
+    if (attempt === 0) await shot('welcome', 'the Welcome sheet');
+    tapBox(button.box);
+    entry?.notes.push(`tapped ${label(button)} on the Welcome sheet`);
+    await delay(3_000);
+  }
+  entry?.notes.push('the Welcome sheet did not close');
+}
+
+/** The sign-in page's "Try the example workspace" (?demo=1): demo data kept for this WebView session. */
+async function enterExample(entry) {
+  const state = await evaluate('location.search');
+  if (state === '?demo=1') return;
+  await evaluate("setTimeout(() => { location.href = 'https://localhost/lemma/?demo=1#/'; }, 50); true");
+  await delay(3_000);
+  await waitForApp(120_000);
   await delay(4_000);
+  await passWelcome(entry);
+  entry?.notes.push('entered the example workspace');
 }
 
 async function launchMain(entry) {
@@ -205,7 +221,9 @@ async function launchMain(entry) {
   await waitForApp(180_000);
   await delay(4_000);
   await passWelcome(entry);
+  if (exampleWorkspace) await enterExample(entry);
 }
+let exampleWorkspace = false;
 
 async function step(name, action) {
   current = name;
@@ -272,6 +290,33 @@ await step('beta-testing-on', async () => {
   await delay(4_000);
   await shot('today-beta-on', `Beta testing on (${state.beta}), Today`);
   return `page ${state.url}`;
+});
+
+await step('example-workspace', async entry => {
+  exampleWorkspace = true;
+  await enterExample(entry);
+  await shot('example-today', 'Today in the example workspace, Beta testing on');
+});
+
+await step('lemma-bar', async entry => {
+  // The Owner's path to the empty sheet: type an address in Today's Lemma bar and go.
+  const all = nodes(dump());
+  const bar = all.find(node => node.class === 'android.widget.EditText') ??
+    all.find(node => /search|lemma bar|ask or search/i.test(label(node)));
+  if (!bar) throw new Error('No Lemma bar on Today');
+  tapBox(bar.box);
+  entry.notes.push(`tapped the Lemma bar "${label(bar)}" at ${bar.bounds}`);
+  await delay(2_500);
+  await shot('lemma-bar-open', 'the Lemma bar after a tap');
+  await typeAndGo('goggle.com');
+  await delay(15_000);
+  await shot('lemma-bar-typo', 'after going to goggle.com from the Lemma bar');
+  key(4);
+  await delay(2_500);
+  await shot('lemma-bar-back-1', 'after Back');
+  key(4);
+  await delay(2_500);
+  await shot('lemma-bar-back-2', 'after Back x2: Today should be usable');
 });
 
 for (const tab of ['Study', 'Money', 'More', 'Today']) {
