@@ -57,6 +57,8 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private final Button stop;
     private LinearLayout setup;
     private View pageSelection;
+    private java.util.concurrent.CompletableFuture<Boolean> knownChat;
+    private Runnable companionFinished;
     private boolean resumed;
     private boolean topResumed = Build.VERSION.SDK_INT < 29;
     private boolean addedKeepOn;
@@ -174,6 +176,41 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         host.pause(Pause.TAKE_OVER);
     }
 
+    /** The Kit calls this only for the owner's Keep here gesture on a Personal tab. */
+    public boolean startCompanionWatch(Setup selection, Runnable finished) {
+        if (selection.mode() != Mode.WATCH || selection.request() != null || setup != null
+                || companionFinished != null || controls.getVisibility() != VISIBLE || !visibleAndUnlocked()
+                || !hasStartPage.getAsBoolean()) return false;
+        companionFinished = finished;
+        host.start(selection);
+        return true;
+    }
+
+    public java.util.concurrent.CompletableFuture<Boolean> confirmKnownChat() {
+        var result = new java.util.concurrent.CompletableFuture<Boolean>();
+        if (companionFinished == null || !visibleAndUnlocked() || setup != null) {
+            result.complete(false);
+        } else {
+            knownChat = result;
+            var form = setupForm("Allow this chat to watch this tab?");
+            showSetup(form, "Not now", "Allow", () -> {
+                knownChat = null;
+                dismissSetup();
+                result.complete(true);
+            });
+        }
+        return result;
+    }
+
+    private void finishCompanion() {
+        var finished = companionFinished;
+        companionFinished = null;
+        if (finished != null) {
+            dismissSetup();
+            finished.run();
+        }
+    }
+
     public void resumeSession() { host.resume(); }
 
     public void stopSession() {
@@ -231,7 +268,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         return hasWindowFocus() && foregroundForPicker();
     }
 
-    private boolean foregroundForPicker() {
+    public boolean foregroundForPicker() {
         var keyguard = activity.getSystemService(KeyguardManager.class);
         var power = activity.getSystemService(PowerManager.class);
         return !closed && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
@@ -351,6 +388,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     private void dismissSetup() {
+        var pending = knownChat;
+        knownChat = null;
+        if (pending != null) pending.complete(false);
         clearPageSelection();
         var form = setup;
         setup = null;
@@ -414,14 +454,17 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
 
     @Override public void paused(Pause reason) {
         boolean ended = reason == Pause.EXPIRED;
+        if (ended) finishCompanion();
         setState(ended ? "Session ended" : "You are driving", ended, !ended, !ended);
     }
 
     @Override public void unavailable(boolean canResume) {
+        if (!canResume) finishCompanion();
         setState("This session is unavailable", !canResume, canResume, canResume);
     }
 
     @Override public void needsUpdate(boolean canResume) {
+        if (!canResume) finishCompanion();
         setState(NEEDS_UPDATE, !canResume, canResume, canResume);
     }
 
@@ -429,7 +472,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         Toast.makeText(activity, NEEDS_UPDATE, Toast.LENGTH_SHORT).show();
     }
 
-    @Override public void idle() { setState("", true, false, false); }
+    @Override public void idle() { finishCompanion(); setState("", true, false, false); }
 
     @Override public void close() {
         if (closed) return;

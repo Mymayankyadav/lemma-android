@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.gateway;
 
+import static io.github.mymayankyadav.lemma.gateway.WireValues.integer;
 import static io.github.mymayankyadav.lemma.gateway.WireValues.put;
 
 import java.io.BufferedInputStream;
@@ -32,12 +33,14 @@ final class RealtimeSocket implements AutoCloseable {
     private final Supplier<CoreAccess.Credentials> credentials;
     private final String topic;
     private final Runnable wake;
+    private final SiteAccessLeaseClient.Channel lease;
     private final SecureRandom random = new SecureRandom();
     private final Thread worker;
     private volatile SSLSocket socket;
     private volatile boolean closed;
 
-    RealtimeSocket(Supplier<CoreAccess.Credentials> credentials, String topic, Runnable wake) {
+    RealtimeSocket(Supplier<CoreAccess.Credentials> credentials, String topic, Runnable wake, SiteAccessLeaseClient.Channel lease) {
+        this.lease = lease;
         this.credentials = credentials;
         this.topic = topic;
         this.wake = wake;
@@ -49,16 +52,18 @@ final class RealtimeSocket implements AutoCloseable {
     private void loop() {
         long retry = 500;
         while (!closed) {
+            long sessionVersion = lease == null ? 0 : lease.sessionVersion();
             CoreAccess.Credentials current = credentials.get();
             if (current == null) {
                 wake.run();
-                return;
-            }
-            try {
-                listen(current);
-                retry = 500;
-            } catch (IOException | JSONException unavailable) {
-                if (closed) return;
+                if (lease == null) return;
+            } else {
+                try {
+                    listen(current, sessionVersion);
+                    retry = 500;
+                } catch (IOException | JSONException unavailable) {
+                    if (closed) return;
+                }
             }
             try {
                 Thread.sleep(retry);
@@ -70,7 +75,7 @@ final class RealtimeSocket implements AutoCloseable {
         }
     }
 
-    private void listen(CoreAccess.Credentials current) throws IOException, JSONException {
+    private void listen(CoreAccess.Credentials current, long sessionVersion) throws IOException, JSONException {
         String host = CoreAccess.ORIGIN.getHost();
         var factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
         try (SSLSocket connected = (SSLSocket) factory.createSocket()) {
@@ -90,57 +95,90 @@ final class RealtimeSocket implements AutoCloseable {
             put(join, "access_token", current.token());
             message(output, topic, "phx_join", join, "1");
             long beat = uptime();
-            boolean joined = false;
-            boolean acknowledged = true;
-            String expectedBeat = null;
+            var subscription = new Subscription(topic, wake, lease, sessionVersion, current.expiresAtMillis());
             int sequence = 1;
-            while (!closed) {
-                long now = uptime();
-                if (!joined && now - beat > 10_000) throw new IOException("Realtime join timed out");
-                if (joined && now - beat >= HEARTBEAT_MS) {
-                    if (!acknowledged) throw new IOException("Realtime heartbeat timed out");
-                    CoreAccess.Credentials updated = credentials.get();
-                    if (updated == null || !current.token().equals(updated.token())) return;
-                    expectedBeat = Integer.toString(++sequence);
-                    message(output, "phoenix", "heartbeat", new JSONObject(), expectedBeat);
-                    acknowledged = false;
-                    beat = now;
-                    // An active window also catches up if a broadcast was lost while the socket was open.
-                    wake.run();
-                }
-                int header;
-                try {
-                    header = byteAt(input);
-                } catch (SocketTimeoutException idle) {
-                    continue;
-                }
-                Frame frame = readFrame(input, header);
-                if (frame.opcode() == 8) return;
-                if (frame.opcode() == 9) {
-                    frame(output, 10, frame.bytes());
-                    continue;
-                }
-                if (frame.opcode() == 10) continue;
-                if (frame.opcode() != 1) throw new IOException("Unsupported Realtime message");
-                var event = new JSONObject(new String(frame.bytes(), StandardCharsets.UTF_8));
-                String name = event.optString("event");
-                String channel = event.optString("topic");
-                String ref = event.optString("ref");
-                JSONObject payload = event.optJSONObject("payload");
-                if ("phx_error".equals(name) || "phx_close".equals(name)) return;
-                if ("phx_reply".equals(name) && payload != null) {
-                    if (!"ok".equals(payload.optString("status"))) throw new IOException("Realtime reply refused");
-                    if (topic.equals(channel) && "1".equals(ref) && !joined) {
-                        joined = true;
+            try {
+                while (!closed) {
+                    if (lease != null && lease.sessionVersion() != sessionVersion) return;
+                    long now = uptime();
+                    if (!subscription.joined && now - beat > 10_000) throw new IOException("Realtime join timed out");
+                    if (subscription.joined && now - beat >= HEARTBEAT_MS) {
+                        if (subscription.pendingHeartbeat != null) throw new IOException("Realtime heartbeat timed out");
+                        CoreAccess.Credentials updated = credentials.get();
+                        if (updated == null || !current.token().equals(updated.token())) return;
+                        subscription.pendingHeartbeat = Integer.toString(++sequence);
+                        message(output, "phoenix", "heartbeat", new JSONObject(), subscription.pendingHeartbeat);
+                        beat = now;
+                        // An active window also catches up if a broadcast was lost while the socket was open.
                         wake.run();
                     }
-                    if ("phoenix".equals(channel) && ref.equals(expectedBeat)) acknowledged = true;
+                    int header;
+                    try {
+                        header = byteAt(input);
+                    } catch (SocketTimeoutException idle) {
+                        continue;
+                    }
+                    Frame frame = readFrame(input, header);
+                    if (frame.opcode() == 8) return;
+                    if (frame.opcode() == 9) {
+                        frame(output, 10, frame.bytes());
+                        continue;
+                    }
+                    if (frame.opcode() == 10) continue;
+                    if (frame.opcode() != 1) throw new IOException("Unsupported Realtime message");
+                    var event = new JSONObject(new String(frame.bytes(), StandardCharsets.UTF_8));
+                    if (!subscription.receive(event)) return;
                 }
-                if (joined && topic.equals(channel) && "broadcast".equals(name) && payload != null
-                        && "command_pending".equals(payload.optString("event"))) wake.run();
+            } finally {
+                if (lease != null) lease.left();
             }
         } finally {
             socket = null;
+        }
+    }
+
+    /** One private join on one physical connection. Only an acknowledged join delivers broadcasts. */
+    static final class Subscription {
+        private final String topic;
+        private final Runnable wake;
+        private final SiteAccessLeaseClient.Channel lease;
+        private final long version;
+        private final long expires;
+        private boolean joined;
+        private String pendingHeartbeat;
+
+        Subscription(String topic, Runnable wake, SiteAccessLeaseClient.Channel lease, long version, long expires) {
+            this.topic = topic;
+            this.wake = wake;
+            this.lease = lease;
+            this.version = version;
+            this.expires = expires;
+        }
+
+        boolean receive(JSONObject event) throws IOException, JSONException {
+            String name = event.optString("event");
+            String channel = event.optString("topic");
+            String ref = event.optString("ref");
+            JSONObject payload = event.optJSONObject("payload");
+            if ("phx_error".equals(name) || "phx_close".equals(name)) return false;
+            if ("phx_reply".equals(name) && payload != null) {
+                if (!"ok".equals(payload.optString("status"))) throw new IOException("Realtime reply refused");
+                if (topic.equals(channel) && "1".equals(ref) && !joined) {
+                    joined = true;
+                    if (lease != null) lease.joined(version, expires);
+                    wake.run();
+                }
+                if ("phoenix".equals(channel) && ref.equals(pendingHeartbeat)) pendingHeartbeat = null;
+            }
+            if (joined && topic.equals(channel) && "broadcast".equals(name) && payload != null) {
+                String broadcast = payload.optString("event");
+                if ("command_pending".equals(broadcast)) wake.run();
+                if (lease != null && "site_access_epoch".equals(broadcast)) {
+                    long epoch = integer(payload.getJSONObject("payload"), "epoch");
+                    if (!lease.epoch(epoch)) throw new IOException("Invalid site-access epoch");
+                }
+            }
+            return true;
         }
     }
 
@@ -250,6 +288,7 @@ final class RealtimeSocket implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        if (lease != null) lease.close();
         worker.interrupt();
         SSLSocket live = socket;
         if (live != null) {

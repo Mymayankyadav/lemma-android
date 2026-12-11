@@ -30,13 +30,16 @@ public final class CoreAccess {
         private final AppSession session;
         private final UUID owner;
         private final UUID sessionId;
+        private final long expiresAtMillis;
 
-        private Credentials(AppSession session, UUID owner, UUID sessionId) {
+        private Credentials(AppSession session, UUID owner, UUID sessionId, long expiresAtMillis) {
+            this.expiresAtMillis = expiresAtMillis;
             this.session = session;
             this.owner = owner;
             this.sessionId = sessionId;
         }
 
+        long expiresAtMillis() { return expiresAtMillis; }
         public UUID owner() { return owner; }
         public UUID sessionId() { return sessionId; }
         public String key() { return session.key(); }
@@ -80,7 +83,8 @@ public final class CoreAccess {
                     || !"authenticated".equals(text(claims, "aud")) || !"authenticated".equals(text(claims, "role"))
                     || bool(claims, "is_anonymous") || claims.has("client_id")
                     || integer(claims, "exp") <= now.getEpochSecond()) return null;
-            return new Credentials(session, owner, uuid(claims, "session_id"));
+            long expiresAt = Math.min(session.expiresAtMillis(), Instant.ofEpochSecond(integer(claims, "exp")).toEpochMilli());
+            return new Credentials(session, owner, uuid(claims, "session_id"), expiresAt);
         } catch (JSONException | RuntimeException unavailable) {
             return null;
         }

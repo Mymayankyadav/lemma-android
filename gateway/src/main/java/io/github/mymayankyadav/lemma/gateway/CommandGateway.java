@@ -852,11 +852,22 @@ public final class CommandGateway implements AutoCloseable {
         }
         if (!live(window, command)) return;
         Claimed claim = backend.claim(phone, command);
+        // An ACT row has no args until the claim RPC. Verify the entire Watch batch before dispatch.
+        boolean watchAct = permit.mode() == Mode.WATCH && command.kind() == Kind.ACT;
+        if (watchAct && claim != null && (!permit.session().equals(claim.session())
+                || claim.args() == null)) {
+            rejected.accept(Refusal.SESSION);
+            return;
+        }
         if (!matching(command, claim)) {
             rejected.accept(Refusal.CLAIM);
             return;
         }
         remember(command, used);
+        if (watchAct && !BrowserViewSteps.validArgs(claim.args())) {
+            rejected.accept(Refusal.SESSION);
+            return;
+        }
         dispatchClaim(window, command, claim, false);
     }
 
@@ -892,7 +903,7 @@ public final class CommandGateway implements AutoCloseable {
     private boolean startResult(Window window, Queued command, boolean act) {
         synchronized (lock) {
             if (!live(window, command)) return false;
-            if (act) inFlightAct = window;
+            if (act && window.permit.mode() == Mode.DRIVE) inFlightAct = window;
             return true;
         }
     }
@@ -926,6 +937,7 @@ public final class CommandGateway implements AutoCloseable {
             rejected.accept(Refusal.RESULT);
             return;
         }
+        boolean watchAct = act && window.permit.mode() == Mode.WATCH;
         if (!live(window, command)) return;
         long started = System.nanoTime();
         var work = new Work(command, claim, window.permit, () -> live(window, command));
@@ -947,7 +959,7 @@ public final class CommandGateway implements AutoCloseable {
             SignedDeviceResult.Context context = new SignedDeviceResult.Context(phone.owner(), phone.device(),
                     command.id(), command.session());
             Instant completedAt = claimedAt.plusNanos(System.nanoTime() - started);
-            if (act) {
+            if (act && !watchAct) {
                 // Keep the precise audit intact. The claim clock is a conservative lower bound:
                 // time spent receiving the claim or recovering its clock can make it lag Core.
                 Instant auditSecond = ResultWire.latestAuditSecond(outcome);
@@ -957,7 +969,11 @@ public final class CommandGateway implements AutoCloseable {
                 }
             }
             byte[] bytes = ResultWire.encode(command, outcome, completedAt);
-            boolean steps = act && ResultWire.stepReceipt(claim, bytes);
+            if (watchAct && !ResultWire.viewReceipt(claim, bytes)) {
+                rejected.accept(Refusal.RESULT);
+                return;
+            }
+            boolean steps = act && !watchAct && ResultWire.stepReceipt(claim, bytes);
             boolean fill = outcome.completedFill == work && ResultWire.fillReceipt(claim, bytes, fillVerifier);
             if (!canFinish(window, command, steps)) return;
             SignedDeviceResult signed = signer.sign(context, bytes);
@@ -1034,7 +1050,7 @@ public final class CommandGateway implements AutoCloseable {
         if (command.kind() == Kind.ATTACH ? command.session() != null : command.session() == null) {
             return Refusal.SESSION;
         }
-        if (window.permit.mode() == Mode.WATCH && (command.kind() == Kind.ACT || command.kind() == Kind.TAB)) {
+        if (window.permit.mode() == Mode.WATCH && command.kind() == Kind.TAB) {
             return Refusal.SESSION;
         }
         return null;

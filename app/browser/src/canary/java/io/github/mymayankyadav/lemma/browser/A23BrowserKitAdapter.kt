@@ -12,6 +12,7 @@ import org.lemma.browser.shell.settings.BrowserPreferences
 import org.lemma.browser.shell.settings.SearchEngine
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.lang.reflect.Method
 import java.net.HttpURLConnection
 import java.net.URI
 import javax.net.ssl.HttpsURLConnection
@@ -29,10 +30,17 @@ internal object A23BrowserKitAdapter {
 
     val hasCompanion: Boolean get() = companion != null
 
-    fun openCompanion(shell: ManualTabView, text: String?, jpeg: ByteArray?): Boolean {
+    fun interface HandoffInvocation {
+        fun invoke(method: Method, receiver: Any, arguments: Array<Any?>): Any?
+    }
+
+    fun openCompanion(shell: ManualTabView, text: String?, jpeg: ByteArray?): Boolean =
+        openCompanion(shell, text, jpeg) { method, receiver, arguments -> method.invoke(receiver, *arguments) }
+
+    fun openCompanion(shell: ManualTabView, text: String?, jpeg: ByteArray?, invocation: HandoffInvocation): Boolean {
         val entry = companion ?: return false
         val handoff = CompanionHandoff { draftText, draftImage ->
-            entry.invoke(shell, draftText, draftImage) == true
+            invocation.invoke(entry, shell, arrayOf(draftText, draftImage)) == true
         }
         return handoff.open(text, jpeg)
     }

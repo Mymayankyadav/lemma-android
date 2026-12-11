@@ -99,6 +99,15 @@ public final class BrowserSessionHost implements AutoCloseable {
     public interface Kit {
         CompletableFuture<Outcome> execute(Work work);
 
+        default void offered(Permit permit, Attach line) {}
+
+        /** A surface can require an additional owner gesture for a previously trusted chat. */
+        default CompletableFuture<Boolean> confirmKnownAttach(Work work) { return null; }
+
+        default boolean mayAttach(Work work) { return true; }
+
+        default void attachAccepted(Work work) {}
+
         default void pause() {}
 
         default void end() { pause(); }
@@ -264,6 +273,7 @@ public final class BrowserSessionHost implements AutoCloseable {
             surface.keepScreenOn(permit.mode() == Mode.DRIVE);
             if (!attachConsumed && started.attach() != null && clock.instant().isBefore(started.attach().expires())) {
                 surface.attach(started.attach());
+                kit.offered(permit, started.attach());
                 hideAttach = after(started.attach().expires(), () -> surface.attach(null));
             }
             if (pendingAttachRequest != null && mayApproveAttach(pendingAttachRequest)) {
@@ -284,7 +294,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private void attachAfterApproval(Started started, Work work, CompletableFuture<Outcome> result) {
         var pending = attachApproval;
         if (pending == null) {
-            result.complete(attach(started, work));
+            confirmAttach(started, work, result);
             return;
         }
         // Core can enqueue the command as soon as it commits the grant, before replying to the phone.
@@ -293,12 +303,35 @@ public final class BrowserSessionHost implements AutoCloseable {
             if (failure != null || grant == null || !mayRoute(started, work)) {
                 result.complete(Outcome.refused("owner_required"));
             } else {
-                result.complete(attach(started, work));
+                confirmAttach(started, work, result);
             }
         });
     }
 
-    private Outcome attach(Started started, Work work) {
+    private void confirmAttach(Started started, Work work, CompletableFuture<Outcome> result) {
+        Outcome refusal = checkAttach(started, work);
+        if (refusal != null) {
+            result.complete(refusal);
+            return;
+        }
+        var confirmation = approvedAttachGrant == null ? kit.confirmKnownAttach(work) : null;
+        if (confirmation == null) {
+            result.complete(acceptAttach(started, work));
+            return;
+        }
+        confirmation.whenComplete((accepted, failure) -> ui.execute(() -> {
+            if (result.isDone()) return;
+            if (failure != null || !Boolean.TRUE.equals(accepted) || !mayRoute(started, work)) {
+                result.complete(Outcome.refused("owner_required"));
+                return;
+            }
+            var changed = checkAttach(started, work);
+            result.complete(changed == null ? acceptAttach(started, work) : changed);
+        }));
+    }
+
+    private Outcome checkAttach(Started started, Work work) {
+        if (!kit.mayAttach(work)) return Outcome.refused("owner_required");
         Attach line = started.attach();
         var args = work.claim().args();
         if (attachConsumed || line == null || !clock.instant().isBefore(line.expires()) || args.length() != 1
@@ -306,11 +339,16 @@ public final class BrowserSessionHost implements AutoCloseable {
         if (approvedAttachGrant != null && !approvedAttachGrant.equals(work.command().grant())) {
             return Outcome.refused("denied");
         }
+        return null;
+    }
+
+    private Outcome acceptAttach(Started started, Work work) {
         attachConsumed = true;
         surface.attach(null);
         var payload = new org.json.JSONObject();
         WireValues.put(payload, "kind", "session");
         WireValues.put(payload, "session_id", started.permit().session().toString());
+        kit.attachAccepted(work);
         return Outcome.done(payload);
     }
 

@@ -14,6 +14,7 @@ import java.util.function.BooleanSupplier
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.BrowserWindow
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Window
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Lease
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit
@@ -42,6 +43,13 @@ internal class InstalledBrowserGateway(
         val policy: BrowserSessionPolicy,
     ) {
         val permit: Permit get() = window.approval().permit()
+        @Volatile private var commands: Window? = null
+
+        fun openCommands(recipient: Recipient): Window = connection.commands().open(window.approval(), recipient).also {
+            commands = it
+        }
+
+        fun commandsActive() = commands?.active() == true
 
         fun started() = Started(permit, window.attachment()?.let {
             Attach(it.code(), it.reference(), it.expires())
@@ -106,7 +114,7 @@ internal class InstalledBrowserGateway(
     override fun connect(permit: Permit, kit: Recipient): Lease {
         val current = binding(permit)
         check(current.gateway.current(current.connection))
-        val lease = current.connection.commands().open(current.window.approval(), kit)
+        val lease = current.openCommands(kit)
         running.set(current)
         try {
             current.policy.siteAccess?.attach()

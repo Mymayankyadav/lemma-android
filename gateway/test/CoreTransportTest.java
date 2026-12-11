@@ -33,6 +33,8 @@ public final class CoreTransportTest {
         onlyFirstPartyCredentialsReachCore();
         refreshAndSignOutAreBoundToTheAuthSession();
         httpRefusalsAndReplyBounds();
+        leaseRequiresFirstPartyPhoneAndExactFields();
+        privateChannelJoinDispatchesOnlyItsBroadcasts();
         productionCommandWireRoundTrip();
         ownerPhoneWritesRequireTheRealCoreContract();
         samePhoneAttachSurvivesBackgroundPause();
@@ -123,6 +125,102 @@ public final class CoreTransportTest {
         fails(() -> f.core.object(binding, "/rest/v1/life_policy", null), "invalid JSON object accepted");
         f.body = "{}";
         fails(() -> f.core.array(binding, "/rest/v1/life_policy"), "object accepted as rows");
+    }
+
+    private static void leaseRequiresFirstPartyPhoneAndExactFields() throws Exception {
+        var f = new Fixture();
+        var binding = f.core.current();
+        var revision = "a".repeat(64);
+        var defaults = "b".repeat(64);
+        String policy = "{ \"targets\" : [ ], \"sessionId\":null, \"defaultsRevision\":\"" + defaults
+                + "\", \"revision\" : \"" + revision + "\" }";
+        String groups = "[ { \"sites\": [\"https://example.org\"], \"id\":\"" + OTHER + "\" } ]";
+        String grants = "[ {\"phone_id\" : \"" + DEVICE + "\", \"user_id\":\"" + OWNER
+                + "\", \"revoked_at\" : null, \"signed_statement\": \"quoted \\\"},[\\\"\" } ]";
+        String base = """
+                {"owner":"%s", "epoch":7, "policy":%s, "phone":"%s", "issued_at":"%s",
+                 "revision":"%s", "grants":%s, "groups":%s}
+                """.formatted(OWNER, policy, DEVICE, NOW, revision, grants, groups);
+        f.body = base;
+        var reply = SiteAccessLeaseReply.fetch(f.core, binding, DEVICE, defaults, 10);
+        check(reply.epoch() == 7 && reply.owner().equals(OWNER) && reply.phone().equals(DEVICE)
+                && reply.revision().equals(revision) && reply.fetchedElapsedMs() == 10
+                && reply.policyJson().equals(policy) && reply.groupsJson().equals(groups)
+                && reply.grantsJson().equals(grants), "lease lost its binding or original JSON slices");
+        var request = requestJson(f.last());
+        check(f.last().getURL().getPath().equals("/rest/v1/rpc/life_site_access_lease")
+                && "POST".equals(f.last().getRequestMethod()) && request.length() == 2
+                && request.getString("p_expected_owner").equals(OWNER.toString())
+                && request.getString("p_phone").equals(DEVICE.toString())
+                && ("Bearer " + f.session.get().token()).equals(f.last().getRequestProperty("Authorization")),
+                "lease did not use the first-party phone RPC");
+
+        for (var invalid : List.of(base.replace(OWNER.toString(), OTHER.toString()),
+                base.replace(DEVICE.toString(), OTHER.toString()), base.replace("\"epoch\":7", "\"epoch\":0"),
+                base.replace("\"epoch\":7", "\"epoch\":\"7\""), base.replace(NOW.toString(), "yesterday"),
+                base.replace("\"revision\":\"" + revision, "\"revision\":\"" + defaults),
+                base.replace(defaults, revision), base.replace("\"sites\": [\"https://example.org\"]", "\"sites\":null"),
+                base.replace("\"phone_id\" : \"" + DEVICE, "\"phone_id\" : \"" + OTHER),
+                base.replace("\"user_id\":\"" + OWNER, "\"user_id\":\"" + OTHER),
+                base.replace("\"revoked_at\" : null", "\"revoked_at\":\"now\""), base + "garbage",
+                base.replace("\"epoch\":7", "\"epoch\":5, \"epoch\":7"))) {
+            f.body = invalid;
+            fails(() -> SiteAccessLeaseReply.fetch(f.core, binding, DEVICE, defaults, 10),
+                    "malformed or unbound lease accepted");
+        }
+        f.body = base;
+        for (int status : List.of(401, 403, 404)) {
+            f.status = status;
+            fails(() -> SiteAccessLeaseReply.fetch(f.core, binding, DEVICE, defaults, 10), "lease refusal accepted");
+        }
+        f.status = 200;
+        f.onInput = () -> f.session.set(session(put(claims(), "session_id", OTHER.toString())));
+        fails(() -> SiteAccessLeaseReply.fetch(f.core, binding, DEVICE, defaults, 10), "changed auth session accepted");
+    }
+
+    private static void privateChannelJoinDispatchesOnlyItsBroadcasts() throws Exception {
+        var worker = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+        Object enrollment = new Object();
+        String topic = "realtime:life-command:" + OWNER + ":" + KEY;
+        var wakes = new AtomicInteger();
+        var epoch = new java.util.concurrent.atomic.AtomicLong(3);
+        try (var client = new SiteAccessLeaseClient(start -> new SiteAccessLease.Snapshot(
+                OWNER, DEVICE, epoch.get(), "a".repeat(64), start, "{}", "[]", "[]"), () -> 100L,
+                () -> 100L, () -> 6L, () -> enrollment, worker)) {
+            var channel = client.openChannel();
+            var subscription = new RealtimeSocket.Subscription(topic, wakes::incrementAndGet, channel, 6L, 200L);
+            JSONObject join = json("event", "phx_reply", "topic", topic, "ref", "1", "payload", json("status", "ok"));
+            var changed = json("event", "broadcast", "topic", topic,
+                    "payload", json("event", "site_access_epoch", "payload", json("epoch", 4)));
+            var command = json("event", "broadcast", "topic", topic, "payload", json("event", "command_pending"));
+            subscription.receive(command);
+            subscription.receive(changed);
+            subscription.receive(put(new JSONObject(join.toString()), "topic", topic + "-other"));
+            subscription.receive(put(new JSONObject(join.toString()), "ref", "22"));
+            check(client.current() == null && wakes.get() == 0, "wrong or unjoined channel delivered");
+            subscription.receive(join);
+            worker.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            var snapshot = client.current();
+            check(snapshot != null && snapshot.epoch() == 3 && wakes.get() == 1, "private join missed lease or wake");
+            subscription.receive(put(new JSONObject(changed.toString()), "topic", topic + "-other"));
+            subscription.receive(command);
+            check(client.current() == snapshot && wakes.get() == 2, "command wake or topic filtering changed");
+            epoch.set(4);
+            subscription.receive(changed);
+            worker.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            check(client.current().epoch() == 4 && wakes.get() == 2, "site epoch entered the command wake path");
+            var invalid = put(new JSONObject(changed.toString()), "payload", json("event", "site_access_epoch",
+                    "payload", json("epoch", "4")));
+            try {
+                subscription.receive(invalid);
+                throw new AssertionError("malformed epoch left the channel joined");
+            } catch (org.json.JSONException refused) {
+                // listen's finally reports the loss before closing this socket and starting a new join.
+                channel.left();
+            }
+            check(client.current() == null && !subscription.receive(json("event", "phx_close", "topic", topic)),
+                    "Realtime failure did not end the join");
+        }
     }
 
     private static void productionCommandWireRoundTrip() throws Exception {

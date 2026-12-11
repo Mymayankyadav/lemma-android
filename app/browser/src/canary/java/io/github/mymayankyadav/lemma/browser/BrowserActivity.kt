@@ -25,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
+import io.github.mymayankyadav.lemma.browser.features.CompanionPersonalWatch
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession
@@ -44,6 +45,7 @@ import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.lemma.browser.agent.DriveMode
 import org.lemma.browser.agent.GeckoDriveBrowser
@@ -96,6 +98,8 @@ class BrowserActivity : Activity() {
     private lateinit var fileRequests: BrowserFileRequests
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
+    private var companionWatch: CompanionPersonalWatch? = null
+    private val companionSetup = BrowserSessionHost.Setup(Mode.WATCH, null, null, "Watch this tab with Companion", "research", false)
     private var guardMode = DriveMode.STOPPED
     private var mounting: CompletableFuture<Unit>? = null
     private var openingGuard = false
@@ -132,16 +136,45 @@ class BrowserActivity : Activity() {
         page = FrameLayout(this)
         ownerLink = OwnerLinkPrompt(this)
         gateway = InstalledBrowserGateway(this, { browser?.selectedPersonalTab()?.address },
-            ::mountGuarded, ::cancelGuarded, ::pauseGuarded)
+            { binding, current ->
+                if (binding.setup !== companionSetup) mountGuarded(binding, current)
+                else {
+                    val mounted = CompletableFuture<Unit>()
+                    main.post {
+                        val watch = companionWatch
+                        if (watch == null || !current()) mounted.completeExceptionally(IllegalStateException("Watch ended"))
+                        else watch.mount(binding, current).whenComplete { value, error ->
+                            if (error == null) mounted.complete(value) else mounted.completeExceptionally(error)
+                        }
+                    }
+                    mounted
+                }
+            }, ::cancelGuarded, ::pauseGuarded)
         pane = BrowserSessionPane(this, gateway, object : BrowserSessionHost.Kit {
             override fun execute(work: Work): CompletableFuture<Outcome> {
+                companionWatch?.let { return it.execute(work) }
                 if (work.command().kind() == Kind.ACT) dismissOwnerLink()
                 return guarded?.commands?.execute(work) ?: CompletableFuture.completedFuture(Outcome.refused("offline"))
             }
 
-            override fun pause() = pauseGuarded()
+            override fun offered(permit: Permit, line: BrowserSessionHost.Attach) {
+                companionWatch?.offered(permit, line)
+            }
 
-            override fun end() = cancelGuarded()
+            override fun confirmKnownAttach(work: Work): CompletableFuture<Boolean>? =
+                companionWatch?.let { pane.confirmKnownChat() }
+
+            override fun mayAttach(work: Work): Boolean = companionWatch?.mayAttach(work) ?: true
+
+            override fun attachAccepted(work: Work) { companionWatch?.accepted(work) }
+
+            override fun pause() {
+                companionWatch?.paused() ?: pauseGuarded()
+            }
+
+            override fun end() {
+                companionWatch?.ended() ?: cancelGuarded()
+            }
         }, gateway::hasStartPage)
         accessDelivery = NotificationRequestDelivery(gateway::pendingRequest, { !destroyed && pane.visibleAndUnlocked() },
             { request, failure ->
@@ -231,6 +264,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        featureContext?.stopProvenance?.invoke()
         menuMiniWhenFocused = null
         if (::pane.isInitialized) pane.setResumed(false)
         super.onPause()
@@ -238,6 +272,7 @@ class BrowserActivity : Activity() {
 
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (!isTopResumedActivity) featureContext?.stopProvenance?.invoke()
         if (::pane.isInitialized) {
             pane.setTopResumed(isTopResumedActivity)
             if (isTopResumedActivity) {
@@ -261,7 +296,10 @@ class BrowserActivity : Activity() {
     override fun onPictureInPictureModeChanged(inPictureInPicture: Boolean, configuration: Configuration) {
         super.onPictureInPictureModeChanged(inPictureInPicture, configuration)
         if (!::pane.isInitialized) return
-        if (inPictureInPicture) pane.enteredPictureInPicture()
+        if (inPictureInPicture) {
+            featureContext?.stopProvenance?.invoke()
+            pane.enteredPictureInPicture()
+        }
         pane.visibility = if (inPictureInPicture) View.GONE else View.VISIBLE
         browser?.onPictureInPictureModeChanged(inPictureInPicture)
     }
@@ -386,6 +424,45 @@ class BrowserActivity : Activity() {
         features = BrowserFeatures.attach(context)
         featureContext = context
         context.mediaForeground?.invoke(started)
+    }
+
+    internal fun startCompanionWatch(watch: CompanionPersonalWatch): Boolean {
+        if (companionWatch != null || featureContext == null) return false
+        companionWatch = watch
+        val started = pane.startCompanionWatch(companionSetup) {
+            if (companionWatch === watch) {
+                companionWatch = null
+                watch.ended()
+            }
+        }
+        if (!started) companionWatch = null
+        return started
+    }
+
+    internal fun endCompanionWatch(watch: CompanionPersonalWatch) {
+        if (companionWatch === watch) pane.sessionEnded()
+    }
+
+    internal fun stopCompanionWatch(watch: CompanionPersonalWatch) {
+        if (companionWatch === watch) pane.stopSession()
+    }
+
+    /** Synchronous Personal-page check shared by Send admission, cancellation and reply delivery. */
+    internal fun companionPage(context: BrowserFeatureContext): Pair<String, String>? {
+        if (destroyed || isFinishing || !started || openingGuard || guarded != null || mounting != null ||
+            context !== featureContext || browser !== context.shell || features == null ||
+            personalTabs?.canDisplay == false || !pane.visibleAndUnlocked() || gateway.siteAccessObscuresPage()) return null
+        val selected = context.shell.selectedPersonalTab() ?: return null
+        if (context.shell.selectedOrdinaryTabId() != selected.id) return null
+        return selected.id to selected.address
+    }
+
+    /** Kit's own consent/progress dialog can hold focus. The underlying Personal seat must stay visible and unlocked. */
+    internal fun provenanceTab(context: BrowserFeatureContext): ManualTabView.SelectedTab? {
+        if (context !== featureContext || !started || destroyed || openingGuard || guarded != null ||
+            mounting != null || browser !== context.shell || personalTabs?.canDisplay == false ||
+            !pane.foregroundForPicker() || gateway.siteAccessObscuresPage()) return null
+        return context.shell.selectedPersonalTab()?.takeIf { it.id == context.shell.selectedOrdinaryTabId() }
     }
 
     internal fun closeFeatures() {

@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.widget.FrameLayout
 import android.widget.Toast
+import io.github.mymayankyadav.lemma.browser.features.BrowserProvenancePolicy
 import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteAccessAudit
 import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteGrantStore
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet
@@ -23,6 +24,10 @@ import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Queued
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.SiteAccessWork
+import io.github.mymayankyadav.lemma.gateway.CompanionGrantReads
+import io.github.mymayankyadav.lemma.gateway.CoreAccess
+import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action as StoredAction
+import org.lemma.browser.rules.RuleScope
 import io.github.mymayankyadav.lemma.gateway.OwnerIntentFence
 import io.github.mymayankyadav.lemma.gateway.WireValues
 import io.github.mymayankyadav.lemma.gateway.keys.AndroidSiteGrantSigner
@@ -145,6 +150,14 @@ object SiteAccessBinding {
         }
     }
 
+    /** Off-main admission for explicit owner capture. Never borrow a guarded session or its temporary grants. */
+    internal fun companionRead(core: CoreAccess, gateway: AndroidLifeGateway, connection: Connection,
+                               session: UUID, origins: Set<Origin>, watch: InstalledBrowserGateway.BrowserBinding? = null): BooleanSupplier =
+        checkNotNull(accounts[connection]).companionRead(core, gateway, session, origins, watch)
+
+    /** The settings receiver owns the only enrolled Personal account. A transition can briefly have none. */
+    internal fun personalAccount() = accounts.values.singleOrNull()
+
     internal interface InstalledRules {
         fun blockSite(origin: String)
         fun siteBlocked(origin: String): Boolean
@@ -198,23 +211,33 @@ object SiteAccessBinding {
         val audit = AndroidSiteAccessAudit(context, owner.toString(), phone.toString())
         val store = AndroidSiteGrantStore.open(context, pin, audit)
         val window = AtomicReference<Binding?>()
+        // Settings can queue a revoke before its authenticated phone command arrives. Keep its
+        // selector fenced even after a UI timeout, until this account commits the revocation.
+        private val personalRevocations = ConcurrentHashMap<UUID, Revocation>()
+        private val revocationGeneration = java.util.concurrent.atomic.AtomicLong()
+
         private val receipts = ConcurrentHashMap<UUID, RevokeReceipt>()
         private val closed = AtomicBoolean(false)
         private val history = AtomicReference<Dialog?>()
         private var receiver: AutoCloseable? = null
         private val installed = installedSites(defaults)
 
-        private val settings = run {
+        private val rulePersistence = AndroidRuleStore(context)
+        private val permanentRules = run {
             val engine = engine()
             val ruleEnrollment = RuleStore.Enrollment(pin.ownerId(), pin.phoneId(), pin.rulesKeyId(),
                 defaults.revision, pin.rulesSpki())
-            val localRules = RuleStore(ruleEnrollment, AndroidRuleStore(context), clock, { key ->
+            RuleStore(ruleEnrollment, rulePersistence, clock, { key ->
                 val origin = Origin.parse(key.target())
                 val action = ActionClass.entries.firstOrNull { it.wireName == key.action().wireName() }
                 val decision = if (origin == null || action == null) Decision.BLOCKED else engine.evaluate(
                     RuleRequest(pin.ownerId(), pin.phoneId(), "site-access-settings", defaults.revision, origin, action, Preset.STANDARD))
                 StoredDecision.values().firstOrNull { it.wireName() == decision.wireName } ?: StoredDecision.BLOCKED
             }, {})
+        }
+        private val settings = run {
+            val engine = engine()
+            val localRules = permanentRules
             val mutations = mutations(object : InstalledRules {
                 override fun blockSite(origin: String) = localRules.blockSite(origin)
                 override fun siteBlocked(origin: String) = localRules.siteBlocked(origin)
@@ -278,6 +301,27 @@ object SiteAccessBinding {
             override fun installedSiteBlocked(origin: String) = local.siteBlocked(origin)
         }
 
+        /** Worker only. Import the lease into a detached copy, never commit an old lease to AndroidRuleStore. */
+        fun personalInputs(response: AndroidLifeGateway.RulesSnapshot, enrollment: SiteGrantStore.Enrollment):
+                BrowserProvenancePolicy.Local {
+            val observation = permanentRules.observe()
+            val generation = store.generation()
+            val revocations = revocationGeneration.get()
+            val policy = BrowserRuleSnapshot.personalPolicy(response, defaults.revision, permanentRules.detached())
+            val grants = store.snapshot(null, defaults.revision, clock.instant().epochSecond)
+            return BrowserProvenancePolicy.Local(policy, grants,
+                current = { !closed.get() && pin === enrollment && window.get() == null && history.get() == null &&
+                    permanentRules.stillObserved(observation) && generation == store.generation() &&
+                    revocations == revocationGeneration.get() },
+                pending = { origin, ids -> personalRevocations.values.any {
+                    it.installedOrigin() == origin || it.grantId() in ids
+                } })
+        }
+
+        private fun fencePersonalRevoke(operation: UUID, selector: Revocation) {
+            if (personalRevocations.putIfAbsent(operation, selector) == null) revocationGeneration.incrementAndGet()
+        }
+
         fun list(): CompletableFuture<List<SiteEntry>> = CompletableFuture.supplyAsync({
             check(current())
             val active = window.get()
@@ -301,6 +345,7 @@ object SiteAccessBinding {
         fun revokeFromSettings(operation: UUID, selector: Revocation): CompletableFuture<Void> {
             check(current())
             val receipt = receipt(operation, selector)
+            fencePersonalRevoke(operation, selector)
             receipt.settingsPending = true
             transport.wake()
             // A queued delivery may have been applied before the bridge call arrived.
@@ -310,6 +355,72 @@ object SiteAccessBinding {
             main.postDelayed(timeout, SETTINGS_REPLY_MILLIS)
             reply.whenComplete { _, _ -> main.removeCallbacks(timeout) }
             return reply
+        }
+
+        fun companionRead(core: CoreAccess, gateway: AndroidLifeGateway, session: UUID,
+                          origins: Set<Origin>, watch: InstalledBrowserGateway.BrowserBinding? = null): BooleanSupplier {
+            val windowSession = watch?.permit?.session()
+            fun ownsWindow(): Boolean {
+                val installed = window.get()
+                if (watch == null) return installed == null
+                return installed != null && !installed.obscuresPage() && watch.gateway === gateway && watch.connection === connection &&
+                    CompanionGrantReads.watchWindow(session, watch.permit, installed, watch.policy.siteAccess, watch.commandsActive())
+            }
+            check(origins.isNotEmpty() && current() && ownsWindow() && history.get() == null)
+            val enrollment = pin
+            val engine = engine(pin = enrollment)
+            val verifier = checkNotNull(rules)
+            val before = permanentRules.observe()
+            val initial = gateway.rules(connection)
+            val sites = CompanionGrantReads.sites(core, connection)
+            val local = settings.snapshot(null)
+            val proofs = origins.associateWith { origin ->
+                check(verifier.requestable(engine, origin))
+                val entry = (0 until sites.length()).map(sites::getJSONObject).single { it.get("origin") == origin.value }
+                check(entry.get("status") == "active")
+                if (installed.any { it.origin() == origin.value }) {
+                    check(entry.get("source") == "installed" && entry.get("grant_id") === JSONObject.NULL)
+                    null
+                } else {
+                    check(entry.get("source") == "granted" && entry.get("duration") == "until-revoked")
+                    val proof = local.grants().single { it.statement().origin() == origin.value &&
+                        it.statement().grantId() == entry.get("grant_id") && it.statement().duration() == SiteGrant.UNTIL_REVOKED }
+                    check(CompanionGrantReads.mirrored(core, connection, proof, enrollment.rulesKeyId(), enrollment.approvalKeyId()))
+                    proof
+                }
+            }
+            // Core advances revision on membership edits. Refuse a site or group change during grant reads.
+            val fresh = gateway.rules(connection)
+            check(ownsWindow() && history.get() == null)
+            CompanionGrantReads.requireSamePolicy(initial.policy(), fresh.policy(), windowSession)
+            val (policy, observation) = synchronized(rulePersistence.transactionLock()) {
+                BrowserRuleSnapshot.importPolicy(fresh, windowSession, defaults.revision, permanentRules, before) to permanentRules.observe()
+            }
+            return BooleanSupplier {
+                if (!current() || pin !== enrollment || !ownsWindow() || history.get() != null ||
+                    permanentRules.observe() !== observation) return@BooleanSupplier false
+                val grants = settings.snapshot(null)
+                proofs.all { (origin, proof) ->
+                    if (settings.installedSiteBlocked(origin.value) || tightening(origin.value, grants.grants()) ||
+                        proof != null && (proof !in grants.grants() || proof.statement().grantId() in grants.revokedGrantIds())) {
+                        return@all false
+                    }
+                    // An attached Watch can tighten an upload's READ. Session choices and temporary grants
+                    // cannot supply an allowance missing from the permanent Personal source decision below.
+                    if (windowSession != null && policy.scoped(origin.value, StoredAction.READ, true)?.let {
+                            it != StoredDecision.ALLOW && it != StoredDecision.SESSION_ONLY
+                        } == true) return@all false
+                    val request = RuleRequest(owner.toString(), phone.toString(), session.toString(), policy.revision(),
+                        origin, ActionClass.READ, Preset.STANDARD)
+                    val site = policy.scoped(origin.value, StoredAction.READ, false)?.let { stored ->
+                        ScopedRule(request.ownerId, origin, request.action, RuleScope.SITE, null,
+                            Decision.entries.single { it.wireName == stored.wireName() })
+                    }
+                    // Only the source READ is a page operation. The Send itself is a separately signed Core upload.
+                    verifier.evaluate(engine, request, site, null, null, listOfNotNull(proof), grants.revokedGrantIds())
+                        .decision in setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+                }
+            }
         }
 
         fun tightening(origin: String, grants: List<SignedSiteGrant> = emptyList()): Boolean {
@@ -364,10 +475,12 @@ object SiteAccessBinding {
             val from = WireValues.text(args, "revoked_from")
             val source = listOf(Source.PHONE, Source.WEB, Source.IPAD).single { it.wireName == from }
             val receipt = receipt(operation, target)
+            fencePersonalRevoke(operation, target)
             val active = window.get()
             val coordinator = active?.coordinator ?: settings
             return coordinator.revokeFromCommand(operation.toString(), target, source, active?.session).thenAcceptAsync({ result ->
                 check(result.revoked())
+                personalRevocations.remove(operation, target)
                 val signed = claim.sign(::current) { completed -> SiteAccessResultEnvelope.revoke(claim.id, completed, operation) }
                 check(claim.deliver(signed, ::current)) { "Core did not accept the site access revocation" }
                 receipt.confirmed.complete(null)

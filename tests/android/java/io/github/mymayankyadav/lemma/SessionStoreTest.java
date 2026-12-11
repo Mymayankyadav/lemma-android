@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import android.content.SharedPreferences;
 import java.lang.reflect.Proxy;
@@ -10,6 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.Cipher;
@@ -36,6 +40,31 @@ public final class SessionStoreTest {
         // Separate iv/data reads would mix versions and fail real AES-GCM authentication here.
         assertEquals("fixture-owner:before-refresh", decrypt(SessionStore.readSealedSession(preferences), key));
         assertEquals("fixture-owner:after-refresh", decrypt(SessionStore.readSealedSession(preferences), key));
+    }
+
+    @Test public void liveAuthorityFencedBeforeAndThroughoutSessionReplacement() throws Exception {
+        var applying = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        SharedPreferences.Editor edit = (SharedPreferences.Editor) Proxy.newProxyInstance(
+                SharedPreferences.Editor.class.getClassLoader(), new Class<?>[]{SharedPreferences.Editor.class},
+                (proxy, method, args) -> {
+                    if (!method.getName().equals("apply")) throw new AssertionError(method.getName());
+                    applying.countDown();
+                    assertTrue(release.await(3, TimeUnit.SECONDS));
+                    return null;
+                });
+        long original = SessionStore.version();
+        var write = CompletableFuture.runAsync(() -> SessionStore.applySession(edit));
+        try {
+            assertTrue(applying.await(3, TimeUnit.SECONDS));
+            assertEquals(original + 1, SessionStore.version());
+            assertEquals(1, SessionStore.version() & 1);
+        } finally {
+            release.countDown();
+        }
+        write.get(3, TimeUnit.SECONDS);
+        assertEquals(original + 2, SessionStore.version());
+        assertEquals(0, SessionStore.version() & 1);
     }
 
     @Test public void missingOrPartialEncryptedSnapshotsRemainSignedOut() {

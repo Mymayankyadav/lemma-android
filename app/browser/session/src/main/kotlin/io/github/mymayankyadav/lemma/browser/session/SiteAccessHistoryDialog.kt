@@ -86,6 +86,9 @@ internal class SiteAccessHistoryDialog(
             Event.GRANT -> "Site access granted"
             Event.REFUSAL -> "Site access refused"
             Event.REVOCATION -> "Site access revoked"
+            Event.PROVENANCE_READ -> "Photo source read permitted"
+            Event.PROVENANCE_UPLOAD -> "Photo upload to Google Lens permitted"
+            Event.PROVENANCE_DENIED -> "Photo source lookup denied"
         }
         val time = Date(row.time().toEpochMilli())
         val details = listOfNotNull(
