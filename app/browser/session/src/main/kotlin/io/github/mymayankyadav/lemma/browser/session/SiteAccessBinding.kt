@@ -23,6 +23,10 @@ import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.Connection
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Queued
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.SiteAccessWork
+import io.github.mymayankyadav.lemma.gateway.CompanionGrantReads
+import io.github.mymayankyadav.lemma.gateway.CoreAccess
+import io.github.mymayankyadav.lemma.gateway.keys.RulesRelaxationStatement.Action as StoredAction
+import org.lemma.browser.rules.RuleScope
 import io.github.mymayankyadav.lemma.gateway.OwnerIntentFence
 import io.github.mymayankyadav.lemma.gateway.WireValues
 import io.github.mymayankyadav.lemma.gateway.keys.AndroidSiteGrantSigner
@@ -145,6 +149,11 @@ object SiteAccessBinding {
         }
     }
 
+    /** Off-main admission for explicit owner capture. Never borrow a guarded session or its temporary grants. */
+    internal fun companionRead(core: CoreAccess, gateway: AndroidLifeGateway, connection: Connection,
+                               session: UUID, origins: Set<Origin>): BooleanSupplier =
+        checkNotNull(accounts[connection]).companionRead(core, gateway, session, origins)
+
     internal interface InstalledRules {
         fun blockSite(origin: String)
         fun siteBlocked(origin: String): Boolean
@@ -204,17 +213,22 @@ object SiteAccessBinding {
         private var receiver: AutoCloseable? = null
         private val installed = installedSites(defaults)
 
-        private val settings = run {
+        private val rulePersistence = AndroidRuleStore(context)
+        private val permanentRules = run {
             val engine = engine()
             val ruleEnrollment = RuleStore.Enrollment(pin.ownerId(), pin.phoneId(), pin.rulesKeyId(),
                 defaults.revision, pin.rulesSpki())
-            val localRules = RuleStore(ruleEnrollment, AndroidRuleStore(context), clock, { key ->
+            RuleStore(ruleEnrollment, rulePersistence, clock, { key ->
                 val origin = Origin.parse(key.target())
                 val action = ActionClass.entries.firstOrNull { it.wireName == key.action().wireName() }
                 val decision = if (origin == null || action == null) Decision.BLOCKED else engine.evaluate(
                     RuleRequest(pin.ownerId(), pin.phoneId(), "site-access-settings", defaults.revision, origin, action, Preset.STANDARD))
                 StoredDecision.values().firstOrNull { it.wireName() == decision.wireName } ?: StoredDecision.BLOCKED
             }, {})
+        }
+        private val settings = run {
+            val engine = engine()
+            val localRules = permanentRules
             val mutations = mutations(object : InstalledRules {
                 override fun blockSite(origin: String) = localRules.blockSite(origin)
                 override fun siteBlocked(origin: String) = localRules.siteBlocked(origin)
@@ -310,6 +324,59 @@ object SiteAccessBinding {
             main.postDelayed(timeout, SETTINGS_REPLY_MILLIS)
             reply.whenComplete { _, _ -> main.removeCallbacks(timeout) }
             return reply
+        }
+
+        fun companionRead(core: CoreAccess, gateway: AndroidLifeGateway, session: UUID,
+                          origins: Set<Origin>): BooleanSupplier {
+            check(origins.isNotEmpty() && current() && window.get() == null)
+            val enrollment = pin
+            val engine = engine(pin = enrollment)
+            val verifier = checkNotNull(rules)
+            val before = permanentRules.observe()
+            val initial = gateway.rules(connection)
+            val sites = CompanionGrantReads.sites(core, connection)
+            val local = settings.snapshot(null)
+            val proofs = origins.associateWith { origin ->
+                check(verifier.requestable(engine, origin))
+                val entry = (0 until sites.length()).map(sites::getJSONObject).single { it.get("origin") == origin.value }
+                check(entry.get("status") == "active")
+                if (installed.any { it.origin() == origin.value }) {
+                    check(entry.get("source") == "installed" && entry.get("grant_id") === JSONObject.NULL)
+                    null
+                } else {
+                    check(entry.get("source") == "granted" && entry.get("duration") == "until-revoked")
+                    val proof = local.grants().single { it.statement().origin() == origin.value &&
+                        it.statement().grantId() == entry.get("grant_id") && it.statement().duration() == SiteGrant.UNTIL_REVOKED }
+                    check(CompanionGrantReads.mirrored(core, connection, proof, enrollment.rulesKeyId(), enrollment.approvalKeyId()))
+                    proof
+                }
+            }
+            // Core advances revision on membership edits. Refuse a site or group change during grant reads.
+            val fresh = gateway.rules(connection)
+            CompanionGrantReads.requireSamePolicy(initial.policy(), fresh.policy())
+            val (policy, observation) = synchronized(rulePersistence.transactionLock()) {
+                BrowserRuleSnapshot.importPolicy(fresh, null, defaults.revision, permanentRules, before) to permanentRules.observe()
+            }
+            return BooleanSupplier {
+                if (!current() || pin !== enrollment || window.get() != null || history.get() != null ||
+                    permanentRules.observe() !== observation) return@BooleanSupplier false
+                val grants = settings.snapshot(null)
+                proofs.all { (origin, proof) ->
+                    if (settings.installedSiteBlocked(origin.value) || tightening(origin.value, grants.grants()) ||
+                        proof != null && (proof !in grants.grants() || proof.statement().grantId() in grants.revokedGrantIds())) {
+                        return@all false
+                    }
+                    val request = RuleRequest(owner.toString(), phone.toString(), session.toString(), policy.revision(),
+                        origin, ActionClass.READ, Preset.STANDARD)
+                    val site = policy.scoped(origin.value, StoredAction.READ, false)?.let { stored ->
+                        ScopedRule(request.ownerId, origin, request.action, RuleScope.SITE, null,
+                            Decision.entries.single { it.wireName == stored.wireName() })
+                    }
+                    // Only the source READ is a page operation. The Send itself is a separately signed Core upload.
+                    verifier.evaluate(engine, request, site, null, null, listOfNotNull(proof), grants.revokedGrantIds())
+                        .decision in setOf(Decision.ALLOW, Decision.SESSION_ONLY)
+                }
+            }
         }
 
         fun tightening(origin: String, grants: List<SignedSiteGrant> = emptyList()): Boolean {

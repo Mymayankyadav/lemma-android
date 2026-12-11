@@ -31,6 +31,7 @@ import java.util.concurrent.FutureTask
 /** Exercises the installed host and a repeat mount of the same Gecko session on the device. */
 object CompanionHostInstrumentation {
     @JvmStatic fun run(instrumentation: Instrumentation) {
+        io.github.mymayankyadav.lemma.browser.features.CompanionWireChecks.run()
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
             val address = "http://127.0.0.1:${server.localPort}/a26-companion"
             Thread({

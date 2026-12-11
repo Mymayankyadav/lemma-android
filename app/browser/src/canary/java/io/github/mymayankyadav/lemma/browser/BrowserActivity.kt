@@ -388,6 +388,16 @@ class BrowserActivity : Activity() {
         context.mediaForeground?.invoke(started)
     }
 
+    /** Synchronous Personal-page check shared by Send admission, cancellation and reply delivery. */
+    internal fun companionPage(context: BrowserFeatureContext): Pair<String, String>? {
+        if (destroyed || isFinishing || !started || openingGuard || guarded != null || mounting != null ||
+            context !== featureContext || browser !== context.shell || features == null ||
+            personalTabs?.canDisplay == false || !pane.visibleAndUnlocked() || gateway.siteAccessObscuresPage()) return null
+        val selected = context.shell.selectedPersonalTab() ?: return null
+        if (context.shell.selectedOrdinaryTabId() != selected.id) return null
+        return selected.id to selected.address
+    }
+
     internal fun closeFeatures() {
         menuMiniWhenFocused = null
         fileRequests.abandon()
