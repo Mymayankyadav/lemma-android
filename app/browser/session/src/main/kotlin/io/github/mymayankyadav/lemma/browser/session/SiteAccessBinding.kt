@@ -310,7 +310,7 @@ object SiteAccessBinding {
             val policy = BrowserRuleSnapshot.personalPolicy(response, defaults.revision, permanentRules.detached())
             val grants = store.snapshot(null, defaults.revision, clock.instant().epochSecond)
             return BrowserProvenancePolicy.Local(policy, grants,
-                current = { !closed.get() && pin === enrollment && window.get() == null &&
+                current = { !closed.get() && pin === enrollment && window.get() == null && history.get() == null &&
                     permanentRules.stillObserved(observation) && generation == store.generation() &&
                     revocations == revocationGeneration.get() },
                 pending = { origin, ids -> personalRevocations.values.any {

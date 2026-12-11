@@ -89,6 +89,7 @@ internal class BrowserProvenanceMount(
     }
 
     override fun close() {
+        if (closed) return
         closed = true
         run = null
         tab = null
