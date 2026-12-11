@@ -161,6 +161,9 @@ fi
     ANDROID_KEYSTORE_FILE="$signing_file" ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
       ANDROID_KEY_ALIAS="$signing_alias" ANDROID_KEY_PASSWORD="$signing_key_password" \
       GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" ./gradlew --no-daemon "${tasks[@]}"
+  elif [[ $canary_debug == true ]]; then
+    # The canaryDebug variant exists only with the A24 device-fixture property; it adds no sources.
+    GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true "${tasks[@]}"
   else
     GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon "${tasks[@]}"
   fi
