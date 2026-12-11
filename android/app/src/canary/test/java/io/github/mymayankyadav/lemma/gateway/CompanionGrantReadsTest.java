@@ -8,6 +8,8 @@ import io.github.mymayankyadav.lemma.browser.siteaccess.SignedSiteGrant;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteGrant;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.UUID;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -26,6 +28,31 @@ public final class CompanionGrantReadsTest {
         assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(policy(), policy().put("revision", B)));
         assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(policy(), policy().put("defaultsRevision", A)));
         assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(policy(), policy().put("sessionId", "other")));
+    }
+
+    @Test public void onlyConfirmedWatchCanReadWithItsActiveSiteWindow() throws Exception {
+        UUID session = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        var expires = Instant.parse("2026-12-11T10:00:00Z");
+        var watch = new CommandGateway.Permit(CommandGateway.Mode.WATCH, session, null, null, 7, expires);
+        var drive = new CommandGateway.Permit(CommandGateway.Mode.DRIVE, session, null, null, 7, expires);
+        var binding = new Object();
+        assertTrue(CompanionGrantReads.watchWindow(session, watch, binding, binding, true));
+        assertFalse(CompanionGrantReads.watchWindow(session, watch, binding, binding, false));
+        assertFalse(CompanionGrantReads.watchWindow(session, watch, binding, new Object(), true));
+        assertFalse(CompanionGrantReads.watchWindow(session, watch, null, null, true));
+        assertFalse(CompanionGrantReads.watchWindow(other, watch, binding, binding, true));
+        assertFalse(CompanionGrantReads.watchWindow(session, drive, binding, binding, true));
+
+        var source = policy().put("sessionId", session.toString());
+        var foreign = policy().put("sessionId", other.toString());
+        CompanionGrantReads.requireSamePolicy(source, source, session);
+        assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(source, source));
+        assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(policy(), policy(), session));
+        assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(foreign, source, session));
+        assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(source, foreign, session));
+        assertThrows(IOException.class, () -> CompanionGrantReads.requireSamePolicy(source,
+                policy().put("sessionId", session.toString()).put("revision", B), session));
     }
 
     @Test public void customSourceNeedsIdenticalActiveDurableGrantAndEnrollment() throws Exception {

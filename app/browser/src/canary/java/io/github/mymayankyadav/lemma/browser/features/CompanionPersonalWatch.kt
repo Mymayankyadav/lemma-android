@@ -60,7 +60,8 @@ internal class CompanionPersonalWatch(
             val binding = started.session
             val deadline = started.attachment?.expiresAt ?: started.confirmationDeadline ?: started.line?.expires()
             val authorized = core.current(started.owner, started.auth) != null &&
-                (binding == null || gateway.current(binding.connection) && binding.window.approval().current())
+                (binding == null || gateway.current(binding.connection) && binding.window.approval().current() &&
+                    (started.grant == null || binding.commandsActive()))
             if (!started.fence.current(activity.companionPage(context), visible(), authorized, started.grant != null,
                     started.attachment != null, deadline, Instant.now())) {
                 activity.endCompanionWatch(this@CompanionPersonalWatch)
@@ -101,7 +102,7 @@ internal class CompanionPersonalWatch(
         return !started.viewTimedOut && started.viewWork?.active()?.asBoolean != false &&
             visible() && page.first == started.page.first && origin(page.second) == origin &&
             Instant.now().isBefore(state.expiresAt) && gateway.current(binding.connection) &&
-            binding.window.approval().current() && binding.policy.permitsRead(origin)
+            binding.commandsActive() && binding.policy.permitsRead(origin)
     }
 
     fun mount(binding: BrowserBinding, current: () -> Boolean): CompletableFuture<Unit> {
@@ -137,7 +138,7 @@ internal class CompanionPersonalWatch(
         val started = offer ?: return false
         val binding = started.session ?: return false
         return started.grant == null && CompanionWatchFence.attachWork(binding.permit, work) &&
-            sameTab(started) && gateway.current(binding.connection) && binding.window.approval().current()
+            sameTab(started) && gateway.current(binding.connection) && binding.commandsActive()
     }
 
     fun accepted(work: Work) {
@@ -155,13 +156,13 @@ internal class CompanionPersonalWatch(
         started.probe = request
         CompletableFuture.supplyAsync({
             request.authority(core, started.owner, started.auth, binding.permit.session(), binding.connection.keys().device()) {
-                request.current && gateway.current(binding.connection) && binding.window.approval().current()
+                request.current && gateway.current(binding.connection) && binding.commandsActive()
             }
         }, io).whenComplete { authority, _ -> main.post {
             if (offer !== started || started.probe !== request) return@post
             started.probe = null
             val version = authority?.attachmentVersion ?: return@post
-            if (!Instant.now().isBefore(started.confirmationDeadline) || !sameTab(started) || !gateway.current(binding.connection) || !binding.window.approval().current() ||
+            if (!Instant.now().isBefore(started.confirmationDeadline) || !sameTab(started) || !gateway.current(binding.connection) || !binding.commandsActive() ||
                 authority.generation != binding.permit.epoch() || !Instant.now().isBefore(binding.permit.ends())) {
                 activity.endCompanionWatch(this)
                 return@post
@@ -176,9 +177,16 @@ internal class CompanionPersonalWatch(
     fun matches(group: String, state: CompanionAttachment): Boolean {
         val started = offer ?: return false
         return delivery.matches(group, state) && sameTab(started) &&
-            started.session?.let { gateway.current(it.connection) && it.window.approval().current() } == true &&
+            started.session?.let { binding ->
+                val access = binding.policy.siteAccess
+                gateway.current(binding.connection) && binding.commandsActive() && access != null &&
+                    !access.obscuresPage() && access.session.current().asBoolean
+            } == true &&
             Instant.now().isBefore(state.expiresAt)
     }
+
+    fun bindingFor(group: String, state: CompanionAttachment): BrowserBinding? =
+        offer?.session?.takeIf { matches(group, state) }
 
     fun stop(group: String, state: CompanionAttachment) {
         if (delivery.matches(group, state)) activity.stopCompanionWatch(this)
@@ -193,7 +201,7 @@ internal class CompanionPersonalWatch(
         if (started.grant != null) {
             // BrowserSessionHost has already revoked the lease. Retire events before returning.
             ended()
-            main.post { activity.endCompanionWatch(this) }
+            main.post { if (offer == null) activity.endCompanionWatch(this) }
         }
     }
 

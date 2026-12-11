@@ -4,6 +4,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
+import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway.BrowserBinding
 import io.github.mymayankyadav.lemma.browser.session.SessionPage
 import io.github.mymayankyadav.lemma.browser.session.SiteAccessBinding
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
@@ -35,7 +36,7 @@ internal class CompanionRelay private constructor(
         val authSession: UUID, val intent: BooleanSupplier, val attachment: CompanionAttachment?)
 
     private data class Send(val gesture: Gesture, val connection: AndroidLifeGateway.Connection,
-        val authority: CompanionSendAuthority, val captures: MutableMap<UUID, Set<Origin>> = mutableMapOf())
+        val authority: CompanionSendAuthority, val watch: BrowserBinding?, val captures: MutableMap<UUID, Set<Origin>> = mutableMapOf())
 
     private data class Reservation(val gesture: Gesture, val session: UUID)
 
@@ -85,7 +86,8 @@ internal class CompanionRelay private constructor(
     }
 
     override fun sendAuthority(group: String, attachment: CompanionAttachment?): CompletableFuture<CompanionSendAuthority> {
-        if (attachment != null && !watch.matches(group, attachment)) {
+        val boundWatch = attachment?.let { watch.bindingFor(group, it) }
+        if (attachment != null && boundWatch == null) {
             return failed(IllegalStateException("No confirmed Personal attachment"))
         }
         return try {
@@ -107,7 +109,7 @@ internal class CompanionRelay private constructor(
                     allowed(gesture, connection, request)
                 }
                 check(authority.attachmentVersion == attachment?.version)
-                Send(gesture, connection, authority)
+                Send(gesture, connection, authority, boundWatch)
             }.thenApply { frozen -> send = frozen; frozen.authority }
         } catch (failure: Exception) {
             failed(failure)
@@ -156,7 +158,7 @@ internal class CompanionRelay private constructor(
             }
             fun policy(): BooleanSupplier {
                 check(allowed(current.gesture, current.connection, request))
-                return SiteAccessBinding.companionRead(core, gateway, current.connection, authority.sessionId, sources)
+                return SiteAccessBinding.companionRead(core, gateway, current.connection, authority.sessionId, sources, current.watch)
             }
             var read = policy()
             val active = { allowed(current.gesture, current.connection, request) && read.asBoolean }

@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.gateway;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SignedSiteGrant;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -20,10 +21,21 @@ public final class CompanionGrantReads {
     }
 
     public static void requireSamePolicy(JSONObject first, JSONObject last) throws JSONException, IOException {
+        requireSamePolicy(first, last, null);
+    }
+
+    /** A Personal Live Send may use only the exact A8 site-access binding installed for its confirmed Watch. */
+    public static boolean watchWindow(UUID session, CommandGateway.Permit permit, Object installed, Object offered, boolean open) {
+        return open && installed != null && installed == offered && permit.mode() == CommandGateway.Mode.WATCH
+                && permit.session().equals(session);
+    }
+
+    public static void requireSamePolicy(JSONObject first, JSONObject last, UUID watchSession) throws JSONException, IOException {
+        Object expected = watchSession == null ? JSONObject.NULL : watchSession.toString();
         String initial = WireValues.text(first, "revision");
         if (!initial.matches("[a-f0-9]{64}") || !initial.equals(WireValues.text(last, "revision"))
                 || !WireValues.text(first, "defaultsRevision").equals(WireValues.text(last, "defaultsRevision"))
-                || first.get("sessionId") != JSONObject.NULL || last.get("sessionId") != JSONObject.NULL) {
+                || !expected.equals(first.get("sessionId")) || !expected.equals(last.get("sessionId"))) {
             throw new IOException("Personal source rules changed while checking site grants");
         }
     }
