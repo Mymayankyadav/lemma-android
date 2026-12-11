@@ -95,7 +95,7 @@ async function webPage() {
   return pages.find(page => page.url.startsWith('https://localhost/lemma')) ?? pages[0];
 }
 
-async function evaluate(expression) {
+async function evaluate(expression, timeout = 8_000) {
   const page = await webPage();
   if (!page) throw new Error('No WebView page to inspect');
   const socket = new WebSocket(`ws://127.0.0.1:${devtoolsPort}${new URL(page.webSocketDebuggerUrl).pathname}`);
@@ -103,7 +103,7 @@ async function evaluate(expression) {
   let timer;
   try {
     return await new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('Timed out evaluating in the WebView')), 8_000);
+      timer = setTimeout(() => reject(new Error('Timed out evaluating in the WebView')), timeout);
       socket.addEventListener('open', () => socket.send(JSON.stringify(request)), {once: true});
       socket.addEventListener('error', () => reject(new Error('Could not connect to the WebView debugger')), {once: true});
       socket.addEventListener('message', ({data}) => {
@@ -342,6 +342,44 @@ await step('share-text-to-lemma', async () => {
   key(4);
   await delay(2_000);
 });
+
+/** Open the in-app mini browser exactly as the Lemma bar does (LemmaLife.browserPeek), signed in or not. */
+async function peek(url, mode) {
+  return evaluate(`window.Capacitor.nativePromise('LemmaLife', 'browserPeek',
+    {url: ${JSON.stringify(url)}, from: 'search', mode: ${JSON.stringify(mode)}})
+    .then(reply => JSON.stringify(reply)).catch(error => 'error: ' + error.message)`, 90_000);
+}
+
+for (const [mode, url, label] of [
+  ['float', 'https://en.wikipedia.org/wiki/Topology', 'wikipedia'],
+  ['full', 'https://www.goggle.com/', 'typo'],
+  ['dock', 'https://example.com/', 'example'],
+]) {
+  await step(`mini-browser-${mode}`, async entry => {
+    sh('am', 'force-stop', pkg);
+    await launchMain(entry);
+    entry.notes.push(`browserPeek ${mode} ${url}: ${await peek(url, mode)}`);
+    await delay(15_000);
+    await shot(`mini-${mode}-${label}`, `the in-app mini browser (${mode}) opened from search with ${url}`);
+    if (mode === 'full') {
+      try {
+        entry.notes.push(focusAddress());
+        await delay(2_000);
+        await shot('mini-full-omnibox', 'the mini browser\'s address bar');
+        await typeAndGo('hu');
+        await delay(10_000);
+        await shot('mini-full-word', 'typing a plain word in the mini browser should search');
+      } catch (error) {
+        entry.notes.push(`address bar: ${error.message}`);
+      }
+    }
+    for (let i = 1; i <= 2; i += 1) {
+      key(4);
+      await delay(2_500);
+      await shot(`mini-${mode}-back-${i}`, `after Back x${i}: the mini browser should close or step back`);
+    }
+  });
+}
 
 await step('night', async entry => {
   sh('cmd', 'uimode', 'night', 'yes');
