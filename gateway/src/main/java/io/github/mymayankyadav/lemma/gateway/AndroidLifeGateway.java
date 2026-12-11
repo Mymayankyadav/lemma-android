@@ -229,7 +229,12 @@ public final class AndroidLifeGateway {
     }
 
     /** A memory-only fence captured when a Personal provenance run starts. */
-    public BooleanSupplier provenanceStopFence() { return ownerIntents.capture(); }
+    public BooleanSupplier provenanceStopFence() {
+        var stop = ownerIntents.capture();
+        if (sessionVersion == null) return () -> false;
+        long version = sessionVersion.getAsLong();
+        return () -> (version & 1) == 0 && version == sessionVersion.getAsLong() && stop.getAsBoolean();
+    }
 
     private void attachSiteAccess(Connection connection) {
         SiteAccessInitializer initializer = siteAccessInitializer;

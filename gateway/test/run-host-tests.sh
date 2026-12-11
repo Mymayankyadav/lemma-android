@@ -14,3 +14,4 @@ test_classpath="$classes:$LEMMA_JSON_JAR:$android_jar"
 "$JAVA_HOME/bin/java" -cp "$test_classpath" io.github.mymayankyadav.lemma.gateway.CommandGatewayTest
 "$JAVA_HOME/bin/java" -cp "$test_classpath" io.github.mymayankyadav.lemma.gateway.CoreTransportTest
 "$JAVA_HOME/bin/java" -cp "$test_classpath" io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollmentTest
+"$JAVA_HOME/bin/java" -cp "$test_classpath" io.github.mymayankyadav.lemma.gateway.SiteAccessLeaseClientTest
