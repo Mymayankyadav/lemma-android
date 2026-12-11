@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "sourceRevision": "5e0c3eb290b6ce33e22e277780807cdaf5bb3d71",
+  "sourceRevision": "79bc4f896978d836526f99a9e86b18e8935fef78",
   "release": {
-    "tag": "web-2026.12.10.2",
+    "tag": "web-2026.12.11",
     "bridgeVersion": 1,
     "sha256": {
-      "lemma-web.tar.gz": "ffabd0c52146dcc66ebff97d25f0a42f57589b51fb156d053cb3af4b2252e36f",
-      "contracts.tar.gz": "872e60ccfe83599cc5eab0f44844fae37580c1d690b3e009d0446fafe07350c0",
+      "lemma-web.tar.gz": "a1c4b6eb2558a5e91f5c3379b51498498f13e2d64dd41dff2a573157741e41d1",
+      "contracts.tar.gz": "56ec9ce60c02b32a40bd2dd47f8b2a5a39ee551069748393b9aec8f63c8e3afc",
       "LemmaTokens.kt": "b4d790d53b29675291ed81908f69711c69f318149c86462912a75eb2fa38257d",
-      "provenance.json": "04d2087f764e48652ccc2466b9aadeb23e4aa46ab996c8b57ebbcacfaeefddbc"
+      "provenance.json": "16837a3c443b90d692a140fbdcb89a7aab7690c2873657473dbb21d8207cc5e0"
     }
   }
 }
