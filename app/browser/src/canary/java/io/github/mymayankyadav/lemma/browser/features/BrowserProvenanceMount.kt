@@ -49,7 +49,7 @@ internal class BrowserProvenanceMount(
         hook = BrowserProvenance.install(c.activity, c.shell, audit, actions) {
             val source = visibleTab()
             tab = source
-            val started = generation
+            val started = ++generation
             val stop = ticket
             run = if (source == null) null else rules.begin {
                 !closed && generation == started && stop.asBoolean && tab == source &&
@@ -92,6 +92,12 @@ internal class BrowserProvenanceMount(
         closed = true
         run = null
         tab = null
-        hook.close()
+        try {
+            hook.close()
+        } finally {
+            // Kit's stable GET routes retain their last policy sink. Retire both policies and
+            // keep only the account journal reachable while BF3 drains delayed denials.
+            provenanceAudit(c.activity.applicationContext, account.audit) { false }
+        }
     }
 }

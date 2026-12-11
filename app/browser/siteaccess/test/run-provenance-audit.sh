@@ -7,5 +7,5 @@ trap 'rm -rf -- "$work"' EXIT
 session="$root/app/browser/session/src/main/java"
 keys="$root/gateway/keys/src/main/java"
 java -m jdk.compiler/com.sun.tools.javac.Main -source 17 -target 17 -d "$work" \
-    -sourcepath "$session:$keys" "$here/ProvenanceAuditTest.java"
-java -cp "$work" io.github.mymayankyadav.lemma.browser.siteaccess.ProvenanceAuditTest "$work"
+    -sourcepath "$session:$keys" "$root/tests/android/canary/java/io/github/mymayankyadav/lemma/browser/siteaccess/ProvenanceAuditChecks.java"
+java -cp "$work" io.github.mymayankyadav.lemma.browser.siteaccess.ProvenanceAuditChecks "$work"

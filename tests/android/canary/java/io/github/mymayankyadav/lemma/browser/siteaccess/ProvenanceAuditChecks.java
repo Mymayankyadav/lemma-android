@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /** JVM BF3 sink tests. Python's standard SQLite driver executes the production statement on a real file. */
-public final class ProvenanceAuditTest {
+public final class ProvenanceAuditChecks {
     private static final String DRIVER = """
             import sqlite3, sys
             with sqlite3.connect(sys.argv[1]) as db:
