@@ -17,6 +17,7 @@ internal object CompanionLiveChecks {
         offerAndLeaseFences()
         orderedEventsAndReceipt()
         failureStopsSuffix()
+        missingAuditWithholdsReceipt()
         expiryAndEndFenceLateResults()
     }
 
@@ -109,6 +110,17 @@ internal object CompanionLiveChecks {
         check(row.getInt("step_index") == 1 && row.getString("outcome") == "refused" && row.getString("code") == "secure_field")
     }
 
+    private fun missingAuditWithholdsReceipt() {
+        val channel = CompanionLiveDelivery()
+        val events = mutableListOf<CompanionEvent>()
+        channel.observe { events.add(it) }
+        channel.confirmed("group", "tab", state)
+        val result = channel.execute(steps("clear_marks"), { true }, { _, _ ->
+            error("Fixture journal unavailable")
+        }, { AutoCloseable {} })
+        check(result.isCompletedExceptionally && events.size == 1)
+    }
+
     private fun expiryAndEndFenceLateResults() {
         for (reason in listOf("expiry", "stop", "policy")) {
             var permitted = true
@@ -118,7 +130,8 @@ internal object CompanionLiveChecks {
             channel.observe { events.add(it) }
             channel.confirmed("group", "tab", state)
             check(!channel.matches("other", state) && !channel.matches("group", state.copy(version = 6)))
-            val execution = channel.execute(steps("clear_marks", "say"), { permitted }, { _, _ -> },
+            val audits = mutableListOf<Pair<String, Boolean>>()
+            val execution = channel.execute(steps("clear_marks", "say"), { permitted }, { phase, applied -> audits.add(phase to applied) },
                 { task -> timeout = task; AutoCloseable {} })
             val pending = events.last() as CompanionEvent.ViewStep
             when (reason) {
@@ -131,6 +144,7 @@ internal object CompanionLiveChecks {
             val rows = result.payload().getJSONArray("results")
             check(result.status() == "refused" && rows.length() == 1 && rows.getJSONObject(0).getString("outcome") == "refused")
             check(events.none { it is CompanionEvent.Say })
+            check(audits == listOf("ATTEMPT" to false, "RESULT" to false))
             if (reason == "stop") check(!channel.matches("group", state) && events.last() == CompanionEvent.Attachment("group", null, state))
         }
     }

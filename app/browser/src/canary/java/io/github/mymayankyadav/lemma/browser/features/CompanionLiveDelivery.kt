@@ -53,7 +53,14 @@ internal class CompanionLiveDelivery {
         val route = group
         val tabId = tab
         if (sink == null || bound == null || route == null || tabId == null || cancelBatch != null ||
-            steps.length() !in 1..5) return CompletableFuture.completedFuture(refusedViewStep())
+            steps.length() !in 1..5) {
+            return try {
+                audit("RESULT", false)
+                CompletableFuture.completedFuture(refusedViewStep())
+            } catch (failure: Exception) {
+                CompletableFuture<Outcome>().apply { completeExceptionally(failure) }
+            }
+        }
         val answer = CompletableFuture<Outcome>()
         val rows = JSONArray()
         fun finish(status: String) {
@@ -61,6 +68,10 @@ internal class CompanionLiveDelivery {
         }
         fun refuse(index: Int, secure: Boolean = false) {
             if (answer.isDone || index != rows.length()) return
+            try { audit("RESULT", false) } catch (failure: Exception) {
+                answer.completeExceptionally(failure)
+                return
+            }
             rows.put(JSONObject().put("step_index", index).put("outcome", "refused").also {
                 if (secure) it.put("code", "secure_field")
             })
@@ -79,8 +90,11 @@ internal class CompanionLiveDelivery {
                 fun record(result: String) {
                     if (answer.isDone || index != rows.length()) return
                     val applied = result == "applied" && permitted()
-                    try { audit("RESULT", applied) } catch (_: Exception) { refuse(index); return }
                     if (!applied) { refuse(index, result == "refused:secure_field"); return }
+                    try { audit("RESULT", true) } catch (failure: Exception) {
+                        answer.completeExceptionally(failure)
+                        return
+                    }
                     rows.put(JSONObject().put("step_index", index).put("outcome", "applied"))
                     if (rows.length() == steps.length()) finish("done") else dispatch()
                 }
