@@ -458,12 +458,15 @@ await step('night', async entry => {
   sh('cmd', 'uimode', 'night', 'no');
 });
 
+// The Lemma Browser icon, or since lemma-android #47 the Browser shortcut in the Lemma Canary menu. Both send MAIN.
 await step('lemma-browser-icon', async entry => {
-  const entryPoint = report.launchers.find(name => !name.endsWith('.MainActivity') && !/PhoneData/i.test(name));
-  if (!entryPoint) throw new Error('No separate browser launcher entry');
+  const entryPoint = report.launchers.find(name => !name.endsWith('.MainActivity') && !/PhoneData/i.test(name))
+    ?? `${pkg}/io.github.mymayankyadav.lemma.browser.BrowserActivity`;
+  entry.notes.push(entryPoint.endsWith('.BrowserActivity') ? 'no browser icon: opened the Browser shortcut\'s target'
+    : `opened the browser icon ${entryPoint}`);
   sh('am', 'force-stop', pkg);
-  sh('am', 'start', '-n', entryPoint);
-  entry.notes.push(`in front after ${await waitForResumed(entryPoint.split('/')[1].replace(/^\./, ''))} s`);
+  sh('am', 'start', '-a', 'android.intent.action.MAIN', '-n', entryPoint);
+  entry.notes.push(`in front after ${await waitForResumed('Browser')} s`);
   await delay(7_000);
   await shot('lemma-browser-icon', `opened ${entryPoint}`);
   entry.notes.push(focusAddress());
