@@ -49,6 +49,38 @@ final class ResultWire {
         return latest.truncatedTo(ChronoUnit.SECONDS);
     }
 
+    /** Core's view ACT receipt carries only ordered statuses and the optional secure-field refusal. */
+    static boolean viewReceipt(CommandGateway.Claimed claim, byte[] encoded) {
+        try {
+            var result = new JSONObject(new String(encoded, StandardCharsets.UTF_8));
+            var payload = result.getJSONObject("payload");
+            var rows = payload.getJSONArray("results");
+            int requested = claim.args().getJSONArray("steps").length();
+            String outcome = WireValues.text(result, "outcome");
+            boolean done = "done".equals(outcome);
+            if (payload.length() != 2 || !"steps".equals(payload.opt("kind")) || rows.length() < 1
+                    || rows.length() > requested || (done && rows.length() != requested)
+                    || !(done || "refused".equals(outcome) || "paused".equals(outcome) || "stale_ref".equals(outcome))) {
+                return false;
+            }
+            for (int index = 0; index < rows.length(); index++) {
+                var row = rows.getJSONObject(index);
+                String status = WireValues.text(row, "outcome");
+                if (WireValues.integer(row, "step_index") != index
+                        || !(status.equals("applied") || status.equals("refused") || status.equals("paused") || status.equals("stale_ref"))
+                        || (done && !status.equals("applied")) || (!done && index == rows.length() - 1 && !status.equals(outcome))) {
+                    return false;
+                }
+                if (row.has("code")) {
+                    if (row.length() != 3 || !status.equals("refused") || !"secure_field".equals(row.opt("code"))) return false;
+                } else if (row.length() != 2) return false;
+            }
+            return true;
+        } catch (JSONException | IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
     /** A paused Drive can report only scoped step statuses and identifiers from the original claim. */
     static boolean stepReceipt(CommandGateway.Claimed claim, byte[] encoded) {
         try {

@@ -1,6 +1,10 @@
 package io.github.mymayankyadav.lemma.browser.features
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import io.github.mymayankyadav.lemma.browser.BrowserActivity
+import org.lemma.browser.agent.watch.WatchPolicy
 import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.CompanionDefault
 import org.lemma.browser.shell.companion.CompanionHost
@@ -11,8 +15,11 @@ import org.lemma.browser.shell.settings.BrowserPreferences
 
 internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
     val preferences = c.shell.browserPreferences
+    val relay = CompanionRelay.forPersonal(c)
     val host = CompanionHost(
-        transport = CompanionRelay.forPersonal(c),
+        transport = relay,
+        watchPolicy = relay?.watchPolicy ?: WatchPolicy { _, _ -> false },
+        watchAudit = relay?.watchAudit,
         contextDefault = {
             when (preferences[BrowserPreferences.AskShares]) {
                 AskSharing.NOTHING -> CompanionDefault.NOTHING
@@ -24,8 +31,7 @@ internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
         personalTabs = c.personalTabs?.let { it::companionTabs },
         selectPersonalTab = c.personalTabs?.let { c.shell::selectSharedTab },
         pickFile = c.pickFile,
-        // A23 accepts incoming share drafts only. A turn from Companion needs an outbound chat route.
-        openChat = { false },
+        openChat = c::openChat,
         makeCard = { tab, text -> LemmaCaptures.makeCard(c.activity, text, tab.address, c.sourceTitle(tab)) },
         saveToNotes = { tab, text ->
             if (!LemmaCaptures.saveToNotes(c.activity, text, tab.address, c.sourceTitle(tab))) {
@@ -34,6 +40,19 @@ internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
         },
     )
     return CompanionBrowser.mountExisting(c.activity, c.shell, host)
+}
+
+private fun BrowserFeatureContext.openChat(prompt: String): Boolean {
+    val browser = activity as? BrowserActivity ?: return false
+    if (browser.companionPage(this) == null) return false
+    val link = Uri.parse(CompanionChatLink.forPrompt(prompt).toASCIIString())
+    val intent = Intent(Intent.ACTION_VIEW, link).addCategory(Intent.CATEGORY_BROWSABLE)
+    return try {
+        activity.startActivity(intent)
+        true
+    } catch (_: RuntimeException) {
+        false
+    }
 }
 
 private fun BrowserFeatureContext.sourceTitle(tab: CompanionTab): String {
