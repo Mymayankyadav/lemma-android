@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.gateway;
 import android.annotation.TargetApi;
 import android.content.Context;
 import android.os.Build;
+import android.os.SystemClock;
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalKeyGateway;
 import io.github.mymayankyadav.lemma.gateway.keys.DeviceKeyGateway;
 import io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollment;
@@ -16,10 +17,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -41,6 +44,10 @@ public final class AndroidLifeGateway {
     private final Runnable onEnrollment;
     private final boolean notificationsConfigured;
     private final AtomicReference<Connection> active = new AtomicReference<>();
+    private final LongSupplier sessionVersion;
+    private static final SiteAccessLease NO_LEASE = () -> null;
+    private record BoundLease(Connection connection, SiteAccessLeaseClient client) {}
+    private volatile BoundLease boundLease;
     private final OwnerIntentFence ownerIntents = new OwnerIntentFence();
     private final AtomicBoolean restoringSiteAccess = new AtomicBoolean();
     private AutoCloseable siteAccessAttachment;
@@ -85,7 +92,9 @@ public final class AndroidLifeGateway {
     }
 
     private AndroidLifeGateway(Context context, Supplier<CoreAccess.AppSession> sessions,
-            Supplier<String> revision, NoticeSink notices, boolean notificationsConfigured, Runnable onEnrollment) {
+            Supplier<String> revision, NoticeSink notices, boolean notificationsConfigured, Runnable onEnrollment,
+            LongSupplier sessionVersion) {
+        this.sessionVersion = sessionVersion;
         app = context.getApplicationContext();
         clock = Clock.systemUTC();
         core = new CoreAccess(sessions, clock);
@@ -98,8 +107,16 @@ public final class AndroidLifeGateway {
 
     public static void install(Context context, Supplier<CoreAccess.AppSession> sessions,
             Supplier<String> revision, NoticeSink notices, boolean notificationsConfigured, Runnable onEnrollment) {
+        install(context, sessions, revision, notices, notificationsConfigured, onEnrollment, null);
+    }
+
+    /** sessionVersion is an in-memory generation; an odd value fences a session write in progress. */
+    public static void install(Context context, Supplier<CoreAccess.AppSession> sessions,
+            Supplier<String> revision, NoticeSink notices, boolean notificationsConfigured, Runnable onEnrollment,
+            LongSupplier sessionVersion) {
         if (Build.VERSION.SDK_INT >= 30) {
-            installed = new AndroidLifeGateway(context, sessions, revision, notices, notificationsConfigured, onEnrollment);
+            installed = new AndroidLifeGateway(context, sessions, revision, notices, notificationsConfigured, onEnrollment,
+                    sessionVersion);
             installed.restoreSiteAccess();
         }
     }
@@ -161,7 +178,8 @@ public final class AndroidLifeGateway {
             throw new IOException("The app session changed during enrollment");
         }
         var phone = new Phone(binding.owner(), keys.device(), keys.deviceKey(), binding.sessionId());
-        var backend = new CoreCommandBackend(core, binding);
+        var lease = siteAccessEnabled() && sessionVersion != null ? newLease(binding, keys, defaults) : null;
+        var backend = new CoreCommandBackend(core, binding, lease);
         var commands = new CommandGateway(phone, backend, keys.signer()::sign, clock, refusal -> {},
                 ownerIntents::revoke, (id, key, frame, signature) -> {
                     var connection = active.get();
@@ -176,9 +194,46 @@ public final class AndroidLifeGateway {
                 .putString("owner", phone.owner().toString()).putString("device", phone.device().toString())
                 .putString("appDeviceKey", keys.appDeviceKey()).apply();
         active.set(connected);
+        if (lease != null) boundLease = new BoundLease(connected, lease);
         attachSiteAccess(connected);
         onEnrollment.run();
         return connected;
+    }
+
+    private SiteAccessLeaseClient newLease(CoreAccess.Credentials binding, LifeDeviceEnrollment.Enrolled keys,
+            String defaults) {
+        var worker = new ScheduledThreadPoolExecutor(1, task -> {
+            var thread = new Thread(task, "lemma-site-access-lease");
+            thread.setDaemon(true);
+            return thread;
+        });
+        worker.setRemoveOnCancelPolicy(true);
+        return new SiteAccessLeaseClient(start -> SiteAccessLeaseReply.fetch(core, binding, keys.device(), defaults, start),
+                SystemClock::elapsedRealtime, clock::millis, sessionVersion, () -> {
+                    var connection = active.get();
+                    // Enrolled includes the pinned rules key, device key and phone. Its object is
+                    // replaced on every new enrollment, even when the owner stays the same.
+                    return installed == this && connection != null && connection.keys() == keys
+                            ? connection.approvals().enrollmentVersion() : null;
+                }, worker);
+    }
+
+    /** Resolve the live connection each time. A Personal run should capture the scoped overload. */
+    public SiteAccessLease siteAccessLease() {
+        return () -> siteAccessLease(active.get()).current();
+    }
+
+    public SiteAccessLease siteAccessLease(Connection connection) {
+        var lease = boundLease;
+        return lease != null && lease.connection() == connection ? lease.client() : NO_LEASE;
+    }
+
+    /** A memory-only fence captured when a Personal provenance run starts. */
+    public BooleanSupplier provenanceStopFence() {
+        var stop = ownerIntents.capture();
+        if (sessionVersion == null) return () -> false;
+        long version = sessionVersion.getAsLong();
+        return () -> (version & 1) == 0 && version == sessionVersion.getAsLong() && stop.getAsBoolean();
     }
 
     private void attachSiteAccess(Connection connection) {
@@ -212,6 +267,9 @@ public final class AndroidLifeGateway {
 
     private synchronized boolean disconnect(Connection connection) {
         if (!active.compareAndSet(connection, null)) return false;
+        var lease = boundLease;
+        boundLease = null;
+        if (lease != null) lease.client().close();
         var attachment = siteAccessAttachment;
         siteAccessAttachment = null;
         connection.commands().close();

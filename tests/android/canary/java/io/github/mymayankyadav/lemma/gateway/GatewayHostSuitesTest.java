@@ -12,6 +12,10 @@ public final class GatewayHostSuitesTest {
         CoreTransportTest.main(new String[0]);
     }
 
+    @Test public void siteAccessLeaseInvalidation() throws Exception {
+        SiteAccessLeaseClientTest.main(new String[0]);
+    }
+
     @Test public void deviceEnrollment() throws Exception {
         io.github.mymayankyadav.lemma.gateway.keys.LifeDeviceEnrollmentTest.main(new String[0]);
     }

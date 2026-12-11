@@ -9,17 +9,22 @@ import java.util.function.Function;
 public final class ApprovalRegistrations<R> {
     private final Function<R, ?> identity;
     private volatile R current;
+    private volatile Object enrollmentVersion;
     private Consumer<R> observer;
 
     ApprovalRegistrations(Function<R, ?> identity) { this.identity = identity; }
 
     R current() { return current; }
 
+    Object enrollmentVersion() { return enrollmentVersion; }
+
     synchronized void publish(R registration) {
         var previous = current;
         if (previous != null && identity.apply(previous).equals(identity.apply(registration))) return;
+        enrollmentVersion = null;
         if (observer != null) observer.accept(registration);
         current = registration;
+        enrollmentVersion = new Object();
     }
 
     public synchronized AutoCloseable observe(Consumer<R> changed) {
