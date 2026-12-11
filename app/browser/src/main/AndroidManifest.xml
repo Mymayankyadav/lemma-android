@@ -34,9 +34,10 @@
             android:icon="@mipmap/lemma_browser_launcher"
             android:label="@string/lemma_browser_name"
             android:targetActivity="io.github.mymayankyadav.lemma.browser.BrowserActivity">
+            <!-- Owner, 11 Dec 2026 (lemma-android #47): one Lemma icon. The browser opens from the app's dock and from
+                 the Lemma icon's long-press "Browser" shortcut; this alias is an explicit entry, not a launcher icon. -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
     </application>

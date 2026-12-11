@@ -24,11 +24,8 @@
             android:icon="@drawable/ic_launcher_phone_data"
             android:label="@string/phone_data_launcher"
             android:taskAffinity="${applicationId}.phone_data">
-            <!-- Keep MainActivity the default launcher activity for dynamic shortcuts. -->
-            <intent-filter android:priority="-1">
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
+            <!-- Owner, 11 Dec 2026 (lemma-android #47): no second launcher icon. Opened from the Lemma icon's long-press
+                 "Phone data" shortcut (res/xml/shortcuts.xml). -->
         </activity>
         <activity android:name=".MainActivity" android:exported="true"
             android:supportsPictureInPicture="true">

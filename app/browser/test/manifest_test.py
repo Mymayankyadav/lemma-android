@@ -154,10 +154,10 @@ def check_packaged_browser(apk: Path, expected_enabled=None):
     launcher_filters = alias.named('intent-filter')
     if len(launcher_filters) != 1 or not (
         values(launcher_filters[0], 'action') == {'android.intent.action.MAIN'}
-        and values(launcher_filters[0], 'category') == {'android.intent.category.LAUNCHER'}
+        and not values(launcher_filters[0], 'category')
         and not launcher_filters[0].named('data')
     ):
-        raise SystemExit(f'{apk.name} did not package the browser launcher intent')
+        raise SystemExit(f'{apk.name} must package the browser alias as an explicit MAIN entry without a launcher icon (#47)')
     minimum = manifest.named('uses-sdk')
     if len(minimum) != 1 or minimum[0].attributes.get('minSdkVersion') != '26':
         raise SystemExit(f'{apk.name} must have the pinned Kit minimum SDK 26')
@@ -258,7 +258,8 @@ class BrowserManifestTest(unittest.TestCase):
         filters = self.launcher.findall('intent-filter')
         self.assertEqual(1, len(filters))
         self.assertEqual({'android.intent.action.MAIN'}, attributes(filters[0], 'action'))
-        self.assertEqual({'android.intent.category.LAUNCHER'}, attributes(filters[0], 'category'))
+        # Owner, 11 Dec 2026 (#47): one Lemma icon; the alias is an explicit entry, never a second launcher icon.
+        self.assertEqual(set(), attributes(filters[0], 'category'))
         self.assertEqual([], filters[0].findall('data'))
         self.assertEqual('@mipmap/lemma_browser_launcher', self.launcher.get(ANDROID + 'icon'))
         self.assertEqual('@string/lemma_browser_name', self.launcher.get(ANDROID + 'label'))

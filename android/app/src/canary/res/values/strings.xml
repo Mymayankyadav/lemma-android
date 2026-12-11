@@ -14,6 +14,8 @@
     <string name="package_name" translatable="false">io.github.mymayankyadav.lemma.canary</string>
     <string name="custom_url_scheme" translatable="false">io.github.mymayankyadav.lemma.canary</string>
     <string name="phone_data_launcher">Canary phone data</string>
+    <string name="shortcut_browser">Browser</string>
+    <string name="shortcut_phone_data">Phone data</string>
     <string name="phone_data_title">Phone data</string>
     <string name="phone_data_health">Health Connect</string>
     <string name="phone_data_usage">Screen time</string>

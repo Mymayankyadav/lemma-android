@@ -197,11 +197,16 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     private void filtersResolveToTheBrowser() {
         PackageManager packages = getTargetContext().getPackageManager();
         String appId = getTargetContext().getPackageName();
+        // Owner, 11 Dec 2026 (lemma-android #47): one Lemma icon. The alias is no launcher entry, but it still opens
+        // the browser when started explicitly (the dock and the long-press shortcut open BrowserActivity).
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(appId);
-        require(packages.queryIntentActivities(launcher, 0).stream().anyMatch(resolved ->
-            (appId + ".LemmaBrowserLauncher").equals(resolved.activityInfo.name)
-                && BrowserActivity.class.getName().equals(resolved.activityInfo.targetActivity)
-                && "Lemma Browser".contentEquals(resolved.loadLabel(packages))), "Launcher alias did not resolve");
+        require(packages.queryIntentActivities(launcher, 0).stream().noneMatch(resolved ->
+            BrowserActivity.class.getName().equals(resolved.activityInfo.targetActivity)
+                || BrowserActivity.class.getName().equals(resolved.activityInfo.name)), "The browser has a launcher icon");
+        Intent alias = new Intent(Intent.ACTION_MAIN).setClassName(appId, appId + ".LemmaBrowserLauncher");
+        var aliasResolved = packages.resolveActivity(alias, 0);
+        require(aliasResolved != null && BrowserActivity.class.getName().equals(aliasResolved.activityInfo.targetActivity)
+            && "Lemma Browser".contentEquals(aliasResolved.loadLabel(packages)), "Browser alias did not resolve");
 
         for (String scheme : new String[] {"http", "https"}) {
             Intent link = linkIntent(scheme + "://example.invalid/");
