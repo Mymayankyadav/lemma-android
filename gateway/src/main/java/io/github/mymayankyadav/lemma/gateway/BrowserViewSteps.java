@@ -18,7 +18,9 @@ final class BrowserViewSteps {
     private static final Pattern UNSAFE_LABEL = Pattern.compile(
             "[<>\\x60\\x00-\\x1f\\x7f-\\x9f\\u202a-\\u202e\\u2066-\\u2069]|[A-Za-z][A-Za-z0-9+.-]*://"
             + "|(?:^|" + SPACE + ")//(?=" + NON_SPACE + ")"
-            + "|(?i:https?|ftp|file|wss?|mailto|tel|sms|data|javascript|blob|about):(?=" + NON_SPACE + ")"
+            + "|(?:[Hh][Tt][Tt][Pp][Ss]?|[Ff][Tt][Pp]|[Ff][Ii][Ll][Ee]|[Ww][Ss][Ss]?|[Mm][Aa][Ii][Ll][Tt][Oo]"
+            + "|[Tt][Ee][Ll]|[Ss][Mm][Ss]|[Dd][Aa][Tt][Aa]|[Jj][Aa][Vv][Aa][Ss][Cc][Rr][Ii][Pp][Tt]"
+            + "|[Bb][Ll][Oo][Bb]|[Aa][Bb][Oo][Uu][Tt]):(?=" + NON_SPACE + ")"
             + "|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+(?:[A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9-]+)(?![A-Za-z0-9-])"
             + "|(?:^|[^0-9])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![0-9])|\\[[^\\]]+\\]" + SPACE + "*(?:\\(|\\[)"
             + "|&(?:#[0-9]+|#[Xx][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);|\\*\\*[^*]+\\*\\*|__[^_]+__|~~[^~]+~~"
@@ -105,9 +107,10 @@ final class BrowserViewSteps {
     }
 
     private static boolean only(JSONObject object, String... allowed) {
+        var fields = Arrays.asList(allowed);
         var keys = object.keys();
         while (keys.hasNext()) {
-            if (!Arrays.asList(allowed).contains(keys.next())) return false;
+            if (!fields.contains(keys.next())) return false;
         }
         return true;
     }

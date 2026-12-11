@@ -1,9 +1,10 @@
 package io.github.mymayankyadav.lemma.browser.features
 
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import io.github.mymayankyadav.lemma.browser.BrowserActivity
+import org.lemma.browser.agent.watch.WatchPolicy
 import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.CompanionDefault
 import org.lemma.browser.shell.companion.CompanionHost
@@ -14,8 +15,11 @@ import org.lemma.browser.shell.settings.BrowserPreferences
 
 internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
     val preferences = c.shell.browserPreferences
+    val relay = CompanionRelay.forPersonal(c)
     val host = CompanionHost(
-        transport = CompanionRelay.forPersonal(c),
+        transport = relay,
+        watchPolicy = relay?.watchPolicy ?: WatchPolicy { _, _ -> false },
+        watchAudit = relay?.watchAudit,
         contextDefault = {
             when (preferences[BrowserPreferences.AskShares]) {
                 AskSharing.NOTHING -> CompanionDefault.NOTHING
@@ -39,15 +43,14 @@ internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
 }
 
 private fun BrowserFeatureContext.openChat(prompt: String): Boolean {
-    if (activity.companionPage(this) == null) return false
+    val browser = activity as? BrowserActivity ?: return false
+    if (browser.companionPage(this) == null) return false
     val link = Uri.parse(CompanionChatLink.forPrompt(prompt).toASCIIString())
     val intent = Intent(Intent.ACTION_VIEW, link).addCategory(Intent.CATEGORY_BROWSABLE)
     return try {
         activity.startActivity(intent)
         true
-    } catch (_: ActivityNotFoundException) {
-        false
-    } catch (_: SecurityException) {
+    } catch (_: RuntimeException) {
         false
     }
 }

@@ -48,6 +48,7 @@ public final class CommandGatewayTest {
         watchViewActsRequireMatchingSessionAndLiveWindow();
         watchViewReceiptsReachCoreOnce();
         watchRejectsInvalidViewReceipt();
+        watchPauseCancelsUnfinishedReceipt();
         refusesTamperedClaimAndBadSignature();
         signsAndUploadsOnlyOnce();
         signedCompletionUsesCoreTime();
@@ -334,6 +335,21 @@ public final class CommandGatewayTest {
                 check(fixture.ran.get() == 1 && fixture.signed.get() == 0 && fixture.core.attempts.get() == 0,
                         "gateway signed a malformed Watch receipt");
             }
+        }
+    }
+
+    static void watchPauseCancelsUnfinishedReceipt() throws Exception {
+        try (var fixture = new Fixture()) {
+            queueWatch(fixture, SESSION, SESSION, viewArgs());
+            fixture.result = new CompletableFuture<>();
+            var window = fixture.open(WATCH, fixture.recipient);
+            var work = fixture.work.poll(2, TimeUnit.SECONDS);
+            check(work != null, "Watch ACT never reached its recipient");
+            window.pause();
+            check(!work.active().getAsBoolean() && !window.active(), "Watch activity survived pause");
+            fixture.result.complete(viewOutcome("done", new JSONArray().put(viewRow(0, "applied")).put(viewRow(1, "applied"))));
+            check(fixture.core.uploads.poll(350, TimeUnit.MILLISECONDS) == null && fixture.signed.get() == 0,
+                    "Watch received the Drive-only parked receipt exception");
         }
     }
 
