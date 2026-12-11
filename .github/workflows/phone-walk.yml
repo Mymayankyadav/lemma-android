@@ -1,0 +1,96 @@
+name: phone-walk
+# Owner, 11 Dec 2026 ("create an emulator walk through and then compare with what's expected ... taking screenshots of
+# the ui"): Canary 2.0.10 passed every check yet showed an empty browser sheet that would not close, an unstyled omnibox
+# and three launcher icons (lemma-android #46, #47; lemma-browser #77), because full-e2e only installs and opens the app.
+# This walks the Canary app the way the Owner uses it, on a phone-sized emulator, and keeps a screenshot, a UI dump and
+# a note for every step, plus logcat. It builds the Canary flavour as a debuggable, debug-signed APK from the same commit
+# (the signed Canary cannot be driven over the WebView debugger). It does not block merging yet: Control compares the
+# screenshots with the specs and mockups, and a later rules: PR may make it a gate.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/phone-walk.yml'
+      - 'scripts/ci/phone-walk.mjs'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to walk (40 hex characters); empty for the head of the chosen ref
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: phone-walk-${{ github.event.pull_request.number || inputs.sha || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  walk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check the requested commit
+        if: ${{ inputs.sha != '' && inputs.sha != null }}
+        env:
+          SHA: ${{ inputs.sha }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK 36 and emulator
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools' \
+            'emulator' 'system-images;android-36;google_apis;x86_64'
+      - name: Build the Canary debug APK
+        id: apk
+        run: bash scripts/build-community-android.sh build/lemma-canary-debug.apk --canary-debug
+      - name: Walk the app
+        shell: bash
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lemma-android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd="$ANDROID_AVD_HOME/lemma-phone-walk.avd"
+          # A 1080 x 2400 phone at 420 dpi, close to the Owner's POCO.
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name lemma-phone-walk --package 'system-images;android-36;google_apis;x86_64' --device pixel_7 --path "$avd"
+          printf 'hw.ramSize=4096\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          serial=emulator-5554
+          emulator_log="$RUNNER_TEMP/lemma-phone-walk-emulator.log"
+          "$adb" start-server
+          "$emulator" -avd lemma-phone-walk -port 5554 \
+            -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$emulator_log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          boot_deadline=$((SECONDS + 420))
+          until [[ $(timeout 5 "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+              echo 'emulator did not boot'
+              tail -n 100 "$emulator_log"
+              exit 1
+            fi
+            sleep 2
+          done
+          "$adb" -s "$serial" shell wm dismiss-keyguard
+          node scripts/ci/phone-walk.mjs build/lemma-canary-debug.apk "$serial" build/phone-walk
+          cat build/phone-walk/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
+        with:
+          name: phone-walk-${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          path: |
+            build/phone-walk
+            build/lemma-canary-debug.apk.sources.json
+          if-no-files-found: warn
