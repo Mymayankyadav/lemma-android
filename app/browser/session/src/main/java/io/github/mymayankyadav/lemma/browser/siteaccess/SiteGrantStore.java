@@ -110,6 +110,10 @@ public final class SiteGrantStore {
     private final Enrollment enrollment;
     private final SealedSiteGrantFile file;
     private SiteGrantSignatures signatures;
+    // Writers hold this store's monitor. Guard readers only compare this volatile fence.
+    private volatile long generation;
+    public long generation() { return generation; }
+
     private final Function<String, SiteAccessCoordinator.AuditRow> grantJournal;
     // A new store instance cannot reactivate a session proof from disk. The proof is retained for revoke metadata.
     private final Map<String, String> liveSessionGrants = new HashMap<>();
@@ -132,6 +136,7 @@ public final class SiteGrantStore {
     /** Change only the A18 verifier. Revocations, in-flight writes and session retirement share this lock. */
     public synchronized void useApprovalKey(String keyId, byte[] spki) {
         try {
+            generation++;
             signatures = new SiteGrantSignatures(enrollment.rulesSpki(), spki, keyId);
         } catch (GeneralSecurityException e) {
             throw new IllegalArgumentException("Invalid site-grant enrollment", e);
@@ -168,11 +173,13 @@ public final class SiteGrantStore {
     /** Run the durable audit write after validation and before a proof can become active. */
     synchronized boolean put(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds,
             Runnable beforeCommit) {
+        generation++;
         return persist(proof, sessionId, defaultsRevision, nowEpochSeconds, false, beforeCommit);
     }
 
     /** Retains an inactive signed proof while local approval and durable audit are completed. */
     synchronized boolean putPending(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds) {
+        generation++;
         return persist(proof, sessionId, defaultsRevision, nowEpochSeconds, true, () -> {});
     }
 
@@ -221,6 +228,7 @@ public final class SiteGrantStore {
 
     private boolean completePreparation(SignedSiteGrant proof, String sessionId, String defaultsRevision, long nowEpochSeconds,
             Delivery delivery) {
+        generation++;
         if (!admissible(proof, sessionId, defaultsRevision, nowEpochSeconds)) return false;
         SiteGrant claims = proof.statement();
         String id = claims.grantId();
@@ -271,6 +279,7 @@ public final class SiteGrantStore {
     }
 
     synchronized void acknowledgeDelivery(Delivery delivered, long nowEpochSeconds) {
+        generation++;
         file.access(transaction -> {
             State current = decode(transaction.read());
             String id = delivered.proof().statement().grantId();
@@ -300,6 +309,7 @@ public final class SiteGrantStore {
     /** The receipt carries encrypted-store metadata for audit even after expiry or key rotation. */
     public synchronized Revocation revokeWithReceipt(String grantId) {
         if (!SiteGrant.validId(grantId)) return new Revocation(false, null);
+        generation++;
         pendingRevocations.add(grantId);
         Revocation result = file.access(transaction -> {
             State current = decode(transaction.read());
@@ -318,6 +328,7 @@ public final class SiteGrantStore {
     /** An idempotent Core operation retains its first audit context across restart and retransmission. */
     synchronized RevocationIntent revokeWithAudit(String operationId, String grantId, String origin, String source,
             String sessionId, long auditTimeMillis, String installedLevel) {
+        generation++;
         var requested = new RevocationIntent(operationId, grantId, origin, source, sessionId, auditTimeMillis,
                 installedLevel, Collections.emptyList());
         var intent = file.access(transaction -> {

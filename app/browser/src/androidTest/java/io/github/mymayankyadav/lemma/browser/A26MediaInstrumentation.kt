@@ -9,6 +9,13 @@ import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
+import io.github.mymayankyadav.lemma.browser.features.BrowserProvenanceMount
+import io.github.mymayankyadav.lemma.browser.session.SiteAccessBindingInstrumentation
+import io.github.mymayankyadav.lemma.gateway.SiteAccessLease
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.function.BooleanSupplier
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuIds
@@ -47,6 +54,7 @@ object A26MediaInstrumentation {
                 check(shell.menuHost.findImageSource == null)
                 checkNotNull(shell.menuHost.saveOptions)
             }
+            verifyBoundProvenance(instrumentation, activity, shell)
             verifyLicensedFile(instrumentation, activity, shell)
             // A warm singleTask launch reaches the mounted shell without replacing its handle.
             instrumentation.targetContext.startActivity(launch)
@@ -62,6 +70,29 @@ object A26MediaInstrumentation {
             }
         } finally {
             ui(instrumentation) { if (!activity.isFinishing && !activity.isDestroyed) activity.finish() }
+        }
+    }
+
+    private fun verifyBoundProvenance(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView) {
+        ui(instrumentation) {
+            val fixture = SiteAccessBindingInstrumentation.Fixture(activity)
+            try {
+                val revision = "a".repeat(64)
+                val policy = JSONObject().put("revision", revision).put("defaultsRevision", fixture.defaults.revision)
+                    .put("sessionId", JSONObject.NULL).put("targets", JSONArray())
+                val lease = SiteAccessLease { SiteAccessLease.Snapshot(fixture.owner, fixture.phone, 1, revision,
+                    SystemClock.elapsedRealtime(), policy.toString(), "[]", "[]") }
+                val context = BrowserFeatureContext(activity, shell, activity::pickFile, null)
+                BrowserProvenanceMount(context, fixture.account, lease, { BooleanSupplier { true } },
+                    shell::selectedPersonalTab).use {
+                    checkNotNull(shell.menuHost.findImageSource)
+                    val image = MenuContext(MenuTarget.IMAGE, isPrivate = false, url = "https://example.org/photo",
+                        imageUrl = "https://example.org/photo.jpg")
+                    check(shell.menuRegistry.isAvailable(MenuIds.FindImageSource, image))
+                    check(!shell.menuRegistry.isAvailable(MenuIds.FindImageSource, image.copy(isPrivate = true)))
+                }
+                check(shell.menuHost.findImageSource == null)
+            } finally { fixture.close() }
         }
     }
 

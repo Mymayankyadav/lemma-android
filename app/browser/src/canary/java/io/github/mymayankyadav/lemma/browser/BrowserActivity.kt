@@ -231,6 +231,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        featureContext?.stopProvenance?.invoke()
         menuMiniWhenFocused = null
         if (::pane.isInitialized) pane.setResumed(false)
         super.onPause()
@@ -238,6 +239,7 @@ class BrowserActivity : Activity() {
 
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (!isTopResumedActivity) featureContext?.stopProvenance?.invoke()
         if (::pane.isInitialized) {
             pane.setTopResumed(isTopResumedActivity)
             if (isTopResumedActivity) {
@@ -261,7 +263,10 @@ class BrowserActivity : Activity() {
     override fun onPictureInPictureModeChanged(inPictureInPicture: Boolean, configuration: Configuration) {
         super.onPictureInPictureModeChanged(inPictureInPicture, configuration)
         if (!::pane.isInitialized) return
-        if (inPictureInPicture) pane.enteredPictureInPicture()
+        if (inPictureInPicture) {
+            featureContext?.stopProvenance?.invoke()
+            pane.enteredPictureInPicture()
+        }
         pane.visibility = if (inPictureInPicture) View.GONE else View.VISIBLE
         browser?.onPictureInPictureModeChanged(inPictureInPicture)
     }
@@ -396,6 +401,14 @@ class BrowserActivity : Activity() {
         val selected = context.shell.selectedPersonalTab() ?: return null
         if (context.shell.selectedOrdinaryTabId() != selected.id) return null
         return selected.id to selected.address
+    }
+
+    /** Kit's own consent/progress dialog can hold focus. The underlying Personal seat must stay visible and unlocked. */
+    internal fun provenanceTab(context: BrowserFeatureContext): ManualTabView.SelectedTab? {
+        if (context !== featureContext || !started || destroyed || openingGuard || guarded != null ||
+            mounting != null || browser !== context.shell || personalTabs?.canDisplay == false ||
+            !pane.foregroundForPicker() || gateway.siteAccessObscuresPage()) return null
+        return context.shell.selectedPersonalTab()?.takeIf { it.id == context.shell.selectedOrdinaryTabId() }
     }
 
     internal fun closeFeatures() {

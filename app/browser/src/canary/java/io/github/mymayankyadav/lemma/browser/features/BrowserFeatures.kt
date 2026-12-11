@@ -12,6 +12,7 @@ internal class BrowserFeatureContext(
     val pickFile: (CompanionFilePicker, (Uri?) -> Unit) -> Unit,
     val personalTabs: SharedPersonalTabs?,
 ) {
+    var stopProvenance: (() -> Unit)? = null
     var mediaForeground: ((Boolean) -> Unit)? = null
 }
 
