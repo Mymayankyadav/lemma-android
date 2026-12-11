@@ -174,10 +174,37 @@ async function typeAndGo(text) {
   key(66);
 }
 
-async function launchMain() {
-  sh('am', 'start', '-W', '-n', mainActivity);
-  await waitForApp();
+/** Wait until an activity whose name contains `part` is resumed; a fresh install took over 3 minutes on the emulator. */
+async function waitForResumed(part, timeout = 300_000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const resumed = sh('dumpsys', 'activity', 'activities').split('\n')
+      .filter(line => /topResumedActivity|mResumedActivity|ResumedActivity:/.test(line)).join(' ');
+    if (resumed.includes(part)) return Math.round((Date.now() - started) / 1000);
+    await delay(2_000);
+  }
+  throw new Error(`${part} was not in front after ${timeout / 1000} s`);
+}
+
+/** Continue past the native Welcome sheet a fresh install shows, as the Owner would. */
+async function passWelcome(entry) {
+  const xml = dump();
+  if (!/Welcome/.test(xml)) return;
+  const button = findLabel(xml, 'Continue');
+  if (!button) return;
+  await shot('welcome', 'the native Welcome sheet');
+  tapBox(button.box);
+  entry?.notes.push('tapped Continue on the Welcome sheet');
   await delay(4_000);
+}
+
+async function launchMain(entry) {
+  sh('am', 'start', '-n', mainActivity);
+  const seconds = await waitForResumed('lemma.MainActivity');
+  entry?.notes.push(`Lemma was in front after ${seconds} s`);
+  await waitForApp(180_000);
+  await delay(4_000);
+  await passWelcome(entry);
 }
 
 async function step(name, action) {
@@ -215,6 +242,7 @@ await step('setup', async () => {
     sh('settings', 'put', 'global', setting, '0');
   }
   sh('cmd', 'uimode', 'night', 'no');
+  adb(['logcat', '-G', '16M']);
   adb(['install', '-r', '-g', apk], {timeout: 900_000});
   return `installed ${apk}; screen ${sh('wm', 'size')} at ${sh('wm', 'density')}`;
 });
@@ -233,16 +261,8 @@ await step('launcher-icons', async entry => {
 });
 
 await step('first-launch', async entry => {
-  await launchMain();
-  await shot('first-launch', 'first launch, Beta testing as installed');
-  // A fresh install opens the native Welcome sheet; continue past it as the Owner would.
-  const welcome = findLabel(dump(), 'Continue');
-  if (welcome) {
-    tapBox(welcome.box);
-    entry.notes.push('tapped Continue on the Welcome sheet');
-    await delay(4_000);
-    await shot('after-welcome', 'after Continue on the Welcome sheet');
-  }
+  await launchMain(entry);
+  await shot('first-launch', 'first launch after the Welcome sheet, Beta testing as installed');
 });
 
 await step('beta-testing-on', async () => {
@@ -307,10 +327,10 @@ await step('swipe-down-sheet', async () => {
   await shot('swipe-down', 'after swiping the sheet down');
 });
 
-await step('relaunch', async () => {
+await step('relaunch', async entry => {
   key(3);
   await delay(1_500);
-  await launchMain();
+  await launchMain(entry);
   await shot('relaunch', 'reopening the app from the launcher');
 });
 
@@ -326,7 +346,7 @@ await step('share-text-to-lemma', async () => {
 await step('night', async entry => {
   sh('cmd', 'uimode', 'night', 'yes');
   sh('am', 'force-stop', pkg);
-  await launchMain();
+  await launchMain(entry);
   await shot('night-today', 'Today at night');
   entry.notes.push(await tap('Browser'));
   await delay(7_000);
@@ -343,7 +363,8 @@ await step('lemma-browser-icon', async entry => {
   const entryPoint = report.launchers.find(name => !name.endsWith('.MainActivity') && !/PhoneData/i.test(name));
   if (!entryPoint) throw new Error('No separate browser launcher entry');
   sh('am', 'force-stop', pkg);
-  sh('am', 'start', '-W', '-n', entryPoint);
+  sh('am', 'start', '-n', entryPoint);
+  entry.notes.push(`in front after ${await waitForResumed(entryPoint.split('/')[1].replace(/^\./, ''))} s`);
   await delay(7_000);
   await shot('lemma-browser-icon', `opened ${entryPoint}`);
   entry.notes.push(focusAddress());
@@ -355,7 +376,7 @@ await step('lemma-browser-icon', async entry => {
 
 current = 'logs';
 try {
-  writeFileSync(join(out, 'logcat.txt'), adb(['logcat', '-d', '-v', 'threadtime', '-t', '30000']));
+  writeFileSync(join(out, 'logcat.txt'), adb(['logcat', '-d', '-v', 'threadtime']));
   writeFileSync(join(out, 'crashes.txt'), adb(['logcat', '-d', '-b', 'crash']));
 } catch (error) {
   console.log(`logcat failed: ${error.message}`);
