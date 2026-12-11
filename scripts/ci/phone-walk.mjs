@@ -426,6 +426,22 @@ for (const [mode, url, label] of [
   });
 }
 
+// lemma-android #46: a site that cannot load in the floating mini browser, then its close button.
+await step('mini-browser-close', async entry => {
+  sh('am', 'force-stop', pkg);
+  await launchMain(entry);
+  entry.notes.push(`browserPeek float https://www.goggle.com/: ${await peek('https://www.goggle.com/', 'float')}`);
+  await delay(15_000);
+  const xml = await shot('mini-float-typo', 'a site that cannot load: the mini browser should show an error, not a blank page');
+  const close = nodes(xml).find(node => /:id\/mini_close$/.test(node['resource-id'] ?? ''));
+  if (!close) throw new Error('No mini browser close button on screen');
+  tapBox(close.box);
+  await delay(3_000);
+  const after = await shot('mini-closed', 'after tapping the mini browser\'s close button');
+  const left = nodes(after).filter(node => /:id\/mini_(close|expand)$/.test(node['resource-id'] ?? ''));
+  entry.notes.push(left.length ? `close did not close the mini browser (${left.length} controls left)` : 'close closed the mini browser');
+});
+
 await step('night', async entry => {
   sh('cmd', 'uimode', 'night', 'yes');
   sh('am', 'force-stop', pkg);
