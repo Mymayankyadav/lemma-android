@@ -27,7 +27,7 @@ public final class SessionStore {
     /** Memory-only fence for live phone authority. An odd version means the stored session is changing. */
     public static long version() { return version; }
 
-    private static synchronized void applySession(SharedPreferences.Editor edit) {
+    static synchronized void applySession(SharedPreferences.Editor edit) {
         version++;
         try {
             edit.apply();
