@@ -394,3 +394,5 @@ for (const entry of report.steps) {
 lines.push('', `${failed.length} of ${report.steps.length} steps failed. Screenshots, UI dumps and logcat are in the artifact.`);
 writeFileSync(join(out, 'summary.md'), `${lines.join('\n')}\n`);
 console.log(lines.join('\n'));
+// Exit 3 when the emulator died, so the workflow can walk once more on a fresh one.
+if (emulatorGone) process.exitCode = 3;
