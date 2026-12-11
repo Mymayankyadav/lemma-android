@@ -24,8 +24,12 @@ final class CoreCommandBackend implements Backend {
     private final BiFunction<Phone, Runnable, AutoCloseable> subscribe;
 
     CoreCommandBackend(CoreAccess core, CoreAccess.Credentials binding) {
+        this(core, binding, (SiteAccessLeaseClient) null);
+    }
+
+    CoreCommandBackend(CoreAccess core, CoreAccess.Credentials binding, SiteAccessLeaseClient lease) {
         this(core, binding, (phone, wake) -> new RealtimeSocket(() -> core.current(phone.owner(), phone.authSession()),
-                "realtime:life-command:" + phone.owner() + ":" + phone.key(), wake));
+                "realtime:life-command:" + phone.owner() + ":" + phone.key(), wake, lease == null ? null : lease.openChannel()));
     }
 
     CoreCommandBackend(CoreAccess core, CoreAccess.Credentials binding, BiFunction<Phone, Runnable, AutoCloseable> subscribe) {

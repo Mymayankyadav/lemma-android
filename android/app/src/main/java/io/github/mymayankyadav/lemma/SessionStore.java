@@ -22,6 +22,19 @@ import org.json.JSONObject;
 public final class SessionStore {
     private static final String PREFS = "lemma.session";
     private static final String KEY_ALIAS = "lemma.session.v1";
+    private static volatile long version;
+
+    /** Memory-only fence for live phone authority. An odd version means the stored session is changing. */
+    public static long version() { return version; }
+
+    private static synchronized void applySession(SharedPreferences.Editor edit) {
+        version++;
+        try {
+            edit.apply();
+        } finally {
+            version++;
+        }
+    }
 
     public static final class Session {
         public final String url, key, accessToken, ownerId, device;
@@ -64,10 +77,9 @@ public final class SessionStore {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, secret());
             byte[] sealed = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
-            prefs(context).edit()
+            applySession(prefs(context).edit()
                 .putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
-                .putString("data", Base64.encodeToString(sealed, Base64.NO_WRAP))
-                .apply();
+                .putString("data", Base64.encodeToString(sealed, Base64.NO_WRAP)));
             notifyPhoneData(context);
         } catch (Exception e) {
             clear(context);
@@ -103,7 +115,7 @@ public final class SessionStore {
     }
 
     public static void clear(Context context) {
-        prefs(context).edit().clear().apply();
+        applySession(prefs(context).edit().clear());
         notifyPhoneData(context);
     }
 

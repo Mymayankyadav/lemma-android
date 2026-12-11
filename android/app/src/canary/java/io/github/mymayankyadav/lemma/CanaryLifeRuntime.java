@@ -49,7 +49,7 @@ public final class CanaryLifeRuntime {
             return;
         }
         AndroidLifeGateway.install(app, this::session, () -> BuildConfig.LIFE_DEFAULTS_REVISION,
-                new Notices(), lifeConfigured(), this::refreshNotificationToken);
+                new Notices(), lifeConfigured(), this::refreshNotificationToken, SessionStore::version);
         gateway = AndroidLifeGateway.instance();
         CompanionCore.install(this::session);
         LemmaMessagingService.installLifeReceiver(AndroidLifeGateway::onMessage, this::refreshNotificationToken);
