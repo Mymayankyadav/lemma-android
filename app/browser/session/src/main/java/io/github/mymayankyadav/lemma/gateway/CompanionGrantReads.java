@@ -54,7 +54,7 @@ public final class CompanionGrantReads {
         return matchesProof(rows.getJSONObject(0), proof, rulesKey, approvalKey);
     }
 
-    static boolean matchesProof(JSONObject row, SignedSiteGrant proof, String rulesKey, String approvalKey)
+    public static boolean matchesProof(JSONObject row, SignedSiteGrant proof, String rulesKey, String approvalKey)
             throws JSONException {
         var grant = proof.statement();
         return row.get("revoked_at") == JSONObject.NULL && row.get("session_id") == JSONObject.NULL

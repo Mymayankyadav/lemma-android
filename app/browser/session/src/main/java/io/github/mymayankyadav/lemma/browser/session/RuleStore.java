@@ -31,8 +31,8 @@ public final class RuleStore {
     }
 
     private static final class StorageObservation extends WeakReference<Object> {
-        // Accessed only while holding the backing store's transaction monitor.
-        private Observation current = new Observation();
+        // Publish invalidation before a tightening can write or block on durable storage.
+        private volatile Observation current = new Observation();
 
         private StorageObservation(Object monitor) { super(monitor); }
     }
@@ -120,6 +120,23 @@ public final class RuleStore {
     Observation observe() {
         synchronized (storageLock) {
             return observation.current;
+        }
+    }
+
+    /** A nonblocking fence for a read-only projection prepared on the account worker. */
+    boolean stillObserved(Observation captured) { return observation.current == captured; }
+
+    /** Verify an external snapshot against existing signed edits without modifying the live rule store. */
+    RuleStore detached() {
+        synchronized (storageLock) {
+            var initial = loadPermanent();
+            return new RuleStore(enrollment, new PermanentRules() {
+                public Map<Key, Row> load(Enrollment unused) { return initial; }
+                public void replace(Enrollment unused, Map<Key, Row> updated) {
+                    initial.clear();
+                    initial.putAll(updated);
+                }
+            }, clock, baseline, audit);
         }
     }
 

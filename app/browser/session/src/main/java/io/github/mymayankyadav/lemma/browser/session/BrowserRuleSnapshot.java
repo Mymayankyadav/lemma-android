@@ -64,6 +64,18 @@ public final class BrowserRuleSnapshot {
 
     static BrowserRuleSnapshot importPolicy(AndroidLifeGateway.RulesSnapshot response, UUID session,
             String defaultsRevision, RuleStore store, RuleStore.Observation beforeFetch) throws IOException {
+        return importPolicy(response, session, defaultsRevision, store, beforeFetch, false);
+    }
+
+    /** Provider-specific Kit defaults may differ from Drive's unlisted baseline. The owner's effective
+     * decision always caps Personal access, including when verifying an exact proof against local edits. */
+    public static BrowserRuleSnapshot personalPolicy(AndroidLifeGateway.RulesSnapshot response, String defaultsRevision,
+            RuleStore detached) throws IOException {
+        return importPolicy(response, null, defaultsRevision, detached, detached.observe(), true);
+    }
+
+    private static BrowserRuleSnapshot importPolicy(AndroidLifeGateway.RulesSnapshot response, UUID session,
+            String defaultsRevision, RuleStore store, RuleStore.Observation beforeFetch, boolean capEffective) throws IOException {
         try {
             var policy = response.policy();
             var revision = text(policy, "revision");
@@ -85,8 +97,8 @@ public final class BrowserRuleSnapshot {
                 };
                 if (kind == TargetKind.SITE) checkOrigin(target);
                 else if (!target.matches("_[0-9a-f-]{36}")) throw new IllegalArgumentException("Invalid group id");
-                readEdits(edits, effective, row.getJSONArray("permanent"), kind, target, null);
-                if (session != null) readEdits(edits, effective, row.getJSONArray("session"), kind, target, session);
+                readEdits(edits, effective, row.getJSONArray("permanent"), kind, target, null, capEffective);
+                if (session != null) readEdits(edits, effective, row.getJSONArray("session"), kind, target, session, capEffective);
             }
             return new BrowserRuleSnapshot(store.importSnapshot(beforeFetch, session, edits), effective,
                     session, revision, groups);
@@ -133,7 +145,7 @@ public final class BrowserRuleSnapshot {
 
     private static void readEdits(List<RuleStore.Edit> edits, Map<RuleStore.Key, Decision> effective,
             JSONArray choices, TargetKind kind, String target,
-            UUID session) throws JSONException {
+            UUID session, boolean capEffective) throws JSONException {
         for (int i = 0; i < choices.length(); i++) {
             var row = choices.getJSONObject(i);
             String wireAction = text(row, "action");
@@ -142,6 +154,10 @@ public final class BrowserRuleSnapshot {
             var key = new RuleStore.Key(kind, target, action, session);
             final Decision choice;
             final boolean scoped = row.has("scopedDecision");
+            if (capEffective && scoped && !row.isNull("decision")) {
+                effective.merge(key, decision(text(row, "decision")), (first, second) ->
+                        first.ordinal() < second.ordinal() ? first : second);
+            }
             if (!scoped) {
                 // OS-L28 includes null defaults and inherited choices. They constrain this
                 // authenticated snapshot, but are not durable edits to an exact site/group.

@@ -268,7 +268,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         return hasWindowFocus() && foregroundForPicker();
     }
 
-    private boolean foregroundForPicker() {
+    public boolean foregroundForPicker() {
         var keyguard = activity.getSystemService(KeyguardManager.class);
         var power = activity.getSystemService(PowerManager.class);
         return !closed && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()

@@ -56,7 +56,7 @@ public final class SiteAccessCoordinator {
         Refusal(String wireName) { this.wireName = wireName; }
     }
 
-    public enum Event { REQUEST, GRANT, REFUSAL, REVOCATION }
+    public enum Event { REQUEST, GRANT, REFUSAL, REVOCATION, PROVENANCE_READ, PROVENANCE_UPLOAD, PROVENANCE_DENIED }
     public enum SiteSource { INSTALLED, GRANTED }
 
     public enum SiteStatus {

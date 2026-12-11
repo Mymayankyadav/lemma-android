@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.widget.FrameLayout
 import android.widget.Toast
+import io.github.mymayankyadav.lemma.browser.features.BrowserProvenancePolicy
 import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteAccessAudit
 import io.github.mymayankyadav.lemma.browser.siteaccess.AndroidSiteGrantStore
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet
@@ -154,6 +155,9 @@ object SiteAccessBinding {
                                session: UUID, origins: Set<Origin>, watch: InstalledBrowserGateway.BrowserBinding? = null): BooleanSupplier =
         checkNotNull(accounts[connection]).companionRead(core, gateway, session, origins, watch)
 
+    /** The settings receiver owns the only enrolled Personal account. A transition can briefly have none. */
+    internal fun personalAccount() = accounts.values.singleOrNull()
+
     internal interface InstalledRules {
         fun blockSite(origin: String)
         fun siteBlocked(origin: String): Boolean
@@ -207,6 +211,11 @@ object SiteAccessBinding {
         val audit = AndroidSiteAccessAudit(context, owner.toString(), phone.toString())
         val store = AndroidSiteGrantStore.open(context, pin, audit)
         val window = AtomicReference<Binding?>()
+        // Settings can queue a revoke before its authenticated phone command arrives. Keep its
+        // selector fenced even after a UI timeout, until this account commits the revocation.
+        private val personalRevocations = ConcurrentHashMap<UUID, Revocation>()
+        private val revocationGeneration = java.util.concurrent.atomic.AtomicLong()
+
         private val receipts = ConcurrentHashMap<UUID, RevokeReceipt>()
         private val closed = AtomicBoolean(false)
         private val history = AtomicReference<Dialog?>()
@@ -292,6 +301,27 @@ object SiteAccessBinding {
             override fun installedSiteBlocked(origin: String) = local.siteBlocked(origin)
         }
 
+        /** Worker only. Import the lease into a detached copy, never commit an old lease to AndroidRuleStore. */
+        fun personalInputs(response: AndroidLifeGateway.RulesSnapshot, enrollment: SiteGrantStore.Enrollment):
+                BrowserProvenancePolicy.Local {
+            val observation = permanentRules.observe()
+            val generation = store.generation()
+            val revocations = revocationGeneration.get()
+            val policy = BrowserRuleSnapshot.personalPolicy(response, defaults.revision, permanentRules.detached())
+            val grants = store.snapshot(null, defaults.revision, clock.instant().epochSecond)
+            return BrowserProvenancePolicy.Local(policy, grants,
+                current = { !closed.get() && pin === enrollment && window.get() == null && history.get() == null &&
+                    permanentRules.stillObserved(observation) && generation == store.generation() &&
+                    revocations == revocationGeneration.get() },
+                pending = { origin, ids -> personalRevocations.values.any {
+                    it.installedOrigin() == origin || it.grantId() in ids
+                } })
+        }
+
+        private fun fencePersonalRevoke(operation: UUID, selector: Revocation) {
+            if (personalRevocations.putIfAbsent(operation, selector) == null) revocationGeneration.incrementAndGet()
+        }
+
         fun list(): CompletableFuture<List<SiteEntry>> = CompletableFuture.supplyAsync({
             check(current())
             val active = window.get()
@@ -315,6 +345,7 @@ object SiteAccessBinding {
         fun revokeFromSettings(operation: UUID, selector: Revocation): CompletableFuture<Void> {
             check(current())
             val receipt = receipt(operation, selector)
+            fencePersonalRevoke(operation, selector)
             receipt.settingsPending = true
             transport.wake()
             // A queued delivery may have been applied before the bridge call arrived.
@@ -444,10 +475,12 @@ object SiteAccessBinding {
             val from = WireValues.text(args, "revoked_from")
             val source = listOf(Source.PHONE, Source.WEB, Source.IPAD).single { it.wireName == from }
             val receipt = receipt(operation, target)
+            fencePersonalRevoke(operation, target)
             val active = window.get()
             val coordinator = active?.coordinator ?: settings
             return coordinator.revokeFromCommand(operation.toString(), target, source, active?.session).thenAcceptAsync({ result ->
                 check(result.revoked())
+                personalRevocations.remove(operation, target)
                 val signed = claim.sign(::current) { completed -> SiteAccessResultEnvelope.revoke(claim.id, completed, operation) }
                 check(claim.deliver(signed, ::current)) { "Core did not accept the site access revocation" }
                 receipt.confirmed.complete(null)

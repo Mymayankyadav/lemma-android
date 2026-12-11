@@ -16,10 +16,35 @@ import java.util.Objects;
 /** Durable What it saw outbox for one owner and phone. Reason text has no storage field. */
 public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements SiteAccessCoordinator.Audit {
     public record PendingRow(long id, SiteAccessCoordinator.AuditRow row) {}
+    private final Context application;
+    private final String ownerId;
+    private final String phoneId;
     private boolean closed;
 
     public AndroidSiteAccessAudit(Context context, String ownerId, String phoneId) {
         super(context.getApplicationContext(), databaseName(context, ownerId, phoneId), null, 2);
+        this.application = context.getApplicationContext();
+        this.ownerId = ownerId;
+        this.phoneId = phoneId;
+    }
+
+    public String provenanceRoute() { return ProvenanceAudit.route(ownerId, phoneId); }
+
+    public ProvenanceAudit provenanceWriter(java.util.function.BooleanSupplier current) {
+        return new ProvenanceAudit(this::commitProvenance, current);
+    }
+
+    private synchronized void commitProvenance(ProvenanceAudit.Entry entry) {
+        if (closed) {
+            if (entry.event() != SiteAccessCoordinator.Event.PROVENANCE_DENIED)
+                throw new IllegalStateException("Provenance release belongs to a retired account");
+            // BF3 may deliver a staged denial after sign-out. Reopen only this journal for that one write.
+            try (var archived = new AndroidSiteAccessAudit(application, ownerId, phoneId)) {
+                archived.commitProvenance(entry);
+            }
+        } else {
+            getWritableDatabase().execSQL(ProvenanceAudit.INSERT, entry.bindings());
+        }
     }
 
     boolean belongsTo(Context context, String ownerId, String phoneId) {
@@ -130,7 +155,8 @@ public final class AndroidSiteAccessAudit extends SQLiteOpenHelper implements Si
         }, selection, arguments, null, null, order, Integer.toString(limit))) {
             while (cursor.moveToNext()) {
                 var row = new SiteAccessCoordinator.AuditRow(
-                        SiteAccessCoordinator.Event.valueOf(cursor.getString(1)), nullable(cursor, 2), nullable(cursor, 3),
+                        SiteAccessCoordinator.Event.valueOf(cursor.getString(1).toUpperCase(java.util.Locale.ROOT)),
+                        nullable(cursor, 2), nullable(cursor, 3),
                         level(nullable(cursor, 4)), duration(nullable(cursor, 5)), Instant.ofEpochMilli(cursor.getLong(6)),
                         source(nullable(cursor, 7)), refusal(nullable(cursor, 8)));
                 result.add(new PendingRow(cursor.getLong(0), row));
