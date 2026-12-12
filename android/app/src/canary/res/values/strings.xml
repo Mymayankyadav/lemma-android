@@ -22,4 +22,18 @@
     <string name="phone_data_mail">IMSc mail</string>
     <string name="phone_data_sign_in">Sign in to Lemma to manage phone data.</string>
     <string name="phone_data_open_lemma">Open Lemma</string>
+    <!-- VP09 · the v12 Phone data page (lemma-control assets-v12 frame native-phone-data). -->
+    <string name="phone_data_kicker">Device settings</string>
+    <string name="phone_data_sources">Available on this phone</string>
+    <string name="phone_data_on">On</string>
+    <string name="phone_data_off">Off</string>
+    <string name="phone_data_needs_android_9">Needs Android 9</string>
+    <string name="phone_data_connected">Connected</string>
+    <string name="phone_data_disconnected">Disconnected</string>
+    <string name="phone_data_health_meta">%1$s · Daily health totals</string>
+    <string name="phone_data_usage_meta">%1$s · Category totals</string>
+    <string name="phone_data_mail_meta">%1$s · Inbox index</string>
+    <string name="phone_data_permissions_title">Android permissions</string>
+    <string name="phone_data_permissions">The device manages each permission. Open a source to see the data it uses before enabling it.</string>
+    <string name="phone_data_signed_out">Signed out</string>
 </resources>
