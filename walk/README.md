@@ -4,16 +4,19 @@ Owner, 12 Dec 2026: "Do the emulator walk before release and see the results mat
 Create example datasets for testing everything like how webpage loading and other important things."
 
 The phone walk (`.github/workflows/phone-walk.yml`, `scripts/ci/phone-walk.mjs`) builds a debuggable Canary, boots an
-Android 35 emulator (1080 x 2400, 420 dpi) and walks the app. For v12 parity it also boots a tablet emulator (2360 x
-1640, 320 dpi: 1180 x 820 dp, the v12 tablet frames' size) and shoots the screens the frames show; see "Devices, scopes
-and the v12 frames" below. This folder holds what the walk compares against:
+Android 35 emulator (1080 x 2400, 420 dpi) and walks the app. For v12 parity (VP00) it also captures every screen and
+menu, by day and by night, on the phone and on a tablet emulator (2360 x 1640, 320 dpi: 1180 x 820 dp, the v12 tablet
+frames' size), each next to its v12 frame; see "Parts, devices and modes" and "screens.json" below. This folder holds
+what the walk compares against:
 
 | Path | What it is |
 | --- | --- |
 | `fixtures/` | A small fictional website and its server, for page loading checks |
 | `datasets/` | Files the walk (and the Owner, by hand) shares to the app |
 | `checks.json` | One entry per check: steps, expected result and the machine check |
-| `captures.json` | One entry per v12 frame the walk shoots: how to open its screen, by day and by night |
+| `screens.json` | Every screen and menu the walk captures, how to reach it and its v12 frame, or why the walk cannot reach it |
+| `screens/` | The screens pass: the catalogue's checks, plan and merge (`catalogue.mjs`), the walk on the device (`pass.mjs`), the in-page helpers (`web-helpers.js`, `crawl.mjs`), native layout findings (`findings.mjs`) and PNG reading (`png.mjs`) |
+| `test/` | `node --test` tests for all of it; no device |
 
 Everything here is fictional: no real people, places, accounts or secrets.
 
@@ -44,6 +47,9 @@ keeps it.
 | `/download?mb=N` | | N MB of zeros as `walk-download-Nmb.bin` (attachment, 1 to 20) |
 | `/drip` | `WALK-DRIP-OK` … `WALK-DRIP-DONE` | HTML in parts over 5 s |
 | `/echo` (POST) | `WALK-ECHO-OK` | Lists the field names it received; values are never shown or logged |
+| `/media.html` | `WALK-MEDIA-OK` | A muted, looping video drawn on a canvas, with controls and a Watch full screen button: the media menu, picture-in-picture, full screen |
+| `/dialogs.html` | `WALK-DIALOGS-OK` | Buttons for an alert, a confirm, a prompt and a location request: the page's dialogs and the permission prompt |
+| `/handout.pdf` | | `datasets/walk-handout.pdf` as `application/pdf`: the browser's PDF view |
 
 Every page has a stable `<title>` (`Walk · Article` and so on) and its marker line near the top, so a UI dump shows
 which page is on screen.
@@ -116,7 +122,7 @@ first shot can land during the window transition. It notes how many colours each
 looks blank while the UI dump has the page is an app paint problem, not a walk problem. A `server`
 entry matches a logged request by `method`, `path`, `status`, `complete` and `fields`; `anyOf` lists alternatives.
 
-## Devices, scopes and the v12 frames
+## Parts, devices and modes
 
 VP00 (v12 parity, 12 Dec 2026). With Beta testing on, a web build with the v12 look (Core OS-F7, #2171) replaces the
 earlier dock (Study, Money, More, Today, Browser) with the v12 navigation: Today, Study, Calendar, Life and Progress, a
@@ -131,75 +137,120 @@ script) and taps that one:
 
 The v12 look needs the web build the APK carries (`android/artifacts.lock`; the setup step and the summary's "Web build"
 line name its Core commit) to include #2171. Until Control moves that pin, `vp00-v12-nav` fails and the app screens are
-shot in the earlier look; the browser's v12 chrome needs only Beta testing (A28), so its frames are v12 already.
+captured in the earlier look; the browser's v12 chrome needs only Beta testing (A28). The summary's "Browser kit" line
+names `app/browser/kit.sha`.
 
-`WALK_DEVICE` picks the emulator and `WALK_SCOPE` how much to walk; the workflow's `devices` (both, phone, tablet) and
-`scope` (full, frames) inputs set them, one job and one artifact per device (`phone-walk-<sha>`,
-`phone-walk-<sha>-tablet`):
+A run is split into jobs so each fits its time limit. `WALK_PART` says what a job walks, `WALK_DEVICE` on which emulator,
+`WALK_MODES` in which modes (`both`, `day`, `night`) and `WALK_FILTER` which screens (ids, or prefixes ending in `*`,
+comma separated, as `browser-menu*,phone-data`). The workflow's inputs `scope`, `devices` (both, phone, tablet), `modes`
+and `filter` make the plan (`--plan`): one job per part, device and mode, each with its own artifact.
 
-| | full | frames |
+| Part | What a job walks | Minutes |
 | --- | --- | --- |
-| phone | every step and check, then the frames | launch, Beta testing, example workspace, `vp00-v12-nav`, `fixture-origin`, then the frames |
-| tablet | as frames: the checks are phone checks (the band, the gesture bar, the launcher) | as on the phone |
+| `checks` | Every step and check in `checks.json`, by day (its night step is one of them). On a tablet only the start (launch, Beta testing, the example workspace, `vp00-v12-nav`, `fixture-origin`): the other checks are phone checks | 100 |
+| `web` | The `web` screens of `screens.json`: every route of the app, its tabs, sheets, dialogs, drawers, menus and popovers | 175 |
+| `browser` | The `browser` screens: the browser, its sheets, menus, panels, the mini browser and the fixture pages that bring up page tools | 120 |
+| `native` | The `native` screens: Phone data, Health, Screen time, mail, the share screens, the launcher and its shortcuts, tiles, notifications and system prompts | 90 |
+| `frames` | Only the screens with a v12 frame for the device, of every area | 150 |
 
-The frames pass comes last. For day and then night (`cmd uimode night no` / `yes`) it turns the screen the frames' way
-(a phone upright, the tablet on its side), sets the density so the screen is as wide in dp as the frames (443 dpi on
-the 1080 px phone: 390 dp; the tablet keeps 320), restarts the app, makes sure Beta testing is on, lets the host copy
-it to the browser kit, then shoots every capture in `captures.json` that names a frame for the device. Each capture is
-a step `frame-<mode>-<id>` with a screenshot `frame-<mode>-<frame>`. `frames.json` in each `phone-walk-<attempt>`
-folder lists them (`id`, `family`, `frame`, `mode`, `device`, `file`, `ok`, `error`, `look` for app screens, and
-`compare`, the frame's path in lemma-control assets-v12), and the summary has a Frames table. Afterwards the density
-and the night mode go back. A tablet is turned on its side from the setup step on, should its AVD come up upright.
+Scope `full` is checks, web, browser and native; `screens` is web, browser and native; the others are one part each.
+Without `WALK_PART` the script walks the checks and then every screen in one go (`WALK_SCOPE=frames` still means
+`frames`), which is what a local run does.
 
-`WALK_DEADLINE` (Unix seconds; the workflow sets 88 minutes after the job starts) makes every step after it fail as
-"skipped: the walk ran out of time", so a slow run still writes its summary and keeps its artifact before the job's
-100-minute timeout (75 before the frames). A skipped check counts as failed, never as passed. A v12 parity task that
-needs only its screens dispatches `scope: frames`, which skips the checks and takes a fraction of the time.
+A screens job starts as the checks do (launch, Beta testing, the example workspace, `vp00-v12-nav`, `fixture-origin`).
+Then, for each of its modes (`cmd uimode night no` / `yes`), it turns the screen the frames' way (a phone upright, the
+tablet on its side), sets the density so the screen is as wide in dp as the frames (443 dpi on the 1080 px phone:
+390 dp; the tablet keeps 320), restarts the app with Beta testing on and the example workspace (the host copies Beta
+testing to the browser kit), and walks its screens (step `screens-<mode>`). Afterwards the density and the night mode
+go back. Screens that clear the app's data (`open.fresh`) go last; the walk reinstalls the APK with its permissions
+after them, and restores the app whenever its process died, so one screen does not spoil the next.
 
-`node scripts/ci/phone-walk.mjs --check-data` checks `checks.json` and `captures.json` without a device; the workflow
-runs it before the build.
+`WALK_DEADLINE` (Unix seconds; the workflow sets it 12 minutes before the job's limit) makes every step after it fail as
+"skipped: the walk ran out of time" and lists every screen not walked yet as unreached (`out-of-time`), so a slow run
+still writes `screens.json` and its summary and keeps its artifact. A skipped check counts as failed, never as passed.
+When the emulator stops answering, the screens left are unreached (`device`). If the first attempt fails and time is
+left, the second gets the first attempt's `screens.json` (`WALK_DONE`) and walks only what the first did not reach.
 
-## captures.json
+Without a device: `node scripts/ci/phone-walk.mjs --check-data` checks `checks.json` and `screens.json` (every field,
+and that some screen reaches every route of Core's App.tsx), `--plan` prints the jobs, and `--report` merges the jobs'
+`screens.json` files in `build/screens-index` into one, with its summary. The workflow's plan job runs `--check-data`,
+`node --test 'walk/test/*.test.mjs'` and `--plan` before the build; its report job runs `--report` after the walks and
+keeps the result as `phone-walk-<sha>-screens`.
 
-One entry per screen. A later v12 parity task adds the screens it changes, with the steps its row in the parity map
-names, and dispatches the walk.
+## screens.json
+
+One entry per screen or menu. A later v12 parity task adds the screens it changes, with the steps its row in the parity
+map names, and dispatches the walk with a `filter`. `routes` lists Core's App.tsx routes (an entry must reach each);
+`desktopOnly` the v12 frames with no phone or tablet screen.
 
 | Field | What it is |
 | --- | --- |
-| `id` | Lower case letters, digits and dashes; unique |
-| `family` | The frame family in lemma-control assets-v12 (`v12/data/map.json`) |
-| `frames` | `{"phone": "<id>-phone", "tablet": "<id>-ipad"}`: the frame ids (`v12/png/<day\|night>/<id>.png`) per device; a device without one skips the capture |
+| `id` | Lower case letters, digits and dashes; unique; names the files (`screens/<mode>/<id>.png` and `.xml`) |
+| `area` | `web`, `browser` or `native`: the part that walks it |
+| `name` | Plain words, for the summary |
+| `family`, `frames` | The v12 frame family (lemma-control `parity/v12.md`) and its frame per device, `{"phone": "<frame>", "tablet": "<frame>"}` (`v12/png/<day\|night>/<frame>.png` in assets-v12); a screen without a frame is captured all the same |
+| `devices` | Only on these devices (default both) |
 | `open` | How the screen starts, one of the kinds below |
 | `ready` | A `ui` block (as in checks) to wait for before the steps |
-| `steps` | Actions, in order, each an object with one of the action keys below |
-| `expect` | A `ui` block to wait for before the shot; without it the walk waits `settle` (3.5 s after an app route, else 2.5 s) |
-| `timeout` | How long `ready` and `expect` may take, in ms (default 20000 and 15000) |
-| `settle` | How long to wait before the shot when there is no `expect`, in ms |
-| `after` | Actions that leave the screen (Back to close a sheet), run even when the capture fails once its screen opened |
+| `steps` | Actions, in order (below) |
+| `expect` | What must hold before the capture: a `ui` block, and for the app's page `web` (`layer`: a sheet, dialog or menu is open or not; `route`: a regex on the route; `text`: a regex on the page's text). When it does not hold the screen is unreached (`failed`), and the walk still saves what was on screen |
+| `settle`, `timeout` | How long to wait before the capture without `expect` (ms), and how long `ready` and `expect` may take |
+| `after` | Actions that leave the screen, run once it opened, even when the capture failed |
+| `tabs` | Also capture each tab inside the screen (`<id>--<tab>`) |
+| `crawl` | How many (at most 12) controls of the page, or of the open layer when `expect` wants one, that no entry names to open: each is captured (`<id>--<label>`) and closed again; never one that deletes, signs out, stops or pays |
+| `discover` | For a browser or native screen: capture each row or item the last step opened that no entry names (`menu`, `tab-menu`, `link-menu`, `image-menu`, `selection`, `media-menu`, `mini-menu`, `rows`) |
+| `covers` | Other entries' ids this capture also shows |
+| `secure` | The window sets `FLAG_SECURE` (Ask Claude): the screenshot is black by design and the UI dump is the capture |
+| `unreached`, `kind` | Why the walk cannot reach the screen: `no-screen` (the app draws none yet), `needs` (an account, a live session, a build flag the APK does not have), `state` (a state after a change the walk does not make) or `variant` (another sample of a captured screen). Listed in every summary, never skipped |
+| `note` | Anything else |
 
-`open` kinds:
+`open` kinds (`{origin}` is the fixture site as the emulator reaches it):
 
 | Kind | What the walk does |
 | --- | --- |
-| `{"nav": "Life", "route": "/life"}` | Brings Lemma to the front, closes a sheet left open, and taps the item in the v12 navigation (or the dock); without one, goes to `route` |
-| `{"route": "/settings?section=appearance"}` | Goes to the app's hash route, as a link inside the app would |
-| `{"browser": "{origin}/article.html"}` | Opens the browser from the app on that page (`LemmaLife.browserOpen`); `{"browser": ""}` opens its last tab |
-| `{"view": "{origin}/article.html"}` | Opens the page in the browser with a VIEW intent, the way a link from another app does |
-| `{"bridge": "phoneDataOpen", "options": {}, "resumed": "...", "activity": "..."}` | Calls that `LemmaLife` method from the app, waits for `resumed` and, if it did not open, starts `activity` |
-| `{"peek": "{origin}/article.html", "mode": "float"}` | Opens the mini browser as the Lemma bar does (`float`, `dock` or `full`) |
-| `{"activity": "<class>", "resumed": "..."}` | Starts one of the app's activities |
+| `{"nav": "Life", "route": "/life"}` | Brings Lemma to the front, closes what was left open, and taps the item in the v12 navigation (or the dock); without one, goes to `route` |
+| `{"route": "/settings?section=appearance", "demo": "1"}` | Goes to the app's hash route as a link inside the app would; `demo` switches the demo first (`?demo=…`, checked in `sessionStorage`) |
+| `{"browser": "{origin}/article.html"}` | Opens the browser from the app on that page (`LemmaLife.browserOpen`) |
+| `{"view": "{origin}/article.html"}` | Opens the page in the browser with a VIEW intent, the way a link from another app does, in a fresh browser task (`--activity-clear-task`: the app's own task keeps its state); the walk closes all tabs every 12 pages (the browser keeps 24) |
+| `{"peek": "{origin}/article.html", "mode": "float", "over": "/"}` | Opens the mini browser as the Lemma bar does (`float`, `dock` or `full`) over that route |
+| `{"bridge": "phoneDataOpen", "options": {}, "session": "fake", "resumed": "...", "activity": "..."}` | Calls that `LemmaLife` method from the app (`session`: `fake` gives the host a stand-in session first, `clear` signs it out), waits for `resumed` and, if it did not open, starts `activity` |
+| `{"activity": "<class>", "action": "...", "data": "...", "resumed": "..."}` | Starts one of the app's activities |
+| `{"share": "share-text.txt", "as": "text", "to": "lemma"}` | Shares a dataset (as the checks do) to Add to Lemma Canary (`lemma`) or Ask Claude (`ask`); the walk backs out and discards the draft afterwards |
+| `{"launcher": "drawer"}` | The launcher: `drawer` (All apps) or `menu` (the Canary icon's long-press menu with its shortcuts) |
+| `{"fresh": "welcome"}` | Clears the app's data and starts it: `welcome` or `sign-in` |
 
-Actions: `tap` (a label, as the checks do), `tapId` (a view id, `a|b` for either), `tapNamed` (a control whose name
-holds the word, as "Go back" for Back, inside the view id `within` when that is shown), `longPress` (a label), `key` (a
-key code: 4 Back, 3 Home), `text` (typed, no spaces), `address` (`true` opens the browser's address field; a string
-also types it), `wait` (ms, at most 60000), `route` (an app route) and `swipe` (`[x1, y1, x2, y2]`, fractions of the
-screen from 0 to 1). `--check-data` rejects any other key or value.
+Actions, each an object with one of these keys. On the app's page (through its WebView, matching names by regex):
+`click` (a button or link, `nth`, `in` a layer), `follow` (a link to a detail page, `from` these routes), `type`
+(`{"type": "...", "in": "<field>"}`), `press` (a key), `show` (scroll a control into view), `scroll` (`top`, `bottom`,
+`down`), `query` (add `a=b` to the route), `reload` and `route`. Native: `tap`, `tapId`, `tapNamed`, `longPress`, `text`,
+`address`, `swipe`, `key` and `wait`, as in checks; `menu` (a row of the browser's Menu, expanded or scrolled to);
+`agent` (`watch` or `drive`, the Menu's Watch with Claude and Let Claude drive); `session` (`fake` or `clear`); `call`
+(a bridge method, `LemmaLife.x` or `LemmaNative.x`, with `args`; `nowait` for one that waits on a system prompt);
+`timer` (`running`, `paused`, `clear`: the focus timer's notification); `grant` and `revoke` (`usage`, `health`,
+`notifications`); `tiles` (`add`, `remove`: the quick settings tiles); `shade` (`notifications`, `quick-settings`,
+`close`). `optional: true` lets a step that finds nothing pass with a note. `--check-data` rejects any other key or
+value.
+
+What a run writes, in each `phone-walk-<attempt>` folder (`screens.json`) and merged by the report job: one row per
+screen, device and mode with `id`, `name`, `area`, `device`, `mode`, `family`, `frame`, `compare` (the frame's path in
+assets-v12, `v12/png/<mode>/<frame>.png`), `status` (`reached` or `unreached`), `kind` and `reason` when unreached,
+`how` (how it was reached, in words), `png` and `xml` (`screens/<mode>/<id>.png` and `.xml`; an unreached screen keeps
+a capture of where the walk stopped), `shot` (`ok`, `blank`, `secure`, `unread`), `route` (an app screen's route),
+`findings`, `notes` and `seconds`. A capture of something no entry names has `discovered: true`. `summary` gives the
+counts (reached, unreached by kind, with a frame, without, discovered, blank, findings), and `routes` the App.tsx
+routes the run reached and any it did not.
+
+Findings are the layout problems a capture shows, grouped by rule with examples. On the app's page
+(`web-helpers.js`, `measure()`): `target-44`, `unnamed-control`, `cut-off`, `overlap`, `text-12`, `maths-16`,
+`one-bar`, `bar-height`, `icon-22`, `hub-name`, `mark`, `overflow-x`, `broken-image`. On a native screen
+(`findings.mjs`, from the UI dump): `target-48`, `unnamed`, `off-screen`, `under-bars`, `overlap`, `blank`. The summary
+lists every unreached screen with its reason and the captures with findings.
 
 ## Results
 
 Each check is a step in the walk. It records `expected` and `actual` (what the dump and the server log showed) and fails
 when they differ; the walk goes on either way. The summary table has an Expected column, and `checks.json` in each
-`phone-walk-<attempt>` folder of the artifact lists every check with its result; `frames.json` lists the frames.
+`phone-walk-<attempt>` folder of the artifact lists every check with its result; `screens.json` lists the screens.
 
 ## Findings
 

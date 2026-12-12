@@ -12,7 +12,11 @@ const port = Number(process.env.WALK_PORT || 8765);
 const types = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.png': 'image/png', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json',
+  '.pdf': 'application/pdf',
 };
+// Files of walk/datasets the browser opens as pages (VP00 round 2): /handout.pdf is the PDF the share checks send.
+const datasets = {'/handout.pdf': 'walk-handout.pdf'};
+const datasetDir = fileURLToPath(new URL('../datasets/', import.meta.url));
 
 function log(entry) {
   process.stdout.write(`${JSON.stringify({time: new Date().toISOString(), ...entry})}\n`);
@@ -95,6 +99,10 @@ async function handle(req, res, url, entry) {
     return send(res, 200, page('Walk · Echo', 'WALK-ECHO-OK',
       `<h1>The server received these fields</h1><ul>${items}</ul><p>Values are not shown or kept.</p>`),
     {'content-type': types['.html']});
+  }
+  if (datasets[path]) {
+    const data = await readFile(join(datasetDir, datasets[path]));
+    return send(res, 200, data, {'content-type': types[extname(datasets[path])] ?? 'application/octet-stream'});
   }
   const relative = path === '/' ? 'index.html' : decodeURIComponent(path).replace(/^\/+/, '');
   const file = normalize(join(root, relative));

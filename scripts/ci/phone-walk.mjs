@@ -9,36 +9,34 @@
 // VP00 (v12 parity, 12 Dec 2026): with Beta testing on the app has the v12 navigation (Today, Study, Calendar, Life,
 // Progress; no Money, More or Browser item), so the walk reads which navigation the app shows and taps that one, and
 // opens the browser from the app without a dock item. WALK_DEVICE is phone (default) or tablet (a 1180 x 820 dp
-// emulator, the v12 tablet frames' size); WALK_SCOPE is full (default: every check, then the frames) or frames (only
-// launch, Beta testing, the navigation check and the frames). The frames (walk/captures.json) are the screens v12
-// parity compares with lemma-control assets-v12, shot by day and by night at the frames' width. WALK_DEADLINE (Unix
-// seconds) skips the steps left after it, so a slow run still writes its summary and keeps its artifact.
-//   node scripts/ci/phone-walk.mjs --check-data   checks walk/checks.json, walk/captures.json and walk/screens.json
+// emulator, the v12 tablet frames' size). WALK_DEADLINE (Unix seconds) skips the steps and screens left after it, so a
+// slow run still writes its summary and keeps its artifact.
 // VP00 round 2 (Owner, 12 Dec 2026: "Make the walk cover every screen and menu"): walk/screens.json lists every screen of
 // the app, its sheets, menus and pickers, the browser's and the app's native screens, each with how the walk reaches it
-// and its v12 frame, or why the walk cannot reach it. A run is split into jobs by part (checks, web, browser, native or
-// frames), device and mode so each fits its time limit (walk/screens/catalogue.mjs):
+// and its v12 frame, or why the walk cannot reach it (walk/screens/catalogue.mjs). With Beta testing on, by day and by
+// night, at the frames' width, the walk captures each one (a screenshot and a UI dump named by its id, its layout
+// findings) and what its menus, sheets, tabs and lists open that the catalogue does not name (walk/screens/pass.mjs),
+// and writes screens.json: every screen with how it was reached, its files and its v12 frame, or why it was not. A run
+// is split into jobs so each fits its time limit:
+//   WALK_PART    checks (the checks of walk/checks.json; on a tablet only the launch and navigation ones), web, browser,
+//                native, frames (every screen with a v12 frame for the device), screens (all three areas) or full
+//                (the checks, then every screen). Without it, WALK_SCOPE=frames means frames, else full.
+//   WALK_MODES   both (default), day or night; WALK_FILTER  screen ids or prefixes ending in *, comma separated.
+//   WALK_DONE    a screens.json of an earlier attempt of the same job: the screens it reached are not walked again.
+//   node scripts/ci/phone-walk.mjs --check-data   checks walk/checks.json and walk/screens.json
 //   node scripts/ci/phone-walk.mjs --plan <scope> <devices> <modes> [filter]   the jobs, as the workflow's matrix
 //   node scripts/ci/phone-walk.mjs --report <results dir> <out dir>            merge the jobs' screens.json files
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
-import {catalogueProblems, merge, plan, summaryMarkdown, uncoveredRoutes} from '../../walk/screens/catalogue.mjs';
+import {catalogueProblems, merge, plan, row, select, staticRow, summaryMarkdown, uncoveredRoutes} from '../../walk/screens/catalogue.mjs';
+import {runScreens} from '../../walk/screens/pass.mjs';
 
 const walkDir = new URL('../../walk/', import.meta.url);
 const checkList = JSON.parse(readFileSync(new URL('checks.json', walkDir), 'utf8')).checks;
-// A broken capture list must not cost the checks: the frames report it instead.
-let captureList = [];
-let captureError = '';
-try {
-  captureList = JSON.parse(readFileSync(new URL('captures.json', walkDir), 'utf8')).captures;
-  if (!Array.isArray(captureList)) throw new Error('it has no "captures" list');
-} catch (error) {
-  captureList = [];
-  captureError = `walk/captures.json could not be read: ${error.message}`;
-}
+// A broken screens catalogue must not cost the checks: the screens parts report it instead.
 let screensDoc = {screens: []};
 let screensError = '';
 try {
@@ -50,7 +48,7 @@ const devices = ['phone', 'tablet'];
 // The v12 frames' sizes in dp (lemma-control assets-v12, v12/docs/v12-spec.md: phone 390 x 844, tablet 1180 x 820).
 const frameSizes = {phone: [390, 844], tablet: [1180, 820]};
 
-/** What is wrong with walk/checks.json and walk/captures.json (empty when both are usable). */
+/** What is wrong with walk/checks.json and walk/screens.json (empty when both are usable). */
 function dataProblems() {
   const problems = [];
   const kinds = ['origin', 'page', 'download', 'peek', 'launcher', 'pane', 'chrome', 'phone-data', 'share', 'nav'];
@@ -61,61 +59,7 @@ function dataProblems() {
     if (!kinds.includes(item?.check?.kind)) problems.push(`checks.json ${item?.id}: unknown kind ${item?.check?.kind}`);
     if (typeof item?.expected !== 'string' || !Array.isArray(item?.tasks)) problems.push(`checks.json ${item?.id}: needs expected and tasks`);
   }
-  if (captureError) problems.push(captureError);
-  else if (!Array.isArray(captureList) || !captureList.length) problems.push('captures.json: no captures');
-  else for (const item of captureList) problems.push(...captureProblems(item).map(text => `captures.json ${text}`));
   problems.push(...(screensError ? [screensError] : catalogueProblems(screensDoc)));
-  return problems;
-}
-
-// A capture opens one start screen (`open`, one of these kinds), runs `steps` and shoots; `after` leaves the screen.
-const openKinds = ['nav', 'route', 'browser', 'view', 'bridge', 'peek', 'activity'];
-const actionKinds = ['tap', 'tapId', 'tapNamed', 'longPress', 'key', 'text', 'address', 'wait', 'route', 'swipe'];
-const openKind = open => openKinds.find(kind => open?.[kind] !== undefined);
-// What each action takes; the others take a non-empty string.
-const actionValues = {
-  key: value => Number.isInteger(value),
-  wait: value => typeof value === 'number' && value >= 0 && value <= 60_000,
-  address: value => value === true || typeof value === 'string',
-  swipe: value => Array.isArray(value) && value.length === 4 && value.every(part => typeof part === 'number' && part >= 0 && part <= 1),
-};
-const validAction = (name, value) => (actionValues[name] ?? (text => typeof text === 'string' && text.length > 0))(value);
-
-/** What is wrong with one capture (empty when it can run). */
-function captureProblems(item) {
-  const problems = [];
-  const where = item?.id ?? JSON.stringify(item).slice(0, 60);
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(item?.id ?? '')) problems.push(`${where}: the id must be lower case letters, digits and dashes`);
-  if (captureList.filter(other => other?.id === item?.id).length > 1) problems.push(`${where}: the id is used twice`);
-  const frames = Object.entries(item?.frames ?? {});
-  if (!frames.length) problems.push(`${where}: no frames`);
-  for (const [name, frame] of frames) {
-    if (!devices.includes(name)) problems.push(`${where}: frames names an unknown device ${name}`);
-    else if (!new RegExp(`^[a-z0-9][a-z0-9-]*-${name === 'tablet' ? 'ipad' : 'phone'}$`).test(String(frame))) {
-      problems.push(`${where}: ${frame} is not a ${name} frame id (v12/png/<mode>/<id>.png)`);
-    }
-  }
-  const kind = openKind(item?.open);
-  if (!kind) problems.push(`${where}: open needs one of ${openKinds.join(', ')}`);
-  else if (typeof item.open[kind] !== 'string' || (kind !== 'browser' && !item.open[kind])) {
-    problems.push(`${where}: open.${kind} must be ${kind === 'browser' ? 'an address, or "" for the last tab' : 'a non-empty string'}`);
-  }
-  for (const name of ['ready', 'expect']) {
-    if (item?.[name] !== undefined && (typeof item[name] !== 'object' || Array.isArray(item[name]))) problems.push(`${where}: ${name} must be a ui block`);
-  }
-  for (const name of ['settle', 'timeout']) {
-    if (item?.[name] !== undefined && !(typeof item[name] === 'number' && item[name] >= 0 && item[name] <= 120_000)) {
-      problems.push(`${where}: ${name} must be a number of ms up to 120000`);
-    }
-  }
-  for (const list of ['steps', 'after']) {
-    if (item?.[list] !== undefined && !Array.isArray(item[list])) problems.push(`${where}: ${list} must be a list`);
-    for (const action of Array.isArray(item?.[list]) ? item[list] : []) {
-      const names = Object.keys(action ?? {}).filter(name => actionKinds.includes(name));
-      if (names.length !== 1) problems.push(`${where}: each of ${list} needs exactly one of ${actionKinds.join(', ')} (${JSON.stringify(action)})`);
-      else if (!validAction(names[0], action[names[0]])) problems.push(`${where}: ${JSON.stringify(action)} is not a valid ${names[0]}`);
-    }
-  }
   return problems;
 }
 
@@ -124,8 +68,7 @@ if (process.argv[2] === '--check-data') {
   const listed = screensDoc.screens ?? [];
   const reachable = listed.filter(item => item.unreached === undefined);
   console.log(problems.length ? problems.join('\n') :
-    `walk data: ${checkList.length} checks and ${captureList.length} captures (${devices.map(name =>
-      `${captureList.filter(item => item.frames[name]).length} on the ${name}`).join(', ')}); ` +
+    `walk data: ${checkList.length} checks; ` +
     `${listed.length} screens (${reachable.length} the walk opens, ${listed.length - reachable.length} listed with the reason it ` +
     `cannot; ${devices.map(name => `${listed.filter(item => item.frames?.[name]).length} with a ${name} frame`).join(', ')}); ` +
     `${(screensDoc.routes ?? []).length - uncoveredRoutes(screensDoc).length} of ${(screensDoc.routes ?? []).length} App.tsx routes reached`);
@@ -172,12 +115,20 @@ mkdirSync(out, {recursive: true});
 
 const device = process.env.WALK_DEVICE || 'phone';
 assert(devices.includes(device), `WALK_DEVICE must be ${devices.join(' or ')}`);
-const scope = process.env.WALK_SCOPE || 'full';
-assert(['full', 'frames'].includes(scope), 'WALK_SCOPE must be full or frames');
-// The checks are phone checks (the band at the bottom, the gesture bar, the launcher's coordinates): a tablet walks only
-// what the frames need.
-const fullWalk = scope === 'full' && device === 'phone';
-const framesWalkSteps = new Set(['setup', 'first-launch', 'beta-testing-on', 'example-workspace', 'vp00-v12-nav',
+const parts = ['checks', 'web', 'browser', 'native', 'frames', 'screens', 'full'];
+const part = process.env.WALK_PART || (process.env.WALK_SCOPE === 'frames' ? 'frames' : 'full');
+assert(parts.includes(part), `WALK_PART must be ${parts.join(', ')}`);
+const scope = part;
+const modesInput = process.env.WALK_MODES || 'both';
+assert(['both', 'day', 'night'].includes(modesInput), 'WALK_MODES must be both, day or night');
+const walkModes = modesInput === 'both' ? ['day', 'night'] : [modesInput];
+const filter = process.env.WALK_FILTER || '';
+const runsChecks = part === 'checks' || part === 'full';
+const runsScreens = part !== 'checks';
+// The checks are phone checks (the band at the bottom, the gesture bar, the launcher's coordinates): a tablet, and a
+// screens part, walks only the steps every part needs: the launch, Beta testing, the navigation and the fixture site.
+const fullWalk = runsChecks && device === 'phone';
+const baseSteps = new Set(['setup', 'first-launch', 'beta-testing-on', 'example-workspace', 'vp00-v12-nav',
   'fixture-origin']);
 const deadline = Number(process.env.WALK_DEADLINE) * 1000 || Infinity;
 
@@ -185,7 +136,9 @@ const pkg = 'io.github.mymayankyadav.lemma.canary';
 const mainActivity = `${pkg}/io.github.mymayankyadav.lemma.MainActivity`;
 const betaKey = 'lemma.v7.beta-testing';
 const adbPath = join(sdk, 'platform-tools', 'adb');
-const report = {apk, device, scope, startedAt: new Date().toISOString(), launchers: [], steps: [], frames: []};
+const report = {apk, device, part, modes: runsScreens ? walkModes : [], filter, startedAt: new Date().toISOString(), launchers: [],
+  steps: []};
+try { report.kit = readFileSync(new URL('../../app/browser/kit.sha', import.meta.url), 'utf8').trim(); } catch { /* not in this tree */ }
 const checks = new Map(checkList.map(item => [item.id, item]));
 const fixturePort = Number(process.env.WALK_PORT || 8765);
 const serverLog = process.env.WALK_LOG || 'build/walk-fixtures.log';
@@ -639,9 +592,9 @@ async function launchMain(entry) {
 }
 let exampleWorkspace = false;
 
-/** Whether this walk runs a step: the full walk (phone) runs every step; the frames walk only launch, Beta testing, the
- *  navigation check, the fixture address and the frames. */
-const runsStep = name => fullWalk || framesWalkSteps.has(name) || name.startsWith('frame');
+/** Whether this walk runs a step: the checks on a phone run every step; a tablet and the screens parts only the launch,
+ *  Beta testing, the navigation check and the fixture address, then their screens. */
+const runsStep = name => fullWalk || baseSteps.has(name) || name.startsWith('screens');
 
 /** Run one step; returns its report entry, or nothing when this walk does not run it. */
 async function step(name, action) {
@@ -849,8 +802,11 @@ function resumedActivity() {
     .filter(line => /topResumedActivity|mResumedActivity|ResumedActivity:/.test(line)).join(' ');
 }
 
-function openInBrowser(url) {
-  sh('am', 'start', '-a', 'android.intent.action.VIEW', '-d', quote(url), '-n', browserActivity);
+/** Open an address in the browser with a link (VIEW). `clear` starts the browser's task afresh (its own task: the
+ *  app's screen stays as it is); the browser keeps its tabs, but no menu, sheet or panel of the screen before. */
+function openInBrowser(url, {clear = false} = {}) {
+  sh('am', 'start', ...(clear ? ['--activity-clear-task'] : []), '-a', 'android.intent.action.VIEW', '-d', quote(url),
+    '-n', browserActivity);
 }
 
 /** Bring the browser to the front on a fixture page unless it already is. */
@@ -1026,7 +982,8 @@ await step('setup', async () => {
   try { report.web = JSON.parse(readFileSync(`${apk}.sources.json`, 'utf8')).upstreamWeb; } catch { /* not recorded */ }
   // A tablet walks on its side, like the v12 tablet frames, from the first launch on.
   const turned = device === 'tablet' ? turnScreen() : '';
-  return `${device} walk, ${scope} scope; installed ${apk}; web build ${report.web ?? 'not recorded'}; ` +
+  return `${device} walk, part ${part}${runsScreens ? ` (${walkModes.join(' and ')}${filter ? `, screens ${filter}` : ''})` : ''}; ` +
+    `installed ${apk}; web build ${report.web ?? 'not recorded'}; browser kit ${report.kit ?? 'not recorded'}; ` +
     `screen ${screenNote()}${turned}; fixture server log ${serverLog}` +
     (existsSync(serverLog) ? '' : ' (missing: the fixture checks will fail)');
 });
@@ -1476,7 +1433,7 @@ await step('lemma-browser-icon', async entry => {
   await shot('lemma-browser-table', 'the fixture table in the Lemma Browser entry');
 });
 
-// --- Frames for v12 parity (VP00, walk/captures.json) ---------------------------------------------------------------
+// --- The screen, its density and the native steps (VP00) -----------------------------------------------------------
 
 /** The screen in pixels and its density, from wm (an override wins over the physical value). */
 function screen() {
@@ -1513,7 +1470,7 @@ function turnScreen() {
 /**
  * Make the screen as wide in dp as the device's frames, so a screenshot and its frame share a scale: 443 dpi on the
  * walk's 1080 px phone gives 390 dp; the tablet AVD is made 2360 x 1640 px at 320 dpi, 1180 x 820 dp, and keeps it. The
- * frames pass undoes the density when it ends.
+ * screens pass undoes the density when it ends.
  */
 function frameScale() {
   const [frameWidth, frameHeight] = frameSizes[device];
@@ -1544,7 +1501,8 @@ function tapNamed(name, within) {
   return `tapped "${label(match)}" at ${match.bounds}${within && !area ? ` (no ${within} on screen, so anywhere)` : ''}`;
 }
 
-/** One step of a capture (walk/captures.json `steps` and `after`); returns a note. */
+/** One native step of a screen (walk/screens.json `steps` and `after`: tap, tapId, tapNamed, longPress, key, text,
+ *  address, wait, route, swipe); returns a note. The screens pass (walk/screens/pass.mjs) runs the others. */
 async function act(action) {
   if (action.tap !== undefined) {
     const note = await tap(action.tap);
@@ -1609,121 +1567,147 @@ async function act(action) {
     await delay(1_500);
     return `swiped from ${x1},${y1} to ${x2},${y2}`;
   }
-  throw new Error(`Unknown capture step ${JSON.stringify(action)}`);
+  throw new Error(`Unknown step ${JSON.stringify(action)}`);
 }
 
-/** Open a capture's start screen (walk/captures.json `open`); returns a note. */
-async function openCapture(open) {
-  const kind = openKind(open);
-  if (kind === 'nav' || kind === 'route') {
-    const note = `${await ensureMain()}${await closeAppSheet()}`;
-    const look = await appLook();
-    const listed = look.items.some(item => item.label === open.nav);
-    if (kind === 'nav' && listed && ['bar', 'rail'].includes(look.nav)) return `${note}${await tapNav(open.nav)}`;
-    if (kind === 'nav' && listed) return `${note}${await tap(open.nav)} (the earlier dock)`;
-    if (!open.route) throw new Error(`No ${open.nav} in the navigation (${describeLook(look)})`);
-    await goRoute(open.route);
-    return `${note}${kind === 'nav' ? `no ${open.nav} in the navigation (${describeLook(look)}), so ` : ''}went to ${open.route}`;
+// --- Every screen (VP00 round 2, walk/screens.json) ------------------------------------------------------------------
+
+/** Why the walk starts no more screens: the emulator is gone ('device'), or the job is out of time ('out-of-time'). */
+function stopReason() {
+  if (!emulatorGone) {
+    try { adb(['get-state'], {timeout: 15_000}); } catch { emulatorGone = true; }
   }
-  if (kind === 'browser') return openBrowserFromApp(open.browser);
-  if (kind === 'view') {
-    openInBrowser(open.view);
-    await waitForResumed('BrowserActivity', 30_000);
-    return `opened ${open.view} with a link`;
-  }
-  if (kind === 'bridge') {
-    const note = await ensureMain();
-    const reply = await evaluate(`window.Capacitor.nativePromise('LemmaLife', ${JSON.stringify(open.bridge)},
-      ${JSON.stringify(open.options ?? {})}).then(reply => JSON.stringify(reply)).catch(error => 'error: ' + error.message)`, 30_000);
-    if (!open.resumed) return `${note}LemmaLife.${open.bridge}: ${reply}`;
-    try {
-      await waitForResumed(open.resumed, 15_000);
-      return `${note}LemmaLife.${open.bridge}: ${reply}`;
-    } catch (error) {
-      if (!open.activity) throw new Error(`LemmaLife.${open.bridge}: ${reply}; ${error.message}`);
-      sh('am', 'start', '-n', `${pkg}/${open.activity}`);
-      await waitForResumed(open.resumed, 15_000);
-      return `${note}LemmaLife.${open.bridge}: ${reply}; it did not open, so the walk started ${open.activity}`;
-    }
-  }
-  if (kind === 'peek') {
-    const note = await ensureMain();
-    return `${note}browserPeek ${open.mode ?? 'float'} ${open.peek}: ${await peek(open.peek, open.mode ?? 'float')}`;
-  }
-  sh('am', 'start', '-n', `${pkg}/${open.activity}`);
-  await waitForResumed(open.resumed ?? open.activity.split('.').pop(), 30_000);
-  return `started ${open.activity}`;
+  return emulatorGone ? 'device' : Date.now() > deadline ? 'out-of-time' : '';
 }
 
-/** Shoot one frame's screen: open it, run its steps, wait for what it should show, shoot, then leave it. */
-async function captureFrame(entry, capture, mode) {
-  const frame = capture.frames[device];
-  const record = {id: capture.id, family: capture.family, frame, mode, device, compare: `v12/png/${mode}/${frame}.png`, ok: false};
-  report.frames.push(record);
-  entry.notes.push(`frame ${frame}: lemma-control assets-v12 ${record.compare}`);
-  const open = fill(capture.open);
-  const problems = [];
-  let opened = false;
-  try {
-    entry.notes.push(await openCapture(open));
-    opened = true;
-    if (capture.ready) {
-      const ready = await until({ui: fill(capture.ready), timeout: capture.timeout ?? 20_000});
-      problems.push(...ready.problems.map(text => `before the steps: ${text}`));
-    }
-    for (const action of fill(capture.steps ?? [])) entry.notes.push(await act(action));
-    if (capture.expect) problems.push(...(await until({ui: fill(capture.expect), timeout: capture.timeout ?? 15_000})).problems);
-    else await delay(capture.settle ?? (open.nav || open.route ? 3_500 : 2_500));
-    if (open.nav || open.route) record.look = describeLook(await appLook().catch(() => undefined));
-    await shot(`frame-${mode}-${frame}`, problems.join('; ') || `${capture.id}, ${mode}`);
-    record.file = entry.shots.at(-1)?.file;
-  } catch (error) {
-    record.error = String(error?.message ?? error);
-    throw error;
-  } finally {
-    for (const action of opened ? fill(capture.after ?? []) : []) {
-      try { entry.notes.push(`after: ${await act(action)}`); } catch (error) { entry.notes.push(`after: ${error.message.split('\n')[0]}`); }
-    }
-  }
-  if (problems.length) {
-    record.error = problems.join('; ');
-    throw new Error(record.error);
-  }
-  record.ok = true;
+function appPid() {
+  try { return sh('pidof', pkg); } catch { return ''; }
 }
 
-/** Every capture of this device, by day and then by night, with Beta testing on, at the frames' width. */
-async function framesPass() {
-  const broken = captureList.filter(item => captureProblems(item).length);
-  if (captureError || broken.length) {
-    await step('frames-data', () => {
-      throw new Error(captureError || `left out of the frames: ${broken.flatMap(captureProblems).join('; ')}`);
+// What the modes share: the app's data was cleared (a first-launch screen), the app's process when it was set up, and
+// the links opened in the browser since its tabs were last closed (it opens at most 24).
+const app = {cleared: false, pid: '', views: 0};
+
+/**
+ * The app as every screen starts from: launched afresh, Beta testing on, the example workspace, and Beta testing copied
+ * to the browser kit (MainActivity copies it when it pauses, A28).
+ */
+async function prepareApp(entry) {
+  const notes = [];
+  sh('am', 'force-stop', pkg);
+  await launchMain(entry);
+  if (await evaluate(`localStorage.getItem('${betaKey}')`) !== '1') {
+    await evaluate(`localStorage.setItem('${betaKey}', '1'); setTimeout(() => location.reload(), 50); true`);
+    await delay(2_000);
+    await waitForApp();
+    await delay(4_000);
+    notes.push('turned Beta testing on');
+  }
+  if (await evaluate("sessionStorage.getItem('lemma.demo')").catch(() => null) !== '1') {
+    await evaluate("setTimeout(() => { location.href = 'https://localhost/lemma/?demo=1#/'; }, 50); true");
+    await delay(3_000);
+    await waitForApp(120_000);
+    await delay(3_000);
+    await passWelcome(entry);
+    notes.push('entered the example workspace');
+  }
+  key(3);
+  await delay(2_500);
+  sh('am', 'start', '-n', mainActivity);
+  await waitForResumed('lemma.MainActivity', 30_000);
+  await delay(2_500);
+  app.pid = appPid();
+  notes.push(describeLook(await appLook()));
+  return notes.join('; ');
+}
+
+/** After a screen cleared the app's data (reinstalled with its permissions granted, as at the start) or ended its
+ *  process: set the app up again. */
+async function restoreApp() {
+  const notes = [];
+  if (app.cleared) {
+    adb(['install', '-r', '-g', apk], {timeout: 900_000});
+    app.cleared = false;
+    app.views = 0;
+    notes.push('reinstalled the APK with its permissions granted');
+  }
+  notes.push(await prepareApp());
+  return notes.join('; ');
+}
+
+// The walk's toolkit for walk/screens/pass.mjs.
+const walkKit = {
+  adb, sh, key, dump, nodes, label, findLabel, findId, tapBox, evaluate, waitForApp, waitForResumed, resumedActivity,
+  ensureMain, goRoute, tapNav, appLook, openBrowserFromApp, openInBrowser, peek, share, leaveShare, passWelcome, until,
+  uiSummary, fill, quote, screen, act, stopReason, appPid, restoreApp, app, pkg, mainActivity, fixture,
+};
+
+const jobFile = join(out, 'screens.json');
+const jobs = walkModes.map(mode => ({name: `${part} ${device} ${mode}`, part, device, mode, filter}));
+/** The screens of an earlier attempt of this job (WALK_DONE): what it reached is kept, not walked again. */
+let done = null;
+try {
+  if (process.env.WALK_DONE && existsSync(process.env.WALK_DONE)) {
+    done = {...JSON.parse(readFileSync(process.env.WALK_DONE, 'utf8')), file: process.env.WALK_DONE};
+  }
+} catch (error) {
+  console.log(`WALK_DONE could not be read: ${error.message}`);
+}
+const reachedBefore = new Set((done?.screens ?? []).filter(item => item.status === 'reached' && !item.discovered)
+  .map(item => `${item.id}|${item.mode}`));
+let screenRows = [];
+
+/** This job's screens.json: every screen it walked (and listed), with how it was reached, its files and its frame. */
+function writeScreens() {
+  const routes = [...new Set(screenRows.map(item => item.route?.split('?')[0]).filter(Boolean))].sort();
+  const result = {walk: 'phone walk screens (VP00)', part, device, modes: walkModes, filter, mode: walkModes.join('+'),
+    web: report.web ?? null, kit: report.kit ?? null, fixture: {...fixture}, frameSize: frameSizes[device],
+    compareWith: 'lemma-control assets-v12, v12/png/<mode>/<frame>.png', startedAt: report.startedAt,
+    finishedAt: new Date().toISOString(), routes, screens: screenRows};
+  const merged = merge(screensDoc, jobs, [...(done ? [done] : []), result]);
+  result.summary = merged.summary;
+  writeFileSync(`${jobFile}.tmp`, `${JSON.stringify(result, null, 1)}\n`);
+  renameSync(`${jobFile}.tmp`, jobFile);
+  return merged;
+}
+
+/** Every screen of this job's part, by day and then by night, with Beta testing on, at the frames' width. */
+async function screensPass() {
+  if (screensError || catalogueProblems(screensDoc).length) {
+    await step('screens-data', () => {
+      throw new Error(screensError || `walk/screens.json: ${catalogueProblems(screensDoc).slice(0, 20).join('; ')}`);
     });
+    return undefined;
   }
-  const captures = captureList.filter(item => !captureProblems(item).length && item.frames[device]);
+  const area = ['full', 'screens'].includes(part) ? 'screens' : part;
+  const entries = select(screensDoc, {part: area, device, filter});
   try {
-    for (const mode of ['day', 'night']) {
-      await step(`frames-${mode}`, async entry => {
+    for (const mode of walkModes) {
+      const todo = entries.filter(item => !reachedBefore.has(`${item.id}|${mode}`));
+      const ready = await step(`screens-${mode}`, async entry => {
+        if (stopReason()) throw new Error(stopReason() === 'device' ? 'the emulator is gone' : 'out of time');
         sh('cmd', 'uimode', 'night', mode === 'night' ? 'yes' : 'no');
         entry.notes.push(frameScale());
-        sh('am', 'force-stop', pkg);
-        await launchMain(entry);
-        if (await evaluate(`localStorage.getItem('${betaKey}')`) !== '1') {
-          await evaluate(`localStorage.setItem('${betaKey}', '1'); setTimeout(() => location.reload(), 50); true`);
-          await delay(2_000);
-          await waitForApp();
-          await delay(4_000);
-          entry.notes.push('turned Beta testing on');
-        }
-        // MainActivity copies Beta testing to the browser kit when it pauses (A28), as in the chrome checks.
-        key(3);
-        await delay(2_500);
-        sh('am', 'start', '-n', mainActivity);
-        await waitForResumed('lemma.MainActivity', 30_000);
-        await delay(2_500);
-        return `${captures.length} captures; ${describeLook(await appLook())}`;
+        entry.notes.push(await prepareApp(entry));
+        return `${todo.length} screens of ${entries.length}${todo.length < entries.length ? ` (${entries.length - todo.length} reached by the ` +
+          'attempt before)' : ''}`;
       });
-      for (const capture of captures) await step(`frame-${mode}-${capture.id}`, entry => captureFrame(entry, capture, mode));
+      if (!ready?.ok) {
+        // The app could not be set up for this mode: each screen is listed with the reason.
+        screenRows.push(...todo.map(item => item.unreached !== undefined ? staticRow(item, device, mode)
+          : row(item, device, mode, {status: 'unreached', kind: stopReason() || 'failed',
+            reason: `the walk could not set the app up for the ${mode} screens: ${ready?.error ?? 'skipped'}`})));
+        writeScreens();
+        continue;
+      }
+      const before = screenRows.length;
+      const rows = await runScreens(walkKit, {doc: screensDoc, entries: todo, device, mode, out,
+        onRow: list => {
+          screenRows = [...screenRows.slice(0, before), ...list];
+          writeScreens();
+        }});
+      screenRows = [...screenRows.slice(0, before), ...rows];
+      writeScreens();
     }
   } finally {
     // Back to the walk's density, by day (the screen stays turned the frames' way).
@@ -1731,9 +1715,10 @@ async function framesPass() {
       try { sh(...undo); } catch { /* the emulator may be gone */ }
     }
   }
+  return writeScreens();
 }
 
-await framesPass();
+const screensMerged = runsScreens ? await screensPass() : undefined;
 
 current = 'logs';
 try {
@@ -1749,15 +1734,12 @@ writeFileSync(join(out, 'walk.json'), `${JSON.stringify(report, null, 2)}\n`);
 const checked = report.steps.filter(entry => entry.check);
 writeFileSync(join(out, 'checks.json'), `${JSON.stringify(checked.map(entry => ({id: entry.check, tasks: entry.tasks,
   pass: entry.ok, expected: entry.expected, actual: entry.actual, shots: entry.shots.map(item => item.file)})), null, 2)}\n`);
-// The screens v12 parity compares with lemma-control assets-v12 (walk/captures.json): one entry per frame and mode.
-writeFileSync(join(out, 'frames.json'), `${JSON.stringify({device, frameSize: frameSizes[device], web: report.web ?? null,
-  compareWith: 'lemma-control assets-v12, v12/png/<mode>/<frame>.png', frames: report.frames}, null, 2)}\n`);
 const failed = report.steps.filter(entry => !entry.ok);
 const cell = text => String(text ?? '').replace(/\|/g, '/').replace(/\n/g, ' ');
-const lines = [`## Phone walk (${device}, ${scope})`, '',
+const lines = [`## Phone walk (${device}, ${part}${runsScreens ? `, ${walkModes.join(' and ')}` : ''}${filter ? `, ${filter}` : ''})`, '',
   ...(report.launchers.length ? [`Launcher entries: ${report.launchers.length} (${report.launchers.join(', ')})`, ''] : []),
   `Fixture site: ${report.fixture.origin} (${report.fixture.via})`, '',
-  `Web build: ${report.web ?? 'not recorded'}; with Beta testing on: ${describeLook(report.look)}`, '',
+  `Web build: ${report.web ?? 'not recorded'}; browser kit: ${report.kit ?? 'not recorded'}; with Beta testing on: ${describeLook(report.look)}`, '',
   '| Step | Result | Expected | Actual and notes | Screenshots |', '| --- | --- | --- | --- | --- |'];
 for (const entry of report.steps) {
   const notes = [entry.check ? entry.actual : '', ...entry.notes, !entry.check && entry.error ? `Error: ${entry.error}` : '']
@@ -1766,18 +1748,14 @@ for (const entry of report.steps) {
   lines.push(`| ${cell(name)} | ${entry.ok ? (entry.check ? 'pass' : 'ok') : 'failed'} | ${cell(entry.expected ?? '')} | ` +
     `${cell(notes)} | ${entry.shots.map(item => item.file).join(', ')} |`);
 }
-if (report.frames.length) {
-  lines.push('', `### Frames (${frameSizes[device].join(' x ')} dp, compare with lemma-control assets-v12)`, '',
-    '| Frame | Mode | Result | Screenshot |', '| --- | --- | --- | --- |');
-  for (const frame of report.frames) {
-    lines.push(`| ${cell(`${frame.frame} (${frame.id})`)} | ${frame.mode} | ${frame.ok ? 'shot' : cell(`failed: ${frame.error ?? ''}`)} | ` +
-      `${frame.file ?? ''} |`);
-  }
-}
 lines.push('', `${checked.filter(entry => entry.ok).length} of ${checked.length} checks passed; ` +
-  `${report.frames.filter(frame => frame.ok).length} of ${report.frames.length} frames shot; ` +
   `${failed.length} of ${report.steps.length} steps failed. Screenshots, UI dumps, logcat and the fixture server's ` +
-  'requests are in the artifact; frames.json lists the frames.');
+  `requests are in the artifact${runsScreens ? '; screens.json lists every screen, screens/<mode>/<id>.png and .xml are ' +
+  'its captures' : ''}.`);
+if (screensMerged) {
+  lines.push('', summaryMarkdown(screensMerged, {title: `Screens (${device}, ${part}, ${walkModes.join(' and ')}${filter ? `, ${filter}` : ''})`,
+    findingRows: 120}).trim());
+}
 writeFileSync(join(out, 'summary.md'), `${lines.join('\n')}\n`);
 console.log(lines.join('\n'));
 // Exit 3 when the emulator died, so the workflow can walk once more on a fresh one.

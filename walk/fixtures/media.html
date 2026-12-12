@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="A phone walk page with a playing video, for the browser's media menu, Picture-in-picture and full screen.">
+<title>Walk · Media</title>
+<style>body{font:18px/1.5 system-ui,sans-serif;margin:24px;max-width:40em;color:#141413;background:#faf9f5}
+.marker{font:600 14px monospace;color:#5e5d59}video{display:block;width:100%;max-width:480px;aspect-ratio:16/9;background:#141413}
+button{font:inherit;min-height:48px;padding:0 16px;margin:12px 0}</style>
+</head>
+<body>
+<p class="marker">WALK-MEDIA-OK</p>
+<h1>Walk video</h1>
+<p>A short video drawn by the page itself (no file, no network): a disc crossing a striped field. Long-press it for the
+video menu, or watch it full screen.</p>
+<video id="walk-video" aria-label="Walk video" muted autoplay playsinline loop controls></video>
+<button type="button" id="full">Watch full screen</button>
+<p><a href="/index.html">Back to the walk index</a></p>
+<script>
+// Phone walk fixture (VP00 round 2): a video without a file. A canvas animation streams into the <video> element
+// (canvas.captureStream), so the page has a real, playing video element for the browser's media handling.
+const video = document.getElementById('walk-video');
+const canvas = document.createElement('canvas');
+canvas.width = 480;
+canvas.height = 270;
+const context = canvas.getContext('2d');
+let frame = 0;
+function draw() {
+  frame += 1;
+  for (let i = 0; i < 8; i += 1) {
+    context.fillStyle = i % 2 ? '#e3e0d7' : '#d9d3bd';
+    context.fillRect(i * 60, 0, 60, 270);
+  }
+  context.fillStyle = '#141413';
+  context.beginPath();
+  context.arc(40 + (frame * 4) % 400, 135, 32, 0, Math.PI * 2);
+  context.fill();
+  context.fillStyle = '#5e5d59';
+  context.font = '600 20px monospace';
+  context.fillText(`WALK VIDEO ${String(frame).padStart(4, '0')}`, 16, 32);
+}
+draw();
+setInterval(draw, 1000 / 15);
+if (canvas.captureStream) {
+  video.srcObject = canvas.captureStream(15);
+  video.play().catch(() => {});
+}
+document.getElementById('full').addEventListener('click', () => {
+  const target = video.requestFullscreen ? video : document.documentElement;
+  target.requestFullscreen?.().catch(() => {});
+});
+</script>
+</body>
+</html>

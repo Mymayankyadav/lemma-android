@@ -66,7 +66,7 @@ const actionValues = {
   menu: value => typeof value === 'string',
   agent: oneOf(['watch', 'drive']),
   session: oneOf(['fake', 'clear']),
-  call: value => text(value) && /^[a-zA-Z]+$/.test(value),
+  call: value => text(value) && /^(?:[A-Z][a-zA-Z]*\.)?[a-zA-Z]+$/.test(value),
   timer: oneOf(['running', 'paused', 'clear']),
   grant: oneOf(['usage', 'health', 'notifications']),
   revoke: oneOf(['usage', 'health', 'notifications']),
@@ -135,7 +135,7 @@ function openProblems(where, entry) {
   if (open.over !== undefined && !String(open.over).startsWith('/')) problems.push(`${where}: open.over is a route`);
   if (open.follow !== undefined && !isRegex(open.follow)) problems.push(`${where}: open.follow is a regular expression`);
   if (kind === 'share' && (!text(open.as) || !['lemma', 'ask'].includes(open.to))) problems.push(`${where}: a share needs as (a type) and to (lemma or ask)`);
-  if (open.session !== undefined && open.session !== 'fake') problems.push(`${where}: open.session is fake`);
+  if (open.session !== undefined && !['fake', 'clear'].includes(open.session)) problems.push(`${where}: open.session is fake or clear`);
   if (entry.area === 'web' && !['nav', 'route'].includes(kind)) problems.push(`${where}: a web screen opens with nav or route`);
   if (entry.area === 'browser' && !['view', 'browser'].includes(kind)) problems.push(`${where}: a browser screen opens with view or browser`);
   return problems;
@@ -378,8 +378,11 @@ export function merge(doc, jobs, results) {
 
 const cell = value => String(value ?? '').replace(/\|/g, '/').replace(/\n/g, ' ');
 
-/** The run's summary in Markdown: the counts, every unreached screen with its reason, the findings by rule and screen. */
-export function summaryMarkdown(merged, {title = 'Phone walk screens'} = {}) {
+/**
+ * The run's summary in Markdown: the counts, every unreached screen with its reason, the findings by rule and the
+ * captures with findings (at most `findingRows`: a job summary on GitHub holds 1 MB; screens.json has them all).
+ */
+export function summaryMarkdown(merged, {title = 'Phone walk screens', findingRows = 300} = {}) {
   const s = merged.summary;
   const lines = [`## ${title}`, '',
     `${s.screens} screens of walk/screens.json in this run, on ${[...new Set(merged.screens.map(item => `${item.device} ${item.mode}`))].length} ` +
@@ -411,9 +414,13 @@ export function summaryMarkdown(merged, {title = 'Phone walk screens'} = {}) {
   if (rules.length) {
     lines.push('| Rule | Captures |', '| --- | --- |', ...rules.map(([rule, count]) => `| ${rule} | ${count} |`), '',
       '| Screen | Device, mode | Findings |', '| --- | --- | --- |');
-    for (const item of merged.screens.filter(entry => (entry.findings ?? []).length)) {
+    const withFindings = merged.screens.filter(entry => (entry.findings ?? []).length);
+    for (const item of withFindings.slice(0, findingRows)) {
       lines.push(`| ${cell(item.id)} | ${item.device} ${item.mode} | ${cell(item.findings.map(finding =>
-        `${finding.rule} x${finding.count} (${finding.examples.slice(0, 2).join('; ')})`).join('; '))} |`);
+        `${finding.rule} x${finding.count} (${(finding.examples ?? []).slice(0, 2).join('; ')})`).join('; '))} |`);
+    }
+    if (withFindings.length > findingRows) {
+      lines.push('', `${withFindings.length - findingRows} more captures with findings are in screens.json (\`findings\`).`);
     }
   } else {
     lines.push('None.');
