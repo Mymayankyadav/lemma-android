@@ -24,6 +24,18 @@ final class MiniBrowserHostLayout {
 
     private MiniBrowserHostLayout() {}
 
+    /**
+     * lemma-android #58: the native layer is shown only while the kit shows something there. The kit publishes a
+     * browser frame only while its window or bubble is on screen, and draws the page in picture-in-picture. At any
+     * other time (no tab, a tab not shown yet, the full browser) nothing native may draw over the workspace, so a
+     * kit panel that the kit has not hidden cannot cover the page.
+     */
+    static boolean showsNativeLayer(MiniBrowserKit.Snapshot snapshot, boolean covered, boolean pictureInPicture) {
+        if (covered) return false;
+        if (pictureInPicture) return true;
+        return snapshot != null && snapshot.layout() != null && snapshot.layout().browser() != null;
+    }
+
     static Dock dockFor(MiniBrowserKit.Snapshot snapshot, boolean visible) {
         if (!visible || snapshot == null || snapshot.closed() || snapshot.layout() == null
                 || snapshot.layout().workspace() == null || snapshot.layout().browser() == null) return Dock.NONE;
