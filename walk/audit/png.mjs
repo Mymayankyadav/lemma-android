@@ -43,15 +43,17 @@ export function readPng(buffer) {
 }
 
 /**
- * How flat the screenshot is: the share of sampled pixels (the middle of the screen, away from the status and
- * navigation bars) that have the most common colour, and that colour as #rrggbb.
+ * How flat the screenshot is, over the middle of the screen (away from the status bar, the dock and the navigation
+ * bar): the share of sampled pixels with the most common colour, that colour as #rrggbb, and how many different colours
+ * there are. A screen that painted nothing has one or two colours (a page background and a border); even a nearly empty
+ * screen with a little text has dozens of anti-aliased ones.
  */
 export function flatness(buffer) {
   const {width, height, bpp, pixels} = readPng(buffer);
   const counts = new Map();
   let total = 0;
-  for (let y = Math.round(height * 0.08); y < Math.round(height * 0.9); y += 5) {
-    for (let x = 0; x < width; x += 5) {
+  for (let y = Math.round(height * 0.08); y < Math.round(height * 0.85); y += 3) {
+    for (let x = 0; x < width; x += 3) {
       const at = (y * width + x) * bpp;
       const key = (pixels[at] << 16) | (pixels[at + 1] << 8) | pixels[at + 2];
       counts.set(key, (counts.get(key) ?? 0) + 1);
@@ -60,5 +62,6 @@ export function flatness(buffer) {
   }
   let best = 0, colour = 0;
   for (const [key, count] of counts) if (count > best) { best = count; colour = key; }
-  return {share: total ? best / total : 1, colour: `#${colour.toString(16).padStart(6, '0')}`, colours: counts.size};
+  const share = total ? best / total : 1;
+  return {share, colour: `#${colour.toString(16).padStart(6, '0')}`, colours: counts.size, blank: share >= 0.975 && counts.size < 8};
 }

@@ -75,7 +75,7 @@ jobs:
         shell: bash
         env:
           MODE: ${{ inputs.mode }}
-          AUDIT_BUDGET_MIN: '170'
+          AUDIT_BUDGET_MIN: '88'
         run: |
           # The build's Gradle and Kotlin daemons hold gigabytes; stop them before the emulator starts.
           pkill -f GradleDaemon || true
@@ -92,7 +92,9 @@ jobs:
           # One walk on a fresh emulator. The emulator can die on the host while Gecko renders (lemma-browser saw
           # host segfaults on BF6's full runs); the walk then exits 3 and gets one more attempt on a new emulator.
           walk() {
-            local attempt=$1 out="build/phone-walk-$1" avd="$ANDROID_AVD_HOME/lemma-phone-walk-$1.avd"
+            local attempt=$1 pass=${2:-} out="build/phone-walk-$1" avd="$ANDROID_AVD_HOME/lemma-phone-walk-$1.avd"
+            # The audit is two passes (day, then night) on two fresh emulators, both into one folder.
+            [[ "$MODE" == audit ]] && out=build/phone-walk-1
             mkdir -p "$out"
             # A 1080 x 2400 phone at 420 dpi, close to the Owner's POCO; the plain Android 35 image lemma-browser's
             # device tests use.
@@ -119,7 +121,8 @@ jobs:
             local logcat_pid=$!
             local status=0
             if [[ "$MODE" == audit ]]; then
-              node scripts/ci/android-ui-audit.mjs build/lemma-canary-debug.apk "$serial" "$out" || status=$?
+              AUDIT_MODES="$pass" AUDIT_CONTINUE=$([[ "$pass" == night ]] && echo 1 || echo '') \
+                node scripts/ci/android-ui-audit.mjs build/lemma-canary-debug.apk "$serial" "$out" || status=$?
             else
               node scripts/ci/phone-walk.mjs build/lemma-canary-debug.apk "$serial" "$out" || status=$?
             fi
@@ -133,7 +136,12 @@ jobs:
             return "$status"
           }
           status=0
-          walk 1 || status=$?
+          if [[ "$MODE" == audit ]]; then
+            walk 1 day || status=$?
+            walk 2 night || status=$?
+          else
+            walk 1 || status=$?
+          fi
           if (( status != 0 )) && [[ "$MODE" != audit ]]; then
             echo "Attempt 1 ended with $status; walking once more on a fresh emulator."
             status=0
