@@ -13,12 +13,19 @@
 // launch, Beta testing, the navigation check and the frames). The frames (walk/captures.json) are the screens v12
 // parity compares with lemma-control assets-v12, shot by day and by night at the frames' width. WALK_DEADLINE (Unix
 // seconds) skips the steps left after it, so a slow run still writes its summary and keeps its artifact.
-//   node scripts/ci/phone-walk.mjs --check-data   checks walk/checks.json and walk/captures.json, without a device
+//   node scripts/ci/phone-walk.mjs --check-data   checks walk/checks.json, walk/captures.json and walk/screens.json
+// VP00 round 2 (Owner, 12 Dec 2026: "Make the walk cover every screen and menu"): walk/screens.json lists every screen of
+// the app, its sheets, menus and pickers, the browser's and the app's native screens, each with how the walk reaches it
+// and its v12 frame, or why the walk cannot reach it. A run is split into jobs by part (checks, web, browser, native or
+// frames), device and mode so each fits its time limit (walk/screens/catalogue.mjs):
+//   node scripts/ci/phone-walk.mjs --plan <scope> <devices> <modes> [filter]   the jobs, as the workflow's matrix
+//   node scripts/ci/phone-walk.mjs --report <results dir> <out dir>            merge the jobs' screens.json files
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {catalogueProblems, merge, plan, summaryMarkdown, uncoveredRoutes} from '../../walk/screens/catalogue.mjs';
 
 const walkDir = new URL('../../walk/', import.meta.url);
 const checkList = JSON.parse(readFileSync(new URL('checks.json', walkDir), 'utf8')).checks;
@@ -31,6 +38,13 @@ try {
 } catch (error) {
   captureList = [];
   captureError = `walk/captures.json could not be read: ${error.message}`;
+}
+let screensDoc = {screens: []};
+let screensError = '';
+try {
+  screensDoc = JSON.parse(readFileSync(new URL('screens.json', walkDir), 'utf8'));
+} catch (error) {
+  screensError = `walk/screens.json could not be read: ${error.message}`;
 }
 const devices = ['phone', 'tablet'];
 // The v12 frames' sizes in dp (lemma-control assets-v12, v12/docs/v12-spec.md: phone 390 x 844, tablet 1180 x 820).
@@ -50,6 +64,7 @@ function dataProblems() {
   if (captureError) problems.push(captureError);
   else if (!Array.isArray(captureList) || !captureList.length) problems.push('captures.json: no captures');
   else for (const item of captureList) problems.push(...captureProblems(item).map(text => `captures.json ${text}`));
+  problems.push(...(screensError ? [screensError] : catalogueProblems(screensDoc)));
   return problems;
 }
 
@@ -106,10 +121,48 @@ function captureProblems(item) {
 
 if (process.argv[2] === '--check-data') {
   const problems = dataProblems();
+  const listed = screensDoc.screens ?? [];
+  const reachable = listed.filter(item => item.unreached === undefined);
   console.log(problems.length ? problems.join('\n') :
     `walk data: ${checkList.length} checks and ${captureList.length} captures (${devices.map(name =>
-      `${captureList.filter(item => item.frames[name]).length} on the ${name}`).join(', ')})`);
+      `${captureList.filter(item => item.frames[name]).length} on the ${name}`).join(', ')}); ` +
+    `${listed.length} screens (${reachable.length} the walk opens, ${listed.length - reachable.length} listed with the reason it ` +
+    `cannot; ${devices.map(name => `${listed.filter(item => item.frames?.[name]).length} with a ${name} frame`).join(', ')}); ` +
+    `${(screensDoc.routes ?? []).length - uncoveredRoutes(screensDoc).length} of ${(screensDoc.routes ?? []).length} App.tsx routes reached`);
   process.exit(problems.length ? 1 : 0);
+}
+
+// The workflow's matrix: {"include": [{name, part, device, mode, minutes, filter}, ...]} on one line.
+if (process.argv[2] === '--plan') {
+  const [scopeInput = 'full', devicesInput = 'both', modesInput = 'both', filter = ''] = process.argv.slice(3);
+  console.log(JSON.stringify({include: plan({scope: scopeInput, devices: devicesInput, modes: modesInput, filter})}));
+  process.exit(0);
+}
+
+// Merge the screens.json of every job (found anywhere under the results directory) into one, with the summary.
+if (process.argv[2] === '--report') {
+  const [results, outDir] = process.argv.slice(3);
+  assert(results && outDir, 'Usage: node scripts/ci/phone-walk.mjs --report <results dir> <out dir>');
+  const files = [];
+  const find = dir => {
+    for (const name of existsSync(dir) ? readdirSync(dir) : []) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) find(path);
+      else if (name === 'screens.json') files.push(path);
+    }
+  };
+  find(results);
+  const loaded = files.map(file => ({...JSON.parse(readFileSync(file, 'utf8')), file: file.slice(results.length + 1)}));
+  const jobs = plan({scope: process.env.WALK_SCOPE || 'full', devices: process.env.WALK_DEVICES || 'both',
+    modes: process.env.WALK_MODES || 'both', filter: process.env.WALK_FILTER || ''});
+  const merged = merge(screensDoc, jobs, loaded);
+  mkdirSync(outDir, {recursive: true});
+  writeFileSync(join(outDir, 'screens.json'), `${JSON.stringify({walk: 'phone walk screens (VP00)', ...merged}, null, 2)}\n`);
+  const markdown = summaryMarkdown(merged, {title: `Phone walk screens: ${jobs.filter(job => job.part !== 'checks').length} ` +
+    `jobs planned, ${loaded.length} reported`});
+  writeFileSync(join(outDir, 'summary.md'), markdown);
+  console.log(markdown);
+  process.exit(0);
 }
 
 const [apk, serial, out] = process.argv.slice(2);
