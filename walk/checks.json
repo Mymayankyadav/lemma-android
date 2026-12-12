@@ -1,0 +1,312 @@
+{
+  "about": "Expected results for the phone walk (scripts/ci/phone-walk.mjs). One entry per check. `check` is the machine check the walk runs; see walk/README.md for its fields. {origin} is the fixture server as the emulator reaches it (http://10.0.2.2:8765, or http://localhost:8765 through adb reverse) and {host} its host and port.",
+  "checks": [
+    {
+      "id": "fixture-origin",
+      "build": "canary",
+      "tasks": ["walk"],
+      "steps": "Open http://10.0.2.2:8765/index.html in the browser from a link; if the server never sees it, run adb reverse tcp:8765 tcp:8765 and open http://localhost:8765/index.html.",
+      "expected": "The fixture index loads over plain http from one of the two addresses, and the server logs the request.",
+      "check": {"kind": "origin", "path": "/index.html", "ui": {"all": ["WALK-INDEX-OK"]}}
+    },
+    {
+      "id": "page-index",
+      "build": "canary",
+      "tasks": ["A30", "BB77"],
+      "steps": "Open {origin}/index.html in the browser from a link.",
+      "expected": "The fixture index shows its marker line and its links; the address names the fixture host.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/index.html?check=index",
+        "ui": {"all": ["WALK-INDEX-OK", "Article"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/index.html", "status": 200}]}
+    },
+    {
+      "id": "page-article",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/article.html in the browser from a link.",
+      "expected": "The article shows its marker line, its title and the first heading; no error page.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/article.html",
+        "ui": {"all": ["WALK-ARTICLE-OK", "The lantern bridges of Varnholt"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/article.html", "status": 200}]}
+    },
+    {
+      "id": "page-slow",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/slow?ms=6000 and look at the browser after 2 s and again after the page arrives.",
+      "expected": "While the server waits the browser shows a loading state (a progress bar, Stop or Loading page) and neither the page nor an error; then the slow page shows.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/slow?ms=6000",
+        "during": {"afterMs": 2000, "loading": true, "ui": {"none": ["WALK-SLOW-OK"], "noIds": ["browser_error_page"]}},
+        "ui": {"all": ["WALK-SLOW-OK"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/slow", "status": 200, "complete": true}]}
+    },
+    {
+      "id": "page-redirect",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/redirect?to=/article.html.",
+      "expected": "The server answers 302 and the browser follows it to the article.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/redirect?to=/article.html",
+        "ui": {"all": ["WALK-ARTICLE-OK"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/redirect", "status": 302}, {"path": "/article.html", "status": 200}]}
+    },
+    {
+      "id": "page-drip",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/drip, which arrives in five parts over 5 s.",
+      "expected": "The first part shows while the rest arrives, and the whole page (its end marker) shows once the server finishes.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/drip",
+        "ui": {"all": ["WALK-DRIP-OK", "WALK-DRIP-DONE"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/drip", "status": 200, "complete": true}]}
+    },
+    {
+      "id": "page-images",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/images.html.",
+      "expected": "The page shows its marker and captions, and the browser fetches the PNG.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/images.html",
+        "ui": {"all": ["WALK-IMAGES-OK", "Triangle"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/images.html", "status": 200}, {"path": "/walk-tiles.png", "status": 200}]}
+    },
+    {
+      "id": "page-long-scroll",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/long.html and swipe up six times.",
+      "expected": "The top of the page (its marker) scrolls out of view and later paragraphs show; the walk notes where the address bar sits before and after.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/long.html",
+        "ui": {"all": ["WALK-LONG-OK"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/long.html", "status": 200}],
+        "scroll": 6,
+        "afterScroll": {"none": ["WALK-LONG-OK"], "any": ["Paragraph 2", "Paragraph 3", "Paragraph 4", "Paragraph 5", "Paragraph 6"]}}
+    },
+    {
+      "id": "page-form",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/form.html, type a made-up username and password, and tap Sign in.",
+      "expected": "The form posts to /echo; the server receives the username and password fields (it logs names only) and the echo page shows.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/form.html",
+        "ui": {"all": ["WALK-FORM-OK", "Sign in"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/form.html", "status": 200}],
+        "actions": [{"tapInput": 0}, {"type": "walk-user"}, {"tapInput": 1}, {"type": "walk-pass-1"}, {"key": 66}, {"wait": 2500}, {"tapIfPresent": "Sign in"}],
+        "afterActions": {"ui": {"all": ["WALK-ECHO-OK"]}, "server": [{"method": "POST", "path": "/echo", "status": 200, "fields": ["username", "password"]}]}}
+    },
+    {
+      "id": "status-404",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/status/404.",
+      "expected": "The site's own 404 page shows (its marker), not the browser's error page.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/status/404",
+        "ui": {"all": ["WALK-STATUS-404-OK"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/status/404", "status": 404}]}
+    },
+    {
+      "id": "status-500",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/status/500.",
+      "expected": "The site's own 500 page shows (its marker), not the browser's error page.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/status/500",
+        "ui": {"all": ["WALK-STATUS-500-OK"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/status/500", "status": 500}]}
+    },
+    {
+      "id": "missing-link",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/missing-page.html (the links page's missing link).",
+      "expected": "The site's own 404 page shows.",
+      "check": {"kind": "page", "open": "view", "url": "{origin}/missing-page.html",
+        "ui": {"all": ["WALK-STATUS-404-OK"], "noIds": ["browser_error_page"]},
+        "server": [{"path": "/missing-page.html", "status": 404}]}
+    },
+    {
+      "id": "unreachable",
+      "build": "canary",
+      "tasks": ["A30", "BB78"],
+      "steps": "Open http://10.0.2.2:9/ (nothing listens on port 9) in the browser.",
+      "expected": "The browser's error page shows (Couldn't load this page or No connection, with Try again), not a blank page and not Loading page forever.",
+      "check": {"kind": "page", "open": "view", "url": "http://10.0.2.2:9/", "timeout": 30000,
+        "ui": {"ids": ["browser_error_page"], "any": ["Couldn’t load this page", "No connection", "Try again"]}}
+    },
+    {
+      "id": "dns-invalid",
+      "build": "canary",
+      "tasks": ["A30", "BB78"],
+      "steps": "Open https://walk.invalid/ (a name that never resolves).",
+      "expected": "The browser's error page says Couldn't find this site, not a blank page.",
+      "check": {"kind": "page", "open": "view", "url": "https://walk.invalid/", "timeout": 30000,
+        "ui": {"ids": ["browser_error_page"], "any": ["Couldn’t find this site"]}}
+    },
+    {
+      "id": "download",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Open {origin}/download?mb=2, then tap Save in the Download file? dialog if it shows.",
+      "expected": "The browser offers the 2 MB file (Download file?) and, after Save, the download runs: the server sends the whole file and the file is in Downloads or the browser says Downloading or Saved in Downloads.",
+      "check": {"kind": "download", "url": "{origin}/download?mb=2", "file": "walk-download-2mb.bin",
+        "ui": {"any": ["Download file?", "Downloading", "Saved in Downloads.", "Download saved."]},
+        "server": [{"path": "/download", "status": 200}]}
+    },
+    {
+      "id": "real-site",
+      "build": "canary",
+      "tasks": ["A30"],
+      "steps": "Type en.wikipedia.org/wiki/Topology in the address bar and go (real network).",
+      "expected": "The real Wikipedia article loads; no error page.",
+      "check": {"kind": "page", "open": "type", "text": "en.wikipedia.org/wiki/Topology", "timeout": 30000,
+        "ui": {"any": ["Topology"], "noIds": ["browser_error_page"]}}
+    },
+    {
+      "id": "bb77-word-searches",
+      "build": "canary",
+      "tasks": ["BB77"],
+      "steps": "Type the single word lemma in the browser's address bar and go.",
+      "expected": "The default engine (Google) searches for lemma; the browser does not try to open https://lemma/ (no Couldn't find this site).",
+      "check": {"kind": "page", "open": "type", "text": "lemma", "timeout": 30000,
+        "ui": {"any": ["google.com", "Google"], "none": ["Couldn’t find this site", "lemma/"]}}
+    },
+    {
+      "id": "bb77-host-port-opens",
+      "build": "canary",
+      "tasks": ["BB77"],
+      "steps": "Type {host} (a host with a port, no scheme) in the address bar and go.",
+      "expected": "It opens as an address on the fixture host (the server sees the request: plain http, or a TLS handshake because typed addresses get https://), not a search.",
+      "check": {"kind": "page", "open": "type", "text": "{host}", "timeout": 25000,
+        "ui": {"any": ["{hostname}"], "none": ["google.com"]},
+        "server": [{"anyOf": [{"path": "/", "method": "GET"}, {"method": "TLS?"}]}]}
+    },
+    {
+      "id": "bb78-mini-unreachable",
+      "build": "canary",
+      "tasks": ["BB78"],
+      "steps": "From the app, open the floating mini browser on http://10.0.2.2:9/ (browserPeek, as the Lemma bar does).",
+      "expected": "The mini browser shows the error page (Couldn't load this page and Try again), not a blank page.",
+      "check": {"kind": "peek", "mode": "float", "url": "http://10.0.2.2:9/", "timeout": 30000,
+        "ui": {"ids": ["mini_close", "browser_error_page"], "any": ["Couldn’t load this page", "No connection", "Try again"]}}
+    },
+    {
+      "id": "ab46-back-minimises",
+      "build": "canary",
+      "tasks": ["AB46"],
+      "steps": "Open the floating mini browser on {origin}/article.html, then press Back once.",
+      "expected": "Back minimises the mini browser to its bubble; Lemma stays in front (the app is not closed or sent to the background).",
+      "check": {"kind": "peek", "mode": "float", "url": "{origin}/article.html",
+        "ui": {"ids": ["mini_close"], "any": ["WALK-ARTICLE-OK", "Walk · Article"]},
+        "server": [{"path": "/article.html", "status": 200}],
+        "back": {"resumed": "lemma.MainActivity", "ids": ["mini_bubble"], "noIds": ["mini_close"]}}
+    },
+    {
+      "id": "ab47-one-launcher",
+      "build": "canary",
+      "tasks": ["AB47"],
+      "steps": "Install the Canary; list the launcher entries and the Lemma Canary icon's shortcuts; long-press the icon in All apps.",
+      "expected": "Exactly one launcher entry (Lemma Canary), and its shortcut menu has Browser and Phone data.",
+      "check": {"kind": "launcher", "launchers": 1, "shortcuts": ["browser", "phone_data"], "labels": ["Browser", "Phone data"]}
+    },
+    {
+      "id": "ab50-pane-above-gesture-bar",
+      "build": "canary",
+      "tasks": ["AB50"],
+      "steps": "Open the browser on {origin}/article.html and compare the session pane (Watch with Claude, Let Claude drive) with the navigation bar.",
+      "expected": "The session pane ends at or above the top of the gesture (navigation) bar.",
+      "check": {"kind": "pane", "url": "{origin}/article.html", "pane": ["Watch with Claude", "Let Claude drive"]}
+    },
+    {
+      "id": "a28-a30-v12-chrome-on",
+      "build": "canary",
+      "tasks": ["A28", "A30"],
+      "steps": "Turn Beta testing on in the app, then open {origin}/article.html in the browser.",
+      "expected": "The v12 chrome: a focus bar with Close, the page title over the domain and Site information; on a phone the omnibox sits above a bottom band with Back, Forward, Tabs, Ask and Menu.",
+      "check": {"kind": "chrome", "beta": true, "url": "{origin}/article.html",
+        "ui": {"ids": ["browser_v12_focus_bar", "browser_v12_close", "browser_v12_title", "browser_v12_domain", "browser_v12_band"],
+          "all": ["Walk · Article", "Site information"], "exact": ["Back", "Forward", "Tabs", "Ask", "Menu"]},
+        "above": ["browser_omnibox|browser_address|browser_omnibox_pill", "browser_v12_band"]}
+    },
+    {
+      "id": "a28-a30-v12-chrome-off",
+      "build": "canary",
+      "tasks": ["A28", "A30"],
+      "steps": "Turn Beta testing off in the app, then open {origin}/article.html in the browser.",
+      "expected": "The earlier chrome: no v12 focus bar or band; the earlier omnibox row (Go back, Go forward, Ask, Menu).",
+      "check": {"kind": "chrome", "beta": false, "url": "{origin}/article.html",
+        "ui": {"noIds": ["browser_v12_focus_bar", "browser_v12_band"], "ids": ["browser_omnibox"], "any": ["Go back", "Menu"]}}
+    },
+    {
+      "id": "a29-phone-data",
+      "build": "canary",
+      "tasks": ["A29", "AB47"],
+      "steps": "From the app, call LemmaLife.phoneDataOpen (More > Phone data); if the app refuses, start the Phone data shortcut's target.",
+      "expected": "The Canary's phone data screen (CanaryPhoneDataActivity) opens and shows Phone data (or asks to sign in to Lemma).",
+      "check": {"kind": "phone-data", "resumed": "CanaryPhoneDataActivity",
+        "ui": {"any": ["Phone data", "Sign in to Lemma to manage phone data.", "Health Connect"]}}
+    },
+    {
+      "id": "share-text-to-lemma",
+      "build": "canary",
+      "tasks": ["N4"],
+      "steps": "Share walk/datasets/share-text.txt (several lines) to Add to Lemma Canary.",
+      "expected": "Lemma comes to the front and shows the shared text (its first line) ready to add.",
+      "check": {"kind": "share", "target": "main", "payload": "share-text.txt", "as": "text",
+        "resumed": "lemma.MainActivity", "ui": {"any": ["WALK-SHARE-TEXT"]}}
+    },
+    {
+      "id": "share-link-to-lemma",
+      "build": "canary",
+      "tasks": ["N4"],
+      "steps": "Share walk/datasets/share-link.txt (one link) to Add to Lemma Canary.",
+      "expected": "Lemma comes to the front and shows the shared link.",
+      "check": {"kind": "share", "target": "main", "payload": "share-link.txt", "as": "text",
+        "resumed": "lemma.MainActivity", "ui": {"any": ["10.0.2.2:8765/article.html"]}}
+    },
+    {
+      "id": "share-text-to-ask",
+      "build": "canary",
+      "tasks": ["A27"],
+      "steps": "Share walk/datasets/share-text.txt to Ask Claude.",
+      "expected": "The Ask Claude sheet opens with the shared text and Continue to Companion.",
+      "check": {"kind": "share", "target": "ask", "payload": "share-text.txt", "as": "text",
+        "resumed": "AskClaudeShareActivity", "ui": {"all": ["Ask Claude", "WALK-SHARE-TEXT", "Continue to Companion"]}}
+    },
+    {
+      "id": "share-image-to-ask",
+      "build": "canary",
+      "tasks": ["A27"],
+      "steps": "Share walk/datasets/share-image.png to Ask Claude.",
+      "expected": "The Ask Claude sheet prepares the image and shows its preview (Shared JPEG image preview) with Continue to Companion.",
+      "check": {"kind": "share", "target": "ask", "payload": "share-image.png", "as": "image/png", "timeout": 20000,
+        "resumed": "AskClaudeShareActivity", "ui": {"all": ["Shared JPEG image preview", "Continue to Companion"]}}
+    },
+    {
+      "id": "share-notes-to-lemma",
+      "build": "canary",
+      "tasks": ["N4"],
+      "steps": "Share walk/datasets/walk-notes.md (a Markdown study source) to Add to Lemma Canary.",
+      "expected": "Lemma comes to the front and offers to add walk-notes.md as a source.",
+      "check": {"kind": "share", "target": "main", "payload": "walk-notes.md", "as": "text/markdown",
+        "resumed": "lemma.MainActivity", "ui": {"any": ["walk-notes.md", "walk-notes", "WALK-NOTES-MD"]}}
+    },
+    {
+      "id": "share-pdf-to-lemma",
+      "build": "canary",
+      "tasks": ["N4"],
+      "steps": "Share walk/datasets/walk-handout.pdf (a one-page PDF) to Add to Lemma Canary.",
+      "expected": "Lemma comes to the front and offers to add walk-handout.pdf as a source.",
+      "check": {"kind": "share", "target": "main", "payload": "walk-handout.pdf", "as": "application/pdf",
+        "resumed": "lemma.MainActivity", "ui": {"any": ["walk-handout.pdf", "walk-handout", "Walk handout"]}}
+    },
+    {
+      "id": "share-statement-to-lemma",
+      "build": "canary",
+      "tasks": ["N4"],
+      "steps": "Share walk/datasets/walk-statement.csv (a fictional bank statement) to Add to Lemma Canary.",
+      "expected": "Lemma comes to the front and offers walk-statement.csv to Money.",
+      "check": {"kind": "share", "target": "main", "payload": "walk-statement.csv", "as": "text/csv",
+        "resumed": "lemma.MainActivity", "ui": {"any": ["walk-statement.csv", "walk-statement", "WALK-STATEMENT"]}}
+    }
+  ]
+}

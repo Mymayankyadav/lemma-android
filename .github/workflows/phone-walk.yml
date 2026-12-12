@@ -11,6 +11,7 @@ on:
     paths:
       - '.github/workflows/phone-walk.yml'
       - 'scripts/ci/phone-walk.mjs'
+      - 'walk/**'
   workflow_dispatch:
     inputs:
       sha:
@@ -53,6 +54,14 @@ jobs:
       - name: Build the Canary debug APK
         id: apk
         run: bash scripts/build-community-android.sh build/lemma-canary-debug.apk --canary-debug
+      - name: Start the walk fixture site
+        # walk/fixtures/serve.mjs on the runner; the emulator reaches it at 10.0.2.2 (or localhost through adb reverse).
+        # One JSON line per request goes to build/walk-fixtures.log, which the walk reads and the artifact keeps.
+        run: |
+          mkdir -p build
+          nohup node walk/fixtures/serve.mjs > build/walk-fixtures.log 2>&1 &
+          for attempt in $(seq 1 20); do grep -q '"ready":true' build/walk-fixtures.log && break; sleep 0.5; done
+          cat build/walk-fixtures.log
       - name: Walk the app
         shell: bash
         run: |
@@ -124,5 +133,6 @@ jobs:
           name: phone-walk-${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           path: |
             build/phone-walk-*
+            build/walk-fixtures.log
             build/lemma-canary-debug.apk.sources.json
           if-no-files-found: warn
