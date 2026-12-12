@@ -68,6 +68,7 @@ public class MainActivity extends BridgeActivity {
         resumed = true;
         if (miniBrowser != null) miniBrowser.onResume();
         deliverMenuMini();
+        readLook();
     }
 
     @Override
@@ -75,7 +76,13 @@ public class MainActivity extends BridgeActivity {
         resumed = false;
         consumeMenuMini();
         if (miniBrowser != null) miniBrowser.onPause();
+        // A28: before the browser or a native screen opens, copy the app's look (Beta testing turns on v12).
+        readLook();
         super.onPause();
+    }
+
+    private void readLook() {
+        if (getBridge() != null) V12Look.read(getBridge().getWebView());
     }
 
     @Override
