@@ -167,14 +167,31 @@ async function tap(wanted) {
   throw new Error(`No "${wanted}" control on screen`);
 }
 
-/** Focus the browser's address field: an EditText, else a control that names the address or search. */
-function focusAddress() {
-  const all = nodes(dump());
-  const field = all.find(node => node.class === 'android.widget.EditText' && node.package === pkg) ??
-    all.find(node => /search or type|address|url|omnibox/i.test(`${label(node)} ${node['resource-id'] ?? ''}`));
-  if (!field) throw new Error('No address field on screen');
+/**
+ * Focus the browser's own address field, found by view id: the address EditText (browser_address) if it is already on
+ * screen, else the omnibox (browser_omnibox_pill, browser_omnibox, the v12 domain), whose tap opens the address overlay.
+ * A page's own inputs are EditTexts too (Gecko's virtual nodes, without a view id), e.g. Google's search box on a
+ * results page, so an EditText without the browser's id is never the address bar.
+ */
+async function focusAddress() {
+  const byId = all => findId(all, 'browser_address');
+  let all = nodes(dump());
+  let field = byId(all);
+  let note = '';
+  if (!field) {
+    const omnibox = findId(all, 'browser_omnibox_pill|browser_omnibox|browser_v12_domain|browser_v12_title');
+    if (!omnibox) throw new Error(`No address field on screen; ${uiSummary(all.length ? dump() : '')}`);
+    tapBox(omnibox.box);
+    note = `tapped ${omnibox['resource-id']} at ${omnibox.bounds}; `;
+    for (let i = 0; i < 5 && !field; i += 1) {
+      await delay(800);
+      all = nodes(dump());
+      field = byId(all);
+    }
+    if (!field) return `${note}no browser_address field appeared; typing into the focused view`;
+  }
   tapBox(field.box);
-  return `focused ${field.class} "${label(field)}" ${field['resource-id'] ?? ''} at ${field.bounds}`;
+  return `${note}focused ${field.class} "${label(field).slice(0, 60)}" ${field['resource-id'] ?? ''} at ${field.bounds}`;
 }
 
 /** Quote one argument for the device shell (adb shell joins its arguments into one command line). */
@@ -207,7 +224,11 @@ async function passWelcome(entry) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const xml = dump();
     if (!xml) { await delay(2_000); continue; }
-    if (!/text="Welcome"|content-desc="Welcome"/.test(xml)) return;
+    if (!/text="Welcome"|content-desc="Welcome"/.test(xml)) {
+      // The sheet leaves the UI dump before it has finished sliding away; let it go before the next screenshot.
+      if (attempt > 0) await delay(3_000);
+      return;
+    }
     const button = findLabel(xml, attempt < 2 ? 'Continue' : 'Close');
     if (!button) { await delay(2_000); continue; }
     if (attempt === 0) await shot('welcome', 'the Welcome sheet');
@@ -423,7 +444,7 @@ async function pageCheck(entry, check, name) {
   const since = serverOffset();
   if (check.open === 'type') {
     await ensureBrowser();
-    entry.notes.push(focusAddress());
+    entry.notes.push(await focusAddress());
     await delay(1_500);
     await typeAndGo(check.text);
   } else {
@@ -779,7 +800,7 @@ for (const [mode, page, name] of [['full', 'index.html', 'index'], ['dock', 'tab
     await shot(`mini-${mode}-${name}`, `the in-app mini browser (${mode}) opened from search with ${url}`);
     if (mode === 'full') {
       try {
-        entry.notes.push(focusAddress());
+        entry.notes.push(await focusAddress());
         await delay(2_000);
         await shot('mini-full-omnibox', 'the mini browser\'s address bar');
         await typeAndGo('hu');
@@ -872,7 +893,7 @@ await step('night', async entry => {
   entry.notes.push(await tap('Browser'));
   await delay(7_000);
   await shot('night-browser', 'Browser at night');
-  entry.notes.push(focusAddress());
+  entry.notes.push(await focusAddress());
   await delay(2_000);
   await shot('night-omnibox', 'the address bar at night');
   key(4);
@@ -891,7 +912,7 @@ await step('lemma-browser-icon', async entry => {
   entry.notes.push(`in front after ${await waitForResumed('Browser')} s`);
   await delay(7_000);
   await shot('lemma-browser-icon', `opened ${entryPoint}`);
-  entry.notes.push(focusAddress());
+  entry.notes.push(await focusAddress());
   await delay(1_500);
   await typeAndGo(`${fixture.origin}/table.html`);
   await delay(8_000);
