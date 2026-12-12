@@ -254,7 +254,12 @@ function findLabel(xml, wanted) {
 // --- WebView over the DevTools protocol -------------------------------------------------------------------------
 
 let devtoolsPort = 9333;
+// The app's page as last found and forwarded. Finding it costs three adb calls (the sockets, the app's process id, the
+// forward), and the screens pass evaluates thousands of times, so it is kept until a connection to it fails: the app's
+// process or its WebView changed, and it is found again.
+let knownPage = null;
 async function webPage() {
+  if (knownPage) return knownPage;
   const sockets = sh('cat', '/proc/net/unix').split('\n').map(line => /@(webview_devtools_remote_\d+)/.exec(line)?.[1])
     .filter(Boolean);
   const pid = sh('pidof', pkg).split(/\s+/)[0];
@@ -263,20 +268,24 @@ async function webPage() {
   adb(['forward', `tcp:${devtoolsPort}`, `localabstract:${socket}`]);
   const response = await fetch(`http://127.0.0.1:${devtoolsPort}/json/list`, {signal: AbortSignal.timeout(3_000)});
   const pages = (await response.json()).filter(page => page.type === 'page' && page.webSocketDebuggerUrl);
-  return pages.find(page => page.url.startsWith('https://localhost/lemma')) ?? pages[0];
+  const app = pages.find(page => page.url.startsWith('https://localhost/lemma'));
+  // Kept only once it is the app's page: while the app starts, the WebView may not have loaded it yet.
+  knownPage = app ?? null;
+  return app ?? pages[0];
 }
 
-async function evaluate(expression, timeout = 8_000) {
-  const page = await webPage();
-  if (!page) throw new Error('No WebView page to inspect');
+/** One Runtime.evaluate on a page; a failure to reach the page (not an error in the expression) has `unreachable`. */
+async function evaluateOn(page, expression, timeout) {
   const socket = new WebSocket(`ws://127.0.0.1:${devtoolsPort}${new URL(page.webSocketDebuggerUrl).pathname}`);
   const request = {id: 1, method: 'Runtime.evaluate', params: {expression, returnByValue: true, awaitPromise: true}};
+  const unreachable = message => Object.assign(new Error(message), {unreachable: true});
   let timer;
   try {
     return await new Promise((resolve, reject) => {
       timer = setTimeout(() => reject(new Error('Timed out evaluating in the WebView')), timeout);
       socket.addEventListener('open', () => socket.send(JSON.stringify(request)), {once: true});
-      socket.addEventListener('error', () => reject(new Error('Could not connect to the WebView debugger')), {once: true});
+      socket.addEventListener('error', () => reject(unreachable('Could not connect to the WebView debugger')), {once: true});
+      socket.addEventListener('close', () => reject(unreachable('The WebView debugger closed the connection')), {once: true});
       socket.addEventListener('message', ({data}) => {
         const reply = JSON.parse(data);
         if (reply.id !== request.id) return;
@@ -287,6 +296,23 @@ async function evaluate(expression, timeout = 8_000) {
   } finally {
     clearTimeout(timer);
     socket.close();
+  }
+}
+
+async function evaluate(expression, timeout = 8_000) {
+  const known = Boolean(knownPage);
+  const page = await webPage();
+  if (!page) throw new Error('No WebView page to inspect');
+  try {
+    return await evaluateOn(page, expression, timeout);
+  } catch (error) {
+    if (!error.unreachable) throw error;
+    // The page as found before is gone (the app restarted, or its WebView was made again): find it afresh, once.
+    knownPage = null;
+    if (!known) throw error;
+    const again = await webPage();
+    if (!again) throw new Error('No WebView page to inspect');
+    return evaluateOn(again, expression, timeout);
   }
 }
 
