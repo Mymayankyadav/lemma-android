@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: bash scripts/build-community-android.sh <output.apk> [--canary | --release] [--checks]" >&2
+  echo "Usage: bash scripts/build-community-android.sh <output.apk> [--canary | --canary-debug | --release] [--checks]" >&2
   exit 2
 }
 
@@ -10,16 +10,20 @@ usage() {
 output_arg=$1
 shift
 canary=false
+canary_debug=false
 release=false
 checks=false
 for option in "$@"; do
   case "$option" in
-    --canary) [[ $canary == false && $release == false ]] || usage; canary=true ;;
-    --release) [[ $canary == false && $release == false ]] || usage; release=true ;;
+    --canary) [[ $canary == false && $canary_debug == false && $release == false ]] || usage; canary=true ;;
+    # The phone walk (.github/workflows/phone-walk.yml): Canary sources, debuggable and debug-signed, so the WebView can be driven.
+    --canary-debug) [[ $canary == false && $canary_debug == false && $release == false ]] || usage; canary_debug=true ;;
+    --release) [[ $canary == false && $canary_debug == false && $release == false ]] || usage; release=true ;;
     --checks) [[ $checks == false ]] || usage; checks=true ;;
     *) usage ;;
   esac
 done
+[[ $canary_debug == true && $checks == true ]] && usage
 
 variant=CommunityDebug
 reports_variant=communityDebug
@@ -31,6 +35,10 @@ if [[ $canary == true ]]; then
   reports_variant=canaryRelease
   apk_path=canary/release/app-canary-release.apk
   signing_target=Canary
+elif [[ $canary_debug == true ]]; then
+  variant=CanaryDebug
+  reports_variant=canaryDebug
+  apk_path=canary/debug/app-canary-debug.apk
 elif [[ $release == true ]]; then
   variant=CommunityRelease
   reports_variant=communityRelease
@@ -120,7 +128,7 @@ kit_preparer="$stage/app/browser/session/prepare-kit.sh"
 bash "$kit_preparer" "$stage/android/.gradle/browser-kit" --online > /dev/null
 
 # The upstream public Firebase client config is for the community app.
-if [[ $canary == false ]]; then
+if [[ $canary == false && $canary_debug == false ]]; then
   firebase_path=android/app/firebase.properties
   test "$(git -C "$stage" rev-parse "$upstream:$firebase_path")" = "$firebase_blob"
   git -C "$stage" cat-file blob "$firebase_blob" > "$stage/$firebase_path"
@@ -153,6 +161,9 @@ fi
     ANDROID_KEYSTORE_FILE="$signing_file" ANDROID_KEYSTORE_PASSWORD="$signing_store_password" \
       ANDROID_KEY_ALIAS="$signing_alias" ANDROID_KEY_PASSWORD="$signing_key_password" \
       GITHUB_RUN_NUMBER="$GITHUB_RUN_NUMBER" ./gradlew --no-daemon "${tasks[@]}"
+  elif [[ $canary_debug == true ]]; then
+    # The canaryDebug variant exists only with the A24 device-fixture property; it adds no sources.
+    GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true "${tasks[@]}"
   else
     GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon "${tasks[@]}"
   fi
