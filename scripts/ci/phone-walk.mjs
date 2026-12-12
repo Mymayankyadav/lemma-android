@@ -6,24 +6,134 @@
 // the fixture site (walk/fixtures/serve.mjs, started by the workflow on the runner). Each check records what was
 // expected and what the walk saw, and fails when they differ. WALK_PORT (default 8765) is the fixture server's port and
 // WALK_LOG (default build/walk-fixtures.log) its request log, one JSON line per request.
+// VP00 (v12 parity, 12 Dec 2026): with Beta testing on the app has the v12 navigation (Today, Study, Calendar, Life,
+// Progress; no Money, More or Browser item), so the walk reads which navigation the app shows and taps that one, and
+// opens the browser from the app without a dock item. WALK_DEVICE is phone (default) or tablet (a 1180 x 820 dp
+// emulator, the v12 tablet frames' size); WALK_SCOPE is full (default: every check, then the frames) or frames (only
+// launch, Beta testing, the navigation check and the frames). The frames (walk/captures.json) are the screens v12
+// parity compares with lemma-control assets-v12, shot by day and by night at the frames' width. WALK_DEADLINE (Unix
+// seconds) skips the steps left after it, so a slow run still writes its summary and keeps its artifact.
+//   node scripts/ci/phone-walk.mjs --check-data   checks walk/checks.json and walk/captures.json, without a device
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 
+const walkDir = new URL('../../walk/', import.meta.url);
+const checkList = JSON.parse(readFileSync(new URL('checks.json', walkDir), 'utf8')).checks;
+// A broken capture list must not cost the checks: the frames report it instead.
+let captureList = [];
+let captureError = '';
+try {
+  captureList = JSON.parse(readFileSync(new URL('captures.json', walkDir), 'utf8')).captures;
+  if (!Array.isArray(captureList)) throw new Error('it has no "captures" list');
+} catch (error) {
+  captureList = [];
+  captureError = `walk/captures.json could not be read: ${error.message}`;
+}
+const devices = ['phone', 'tablet'];
+// The v12 frames' sizes in dp (lemma-control assets-v12, v12/docs/v12-spec.md: phone 390 x 844, tablet 1180 x 820).
+const frameSizes = {phone: [390, 844], tablet: [1180, 820]};
+
+/** What is wrong with walk/checks.json and walk/captures.json (empty when both are usable). */
+function dataProblems() {
+  const problems = [];
+  const kinds = ['origin', 'page', 'download', 'peek', 'launcher', 'pane', 'chrome', 'phone-data', 'share', 'nav'];
+  const seen = new Set();
+  for (const item of checkList) {
+    if (!item?.id || seen.has(item.id)) problems.push(`checks.json: missing or repeated id ${item?.id}`);
+    seen.add(item?.id);
+    if (!kinds.includes(item?.check?.kind)) problems.push(`checks.json ${item?.id}: unknown kind ${item?.check?.kind}`);
+    if (typeof item?.expected !== 'string' || !Array.isArray(item?.tasks)) problems.push(`checks.json ${item?.id}: needs expected and tasks`);
+  }
+  if (captureError) problems.push(captureError);
+  else if (!Array.isArray(captureList) || !captureList.length) problems.push('captures.json: no captures');
+  else for (const item of captureList) problems.push(...captureProblems(item).map(text => `captures.json ${text}`));
+  return problems;
+}
+
+// A capture opens one start screen (`open`, one of these kinds), runs `steps` and shoots; `after` leaves the screen.
+const openKinds = ['nav', 'route', 'browser', 'view', 'bridge', 'peek', 'activity'];
+const actionKinds = ['tap', 'tapId', 'tapNamed', 'longPress', 'key', 'text', 'address', 'wait', 'route', 'swipe'];
+const openKind = open => openKinds.find(kind => open?.[kind] !== undefined);
+// What each action takes; the others take a non-empty string.
+const actionValues = {
+  key: value => Number.isInteger(value),
+  wait: value => typeof value === 'number' && value >= 0 && value <= 60_000,
+  address: value => value === true || typeof value === 'string',
+  swipe: value => Array.isArray(value) && value.length === 4 && value.every(part => typeof part === 'number' && part >= 0 && part <= 1),
+};
+const validAction = (name, value) => (actionValues[name] ?? (text => typeof text === 'string' && text.length > 0))(value);
+
+/** What is wrong with one capture (empty when it can run). */
+function captureProblems(item) {
+  const problems = [];
+  const where = item?.id ?? JSON.stringify(item).slice(0, 60);
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(item?.id ?? '')) problems.push(`${where}: the id must be lower case letters, digits and dashes`);
+  if (captureList.filter(other => other?.id === item?.id).length > 1) problems.push(`${where}: the id is used twice`);
+  const frames = Object.entries(item?.frames ?? {});
+  if (!frames.length) problems.push(`${where}: no frames`);
+  for (const [name, frame] of frames) {
+    if (!devices.includes(name)) problems.push(`${where}: frames names an unknown device ${name}`);
+    else if (!new RegExp(`^[a-z0-9][a-z0-9-]*-${name === 'tablet' ? 'ipad' : 'phone'}$`).test(String(frame))) {
+      problems.push(`${where}: ${frame} is not a ${name} frame id (v12/png/<mode>/<id>.png)`);
+    }
+  }
+  const kind = openKind(item?.open);
+  if (!kind) problems.push(`${where}: open needs one of ${openKinds.join(', ')}`);
+  else if (typeof item.open[kind] !== 'string' || (kind !== 'browser' && !item.open[kind])) {
+    problems.push(`${where}: open.${kind} must be ${kind === 'browser' ? 'an address, or "" for the last tab' : 'a non-empty string'}`);
+  }
+  for (const name of ['ready', 'expect']) {
+    if (item?.[name] !== undefined && (typeof item[name] !== 'object' || Array.isArray(item[name]))) problems.push(`${where}: ${name} must be a ui block`);
+  }
+  for (const name of ['settle', 'timeout']) {
+    if (item?.[name] !== undefined && !(typeof item[name] === 'number' && item[name] >= 0 && item[name] <= 120_000)) {
+      problems.push(`${where}: ${name} must be a number of ms up to 120000`);
+    }
+  }
+  for (const list of ['steps', 'after']) {
+    if (item?.[list] !== undefined && !Array.isArray(item[list])) problems.push(`${where}: ${list} must be a list`);
+    for (const action of Array.isArray(item?.[list]) ? item[list] : []) {
+      const names = Object.keys(action ?? {}).filter(name => actionKinds.includes(name));
+      if (names.length !== 1) problems.push(`${where}: each of ${list} needs exactly one of ${actionKinds.join(', ')} (${JSON.stringify(action)})`);
+      else if (!validAction(names[0], action[names[0]])) problems.push(`${where}: ${JSON.stringify(action)} is not a valid ${names[0]}`);
+    }
+  }
+  return problems;
+}
+
+if (process.argv[2] === '--check-data') {
+  const problems = dataProblems();
+  console.log(problems.length ? problems.join('\n') :
+    `walk data: ${checkList.length} checks and ${captureList.length} captures (${devices.map(name =>
+      `${captureList.filter(item => item.frames[name]).length} on the ${name}`).join(', ')})`);
+  process.exit(problems.length ? 1 : 0);
+}
+
 const [apk, serial, out] = process.argv.slice(2);
 const sdk = process.env.ANDROID_HOME ?? process.env.ANDROID_SDK_ROOT;
 assert(apk && serial && out && sdk, 'Usage with ANDROID_HOME set: node scripts/ci/phone-walk.mjs <apk> <serial> <out>');
 mkdirSync(out, {recursive: true});
 
+const device = process.env.WALK_DEVICE || 'phone';
+assert(devices.includes(device), `WALK_DEVICE must be ${devices.join(' or ')}`);
+const scope = process.env.WALK_SCOPE || 'full';
+assert(['full', 'frames'].includes(scope), 'WALK_SCOPE must be full or frames');
+// The checks are phone checks (the band at the bottom, the gesture bar, the launcher's coordinates): a tablet walks only
+// what the frames need.
+const fullWalk = scope === 'full' && device === 'phone';
+const framesWalkSteps = new Set(['setup', 'first-launch', 'beta-testing-on', 'example-workspace', 'vp00-v12-nav',
+  'fixture-origin']);
+const deadline = Number(process.env.WALK_DEADLINE) * 1000 || Infinity;
+
 const pkg = 'io.github.mymayankyadav.lemma.canary';
 const mainActivity = `${pkg}/io.github.mymayankyadav.lemma.MainActivity`;
 const betaKey = 'lemma.v7.beta-testing';
 const adbPath = join(sdk, 'platform-tools', 'adb');
-const report = {apk, startedAt: new Date().toISOString(), launchers: [], steps: []};
-const walkDir = new URL('../../walk/', import.meta.url);
-const checks = new Map(JSON.parse(readFileSync(new URL('checks.json', walkDir), 'utf8')).checks.map(item => [item.id, item]));
+const report = {apk, device, scope, startedAt: new Date().toISOString(), launchers: [], steps: [], frames: []};
+const checks = new Map(checkList.map(item => [item.id, item]));
 const fixturePort = Number(process.env.WALK_PORT || 8765);
 const serverLog = process.env.WALK_LOG || 'build/walk-fixtures.log';
 const browserActivity = `${pkg}/io.github.mymayankyadav.lemma.browser.BrowserActivity`;
@@ -210,6 +320,177 @@ async function tap(wanted) {
   throw new Error(`No "${wanted}" control on screen`);
 }
 
+// --- The app's navigation and the way into the browser (VP00) -------------------------------------------------------
+
+/**
+ * Which look and navigation the app shows, read from its WebView. A web build with the v12 look (Core OS-F7, #2171)
+ * and Beta testing on sets html[data-v12] and draws nav.v12-nav (a phone's bottom bar) or nav.v12-rail (tablet and
+ * desktop): a.v12-nav-item or a.v12-rail-item, the label in .v12-nav-label, aria-current="page" on the one current
+ * item, and the hub bar header.v12-appbar with its .v12-title. An earlier web build draws the dock (nav.v7-tabbar).
+ */
+async function appLook() {
+  return evaluate(`(() => {
+    const text = el => (el?.textContent || '').replace(/\\s+/g, ' ').trim();
+    const v12 = document.querySelector('nav.v12-nav, nav.v12-rail');
+    const dock = v12 ? null : document.querySelector('nav.v7-tabbar');
+    const items = v12 ? [...v12.querySelectorAll('a.v12-nav-item, a.v12-rail-item')]
+      : dock ? [...dock.querySelectorAll('.v7-tab')] : [];
+    const bar = document.querySelector('header.v12-appbar');
+    return {
+      v12: document.documentElement.hasAttribute('data-v12'),
+      nav: v12 ? (v12.classList.contains('v12-rail') ? 'rail' : 'bar') : dock ? 'dock' : 'none',
+      items: items.map(el => ({current: el.getAttribute('aria-current') === 'page',
+        label: text(el.querySelector('.v12-nav-label, .v7-tab-label')) || el.getAttribute('aria-label') || text(el)})),
+      title: text(bar?.querySelector('.v12-title')), tier: bar?.getAttribute('data-tier') || '',
+      route: location.hash.replace(/^#/, '') || '/', beta: localStorage.getItem('${betaKey}'),
+      width: innerWidth, height: innerHeight, dark: matchMedia('(prefers-color-scheme: dark)').matches,
+      sheet: [...document.querySelectorAll('dialog[open], [role=dialog][aria-modal=true]')]
+        .some(el => el.getBoundingClientRect().height > 0),
+    };
+  })()`);
+}
+
+const navNames = {bar: 'the v12 bottom bar', rail: 'the v12 rail', dock: 'the earlier dock', none: 'no navigation'};
+function describeLook(look) {
+  if (!look) return 'the app\'s look could not be read';
+  return `${look.v12 ? 'v12 look' : 'earlier look (no data-v12)'}, ${navNames[look.nav] ?? look.nav}` +
+    (look.items.length ? ` (${look.items.map(item => item.label + (item.current ? ' current' : '')).join(', ')})` : '') +
+    `; route ${look.route}` + (look.title ? `; bar "${look.title}" (${look.tier})` : '') +
+    `; ${look.width} x ${look.height} CSS px${look.dark ? ', dark' : ''}` +
+    (look.beta === '1' ? '' : `; Beta testing ${look.beta ?? 'not set'}`) + (look.sheet ? '; a sheet is open' : '');
+}
+
+/** The screen box of an element of the app's WebView (an expression that yields it), or nothing if it has none. */
+async function webElementBox(expression) {
+  const rect = await evaluate(`(() => {
+    const el = ${expression};
+    if (!el) return null;
+    const box = el.getBoundingClientRect();
+    return {left: box.left, top: box.top, right: box.right, bottom: box.bottom, width: innerWidth};
+  })()`);
+  if (!rect || rect.right <= rect.left || rect.bottom <= rect.top || !rect.width) return undefined;
+  const area = node => (node.box[2] - node.box[0]) * (node.box[3] - node.box[1]);
+  const view = nodes(dump()).filter(node => node.package === pkg && /WebView$/.test(node.class ?? ''))
+    .sort((a, b) => area(b) - area(a))[0];
+  if (!view) return undefined;
+  const scale = (view.box[2] - view.box[0]) / rect.width;
+  return [view.box[0] + rect.left * scale, view.box[1] + rect.top * scale, view.box[0] + rect.right * scale,
+    view.box[1] + rect.bottom * scale].map(Math.round);
+}
+
+/** Tap an item of the v12 navigation where it is on screen, as a finger would; click it in the WebView only when its
+ *  box cannot be placed on screen. */
+async function tapNav(name) {
+  const expression = `[...document.querySelectorAll('nav.v12-nav a.v12-nav-item, nav.v12-rail a.v12-rail-item')]
+    .find(el => (el.querySelector('.v12-nav-label')?.textContent || '').trim() === ${JSON.stringify(name)})`;
+  const box = await webElementBox(expression);
+  if (box) {
+    tapBox(box);
+    return `tapped ${name} in the v12 navigation at [${box[0]},${box[1]}][${box[2]},${box[3]}]`;
+  }
+  const clicked = await evaluate(`(() => { const el = ${expression}; if (!el) return false; el.click(); return true; })()`);
+  if (clicked) return `clicked ${name} in the v12 navigation inside the WebView (no box for it on screen)`;
+  throw new Error(`No ${name} in the v12 navigation`);
+}
+
+/** Bring Lemma's own screen to the front (MainActivity is singleTask: it comes back with its page). */
+async function ensureMain() {
+  if (resumedActivity().includes('lemma.MainActivity')) return '';
+  sh('am', 'start', '-n', mainActivity);
+  await waitForResumed('lemma.MainActivity', 30_000);
+  await delay(2_500);
+  return 'brought Lemma to the front; ';
+}
+
+/** Close a sheet or dialog left open over the app: Back, at most twice, only while the page shows one. */
+async function closeAppSheet() {
+  let note = '';
+  for (let i = 0; i < 2; i += 1) {
+    const look = await appLook().catch(() => undefined);
+    if (!look?.sheet) break;
+    key(4);
+    await delay(1_500);
+    note = `pressed Back to close a sheet${i ? ' (twice)' : ''}; `;
+  }
+  // A Back that left the app (the page only looked like it had a sheet) is undone here.
+  return note && `${note}${await ensureMain()}`;
+}
+
+/** Go to a route of the app (its hash route, as a link inside the app would). */
+async function goRoute(route) {
+  await evaluate(`location.hash = ${JSON.stringify(`#${route}`)}; true`);
+  await delay(3_000);
+}
+
+/**
+ * Open the browser from the app. The earlier dock has a Browser item, tapped as before. The v12 navigation has none (the
+ * browser belongs to Life), so the walk calls LemmaLife.browserOpen, which the dock's Browser item and More › Open
+ * Browser call: an address opens that page, none resumes the last tab. If the app does not open an address, the walk
+ * opens it with a link and says so.
+ */
+async function openBrowserFromApp(url) {
+  let note = await ensureMain();
+  const look = await appLook().catch(() => undefined);
+  if (!url && !look?.v12 && !['bar', 'rail'].includes(look?.nav)) {
+    try {
+      note += `${await tap('Browser')} (the earlier dock's Browser)`;
+      await waitForResumed('BrowserActivity', 30_000);
+      return note;
+    } catch (error) {
+      note += `${error.message.split('\n')[0]}; `;
+    }
+  }
+  const reply = await evaluate(`window.Capacitor.nativePromise('LemmaLife', 'browserOpen', ${JSON.stringify(url ? {url} : {})})
+    .then(reply => JSON.stringify(reply)).catch(error => 'error: ' + error.message)`, 30_000);
+  note += `LemmaLife.browserOpen${url ? ` ${url}` : ''}: ${reply}`;
+  try {
+    if (!/"ok":true/.test(String(reply))) throw new Error('the app did not open the browser');
+    await waitForResumed('BrowserActivity', 30_000);
+  } catch (error) {
+    if (!url) throw new Error(`${note}; ${error.message}`);
+    openInBrowser(url);
+    note += `; ${error.message}, so the walk opened it with a link`;
+    await waitForResumed('BrowserActivity', 30_000);
+  }
+  return note;
+}
+
+/** VP00: the v12 navigation with Beta testing on: its items in order, and each one current after its tap. */
+async function navCheck(entry, check) {
+  const before = `${await ensureMain()}${await closeAppSheet()}`;
+  if (before) entry.notes.push(before.replace(/; $/, ''));
+  let look = await appLook();
+  report.look = look;
+  entry.notes.push(`at the start: ${describeLook(look)}`);
+  const kind = check[device];
+  const labels = look.items.map(item => item.label);
+  const problems = [];
+  if (!look.v12) {
+    problems.push(`no v12 look (html has no data-v12): the app's web build${report.web ? ` (Core ${report.web.slice(0, 12)})` : ''} ` +
+      `predates the v12 look (Core OS-F7, #2171), or Beta testing is off`);
+  }
+  if (look.nav !== kind) problems.push(`the navigation is ${navNames[look.nav] ?? look.nav}, not ${navNames[kind]}`);
+  if (labels.join('|') !== check.items.join('|')) problems.push(`its items are ${labels.join(', ') || 'none'}, not ${check.items.join(', ')}`);
+  if (problems.length) {
+    await shot('nav-not-v12', problems.join('; '));
+    return {pass: false, actual: `${problems.join('; ')}; ${describeLook(look)}`};
+  }
+  // From Today: each other hub, then Today again, so the walk goes on from Today as before.
+  for (const name of [...check.items.slice(1), check.items[0]]) {
+    entry.notes.push(await tapNav(name));
+    await delay(3_500);
+    look = await appLook();
+    await shot(`nav-${name.toLowerCase()}`, `after tapping ${name}: ${describeLook(look)}`);
+    const current = look.items.filter(item => item.current).map(item => item.label);
+    if (current.length !== 1 || current[0] !== name) problems.push(`after ${name}: current ${current.join(', ') || 'none'}`);
+    if (look.title !== name || look.tier !== 'hub') {
+      problems.push(`after ${name}: the bar is "${look.title}" (${look.tier || 'no v12 bar'}), not the ${name} hub bar`);
+    }
+  }
+  report.look = look;
+  return {pass: !problems.length, actual: `${problems.join('; ') || 'as expected'}; ${describeLook(look)}`};
+}
+
 /**
  * Focus the browser's own address field, found by view id: the address EditText (browser_address) if it is already on
  * screen, else the omnibox (browser_omnibox_pill, browser_omnibox, the v12 domain), whose tap opens the address overlay.
@@ -305,7 +586,13 @@ async function launchMain(entry) {
 }
 let exampleWorkspace = false;
 
+/** Whether this walk runs a step: the full walk (phone) runs every step; the frames walk only launch, Beta testing, the
+ *  navigation check, the fixture address and the frames. */
+const runsStep = name => fullWalk || framesWalkSteps.has(name) || name.startsWith('frame');
+
+/** Run one step; returns its report entry, or nothing when this walk does not run it. */
 async function step(name, action) {
+  if (!runsStep(name)) return undefined;
   current = name;
   const entry = {step: name, ok: true, notes: [], shots: []};
   report.steps.push(entry);
@@ -313,11 +600,12 @@ async function step(name, action) {
   if (!emulatorGone) {
     try { adb(['get-state'], {timeout: 15_000}); } catch { emulatorGone = true; }
   }
-  if (emulatorGone) {
+  if (emulatorGone || Date.now() > deadline) {
     entry.ok = false;
-    entry.error = 'skipped: the emulator is gone (see emulator.log and host.txt)';
+    entry.error = emulatorGone ? 'skipped: the emulator is gone (see emulator.log and host.txt)'
+      : 'skipped: the walk ran out of time (WALK_DEADLINE), so the job can still keep its artifact';
     console.log(`   ${entry.error}`);
-    return;
+    return entry;
   }
   try {
     const note = await action(entry);
@@ -328,6 +616,7 @@ async function step(name, action) {
     console.log(`   failed: ${entry.error}`);
     try { await shot(`${name}-failed`, entry.error); } catch { /* keep walking */ }
   }
+  return entry;
 }
 
 // --- Checks against expected results (walk/checks.json) -----------------------------------------------------------
@@ -335,7 +624,7 @@ async function step(name, action) {
 /** Run one check from walk/checks.json as a step: the action returns {pass, actual}; a mismatch fails the step. */
 async function checkStep(id, action) {
   const check = checks.get(id);
-  await step(id, async entry => {
+  const ran = await step(id, async entry => {
     if (!check) throw new Error(`No check "${id}" in walk/checks.json`);
     entry.check = id;
     entry.tasks = check.tasks;
@@ -349,12 +638,12 @@ async function checkStep(id, action) {
       console.log(`   mismatch: ${result.actual}`);
     }
   });
-  const entry = report.steps.at(-1);
-  if (entry?.check === undefined && check) {
+  if (!ran) return;
+  if (ran.check === undefined && check) {
     // The step threw before the check started (or the emulator was gone): still name what was expected.
-    Object.assign(entry, {check: id, tasks: check.tasks, expected: check.expected, actual: entry.error ?? ''});
-  } else if (entry && !entry.ok && !entry.actual) {
-    entry.actual = entry.error ?? '';
+    Object.assign(ran, {check: id, tasks: check.tasks, expected: check.expected, actual: ran.error ?? ''});
+  } else if (!ran.ok && !ran.actual) {
+    ran.actual = ran.error ?? '';
   }
 }
 
@@ -679,7 +968,13 @@ await step('setup', async () => {
   sh('mkdir', '-p', '/data/local/tmp/walk');
   const datasets = new URL('datasets/', walkDir).pathname;
   for (const name of readdirSync(datasets)) adb(['push', join(datasets, name), `/data/local/tmp/walk/${name}`], {timeout: 60_000});
-  return `installed ${apk}; screen ${sh('wm', 'size')} at ${sh('wm', 'density')}; fixture server log ${serverLog}` +
+  // Which web build the APK carries (scripts/build-community-android.sh writes <apk>.sources.json): with Beta testing
+  // on, the v12 look needs a Core build with OS-F7 (#2171).
+  try { report.web = JSON.parse(readFileSync(`${apk}.sources.json`, 'utf8')).upstreamWeb; } catch { /* not recorded */ }
+  // A tablet walks on its side, like the v12 tablet frames, from the first launch on.
+  const turned = device === 'tablet' ? turnScreen() : '';
+  return `${device} walk, ${scope} scope; installed ${apk}; web build ${report.web ?? 'not recorded'}; ` +
+    `screen ${screenNote()}${turned}; fixture server log ${serverLog}` +
     (existsSync(serverLog) ? '' : ' (missing: the fixture checks will fail)');
 });
 
@@ -759,18 +1054,24 @@ await step('lemma-bar', async entry => {
   await shot('lemma-bar-back-2', 'after Back x2: Today should be usable');
 });
 
-for (const tab of ['Study', 'Money', 'More', 'Today']) {
-  await step(`dock-${tab.toLowerCase()}`, async entry => {
-    entry.notes.push(await tap(tab));
-    await delay(3_500);
-    await shot(`dock-${tab.toLowerCase()}`, `after tapping ${tab} in the dock`);
-  });
+// VP00: with Beta testing on, the v12 navigation (Today, Study, Calendar, Life, Progress). The earlier dock (Study,
+// Money, More, Today, Browser) is walked as before only when the app still shows it.
+await checkStep('vp00-v12-nav', navCheck);
+
+if (!report.look?.v12) {
+  for (const tab of ['Study', 'Money', 'More', 'Today']) {
+    await step(`dock-${tab.toLowerCase()}`, async entry => {
+      entry.notes.push(await tap(tab));
+      await delay(3_500);
+      await shot(`dock-${tab.toLowerCase()}`, `after tapping ${tab} in the dock`);
+    });
+  }
 }
 
-await step('browser-from-dock', async entry => {
-  entry.notes.push(await tap('Browser'));
-  await delay(7_000);
-  await shot('browser-open', 'after tapping Browser in the dock');
+await step('browser-from-app', async entry => {
+  entry.notes.push(await openBrowserFromApp());
+  await delay(5_000);
+  await shot('browser-open', 'the browser opened from the app');
 });
 
 // Which address reaches the fixture server from the browser: the emulator's host alias first, then adb reverse.
@@ -1086,18 +1387,22 @@ await checkStep('a28-a30-v12-chrome-on', (entry, check) => chromeCheck(entry, ch
 
 await step('night', async entry => {
   sh('cmd', 'uimode', 'night', 'yes');
-  sh('am', 'force-stop', pkg);
-  await launchMain(entry);
-  await settledShot(entry, 'night-today', 'Today at night');
-  entry.notes.push(await tap('Browser'));
-  await delay(7_000);
-  await shot('night-browser', 'Browser at night');
-  entry.notes.push(await focusAddress());
-  await delay(2_000);
-  await shot('night-omnibox', 'the address bar at night');
-  key(4);
-  key(4);
-  sh('cmd', 'uimode', 'night', 'no');
+  try {
+    sh('am', 'force-stop', pkg);
+    await launchMain(entry);
+    await settledShot(entry, 'night-today', 'Today at night');
+    entry.notes.push(await openBrowserFromApp());
+    await delay(5_000);
+    await shot('night-browser', 'Browser at night');
+    entry.notes.push(await focusAddress());
+    await delay(2_000);
+    await shot('night-omnibox', 'the address bar at night');
+    key(4);
+    key(4);
+  } finally {
+    // The steps after this one run by day, whatever happened here.
+    sh('cmd', 'uimode', 'night', 'no');
+  }
 });
 
 // The Lemma Browser entry: since lemma-android #47 the Browser shortcut in the Lemma Canary menu (MAIN, no icon).
@@ -1118,6 +1423,265 @@ await step('lemma-browser-icon', async entry => {
   await shot('lemma-browser-table', 'the fixture table in the Lemma Browser entry');
 });
 
+// --- Frames for v12 parity (VP00, walk/captures.json) ---------------------------------------------------------------
+
+/** The screen in pixels and its density, from wm (an override wins over the physical value). */
+function screen() {
+  const size = sh('wm', 'size');
+  const density = sh('wm', 'density');
+  const [width, height] = (/Override size: (\d+)x(\d+)/.exec(size) ?? /Physical size: (\d+)x(\d+)/.exec(size) ?? [])
+    .slice(1).map(Number);
+  const dpi = Number((/Override density: (\d+)/.exec(density) ?? /Physical density: (\d+)/.exec(density) ?? [])[1]);
+  return {width, height, dpi};
+}
+
+function screenNote() {
+  const {width, height, dpi} = screen();
+  if (!width || !dpi) return `${sh('wm', 'size')} at ${sh('wm', 'density')}`.replace(/\s+/g, ' ');
+  return `${width} x ${height} px at ${dpi} dpi (${Math.round(width * 160 / dpi)} x ${Math.round(height * 160 / dpi)} dp)`;
+}
+
+/**
+ * Turn the screen the way the device's frames are, a phone's upright and a tablet's on its side, and keep it so (the
+ * tablet AVD is landscape already unless its size did not take). Returns a note when it turned the screen.
+ */
+function turnScreen() {
+  const [frameWidth, frameHeight] = frameSizes[device];
+  const physical = /Physical size: (\d+)x(\d+)/.exec(sh('wm', 'size'));
+  if (!physical) return '';
+  const [width, height] = physical.slice(1).map(Number);
+  const upright = (frameWidth > frameHeight) === (width > height);
+  // user_rotation 1 turns a screen a quarter turn from its natural way up.
+  sh('settings', 'put', 'system', 'accelerometer_rotation', '0');
+  sh('settings', 'put', 'system', 'user_rotation', upright ? '0' : '1');
+  return upright ? '' : ', turned a quarter to match the frames';
+}
+
+/**
+ * Make the screen as wide in dp as the device's frames, so a screenshot and its frame share a scale: 443 dpi on the
+ * walk's 1080 px phone gives 390 dp; the tablet AVD is made 2360 x 1640 px at 320 dpi, 1180 x 820 dp, and keeps it. The
+ * frames pass undoes the density when it ends.
+ */
+function frameScale() {
+  const [frameWidth, frameHeight] = frameSizes[device];
+  const turned = turnScreen();
+  const physical = /Physical size: (\d+)x(\d+)/.exec(sh('wm', 'size'));
+  const natural = Number(/Physical density: (\d+)/.exec(sh('wm', 'density'))?.[1]);
+  if (!physical) return `the screen size could not be read, so the density stays: ${screenNote()}`;
+  const [width, height] = physical.slice(1).map(Number);
+  const across = frameWidth > frameHeight ? Math.max(width, height) : Math.min(width, height);
+  const wanted = Math.round(across * 160 / frameWidth);
+  sh('wm', 'density', wanted === natural ? 'reset' : String(wanted));
+  return `the ${device} frames are ${frameWidth} x ${frameHeight} dp; the screen is ${screenNote()}${turned}`;
+}
+
+/** Tap the control whose name holds `name` as a word ("Menu"; "Go back" for Back), inside a view id when that is shown
+ *  (on a tablet the browser has no band, so the walk then looks at the whole screen). */
+function tapNamed(name, within) {
+  const all = nodes(dump());
+  const area = within ? findId(all, within) : undefined;
+  const inside = node => !area || (node.box[0] >= area.box[0] && node.box[2] <= area.box[2] &&
+    node.box[1] >= area.box[1] && node.box[3] <= area.box[3]);
+  const word = new RegExp(`(^|\\W)${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\W|$)`, 'i');
+  const size = node => (node.box[2] - node.box[0]) * (node.box[3] - node.box[1]);
+  const match = all.filter(node => inside(node) && word.test(label(node)))
+    .sort((a, b) => Number(b.clickable === 'true') - Number(a.clickable === 'true') || size(a) - size(b))[0];
+  if (!match) throw new Error(`No control named "${name}" on screen${within ? ` (${area ? 'in' : 'no'} ${within})` : ''}`);
+  tapBox(match.box);
+  return `tapped "${label(match)}" at ${match.bounds}${within && !area ? ` (no ${within} on screen, so anywhere)` : ''}`;
+}
+
+/** One step of a capture (walk/captures.json `steps` and `after`); returns a note. */
+async function act(action) {
+  if (action.tap !== undefined) {
+    const note = await tap(action.tap);
+    await delay(1_500);
+    return note;
+  }
+  if (action.tapId !== undefined) {
+    const node = findId(nodes(dump()), action.tapId);
+    if (!node) throw new Error(`No view id ${action.tapId} on screen`);
+    tapBox(node.box);
+    await delay(1_500);
+    return `tapped ${action.tapId} at ${node.bounds}`;
+  }
+  if (action.tapNamed !== undefined) {
+    const note = tapNamed(action.tapNamed, action.within);
+    await delay(1_500);
+    return note;
+  }
+  if (action.longPress !== undefined) {
+    const node = findLabel(dump(), action.longPress);
+    if (!node) throw new Error(`No "${action.longPress}" on screen to press`);
+    const [x, y] = [(node.box[0] + node.box[2]) / 2, (node.box[1] + node.box[3]) / 2].map(value => String(Math.round(value)));
+    sh('input', 'swipe', x, y, x, y, '1200');
+    await delay(1_500);
+    return `pressed and held "${label(node)}" at ${node.bounds}`;
+  }
+  if (action.key !== undefined) {
+    key(action.key);
+    await delay(1_200);
+    return `pressed key ${action.key}`;
+  }
+  if (action.text !== undefined) {
+    sh('input', 'text', quote(action.text));
+    await delay(800);
+    return `typed "${action.text}"`;
+  }
+  if (action.address !== undefined) {
+    // true: open the address field; a string: also type it (without going), as the address suggestions show it.
+    const note = await focusAddress();
+    await delay(1_500);
+    if (typeof action.address !== 'string') return note;
+    try { sh('input', 'keycombination', '113', '29'); } catch { /* older input tools: the field is usually selected */ }
+    key(67);
+    sh('input', 'text', quote(action.address));
+    await delay(1_500);
+    return `${note}; typed "${action.address}"`;
+  }
+  if (action.wait !== undefined) {
+    await delay(action.wait);
+    return `waited ${action.wait} ms`;
+  }
+  if (action.route !== undefined) {
+    const note = await ensureMain();
+    await goRoute(action.route);
+    return `${note}went to ${action.route}`;
+  }
+  if (action.swipe !== undefined) {
+    // Fractions of the screen: [x1, y1, x2, y2].
+    const {width, height} = screen();
+    const [x1, y1, x2, y2] = action.swipe.map((value, index) => String(Math.round(value * (index % 2 ? height : width))));
+    sh('input', 'swipe', x1, y1, x2, y2, '600');
+    await delay(1_500);
+    return `swiped from ${x1},${y1} to ${x2},${y2}`;
+  }
+  throw new Error(`Unknown capture step ${JSON.stringify(action)}`);
+}
+
+/** Open a capture's start screen (walk/captures.json `open`); returns a note. */
+async function openCapture(open) {
+  const kind = openKind(open);
+  if (kind === 'nav' || kind === 'route') {
+    const note = `${await ensureMain()}${await closeAppSheet()}`;
+    const look = await appLook();
+    const listed = look.items.some(item => item.label === open.nav);
+    if (kind === 'nav' && listed && ['bar', 'rail'].includes(look.nav)) return `${note}${await tapNav(open.nav)}`;
+    if (kind === 'nav' && listed) return `${note}${await tap(open.nav)} (the earlier dock)`;
+    if (!open.route) throw new Error(`No ${open.nav} in the navigation (${describeLook(look)})`);
+    await goRoute(open.route);
+    return `${note}${kind === 'nav' ? `no ${open.nav} in the navigation (${describeLook(look)}), so ` : ''}went to ${open.route}`;
+  }
+  if (kind === 'browser') return openBrowserFromApp(open.browser);
+  if (kind === 'view') {
+    openInBrowser(open.view);
+    await waitForResumed('BrowserActivity', 30_000);
+    return `opened ${open.view} with a link`;
+  }
+  if (kind === 'bridge') {
+    const note = await ensureMain();
+    const reply = await evaluate(`window.Capacitor.nativePromise('LemmaLife', ${JSON.stringify(open.bridge)},
+      ${JSON.stringify(open.options ?? {})}).then(reply => JSON.stringify(reply)).catch(error => 'error: ' + error.message)`, 30_000);
+    if (!open.resumed) return `${note}LemmaLife.${open.bridge}: ${reply}`;
+    try {
+      await waitForResumed(open.resumed, 15_000);
+      return `${note}LemmaLife.${open.bridge}: ${reply}`;
+    } catch (error) {
+      if (!open.activity) throw new Error(`LemmaLife.${open.bridge}: ${reply}; ${error.message}`);
+      sh('am', 'start', '-n', `${pkg}/${open.activity}`);
+      await waitForResumed(open.resumed, 15_000);
+      return `${note}LemmaLife.${open.bridge}: ${reply}; it did not open, so the walk started ${open.activity}`;
+    }
+  }
+  if (kind === 'peek') {
+    const note = await ensureMain();
+    return `${note}browserPeek ${open.mode ?? 'float'} ${open.peek}: ${await peek(open.peek, open.mode ?? 'float')}`;
+  }
+  sh('am', 'start', '-n', `${pkg}/${open.activity}`);
+  await waitForResumed(open.resumed ?? open.activity.split('.').pop(), 30_000);
+  return `started ${open.activity}`;
+}
+
+/** Shoot one frame's screen: open it, run its steps, wait for what it should show, shoot, then leave it. */
+async function captureFrame(entry, capture, mode) {
+  const frame = capture.frames[device];
+  const record = {id: capture.id, family: capture.family, frame, mode, device, compare: `v12/png/${mode}/${frame}.png`, ok: false};
+  report.frames.push(record);
+  entry.notes.push(`frame ${frame}: lemma-control assets-v12 ${record.compare}`);
+  const open = fill(capture.open);
+  const problems = [];
+  let opened = false;
+  try {
+    entry.notes.push(await openCapture(open));
+    opened = true;
+    if (capture.ready) {
+      const ready = await until({ui: fill(capture.ready), timeout: capture.timeout ?? 20_000});
+      problems.push(...ready.problems.map(text => `before the steps: ${text}`));
+    }
+    for (const action of fill(capture.steps ?? [])) entry.notes.push(await act(action));
+    if (capture.expect) problems.push(...(await until({ui: fill(capture.expect), timeout: capture.timeout ?? 15_000})).problems);
+    else await delay(capture.settle ?? (open.nav || open.route ? 3_500 : 2_500));
+    if (open.nav || open.route) record.look = describeLook(await appLook().catch(() => undefined));
+    await shot(`frame-${mode}-${frame}`, problems.join('; ') || `${capture.id}, ${mode}`);
+    record.file = entry.shots.at(-1)?.file;
+  } catch (error) {
+    record.error = String(error?.message ?? error);
+    throw error;
+  } finally {
+    for (const action of opened ? fill(capture.after ?? []) : []) {
+      try { entry.notes.push(`after: ${await act(action)}`); } catch (error) { entry.notes.push(`after: ${error.message.split('\n')[0]}`); }
+    }
+  }
+  if (problems.length) {
+    record.error = problems.join('; ');
+    throw new Error(record.error);
+  }
+  record.ok = true;
+}
+
+/** Every capture of this device, by day and then by night, with Beta testing on, at the frames' width. */
+async function framesPass() {
+  const broken = captureList.filter(item => captureProblems(item).length);
+  if (captureError || broken.length) {
+    await step('frames-data', () => {
+      throw new Error(captureError || `left out of the frames: ${broken.flatMap(captureProblems).join('; ')}`);
+    });
+  }
+  const captures = captureList.filter(item => !captureProblems(item).length && item.frames[device]);
+  try {
+    for (const mode of ['day', 'night']) {
+      await step(`frames-${mode}`, async entry => {
+        sh('cmd', 'uimode', 'night', mode === 'night' ? 'yes' : 'no');
+        entry.notes.push(frameScale());
+        sh('am', 'force-stop', pkg);
+        await launchMain(entry);
+        if (await evaluate(`localStorage.getItem('${betaKey}')`) !== '1') {
+          await evaluate(`localStorage.setItem('${betaKey}', '1'); setTimeout(() => location.reload(), 50); true`);
+          await delay(2_000);
+          await waitForApp();
+          await delay(4_000);
+          entry.notes.push('turned Beta testing on');
+        }
+        // MainActivity copies Beta testing to the browser kit when it pauses (A28), as in the chrome checks.
+        key(3);
+        await delay(2_500);
+        sh('am', 'start', '-n', mainActivity);
+        await waitForResumed('lemma.MainActivity', 30_000);
+        await delay(2_500);
+        return `${captures.length} captures; ${describeLook(await appLook())}`;
+      });
+      for (const capture of captures) await step(`frame-${mode}-${capture.id}`, entry => captureFrame(entry, capture, mode));
+    }
+  } finally {
+    // Back to the walk's density, by day (the screen stays turned the frames' way).
+    for (const undo of [['wm', 'density', 'reset'], ['cmd', 'uimode', 'night', 'no']]) {
+      try { sh(...undo); } catch { /* the emulator may be gone */ }
+    }
+  }
+}
+
+await framesPass();
+
 current = 'logs';
 try {
   writeFileSync(join(out, 'logcat.txt'), adb(['logcat', '-d', '-v', 'threadtime']));
@@ -1132,10 +1696,15 @@ writeFileSync(join(out, 'walk.json'), `${JSON.stringify(report, null, 2)}\n`);
 const checked = report.steps.filter(entry => entry.check);
 writeFileSync(join(out, 'checks.json'), `${JSON.stringify(checked.map(entry => ({id: entry.check, tasks: entry.tasks,
   pass: entry.ok, expected: entry.expected, actual: entry.actual, shots: entry.shots.map(item => item.file)})), null, 2)}\n`);
+// The screens v12 parity compares with lemma-control assets-v12 (walk/captures.json): one entry per frame and mode.
+writeFileSync(join(out, 'frames.json'), `${JSON.stringify({device, frameSize: frameSizes[device], web: report.web ?? null,
+  compareWith: 'lemma-control assets-v12, v12/png/<mode>/<frame>.png', frames: report.frames}, null, 2)}\n`);
 const failed = report.steps.filter(entry => !entry.ok);
 const cell = text => String(text ?? '').replace(/\|/g, '/').replace(/\n/g, ' ');
-const lines = ['## Phone walk', '', `Launcher entries: ${report.launchers.length} (${report.launchers.join(', ')})`, '',
+const lines = [`## Phone walk (${device}, ${scope})`, '',
+  ...(report.launchers.length ? [`Launcher entries: ${report.launchers.length} (${report.launchers.join(', ')})`, ''] : []),
   `Fixture site: ${report.fixture.origin} (${report.fixture.via})`, '',
+  `Web build: ${report.web ?? 'not recorded'}; with Beta testing on: ${describeLook(report.look)}`, '',
   '| Step | Result | Expected | Actual and notes | Screenshots |', '| --- | --- | --- | --- | --- |'];
 for (const entry of report.steps) {
   const notes = [entry.check ? entry.actual : '', ...entry.notes, !entry.check && entry.error ? `Error: ${entry.error}` : '']
@@ -1144,9 +1713,18 @@ for (const entry of report.steps) {
   lines.push(`| ${cell(name)} | ${entry.ok ? (entry.check ? 'pass' : 'ok') : 'failed'} | ${cell(entry.expected ?? '')} | ` +
     `${cell(notes)} | ${entry.shots.map(item => item.file).join(', ')} |`);
 }
+if (report.frames.length) {
+  lines.push('', `### Frames (${frameSizes[device].join(' x ')} dp, compare with lemma-control assets-v12)`, '',
+    '| Frame | Mode | Result | Screenshot |', '| --- | --- | --- | --- |');
+  for (const frame of report.frames) {
+    lines.push(`| ${cell(`${frame.frame} (${frame.id})`)} | ${frame.mode} | ${frame.ok ? 'shot' : cell(`failed: ${frame.error ?? ''}`)} | ` +
+      `${frame.file ?? ''} |`);
+  }
+}
 lines.push('', `${checked.filter(entry => entry.ok).length} of ${checked.length} checks passed; ` +
+  `${report.frames.filter(frame => frame.ok).length} of ${report.frames.length} frames shot; ` +
   `${failed.length} of ${report.steps.length} steps failed. Screenshots, UI dumps, logcat and the fixture server's ` +
-  'requests are in the artifact.');
+  'requests are in the artifact; frames.json lists the frames.');
 writeFileSync(join(out, 'summary.md'), `${lines.join('\n')}\n`);
 console.log(lines.join('\n'));
 // Exit 3 when the emulator died, so the workflow can walk once more on a fresh one.

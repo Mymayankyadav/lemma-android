@@ -4,13 +4,16 @@ Owner, 12 Dec 2026: "Do the emulator walk before release and see the results mat
 Create example datasets for testing everything like how webpage loading and other important things."
 
 The phone walk (`.github/workflows/phone-walk.yml`, `scripts/ci/phone-walk.mjs`) builds a debuggable Canary, boots an
-Android 35 emulator (1080 x 2400, 420 dpi) and walks the app. This folder holds what the walk compares against:
+Android 35 emulator (1080 x 2400, 420 dpi) and walks the app. For v12 parity it also boots a tablet emulator (2360 x
+1640, 320 dpi: 1180 x 820 dp, the v12 tablet frames' size) and shoots the screens the frames show; see "Devices, scopes
+and the v12 frames" below. This folder holds what the walk compares against:
 
 | Path | What it is |
 | --- | --- |
 | `fixtures/` | A small fictional website and its server, for page loading checks |
 | `datasets/` | Files the walk (and the Owner, by hand) shares to the app |
 | `checks.json` | One entry per check: steps, expected result and the machine check |
+| `captures.json` | One entry per v12 frame the walk shoots: how to open its screen, by day and by night |
 
 Everything here is fictional: no real people, places, accounts or secrets.
 
@@ -100,6 +103,7 @@ Each entry has `id`, `build` ("canary"), `tasks`, `steps` and `expected` in plai
 | `chrome` | Sets Beta testing in the app, lets the host copy it to the browser kit, opens a page and checks the chrome; `above` compares two views' tops |
 | `phone-data` | Calls `LemmaLife.phoneDataOpen`; if that does not open the screen, starts the Phone data shortcut's target |
 | `share` | Shares a dataset (above), taps `tapIfPresent` if it shows, and wants `resumed` in front and `ui` on screen. Before and after, it backs out and taps Discard changes on a left-over draft, so each share starts clean |
+| `nav` | With Beta testing on, reads the app's navigation from its WebView and wants the v12 look (`html[data-v12]`), the navigation `phone` or `tablet` names (`bar`: `nav.v12-nav`; `rail`: `nav.v12-rail`) and exactly `items` in order; then taps every item (the others, then the first again) where it is on screen and wants it to be the only current one (`aria-current="page"`) with the hub bar (`header.v12-appbar[data-tier=hub]`) titled with its name |
 
 A `ui` block: `all` (every text must appear in some node's text or content description, ignoring case), `any` (at least
 one), `none` (none), `exact` (a node labelled exactly so), `named` (a node whose name contains the word, as "Go back"
@@ -112,11 +116,90 @@ first shot can land during the window transition. It notes how many colours each
 looks blank while the UI dump has the page is an app paint problem, not a walk problem. A `server`
 entry matches a logged request by `method`, `path`, `status`, `complete` and `fields`; `anyOf` lists alternatives.
 
+## Devices, scopes and the v12 frames
+
+VP00 (v12 parity, 12 Dec 2026). With Beta testing on, a web build with the v12 look (Core OS-F7, #2171) replaces the
+earlier dock (Study, Money, More, Today, Browser) with the v12 navigation: Today, Study, Calendar, Life and Progress, a
+bottom bar on a phone and a rail from 900 CSS px. The walk reads which navigation the app shows (`appLook` in the
+script) and taps that one:
+
+- `vp00-v12-nav` (kind `nav`) checks the v12 navigation and visits every hub. When the app still shows the dock, the
+  check fails and says so, and the earlier `dock-*` steps run as before.
+- The browser opens from the app as its Browser item and More › Open Browser do, with `LemmaLife.browserOpen` (the dock's
+  Browser item when there is a dock), not from a dock item the v12 navigation does not have (`browser-from-app`, and
+  the night step).
+
+The v12 look needs the web build the APK carries (`android/artifacts.lock`; the setup step and the summary's "Web build"
+line name its Core commit) to include #2171. Until Control moves that pin, `vp00-v12-nav` fails and the app screens are
+shot in the earlier look; the browser's v12 chrome needs only Beta testing (A28), so its frames are v12 already.
+
+`WALK_DEVICE` picks the emulator and `WALK_SCOPE` how much to walk; the workflow's `devices` (both, phone, tablet) and
+`scope` (full, frames) inputs set them, one job and one artifact per device (`phone-walk-<sha>`,
+`phone-walk-<sha>-tablet`):
+
+| | full | frames |
+| --- | --- | --- |
+| phone | every step and check, then the frames | launch, Beta testing, example workspace, `vp00-v12-nav`, `fixture-origin`, then the frames |
+| tablet | as frames: the checks are phone checks (the band, the gesture bar, the launcher) | as on the phone |
+
+The frames pass comes last. For day and then night (`cmd uimode night no` / `yes`) it turns the screen the frames' way
+(a phone upright, the tablet on its side), sets the density so the screen is as wide in dp as the frames (443 dpi on
+the 1080 px phone: 390 dp; the tablet keeps 320), restarts the app, makes sure Beta testing is on, lets the host copy
+it to the browser kit, then shoots every capture in `captures.json` that names a frame for the device. Each capture is
+a step `frame-<mode>-<id>` with a screenshot `frame-<mode>-<frame>`. `frames.json` in each `phone-walk-<attempt>`
+folder lists them (`id`, `family`, `frame`, `mode`, `device`, `file`, `ok`, `error`, `look` for app screens, and
+`compare`, the frame's path in lemma-control assets-v12), and the summary has a Frames table. Afterwards the density
+and the night mode go back. A tablet is turned on its side from the setup step on, should its AVD come up upright.
+
+`WALK_DEADLINE` (Unix seconds; the workflow sets 88 minutes after the job starts) makes every step after it fail as
+"skipped: the walk ran out of time", so a slow run still writes its summary and keeps its artifact before the job's
+100-minute timeout (75 before the frames). A skipped check counts as failed, never as passed. A v12 parity task that
+needs only its screens dispatches `scope: frames`, which skips the checks and takes a fraction of the time.
+
+`node scripts/ci/phone-walk.mjs --check-data` checks `checks.json` and `captures.json` without a device; the workflow
+runs it before the build.
+
+## captures.json
+
+One entry per screen. A later v12 parity task adds the screens it changes, with the steps its row in the parity map
+names, and dispatches the walk.
+
+| Field | What it is |
+| --- | --- |
+| `id` | Lower case letters, digits and dashes; unique |
+| `family` | The frame family in lemma-control assets-v12 (`v12/data/map.json`) |
+| `frames` | `{"phone": "<id>-phone", "tablet": "<id>-ipad"}`: the frame ids (`v12/png/<day\|night>/<id>.png`) per device; a device without one skips the capture |
+| `open` | How the screen starts, one of the kinds below |
+| `ready` | A `ui` block (as in checks) to wait for before the steps |
+| `steps` | Actions, in order, each an object with one of the action keys below |
+| `expect` | A `ui` block to wait for before the shot; without it the walk waits `settle` (3.5 s after an app route, else 2.5 s) |
+| `timeout` | How long `ready` and `expect` may take, in ms (default 20000 and 15000) |
+| `settle` | How long to wait before the shot when there is no `expect`, in ms |
+| `after` | Actions that leave the screen (Back to close a sheet), run even when the capture fails once its screen opened |
+
+`open` kinds:
+
+| Kind | What the walk does |
+| --- | --- |
+| `{"nav": "Life", "route": "/life"}` | Brings Lemma to the front, closes a sheet left open, and taps the item in the v12 navigation (or the dock); without one, goes to `route` |
+| `{"route": "/settings?section=appearance"}` | Goes to the app's hash route, as a link inside the app would |
+| `{"browser": "{origin}/article.html"}` | Opens the browser from the app on that page (`LemmaLife.browserOpen`); `{"browser": ""}` opens its last tab |
+| `{"view": "{origin}/article.html"}` | Opens the page in the browser with a VIEW intent, the way a link from another app does |
+| `{"bridge": "phoneDataOpen", "options": {}, "resumed": "...", "activity": "..."}` | Calls that `LemmaLife` method from the app, waits for `resumed` and, if it did not open, starts `activity` |
+| `{"peek": "{origin}/article.html", "mode": "float"}` | Opens the mini browser as the Lemma bar does (`float`, `dock` or `full`) |
+| `{"activity": "<class>", "resumed": "..."}` | Starts one of the app's activities |
+
+Actions: `tap` (a label, as the checks do), `tapId` (a view id, `a|b` for either), `tapNamed` (a control whose name
+holds the word, as "Go back" for Back, inside the view id `within` when that is shown), `longPress` (a label), `key` (a
+key code: 4 Back, 3 Home), `text` (typed, no spaces), `address` (`true` opens the browser's address field; a string
+also types it), `wait` (ms, at most 60000), `route` (an app route) and `swipe` (`[x1, y1, x2, y2]`, fractions of the
+screen from 0 to 1). `--check-data` rejects any other key or value.
+
 ## Results
 
 Each check is a step in the walk. It records `expected` and `actual` (what the dump and the server log showed) and fails
 when they differ; the walk goes on either way. The summary table has an Expected column, and `checks.json` in each
-`phone-walk-<attempt>` folder of the artifact lists every check with its result.
+`phone-walk-<attempt>` folder of the artifact lists every check with its result; `frames.json` lists the frames.
 
 ## Findings
 

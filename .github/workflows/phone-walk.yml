@@ -6,6 +6,9 @@ name: phone-walk
 # a note for every step, plus logcat. It builds the Canary flavour as a debuggable, debug-signed APK from the same commit
 # (the signed Canary cannot be driven over the WebView debugger). It does not block merging yet: Control compares the
 # screenshots with the specs and mockups, and a later rules: PR may make it a gate.
+# VP00 (v12 parity, 12 Dec 2026): the walk also shoots the screens v12 parity compares with lemma-control assets-v12
+# (walk/captures.json), by day and by night with Beta testing on, on the phone and on a tablet emulator sized like the v12
+# tablet frames (1180 x 820 dp). Each device is its own job and artifact (phone-walk-<sha>, phone-walk-<sha>-tablet).
 on:
   pull_request:
     paths:
@@ -18,6 +21,16 @@ on:
         description: Commit to walk (40 hex characters); empty for the head of the chosen ref
         required: false
         default: ''
+      devices:
+        description: Which emulators to walk
+        type: choice
+        options: [both, phone, tablet]
+        default: both
+      scope:
+        description: full (every check, then the v12 frames) or frames (launch, Beta testing, the navigation and the frames)
+        type: choice
+        options: [full, frames]
+        default: full
 permissions:
   contents: read
 concurrency:
@@ -27,8 +40,18 @@ concurrency:
 jobs:
   walk:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # The frames pass adds about ten minutes to the full phone walk (75 before VP00).
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        # A pull request walks both devices.
+        device: ${{ fromJSON(inputs.devices == 'phone' && '["phone"]' || inputs.devices == 'tablet' && '["tablet"]' || '["phone", "tablet"]') }}
     steps:
+      - name: Note when the job started
+        # The walk starts no step after WALK_DEADLINE (88 minutes in), so a slow run still writes its summary and uploads
+        # its artifact before the 100-minute timeout cancels the job.
+        run: echo "WALK_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check the requested commit
         if: ${{ inputs.sha != '' && inputs.sha != null }}
         env:
@@ -41,6 +64,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Check the walk's data
+        # walk/checks.json and walk/captures.json, before the build: a broken entry fails here, not an hour later.
+        run: node scripts/ci/phone-walk.mjs --check-data
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -64,6 +90,9 @@ jobs:
           cat build/walk-fixtures.log
       - name: Walk the app
         shell: bash
+        env:
+          WALK_DEVICE: ${{ matrix.device }}
+          WALK_SCOPE: ${{ inputs.scope || 'full' }}
         run: |
           # The build's Gradle and Kotlin daemons hold gigabytes; stop them before the emulator starts.
           pkill -f GradleDaemon || true
@@ -76,19 +105,35 @@ jobs:
           emulator="$ANDROID_HOME/emulator/emulator"
           adb="$ANDROID_HOME/platform-tools/adb"
           serial=emulator-5554
+          export WALK_DEADLINE=$(( ${WALK_JOB_START:-$(date +%s)} + 88 * 60 ))
           "$adb" start-server
           # One walk on a fresh emulator. The emulator can die on the host while Gecko renders (lemma-browser saw
           # host segfaults on BF6's full runs); the walk then exits 3 and gets one more attempt on a new emulator.
           walk() {
             local attempt=$1 out="build/phone-walk-$1" avd="$ANDROID_AVD_HOME/lemma-phone-walk-$1.avd"
             mkdir -p "$out"
-            # A 1080 x 2400 phone at 420 dpi, close to the Owner's POCO; the plain Android 35 image lemma-browser's
-            # device tests use.
-            printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --name "lemma-phone-walk-$attempt" \
-              --package 'system-images;android-35;default;x86_64' --device pixel_7 --path "$avd"
-            printf 'hw.ramSize=3072\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+            local avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" image='system-images;android-35;default;x86_64'
+            local skin=()
+            if [[ "$WALK_DEVICE" == tablet ]]; then
+              # The v12 tablet frames are 1180 x 820 dp: a 2360 x 1640 screen at 320 dpi, on the Pixel Tablet profile
+              # (the default profile if this SDK has none), landscape like the frames.
+              printf 'no\n' | "$avdmanager" create avd --name "lemma-phone-walk-$attempt" --package "$image" \
+                --device pixel_tablet --path "$avd" ||
+                printf 'no\n' | "$avdmanager" create avd --force --name "lemma-phone-walk-$attempt" --package "$image" --path "$avd"
+              sed -i -e '/^hw\.lcd\.\(width\|height\|density\)=/d' -e '/^skin\./d' "$avd/config.ini"
+              printf 'hw.lcd.width=2360\nhw.lcd.height=1640\nhw.lcd.density=320\nskin.dynamic=yes\nskin.name=2360x1640\nskin.path=_no_skin\n' \
+                >> "$avd/config.ini"
+              printf 'hw.ramSize=4096\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+              skin=(-skin 2360x1640)
+            else
+              # A 1080 x 2400 phone at 420 dpi, close to the Owner's POCO; the plain Android 35 image lemma-browser's
+              # device tests use.
+              printf 'no\n' | "$avdmanager" create avd --name "lemma-phone-walk-$attempt" --package "$image" --device pixel_7 \
+                --path "$avd"
+              printf 'hw.ramSize=3072\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+            fi
             # Vulkan off: the first emulator logs ended at a guest Vulkan instance.
-            "$emulator" -avd "lemma-phone-walk-$attempt" -port 5554 -feature -Vulkan \
+            "$emulator" -avd "lemma-phone-walk-$attempt" -port 5554 -feature -Vulkan "${skin[@]}" \
               -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$out/emulator-full.log" 2>&1 &
             local emulator_pid=$!
             local boot_deadline=$((SECONDS + 420))
@@ -124,13 +169,13 @@ jobs:
             walk 2 || status=$?
           fi
           for out in build/phone-walk-*; do
-            [[ -f "$out/summary.md" ]] && { echo "### ${out#build/}"; cat "$out/summary.md"; } >> "$GITHUB_STEP_SUMMARY"
+            [[ -f "$out/summary.md" ]] && { echo "### ${out#build/} ($WALK_DEVICE)"; cat "$out/summary.md"; } >> "$GITHUB_STEP_SUMMARY"
           done
           exit 0
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
         with:
-          name: phone-walk-${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          name: phone-walk-${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}${{ matrix.device == 'tablet' && '-tablet' || '' }}
           path: |
             build/phone-walk-*
             build/walk-fixtures.log

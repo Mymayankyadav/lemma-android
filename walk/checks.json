@@ -237,6 +237,14 @@
         "ui": {"noIds": ["browser_v12_focus_bar", "browser_v12_band"], "ids": ["browser_omnibox"], "any": ["Go back", "Menu"]}}
     },
     {
+      "id": "vp00-v12-nav",
+      "build": "canary",
+      "tasks": ["VP00", "OS-F7"],
+      "steps": "With Beta testing on, in the example workspace on Today: read the app's navigation, then tap Study, Calendar, Life, Progress and Today in it.",
+      "expected": "The v12 look (html has data-v12) and the v12 navigation, on a phone the bottom bar and on a tablet the rail, with Today, Study, Calendar, Life and Progress in that order (no Money, More or Browser item). After each tap that item is the only current one and the hub bar has its name as its title.",
+      "check": {"kind": "nav", "items": ["Today", "Study", "Calendar", "Life", "Progress"], "phone": "bar", "tablet": "rail"}
+    },
+    {
       "id": "a29-phone-data",
       "build": "canary",
       "tasks": ["A29", "AB47"],
