@@ -338,9 +338,10 @@ function uiSummary(xml) {
     (ids.length ? `; ids ${ids.slice(0, 14).join(', ')}` : '');
 }
 
-/** A loading state: a progress bar in the app, or a Stop / Loading page control. */
+/** A loading state: the browser's progress line (shown only while loading), a progress bar, or Stop / Loading page. */
 function loadingShown(xml) {
   return nodes(xml).some(node => (node.package === pkg && /ProgressBar/.test(node.class ?? '')) ||
+    /:id\/(browser_load_progress|mini_loading)$/.test(node['resource-id'] ?? '') ||
     /^(Loading page|Stop loading|Stop|Loading…)$/.test(label(node)));
 }
 

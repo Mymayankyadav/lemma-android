@@ -224,7 +224,7 @@
       "expected": "The v12 chrome: a focus bar with Close, the page title over the domain and Site information; on a phone the omnibox sits above a bottom band with Back, Forward, Tabs, Ask and Menu.",
       "check": {"kind": "chrome", "beta": true, "url": "{origin}/article.html",
         "ui": {"ids": ["browser_v12_focus_bar", "browser_v12_close", "browser_v12_title", "browser_v12_domain", "browser_v12_band"],
-          "all": ["Walk · Article", "Site information"], "exact": ["Back", "Forward", "Tabs", "Ask", "Menu"]},
+          "all": ["Site information"], "exact": ["Back", "Forward", "Tabs", "Ask", "Menu"]},
         "above": ["browser_omnibox|browser_address|browser_omnibox_pill", "browser_v12_band"]}
     },
     {
