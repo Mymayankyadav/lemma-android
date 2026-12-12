@@ -14,4 +14,9 @@ public interface PhoneDataProvider {
 
     /** Re-check persisted scheduling after a native session is saved or cleared. */
     void phoneDataSessionChanged();
+
+    /** A29: opens the phone data screen from the workspace (More › Phone data); false if it could not start. */
+    default boolean phoneDataOpen(Activity activity) {
+        return false;
+    }
 }

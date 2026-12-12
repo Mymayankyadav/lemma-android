@@ -90,6 +90,7 @@ public class LifeBridgeFacade extends Plugin {
             case SITE_ACCESS_LIST, SITE_ACCESS_REVOKE -> resolveSiteAccess(bridge, method, call);
             case "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
                     "mailImapStatus", "mailImapConnect" -> resolvePhoneData(bridge, method, call);
+            case "phoneDataOpen" -> resolvePhoneDataOpen(bridge, call);
             default -> call.resolve(failure("unsupported"));
         }
     }
@@ -527,6 +528,29 @@ public class LifeBridgeFacade extends Plugin {
         }, reason -> reply.accept(failure(reason)));
     }
 
+    /** A29: More › Phone data opens the installed phone data screen; Community has none and refuses. */
+    private void resolvePhoneDataOpen(Bridge bridge, PluginCall call) {
+        PhoneDataProvider provider = phoneDataProvider(bridge == null ? null : bridge.getActivity());
+        if (provider == null) {
+            call.resolve(failure("unsupported"));
+            return;
+        }
+        JSONObject arguments = call.getData();
+        if (arguments == null || arguments.length() != 0) {
+            call.resolve(failure("invalid_request"));
+            return;
+        }
+        AtomicBoolean completed = new AtomicBoolean();
+        Consumer<JSObject> reply = result -> {
+            if (completed.compareAndSet(false, true)) call.resolve(result);
+        };
+        withWorkspace(bridge, (activity, current) -> {
+            if (destroyed || !current.getAsBoolean()) reply.accept(failure("state_changed"));
+            else if (provider.phoneDataOpen(activity)) reply.accept(new JSObject().put("ok", true));
+            else reply.accept(failure("unavailable"));
+        }, reason -> reply.accept(failure(reason)));
+    }
+
     void withWorkspace(Bridge bridge, BiConsumer<Activity, BooleanSupplier> operation,
             Consumer<String> refuse) {
         WorkspaceBridgeAccess.withCurrentSession(bridge, operation, refuse);
@@ -791,6 +815,11 @@ public class LifeBridgeFacade extends Plugin {
     @PluginMethod
     public void mailImapConnect(PluginCall call) {
         invoke("mailImapConnect", call);
+    }
+
+    @PluginMethod
+    public void phoneDataOpen(PluginCall call) {
+        invoke("phoneDataOpen", call);
     }
 
     @PluginMethod

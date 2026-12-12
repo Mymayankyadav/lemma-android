@@ -52,7 +52,8 @@ public class HostVersionTest {
             "rulesGet", "rulesSet", "lookupWindowStart", "lookupStop",
             "lookupStatus", "approvalsPending", "approvalDecide", "intakeSettings", "intakeSet", "openNotificationAccess",
             "openRestrictedSettingsHelp", "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
-            "memorySignals", "mailImapStatus", "mailImapConnect", "deviceRevokeSelf", "setSecureWindow", "confirmAppLock"
+            "memorySignals", "mailImapStatus", "mailImapConnect", "phoneDataOpen", "deviceRevokeSelf", "setSecureWindow",
+            "confirmAppLock"
         ), advertised);
     }
 
