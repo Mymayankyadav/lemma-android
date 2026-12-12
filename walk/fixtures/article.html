@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="author" content="Walk fixture desk">
+<meta name="description" content="A fictional article about the seven lantern bridges of Varnholt and the walking puzzle they inspired.">
+<title>Walk · Article</title>
+<style>body{font:18px/1.6 Georgia,serif;margin:24px;max-width:38em;color:#141413;background:#faf9f5}
+.marker{font:600 14px monospace;color:#5e5d59}h1,h2{font-family:system-ui,sans-serif;line-height:1.25}
+table{border-collapse:collapse;margin:1em 0;width:100%;font:16px/1.4 system-ui,sans-serif}
+th,td{border:1px solid #e3e0d7;padding:.3em .5em;text-align:left}figure{margin:1.5em 0}figcaption{font-size:15px;color:#5e5d59}</style>
+</head>
+<body>
+<p class="marker">WALK-ARTICLE-OK</p>
+<article>
+<header>
+<h1>The lantern bridges of Varnholt</h1>
+<p><em>A fictional town, a real kind of puzzle. Written for the Lemma phone walk; no part of it describes real people or places.</em></p>
+</header>
+
+<p>Varnholt sits where the river Ell splits around two long islands before it gathers itself again and runs to the sea. For three centuries the town has been joined together by bridges, and for most of that time each bridge has carried a single lantern at its middle. On the first night of winter the townspeople light all of them at once, and children are told an old challenge: walk through the town so that you cross every lantern bridge exactly once, and you will have good luck until spring.</p>
+
+<p>Generations of children tried. Some walked until midnight. Some drew maps on the backs of bakery receipts. Nobody ever managed it, and for a long time nobody could say why. This article tells the story of how the town finally understood its own puzzle, and why the answer had nothing to do with how fast anyone could walk.</p>
+
+<h2>The shape of the town</h2>
+
+<p>The river divides Varnholt into four pieces of land. There is the north bank, where the market and the old clock tower stand. There is the south bank, with the mills and the long row of warehouses. Between them lie the two islands: Kestrel Island, small and steep, with a single chapel, and Long Island, flat and busy, with the school and the ferry stairs.</p>
+
+<p>Seven bridges join these four pieces. Two run from the north bank to Kestrel Island, and two more from the south bank to Kestrel Island. One bridge joins Kestrel Island to Long Island. The last two join Long Island to each bank, one to the north and one to the south. The table below lists them in the order the town council built them.</p>
+
+<table>
+<caption>The seven lantern bridges of Varnholt</caption>
+<thead><tr><th>Bridge</th><th>Joins</th><th>Built</th></tr></thead>
+<tbody>
+<tr><td>Clock Bridge</td><td>North bank and Kestrel Island</td><td>1712</td></tr>
+<tr><td>Miller's Bridge</td><td>South bank and Kestrel Island</td><td>1719</td></tr>
+<tr><td>Chapel Bridge</td><td>North bank and Kestrel Island</td><td>1730</td></tr>
+<tr><td>Weavers' Bridge</td><td>South bank and Kestrel Island</td><td>1744</td></tr>
+<tr><td>Middle Bridge</td><td>Kestrel Island and Long Island</td><td>1761</td></tr>
+<tr><td>School Bridge</td><td>North bank and Long Island</td><td>1788</td></tr>
+<tr><td>Ferry Bridge</td><td>South bank and Long Island</td><td>1802</td></tr>
+</tbody>
+</table>
+
+<figure>
+<svg role="img" aria-labelledby="map-title" viewBox="0 0 320 200" width="320" height="200" xmlns="http://www.w3.org/2000/svg">
+<title id="map-title">Sketch of the four land masses and seven bridges</title>
+<rect x="0" y="0" width="320" height="200" fill="#dbe8f0"/>
+<rect x="0" y="0" width="320" height="40" fill="#e8e2cf"/>
+<rect x="0" y="160" width="320" height="40" fill="#e8e2cf"/>
+<ellipse cx="90" cy="100" rx="50" ry="30" fill="#d9d3bd"/>
+<ellipse cx="230" cy="100" rx="70" ry="28" fill="#d9d3bd"/>
+<g stroke="#8a5a2b" stroke-width="6" stroke-linecap="round">
+<line x1="70" y1="40" x2="75" y2="72"/><line x1="110" y1="40" x2="105" y2="72"/>
+<line x1="70" y1="160" x2="75" y2="128"/><line x1="110" y1="160" x2="105" y2="128"/>
+<line x1="140" y1="100" x2="160" y2="100"/>
+<line x1="230" y1="40" x2="230" y2="72"/><line x1="230" y1="160" x2="230" y2="128"/>
+</g>
+<g font-family="sans-serif" font-size="12" fill="#141413">
+<text x="10" y="25">North bank</text><text x="10" y="185">South bank</text>
+<text x="62" y="104">Kestrel</text><text x="205" y="104">Long Island</text>
+</g>
+</svg>
+<figcaption>Figure 1. A sketch of Varnholt: four pieces of land and the seven bridges between them.</figcaption>
+</figure>
+
+<h2>A schoolteacher's question</h2>
+
+<p>The puzzle might have stayed a winter game forever if not for a schoolteacher on Long Island, remembered in town stories only as Teacher Aldine. One December she asked her class a different question. Instead of asking how to make the walk, she asked: what would have to be true about the town for the walk to be possible at all?</p>
+
+<p>Her pupils began by noticing that the streets did not matter. Whether you crossed the market square or went around it, whether you climbed the chapel steps or took the lane behind the mill, you were still on the same piece of land. All that mattered was which piece of land you were on and which bridge you crossed next. The town, for this question, could be drawn as four dots joined by seven lines.</p>
+
+<p>That simplification is the heart of the idea. A drawing of dots and lines like this is what mathematicians call a graph. The dots are its vertices and the lines are its edges. A walk that uses every edge exactly once is called an Eulerian trail, after the mathematician who first studied the question in a city with a similar river. Teacher Aldine did not use any of these words. She simply told her class to count.</p>
+
+<h2>Counting the ends of bridges</h2>
+
+<p>Count, she said, how many bridge ends touch each piece of land. The north bank touches three bridges: Clock, Chapel and School. The south bank touches three: Miller's, Weavers' and Ferry. Kestrel Island touches five: the four bridges from the banks and Middle Bridge. Long Island touches three: Middle, School and Ferry.</p>
+
+<p>Now think about any piece of land in the middle of a walk, one where you neither start nor finish. Every time you arrive there by a bridge, you must leave by a different bridge. Arrivals and departures come in pairs. So if the walk uses every bridge exactly once, the number of bridges touching that piece of land must be even.</p>
+
+<p>Only the starting place and the finishing place can break this rule. You leave the start once without arriving, and you arrive at the finish once without leaving. Those two places may have an odd number of bridges. Every other place must have an even number. If you start and finish in the same place, then every place must be even.</p>
+
+<p>In Varnholt every one of the four pieces of land has an odd number of bridges: three, three, five and three. Four odd places is two too many. No matter how cleverly you choose your route, you will always be left with a bridge you cannot reach without crossing another one twice. The children had not been walking too slowly. The town itself made the walk impossible.</p>
+
+<h2>What the town did next</h2>
+
+<p>When Teacher Aldine's class presented their answer at the winter fair, the town council was delighted and a little embarrassed. Some councillors argued that the tradition should be dropped. Others suggested something bolder: if the town could not be walked, perhaps the town could be changed.</p>
+
+<p>A proposal followed for an eighth bridge. If it joined two of the odd places, both would become even, leaving only two odd places, and the walk would become possible, starting at one of the remaining odd places and finishing at the other. The council debated where the bridge should go. A bridge from the north bank to the south bank would have been the longest and most expensive. A bridge from Kestrel Island to Long Island would have been the cheapest, since the channel there is narrow.</p>
+
+<p>In the end the town chose the cheaper option and built Lantern Bridge, a narrow footbridge beside Middle Bridge. Kestrel Island now touches six bridges and Long Island touches four, both even. The north and south banks remain odd. So today the winter walk can be done, but only if you start on one bank and finish on the other. Most families start at the clock tower and finish at the mills, where a stall sells roasted chestnuts to everyone who arrives.</p>
+
+<h2>Why the story matters for students</h2>
+
+<p>The lantern bridges are a good example of a pattern that appears again and again in mathematics. A problem that seems to be about trying many possibilities turns out to be about one simple property that can be checked in a minute. The children of Varnholt tried hundreds of routes. Teacher Aldine's class counted to five.</p>
+
+<p>The same habit of mind is useful well beyond bridges. When a problem seems to need endless trial and error, it is worth asking what must be true of any solution. Often that question reveals an invariant, a quantity that does not change, or a parity, a matter of odd and even, that settles everything. Proofs of this kind are short, but finding them takes practice, which is why they are worth revisiting until the idea feels natural.</p>
+
+<p>If you are studying graph theory, try these exercises. First, draw the Varnholt graph from memory and label the degree of each vertex. Second, prove that in any graph the number of vertices with odd degree is even. Third, find a town map, real or invented, where a closed walk over every bridge is possible, and explain why. Fourth, decide where a ninth bridge would have to go to let the walk start and finish at the clock tower.</p>
+
+<p>There is a quieter lesson in the story too. The children who drew maps on bakery receipts were not wasting their time. Their failed routes were evidence. Every route ended with the same kind of problem: a walker stranded on a bank with one bridge still dark and no way back to it except across a bridge already crossed. Teacher Aldine's question worked because it took that repeated failure seriously and asked what it was trying to say. In study, as in Varnholt, a pattern of mistakes is often the most useful clue available, and it is worth writing those mistakes down instead of hurrying past them.</p>
+
+<h2>Further reading on this site</h2>
+
+<p>The <a href="/table.html">harvest table</a> is a small data set you can ask questions about. The <a href="/long.html">long page</a> is useful for testing how the browser scrolls. The <a href="/index.html">walk index</a> lists every fixture page. For a page in another language, open the <a href="/hindi.html">Hindi page</a>.</p>
+
+<p>This article is about fifteen hundred words long so that reading tools, such as Reader view and Listen, have enough text to work with, and so that scrolling from top to bottom takes several screens on a phone.</p>
+
+<footer><p>WALK-ARTICLE-END</p></footer>
+</article>
+</body>
+</html>

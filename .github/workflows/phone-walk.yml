@@ -1,0 +1,315 @@
+name: phone-walk
+# Owner, 11 Dec 2026 ("create an emulator walk through and then compare with what's expected ... taking screenshots of
+# the ui"): Canary 2.0.10 passed every check yet showed an empty browser sheet that would not close, an unstyled omnibox
+# and three launcher icons (lemma-android #46, #47; lemma-browser #77), because full-e2e only installs and opens the app.
+# This walks the Canary app the way the Owner uses it, on a phone-sized emulator, and keeps a screenshot, a UI dump and
+# a note for every step, plus logcat. It builds the Canary flavour as a debuggable, debug-signed APK from the same commit
+# (the signed Canary cannot be driven over the WebView debugger). It does not block merging yet: Control compares the
+# screenshots with the specs and mockups, and a later rules: PR may make it a gate.
+# VP00 (v12 parity, 12 Dec 2026): with Beta testing on, by day and by night, on the phone and on a tablet emulator sized
+# like the v12 tablet frames (1180 x 820 dp).
+# VP00 round 2 (Owner, 12 Dec 2026: "Make the walk cover every screen and menu"): the walk captures every screen of
+# walk/screens.json (the app's routes and their sheets, menus and pickers, the browser's screens, the app's native
+# screens) and what their menus open, each named by its id with its v12 frame, and lists every screen it could not reach
+# with the reason. A run is split into jobs (scripts/ci/phone-walk.mjs --plan): the checks once per device, and each
+# screens part (web, browser, native) per device and mode, each job with its own time limit. One build serves them all;
+# the last job merges the jobs' screens.json into one, with the counts (reached, unreached, with a frame, without).
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/phone-walk.yml'
+      - 'scripts/ci/phone-walk.mjs'
+      - 'walk/**'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to walk (40 hex characters); empty for the head of the chosen ref
+        required: false
+        default: ''
+      scope:
+        description: >-
+          full (the checks, then every screen), checks, screens (web, browser and native), web, browser, native, or
+          frames (only the screens with a v12 frame)
+        type: choice
+        options: [full, checks, screens, web, browser, native, frames]
+        default: full
+      devices:
+        description: Which emulators to walk
+        type: choice
+        options: [both, phone, tablet]
+        default: both
+      modes:
+        description: Day, night or both (for the screens; the checks walk by day)
+        type: choice
+        options: [both, day, night]
+        default: both
+      filter:
+        description: Only these screens of walk/screens.json (ids, or prefixes ending in *, comma separated); empty for all
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: phone-walk-${{ github.event.pull_request.number || inputs.sha || github.ref }}
+  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Check the requested commit
+        if: ${{ inputs.sha != '' && inputs.sha != null }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check the walk's data
+        # walk/checks.json and walk/screens.json, before the build: a broken entry fails here, not hours later.
+        run: node scripts/ci/phone-walk.mjs --check-data
+      - name: Test the walk's own code
+        run: node --test 'walk/test/*.test.mjs'
+      - name: Plan the jobs
+        id: plan
+        env:
+          SCOPE: ${{ inputs.scope || 'full' }}
+          DEVICES: ${{ inputs.devices || 'both' }}
+          MODES: ${{ inputs.modes || 'both' }}
+          FILTER: ${{ inputs.filter || '' }}
+        run: |
+          matrix=$(node scripts/ci/phone-walk.mjs --plan "$SCOPE" "$DEVICES" "$MODES" "$FILTER")
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Install Android SDK 36
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools'
+      - name: Build the Canary debug APK
+        run: bash scripts/build-community-android.sh build/lemma-canary-debug.apk --canary-debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-walk-apk-${{ env.SHA }}
+          path: |
+            build/lemma-canary-debug.apk
+            build/lemma-canary-debug.apk.sources.json
+          retention-days: 3
+          if-no-files-found: error
+
+  walk:
+    needs: [plan, build]
+    name: walk (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    # Each job's own limit (walk/screens/catalogue.mjs partMinutes); the walk starts nothing in its last 12 minutes, so
+    # it still writes its summary and uploads its artifacts.
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Note when the job started
+        run: echo "WALK_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the Android emulator
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platform-tools' 'emulator' 'system-images;android-35;default;x86_64'
+      - uses: actions/download-artifact@v4
+        with:
+          name: phone-walk-apk-${{ env.SHA }}
+          path: build
+      - name: Start the walk fixture site
+        # walk/fixtures/serve.mjs on the runner; the emulator reaches it at 10.0.2.2 (or localhost through adb reverse).
+        # One JSON line per request goes to build/walk-fixtures.log, which the walk reads and the artifact keeps.
+        run: |
+          mkdir -p build
+          nohup node walk/fixtures/serve.mjs > build/walk-fixtures.log 2>&1 &
+          for attempt in $(seq 1 20); do grep -q '"ready":true' build/walk-fixtures.log && break; sleep 0.5; done
+          cat build/walk-fixtures.log
+      - name: Walk the app
+        shell: bash
+        env:
+          WALK_DEVICE: ${{ matrix.device }}
+          WALK_PART: ${{ matrix.part }}
+          WALK_MODES: ${{ matrix.mode }}
+          WALK_FILTER: ${{ matrix.filter }}
+          WALK_MINUTES: ${{ matrix.minutes }}
+          JOB_NAME: ${{ matrix.name }}
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lemma-android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          serial=emulator-5554
+          export WALK_DEADLINE=$(( ${WALK_JOB_START:-$(date +%s)} + (WALK_MINUTES - 12) * 60 ))
+          "$adb" start-server
+          # One walk on a fresh emulator. The emulator can die on the host while Gecko renders (lemma-browser saw
+          # host segfaults on BF6's full runs); the walk then exits 3 and gets one more attempt on a new emulator,
+          # which leaves out the screens the first attempt reached (WALK_DONE).
+          walk() {
+            local attempt=$1 out="build/phone-walk-$1" avd="$ANDROID_AVD_HOME/lemma-phone-walk-$1.avd"
+            mkdir -p "$out"
+            local avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" image='system-images;android-35;default;x86_64'
+            local skin=()
+            if [[ "$WALK_DEVICE" == tablet ]]; then
+              # The v12 tablet frames are 1180 x 820 dp: a 2360 x 1640 screen at 320 dpi, on the Pixel Tablet profile
+              # (the default profile if this SDK has none), landscape like the frames.
+              printf 'no\n' | "$avdmanager" create avd --name "lemma-phone-walk-$attempt" --package "$image" \
+                --device pixel_tablet --path "$avd" ||
+                printf 'no\n' | "$avdmanager" create avd --force --name "lemma-phone-walk-$attempt" --package "$image" --path "$avd"
+              sed -i -e '/^hw\.lcd\.\(width\|height\|density\)=/d' -e '/^skin\./d' "$avd/config.ini"
+              printf 'hw.lcd.width=2360\nhw.lcd.height=1640\nhw.lcd.density=320\nskin.dynamic=yes\nskin.name=2360x1640\nskin.path=_no_skin\n' \
+                >> "$avd/config.ini"
+              printf 'hw.ramSize=4096\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+              skin=(-skin 2360x1640)
+            else
+              # A 1080 x 2400 phone at 420 dpi, close to the Owner's POCO; the plain Android 35 image lemma-browser's
+              # device tests use.
+              printf 'no\n' | "$avdmanager" create avd --name "lemma-phone-walk-$attempt" --package "$image" --device pixel_7 \
+                --path "$avd"
+              printf 'hw.ramSize=3072\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+            fi
+            # Vulkan off: the first emulator logs ended at a guest Vulkan instance.
+            "$emulator" -avd "lemma-phone-walk-$attempt" -port 5554 -feature -Vulkan "${skin[@]}" \
+              -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$out/emulator-full.log" 2>&1 &
+            local emulator_pid=$!
+            local boot_deadline=$((SECONDS + 420))
+            until [[ $(timeout 5 "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+              if ! kill -0 "$emulator_pid" 2>/dev/null || (( SECONDS >= boot_deadline )); then
+                echo 'emulator did not boot'
+                tail -n 100 "$out/emulator-full.log"
+                kill "$emulator_pid" 2>/dev/null || true
+                return 1
+              fi
+              sleep 2
+            done
+            "$adb" -s "$serial" shell wm dismiss-keyguard
+            # Stream warnings and errors as they happen: a host crash leaves no device to read logcat from.
+            "$adb" -s "$serial" logcat -v threadtime '*:W' >"$out/logcat-stream.txt" 2>&1 &
+            local logcat_pid=$!
+            local status=0
+            node scripts/ci/phone-walk.mjs build/lemma-canary-debug.apk "$serial" "$out" || status=$?
+            tail -n 300 "$out/emulator-full.log" > "$out/emulator.log" 2>/dev/null || true
+            rm -f "$out/emulator-full.log"
+            { free -m; sudo dmesg | tail -n 40; } > "$out/host.txt" 2>&1 || true
+            kill "$logcat_pid" "$emulator_pid" 2>/dev/null || true
+            wait "$emulator_pid" 2>/dev/null || true
+            "$adb" kill-server || true
+            "$adb" start-server
+            return "$status"
+          }
+          status=0
+          walk 1 || status=$?
+          if (( status != 0 )) && (( $(date +%s) < WALK_DEADLINE - 600 )); then
+            echo "Attempt 1 ended with $status; walking once more on a fresh emulator."
+            if [[ -f build/phone-walk-1/screens.json ]]; then export WALK_DONE=build/phone-walk-1/screens.json; fi
+            status=0
+            walk 2 || status=$?
+          fi
+          for out in build/phone-walk-*; do
+            if [[ -f "$out/summary.md" ]]; then
+              { echo "### ${out#build/} ($JOB_NAME)"; head -c 400000 "$out/summary.md"; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit 0
+      - name: Name the artifacts
+        if: ${{ !cancelled() }}
+        env:
+          PART: ${{ matrix.part }}
+          DEVICE: ${{ matrix.device }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          # The checks keep the names they had: phone-walk-<sha> (phone) and phone-walk-<sha>-tablet.
+          if [[ "$PART" == checks ]]; then
+            name="phone-walk-$SHA"
+            if [[ "$DEVICE" == tablet ]]; then name="$name-tablet"; fi
+          else
+            name="phone-walk-$SHA-$PART-$DEVICE-$MODE"
+          fi
+          echo "ARTIFACT=$name" >> "$GITHUB_ENV"
+          echo "INDEX=phone-walk-index-$SHA-$PART-$DEVICE-$MODE" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: |
+            build/phone-walk-*
+            build/walk-fixtures.log
+            build/lemma-canary-debug.apk.sources.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        # The job's screens.json files alone, for the report job.
+        if: ${{ !cancelled() && matrix.part != 'checks' }}
+        with:
+          name: ${{ env.INDEX }}
+          path: build/phone-walk-*/screens.json
+          retention-days: 7
+          if-no-files-found: warn
+
+  report:
+    needs: [plan, walk]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phone-walk-index-${{ env.SHA }}-*
+          path: build/screens-index
+      - name: Merge the screens of every job
+        env:
+          WALK_SCOPE: ${{ inputs.scope || 'full' }}
+          WALK_DEVICES: ${{ inputs.devices || 'both' }}
+          WALK_MODES: ${{ inputs.modes || 'both' }}
+          WALK_FILTER: ${{ inputs.filter || '' }}
+        run: |
+          mkdir -p build/screens-index
+          node scripts/ci/phone-walk.mjs --report build/screens-index build/phone-walk-screens > /dev/null
+          head -c 900000 build/phone-walk-screens/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: phone-walk-${{ env.SHA }}-screens
+          path: build/phone-walk-screens
+          if-no-files-found: warn
