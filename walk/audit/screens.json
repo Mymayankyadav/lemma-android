@@ -1,0 +1,490 @@
+{
+ "about": "Routes of the web app for the Android UI audit (from tests/e2e/v12-audit.spec.ts, plus each Settings section and each Money section). Read by scripts/ci/android-ui-audit.mjs.",
+ "routes": [
+  {
+   "group": "today",
+   "path": "/",
+   "name": "today"
+  },
+  {
+   "group": "today",
+   "path": "/focus",
+   "name": "focus"
+  },
+  {
+   "group": "today",
+   "path": "/today/close",
+   "name": "close-the-day"
+  },
+  {
+   "group": "today",
+   "path": "/week",
+   "name": "week"
+  },
+  {
+   "group": "today",
+   "path": "/tasks",
+   "name": "tasks"
+  },
+  {
+   "group": "study",
+   "path": "/projects",
+   "name": "projects"
+  },
+  {
+   "group": "study",
+   "path": "/projects/new",
+   "name": "new-project"
+  },
+  {
+   "group": "study",
+   "path": "/p/real-analysis",
+   "name": "project"
+  },
+  {
+   "group": "study",
+   "path": "/p/real-analysis/cp/CP4",
+   "name": "checkpoint"
+  },
+  {
+   "group": "study",
+   "path": "/s/real-analysis/7",
+   "name": "session-summary"
+  },
+  {
+   "group": "study",
+   "path": "/p/real-analysis/tutor",
+   "name": "tutor"
+  },
+  {
+   "group": "study",
+   "path": "/p/real-analysis/cp/CP4/tutor",
+   "name": "checkpoint-tutor"
+  },
+  {
+   "group": "study",
+   "path": "/proposals",
+   "name": "inbox"
+  },
+  {
+   "group": "study",
+   "path": "/proposals/proposal-6",
+   "name": "proposal"
+  },
+  {
+   "group": "study",
+   "path": "/review",
+   "name": "review"
+  },
+  {
+   "group": "study",
+   "path": "/review?start=1",
+   "name": "review-start"
+  },
+  {
+   "group": "study",
+   "path": "/review/run",
+   "name": "review-run"
+  },
+  {
+   "group": "study",
+   "path": "/review/done",
+   "name": "review-done"
+  },
+  {
+   "group": "study",
+   "path": "/cards",
+   "name": "cards"
+  },
+  {
+   "group": "study",
+   "path": "/cards/1",
+   "name": "card"
+  },
+  {
+   "group": "study",
+   "path": "/practice",
+   "name": "practice"
+  },
+  {
+   "group": "study",
+   "path": "/atlas",
+   "name": "atlas"
+  },
+  {
+   "group": "study",
+   "path": "/notes/new",
+   "name": "new-note"
+  },
+  {
+   "group": "study",
+   "path": "/pad",
+   "name": "pad"
+  },
+  {
+   "group": "study",
+   "path": "/read",
+   "name": "reader"
+  },
+  {
+   "group": "study",
+   "path": "/read/demo-book/1",
+   "name": "reader-section"
+  },
+  {
+   "group": "study",
+   "path": "/read/demo-book/1/ask",
+   "name": "reader-ask"
+  },
+  {
+   "group": "study",
+   "path": "/read/demo-book/1/ask-reply",
+   "name": "reader-ask-reply"
+  },
+  {
+   "group": "calendar",
+   "path": "/calendar",
+   "name": "calendar"
+  },
+  {
+   "group": "calendar",
+   "path": "/calendar?view=day",
+   "name": "calendar-day"
+  },
+  {
+   "group": "calendar",
+   "path": "/calendar?view=week",
+   "name": "calendar-week"
+  },
+  {
+   "group": "calendar",
+   "path": "/calendar?view=month",
+   "name": "calendar-month"
+  },
+  {
+   "group": "calendar",
+   "path": "/calendar?view=day&overdue=1",
+   "name": "calendar-overdue"
+  },
+  {
+   "group": "money",
+   "path": "/money",
+   "name": "overview"
+  },
+  {
+   "group": "money",
+   "path": "/money/spend",
+   "name": "spend"
+  },
+  {
+   "group": "money",
+   "path": "/money/invest",
+   "name": "invest"
+  },
+  {
+   "group": "money",
+   "path": "/money/decisions",
+   "name": "decisions"
+  },
+  {
+   "group": "money",
+   "path": "/money/supplies",
+   "name": "supplies"
+  },
+  {
+   "group": "money",
+   "path": "/money/log",
+   "name": "log"
+  },
+  {
+   "group": "money",
+   "path": "/money/ask",
+   "name": "ask"
+  },
+  {
+   "group": "money",
+   "path": "/money/accounts",
+   "name": "accounts"
+  },
+  {
+   "group": "money",
+   "path": "/money/accounts/new",
+   "name": "account-new"
+  },
+  {
+   "group": "money",
+   "path": "/money/forecast",
+   "name": "forecast"
+  },
+  {
+   "group": "money",
+   "path": "/money/bills",
+   "name": "bills"
+  },
+  {
+   "group": "money",
+   "path": "/money/budgets",
+   "name": "budgets"
+  },
+  {
+   "group": "money",
+   "path": "/money/to-review",
+   "name": "to-review"
+  },
+  {
+   "group": "money",
+   "path": "/money/rules",
+   "name": "rules"
+  },
+  {
+   "group": "money",
+   "path": "/money/settings",
+   "name": "settings"
+  },
+  {
+   "group": "money",
+   "path": "/money/import",
+   "name": "import"
+  },
+  {
+   "group": "money",
+   "path": "/money/receipt",
+   "name": "receipt"
+  },
+  {
+   "group": "money",
+   "path": "/money/wishlist",
+   "name": "wishlist"
+  },
+  {
+   "group": "money",
+   "path": "/money/experiments",
+   "name": "experiments"
+  },
+  {
+   "group": "money",
+   "path": "/money/invest/look",
+   "name": "invest-look"
+  },
+  {
+   "group": "money",
+   "path": "/money/invest/goals",
+   "name": "invest-goals"
+  },
+  {
+   "group": "money",
+   "path": "/money/invest/rebalance",
+   "name": "invest-rebalance"
+  },
+  {
+   "group": "money",
+   "path": "/money/invest/tax",
+   "name": "invest-tax"
+  },
+  {
+   "group": "money",
+   "path": "/money/invest/add",
+   "name": "invest-add"
+  },
+  {
+   "group": "money",
+   "path": "/money/invest/import",
+   "name": "invest-import"
+  },
+  {
+   "group": "money",
+   "path": "/money/supplies/list",
+   "name": "supplies-list"
+  },
+  {
+   "group": "money",
+   "path": "/money/supplies/add",
+   "name": "supplies-add"
+  },
+  {
+   "group": "money",
+   "path": "/money/connections",
+   "name": "connections"
+  },
+  {
+   "group": "life",
+   "path": "/life",
+   "name": "life"
+  },
+  {
+   "group": "life",
+   "path": "/life/activity",
+   "name": "activity"
+  },
+  {
+   "group": "life",
+   "path": "/life/mail",
+   "name": "mail"
+  },
+  {
+   "group": "life",
+   "path": "/life/money",
+   "name": "life-money"
+  },
+  {
+   "group": "life",
+   "path": "/life/browser",
+   "name": "life-browser"
+  },
+  {
+   "group": "life",
+   "path": "/life/web",
+   "name": "web"
+  },
+  {
+   "group": "life",
+   "path": "/life/memory",
+   "name": "memory"
+  },
+  {
+   "group": "life",
+   "path": "/life/weekly",
+   "name": "weekly"
+  },
+  {
+   "group": "progress",
+   "path": "/insights",
+   "name": "insights"
+  },
+  {
+   "group": "progress",
+   "path": "/insights/life",
+   "name": "insights-life"
+  },
+  {
+   "group": "progress",
+   "path": "/log",
+   "name": "time-log"
+  },
+  {
+   "group": "more",
+   "path": "/more",
+   "name": "more"
+  },
+  {
+   "group": "more",
+   "path": "/more/notebook",
+   "name": "notebook"
+  },
+  {
+   "group": "more",
+   "path": "/more/availability/reader",
+   "name": "availability"
+  },
+  {
+   "group": "more",
+   "path": "/browser",
+   "name": "browser-hub"
+  },
+  {
+   "group": "more",
+   "path": "/connections",
+   "name": "connections"
+  },
+  {
+   "group": "more",
+   "path": "/kit",
+   "name": "kit"
+  },
+  {
+   "group": "more",
+   "path": "/nowhere",
+   "name": "not-found"
+  },
+  {
+   "group": "settings",
+   "path": "/settings",
+   "name": "settings"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=account",
+   "name": "settings-account"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=appearance",
+   "name": "settings-appearance"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=study",
+   "name": "settings-study"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=activities",
+   "name": "settings-activities"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=focus",
+   "name": "settings-focus"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=planning",
+   "name": "settings-planning"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=reminders",
+   "name": "settings-reminders"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=subjects",
+   "name": "settings-subjects"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=connector",
+   "name": "settings-connector"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=export",
+   "name": "settings-export"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?section=tutor",
+   "name": "settings-tutor"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?group=appearance",
+   "name": "settings-group-appearance"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?group=tutor",
+   "name": "settings-group-tutor"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?group=study",
+   "name": "settings-group-study"
+  },
+  {
+   "group": "settings",
+   "path": "/settings?group=data",
+   "name": "settings-group-data"
+  },
+  {
+   "group": "onboarding",
+   "path": "/welcome",
+   "name": "welcome"
+  },
+  {
+   "group": "onboarding",
+   "path": "/sign-in",
+   "name": "sign-in"
+  }
+ ]
+}

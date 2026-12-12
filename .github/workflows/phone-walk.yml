@@ -18,6 +18,14 @@ on:
         description: Commit to walk (40 hex characters); empty for the head of the chosen ref
         required: false
         default: ''
+      mode:
+        description: walk (the phone walk, default) or audit (the complete Android UI audit capture, scripts/ci/android-ui-audit.mjs)
+        required: false
+        default: walk
+        type: choice
+        options:
+          - walk
+          - audit
 permissions:
   contents: read
 concurrency:
@@ -27,7 +35,8 @@ concurrency:
 jobs:
   walk:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # The audit captures every screen in day and night and needs longer than the walk.
+    timeout-minutes: ${{ inputs.mode == 'audit' && 240 || 75 }}
     steps:
       - name: Check the requested commit
         if: ${{ inputs.sha != '' && inputs.sha != null }}
@@ -64,6 +73,9 @@ jobs:
           cat build/walk-fixtures.log
       - name: Walk the app
         shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          AUDIT_BUDGET_MIN: '170'
         run: |
           # The build's Gradle and Kotlin daemons hold gigabytes; stop them before the emulator starts.
           pkill -f GradleDaemon || true
@@ -106,7 +118,11 @@ jobs:
             "$adb" -s "$serial" logcat -v threadtime '*:W' >"$out/logcat-stream.txt" 2>&1 &
             local logcat_pid=$!
             local status=0
-            node scripts/ci/phone-walk.mjs build/lemma-canary-debug.apk "$serial" "$out" || status=$?
+            if [[ "$MODE" == audit ]]; then
+              node scripts/ci/android-ui-audit.mjs build/lemma-canary-debug.apk "$serial" "$out" || status=$?
+            else
+              node scripts/ci/phone-walk.mjs build/lemma-canary-debug.apk "$serial" "$out" || status=$?
+            fi
             tail -n 300 "$out/emulator-full.log" > "$out/emulator.log" 2>/dev/null || true
             rm -f "$out/emulator-full.log"
             { free -m; sudo dmesg | tail -n 40; } > "$out/host.txt" 2>&1 || true
@@ -118,19 +134,21 @@ jobs:
           }
           status=0
           walk 1 || status=$?
-          if (( status != 0 )); then
+          if (( status != 0 )) && [[ "$MODE" != audit ]]; then
             echo "Attempt 1 ended with $status; walking once more on a fresh emulator."
             status=0
             walk 2 || status=$?
           fi
           for out in build/phone-walk-*; do
             [[ -f "$out/summary.md" ]] && { echo "### ${out#build/}"; cat "$out/summary.md"; } >> "$GITHUB_STEP_SUMMARY"
+            [[ -f "$out/audit/index.json" ]] && { echo "### ${out#build/} (audit)"; node -e 'const i = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(Object.entries(i.counts).map(([k, v]) => k + ": " + v).join(", "))' "$out/audit/index.json"; } >> "$GITHUB_STEP_SUMMARY"
           done
           exit 0
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.apk.outcome == 'success' }}
+        # An audit that hits the job's timeout still uploads what it captured.
+        if: ${{ (inputs.mode == 'audit' && always() || !cancelled()) && steps.apk.outcome == 'success' }}
         with:
-          name: phone-walk-${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          name: ${{ inputs.mode == 'audit' && 'android-ui-audit' || 'phone-walk' }}-${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
           path: |
             build/phone-walk-*
             build/walk-fixtures.log
