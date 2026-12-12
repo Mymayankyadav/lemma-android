@@ -136,6 +136,43 @@ export function coveredAfter(doc, item) {
   return covered;
 }
 
+/** The app controls (regular expressions) other entries press right after `item`'s steps, from the same route: the
+ *  crawl leaves them to those entries instead of capturing them twice. */
+export function clicksAfter(doc, item) {
+  const steps = item.steps ?? [];
+  const prefix = JSON.stringify(steps);
+  const patterns = [];
+  for (const other of doc.screens) {
+    if (other === item || other.unreached !== undefined || other.open?.route !== item.open?.route) continue;
+    const next = (other.steps ?? [])[steps.length];
+    if (next?.click === undefined || JSON.stringify((other.steps ?? []).slice(0, steps.length)) !== prefix) continue;
+    try {
+      const pattern = new RegExp(next.click, 'i');
+      if (!patterns.some(other => other.source === pattern.source)) patterns.push(pattern);
+    } catch { /* checked by catalogueProblems */ }
+  }
+  return patterns;
+}
+
+const nodeLabel = node => (node.text || node['content-desc'] || '').trim();
+
+/** A control's key, its label and box: what was on screen before a menu or sheet opened over it. */
+export const controlKey = node => `${nodeLabel(node)}|${node.box.join(',')}`;
+
+/**
+ * The node of a menu or sheet that opened over the screen named `wanted` (exactly, else at its start), from a dump's
+ * nodes: not one of the controls on screen before it opened (`before`, keys from controlKey), so a control under the
+ * menu (the toolbar's "Site information") is never the row; an exact name first, a row's text before a button's
+ * description, then the smallest.
+ */
+export function freshRow(list, wanted, before = new Set()) {
+  const lower = wanted.toLowerCase();
+  const area = node => (node.box[2] - node.box[0]) * (node.box[3] - node.box[1]);
+  const rank = node => (nodeLabel(node) === wanted ? 0 : 2) + ((node.text || '').trim() ? 0 : 1);
+  return list.filter(node => !before.has(controlKey(node)) && nodeLabel(node).toLowerCase().startsWith(lower))
+    .sort((a, b) => rank(a) - rank(b) || area(a) - area(b))[0];
+}
+
 /** The labelled, clickable controls of a UI dump outside any page (WebView or Gecko contents), with their boxes. */
 export function controlsOf(xml) {
   return parseDump(xml).filter(node => !node.web && node.clickable === 'true' && node.enabled !== 'false')
@@ -277,10 +314,12 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
     const look = o.nav ? await w.appLook().catch(() => undefined) : undefined;
     if (o.nav && look?.items.some(item => item.label === o.nav) && ['bar', 'rail'].includes(look.nav)) {
       notes.push(await w.tapNav(o.nav));
-    } else if (here === o.route) {
+    } else if (here === o.route && !o.route.includes('?')) {
       await web("__walk.scroll('top')").catch(() => undefined);
       notes.push(`already at ${o.route}`);
     } else {
+      // A route's query can open a sheet (/?quick=1) that closeLayers just closed: leave the route and come back.
+      if (here === o.route) await w.goRoute(o.route.split('?')[0]);
       await w.goRoute(o.route);
       notes.push(`${o.nav ? `no ${o.nav} in the navigation, so ` : ''}went to ${o.route}`);
     }
@@ -346,7 +385,7 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
     await delay(2_500);
     notes.push(`opened ${url} with a link`);
     if (item.ready) {
-      const ready = await w.until({ui: uiOnly(w.fill(item.ready)), timeout: item.timeout ?? 20_000});
+      let ready = await w.until({ui: uiOnly(w.fill(item.ready)), timeout: item.timeout ?? 20_000});
       if (!ready.pass) {
         notes.push(`it did not show (${ready.problems.join('; ')})`, await leavePrivate(), await closeAllTabs());
         w.openInBrowser(url, {clear: true});
@@ -354,14 +393,30 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
         await w.waitForResumed('BrowserActivity', 30_000);
         await delay(3_000);
         notes.push('opened it again');
+        ready = await w.until({ui: uiOnly(w.fill(item.ready)), timeout: item.timeout ?? 20_000});
+      }
+      if (!ready.pass) {
+        // Still not there: the browser may keep 24 tabs it could not close. Clear the app's data (its tabs too), set
+        // the app up again and open the page once more, so one stuck browser does not cost every later screen.
+        w.sh('pm', 'clear', w.pkg);
+        app.cleared = true;
+        notes.push(`it still did not show; cleared the app's data: ${await restoreApp()}`);
+        w.openInBrowser(url, {clear: true});
+        app.views = 1;
+        await w.waitForResumed('BrowserActivity', 60_000);
+        await delay(3_000);
       }
     }
     return notes.filter(Boolean).join('; ');
   }
 
+  const findRow = (xml, wanted, before) => freshRow(w.nodes(xml), wanted, before);
+
   /** Open the browser's Menu and, if a row is named, the row (expanding and scrolling the Menu to find it). */
   async function openMenu(rowLabel) {
-    const all = w.nodes(w.dump());
+    const startXml = w.dump();
+    const all = w.nodes(startXml);
+    const before = new Set(all.map(controlKey));
     const button = w.findId(all, 'browser_menu') ?? all.find(node => /(^|\W)Menu(\W|$)/.test(w.label(node)) && node.clickable === 'true');
     if (!button) throw new Error('no Menu button on screen');
     w.tapBox(button.box);
@@ -370,14 +425,14 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
     const seen = new Set();
     for (let attempt = 0; attempt < 6; attempt += 1) {
       const xml = w.dump();
-      const found = w.findLabel(xml, rowLabel);
+      const found = findRow(xml, rowLabel, before);
       if (found) {
         w.tapBox(found.box);
         await delay(2_000);
         return `Menu › ${w.label(found)}`;
       }
-      for (const control of controlsOf(xml)) seen.add(control.label);
-      const expand = attempt === 0 ? w.findLabel(xml, 'Expand menu') : undefined;
+      for (const control of controlsOf(xml)) if (!before.has(`${control.label}|${control.box.join(',')}`)) seen.add(control.label);
+      const expand = attempt === 0 ? findRow(xml, 'Expand menu', before) : undefined;
       if (expand) {
         w.tapBox(expand.box);
       } else {
@@ -390,14 +445,18 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
     throw new Error(`no "${rowLabel}" in the Menu; its rows: ${[...seen].slice(0, 40).join(', ')}`);
   }
 
-  /** Every row of the Menu (expanded and scrolled through), for discovery. */
+  /** Every row of the Menu (expanded and scrolled through), for discovery: what the Menu brought on screen, not the
+   *  toolbar under it. */
   async function menuRows() {
+    const under = new Set(controlsOf(w.dump()).map(control => `${control.label}|${control.box.join(',')}`));
     await openMenu('');
     const rows = new Map();
     for (let attempt = 0; attempt < 6; attempt += 1) {
       const xml = w.dump();
       const before = rows.size;
-      for (const control of controlsOf(xml)) if (!rows.has(control.label)) rows.set(control.label, control);
+      for (const control of controlsOf(xml)) {
+        if (!rows.has(control.label) && !under.has(`${control.label}|${control.box.join(',')}`)) rows.set(control.label, control);
+      }
       const expand = attempt === 0 ? w.findLabel(xml, 'Expand menu') : undefined;
       if (expand) w.tapBox(expand.box);
       else if (attempt > 1 && rows.size === before) break;
@@ -751,6 +810,7 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
     const path = (await web('__walk.state()').catch(() => undefined))?.route;
     if (!path) return;
     const screen = {id: item.id, path};
+    const covered = clicksAfter(doc, item);
     const ctx = {
       eval: expression => web(expression),
       shot: async ({screen: name, steps, note}) => {
@@ -769,6 +829,7 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
         await settleWeb();
       },
       known: route => knownRoutes.has(route),
+      covered: label => covered.some(pattern => pattern.test(label)),
       seen: state.seen,
     };
     if (item.crawl) await crawlScreen(ctx, screen, {max: item.crawl});
@@ -777,7 +838,8 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
 
   /** In a sheet or dialog the entry opens: its pickers and menus, each pressed from the sheet opened afresh. */
   async function crawlLayer(item, notes) {
-    const controls = await web('__walk.controls("layer")').catch(() => []);
+    const covered = clicksAfter(doc, item);
+    const controls = (await web('__walk.controls("layer")').catch(() => [])).filter(control => !covered.some(pattern => pattern.test(control.label)));
     for (const control of pickCandidates(controls, state.seen, {max: item.crawl})) {
       if (w.stopReason()) return;
       const name = `${item.id}--${slug(control.label)}`;

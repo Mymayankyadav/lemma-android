@@ -125,6 +125,23 @@ test('merge counts reached and unreached captures, with and without a frame, and
   assert.match(md, /App.tsx routes reached: all but \/review/);
 });
 
+test('App.tsx routes are only counted when a job walked the web screens in full', () => {
+  const small = {routes: ['/', '/review'], screens: [{id: 'today', area: 'web', name: 'Today', open: {route: '/'}}]};
+  const [today] = small.screens;
+  const reached = row(today, 'phone', 'day', {status: 'reached'});
+  const browserOnly = merge(small, plan({scope: 'browser', devices: 'phone', modes: 'day'}),
+    [{part: 'browser', device: 'phone', mode: 'day', routes: [], screens: []}]);
+  assert.equal(browserOnly.routes.appRoutesNotReached, null);
+  assert.match(summaryMarkdown(browserOnly), /App.tsx routes: not counted, as no job of this run walked the web screens in full/);
+  assert.doesNotMatch(summaryMarkdown(browserOnly), /App.tsx routes reached/);
+  const filtered = merge(small, plan({scope: 'web', devices: 'phone', modes: 'day', filter: 'today'}),
+    [{part: 'web', device: 'phone', mode: 'day', filter: 'today', routes: ['/'], screens: [reached]}]);
+  assert.equal(filtered.routes.appRoutesNotReached, null);
+  const walked = merge(small, plan({scope: 'web', devices: 'phone', modes: 'day'}),
+    [{part: 'web', device: 'phone', mode: 'day', filter: '', routes: ['/'], screens: [reached]}]);
+  assert.deepEqual(walked.routes.appRoutesNotReached, ['/review']);
+});
+
 test('a reached capture wins over an unreached one of the same screen from another job', () => {
   const small = {routes: ['/'], screens: [{id: 'today', area: 'web', name: 'Today', open: {route: '/'}}]};
   const jobs = [...plan({scope: 'web', devices: 'phone', modes: 'day'}), ...plan({scope: 'frames', devices: 'phone', modes: 'day'})];

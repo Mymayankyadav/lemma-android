@@ -6,8 +6,9 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import {summaryMarkdown} from '../screens/catalogue.mjs';
-import {controlsOf, coveredAfter, describeAction, describeHow, fakeSessionArgs, labelKey, pluginOf, runScreens, timerState,
-  touchesPrivate, walkOrder, withHelpers} from '../screens/pass.mjs';
+import {clicksAfter, controlKey, controlsOf, coveredAfter, describeAction, describeHow, fakeSessionArgs, freshRow, labelKey,
+  pluginOf, runScreens, timerState, touchesPrivate, walkOrder, withHelpers} from '../screens/pass.mjs';
+import {parseDump} from '../screens/findings.mjs';
 
 const doc = JSON.parse(readFileSync(new URL('../screens.json', import.meta.url), 'utf8'));
 const byId = id => doc.screens.find(entry => entry.id === id);
@@ -77,6 +78,62 @@ test('controlsOf reads the labelled controls outside a page', () => {
     </node></node></hierarchy>`;
   assert.deepEqual(controlsOf(xml).map(control => control.label), ['Expand menu', 'Reload']);
   assert.deepEqual(controlsOf(xml)[0].box, [0, 2000, 540, 2100]);
+});
+
+test('the crawl leaves to other entries the app controls they press next from the same route', () => {
+  const small = {screens: [
+    {id: 'today', area: 'web', name: 'Today', open: {route: '/'}},
+    {id: 'today-more', area: 'web', name: 'More', open: {route: '/'}, steps: [{click: '^More$'}]},
+    {id: 'today-more-sort', area: 'web', name: 'Sort', open: {route: '/'}, steps: [{click: '^More$'}, {click: '^Sort'}]},
+    {id: 'review-start', area: 'web', name: 'Start', open: {route: '/review'}, steps: [{click: '^Start'}]},
+    {id: 'today-gone', area: 'web', name: 'Gone', open: {route: '/'}, steps: [{click: '^Gone$'}], unreached: 'not yet', kind: 'no-screen'},
+  ]};
+  const [today, more] = small.screens;
+  assert.deepEqual(clicksAfter(small, today).map(String), ['/^More$/i']);
+  assert.deepEqual(clicksAfter(small, more).map(String), ['/^Sort/i']);
+  // The catalogue: Today's More menu is its own entry, so the crawl of Today does not capture it again.
+  const covered = clicksAfter(doc, byId('today'));
+  assert.ok(covered.length > 0);
+  for (const pattern of covered) assert.ok(pattern instanceof RegExp);
+});
+
+test('freshRow finds the row a menu brought on screen, not the control of that name under it', () => {
+  const toolbar = `<node class="android.widget.ImageButton" content-desc="Site information" clickable="true" bounds="[0,63][126,189]" />
+    <node class="android.widget.Button" content-desc="1 tabs" clickable="true" bounds="[800,63][926,189]" />`;
+  const before = new Set(parseDump(`<hierarchy>${toolbar}</hierarchy>`).map(controlKey));
+  const menu = parseDump(`<hierarchy>${toolbar}
+    <node class="android.widget.LinearLayout" content-desc="Site information" clickable="true" bounds="[40,900][1040,1020]">
+      <node class="android.widget.TextView" text="Site information" bounds="[100,930][600,990]" /></node>
+    <node class="android.widget.TextView" text="Site information and permissions" bounds="[100,1030][900,1090]" />
+    <node class="android.widget.TextView" text="Settings" clickable="true" bounds="[40,1100][1040,1220]" /></hierarchy>`);
+  assert.deepEqual(freshRow(menu, 'Site information', before).box, [100, 930, 600, 990], 'the row\'s own text, not the toolbar');
+  assert.equal(freshRow(menu, 'Site information').box.join(','), '100,930,600,990');
+  assert.equal(freshRow(menu, 'settings', before).text, 'Settings');
+  assert.equal(freshRow(menu, '1 tabs', before), undefined, 'a toolbar control is never a row');
+  assert.equal(controlKey({text: ' Reload ', box: [1, 2, 3, 4]}), 'Reload|1,2,3,4');
+});
+
+test('only controls of one layer can be drawn over each other', () => {
+  const context = vm.createContext({window: {}});
+  context.window.window = context.window;
+  const overlaps = vm.runInContext(withHelpers('window.__walk.overlaps'), context);
+  const box = (left, top, width, height) => ({left, top, width, height, right: left + width, bottom: top + height});
+  const element = (name, layer = null, inside = []) => ({name, contains: other => other === element || inside.includes(other),
+    closest: () => layer});
+  const menu = {name: 'menu'};
+  const pageButton = element('page button');
+  const otherPageButton = element('another page button');
+  const menuItem = element('menu item', menu);
+  const nested = element('a button in the page button');
+  const parent = element('the page button holding it', null, [nested]);
+  const pairs = overlaps([
+    {el: pageButton, box: box(0, 0, 100, 48)},
+    {el: otherPageButton, box: box(10, 4, 100, 48)},
+    {el: menuItem, box: box(0, 0, 100, 48)},
+    {el: parent, box: box(0, 200, 300, 48)},
+    {el: nested, box: box(10, 204, 44, 44)},
+  ]);
+  assert.deepEqual([...pairs].map(([a, b]) => `${a.el.name} / ${b.el.name}`), ['page button / another page button']);
 });
 
 test('the local test session is a first-party session no server accepts', () => {

@@ -91,6 +91,28 @@
   };
 
   /**
+   * Two controls drawn over each other, neither inside the other: one of them cannot be pressed. A menu or popover over
+   * the page covers the controls under it on purpose, so only controls of one layer can clash. `targets` are
+   * {el, box} with the box a DOMRect; returns the clashing pairs.
+   */
+  function overlaps(targets) {
+    const pairs = [];
+    for (let i = 0; i < targets.length && i < 250; i += 1) {
+      for (let j = i + 1; j < targets.length && j < 250; j += 1) {
+        const [a, b] = [targets[i], targets[j]];
+        if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+        if (a.el.closest(LAYER) !== b.el.closest(LAYER)) continue;
+        const w = Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left);
+        const h = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
+        if (w <= 0 || h <= 0) continue;
+        const smaller = Math.min(a.box.width * a.box.height, b.box.width * b.box.height);
+        if (smaller > 0 && (w * h) / smaller > 0.4) pairs.push([a, b]);
+      }
+    }
+    return pairs;
+  }
+
+  /**
    * The v12 rules of core's measureV12 (44 px targets, 12 px text, 16 px maths, one bar, bar height, 22 px bar icons,
    * the hub's name, the mark) and the layout rules the walk adds: the page wider than the screen, a control cut off at
    * the screen's edge, a control with no name, a broken picture, two controls on top of each other, and a background
@@ -129,18 +151,7 @@
       }
       if (!inText && box.bottom > 0 && box.top < innerHeight) targets.push({el, box});
     }
-    // Two controls drawn over each other (neither inside the other): one of them cannot be pressed.
-    for (let i = 0; i < targets.length && i < 250; i += 1) {
-      for (let j = i + 1; j < targets.length && j < 250; j += 1) {
-        const [a, b] = [targets[i], targets[j]];
-        if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-        const w = Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left);
-        const h = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
-        if (w <= 0 || h <= 0) continue;
-        const smaller = Math.min(a.box.width * a.box.height, b.box.width * b.box.height);
-        if (smaller > 0 && (w * h) / smaller > 0.4) add('overlap', a.el, `under or over ${describe(b.el)}`);
-      }
-    }
+    for (const [a, b] of overlaps(targets)) add('overlap', a.el, `under or over ${describe(b.el)}`);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const small = new Set();
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -339,5 +350,6 @@
         loading: busy, width: innerWidth, height: innerHeight, dark: matchMedia('(prefers-color-scheme: dark)').matches};
     },
     measure,
+    overlaps,
   };
 })();

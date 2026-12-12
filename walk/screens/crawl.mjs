@@ -12,6 +12,7 @@
 //   ctx.nativeOverlay()          true when a native dialog (a date or time picker) is on top of the WebView
 //   ctx.goto(path)               open a route and let it settle (a fresh load when a layer stays open)
 //   ctx.known(path)              true when walk/screens.json lists the route as a screen of its own
+//   ctx.covered(label)           true when walk/screens.json already presses that control from this screen (optional)
 //   ctx.seen                     a Set shared by the whole walk: one control name is probed once
 
 /** Names that change data, leave the screen for good or end something: never pressed by the crawl. */
@@ -126,7 +127,7 @@ export async function probeOne(ctx, screen, control, {scope = 'page', depth = 0,
 
 /** Press the screen's menus, sheets and pickers (a few per screen; the same control on another screen is skipped). */
 export async function crawlScreen(ctx, screen, {max = 3} = {}) {
-  const list = await ctx.eval('__walk.controls("page")');
+  const list = (await ctx.eval('__walk.controls("page")')).filter(item => !ctx.covered?.(item.label));
   for (const control of pickCandidates(list, ctx.seen, {max})) {
     if (ctx.outOfTime()) return;
     try {

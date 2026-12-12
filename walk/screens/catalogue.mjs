@@ -369,10 +369,13 @@ export function merge(doc, jobs, results) {
   }
   const all = [...rows.values(), ...extra];
   const appRoutes = doc.routes ?? [];
-  const missing = appRoutes.filter(pattern => {
+  // Only a job that walked every web screen (the web part, or all screens, with no filter) shows which routes the walk
+  // reaches; a browser or native part alone reaches none of them.
+  const walkedWeb = results.some(result => ['web', 'screens', 'full'].includes(result.part) && !result.filter);
+  const missing = walkedWeb ? appRoutes.filter(pattern => {
     if (pattern === '*') return ![...routes].some(route => !appRoutes.filter(item => item !== '*').some(other => routeRegex(other).test(route)));
     return ![...routes].some(route => routeRegex(pattern).test(route));
-  });
+  }) : null;
   return {jobs: meta, summary: summarise(all), routes: {reached: [...routes].sort(), appRoutesNotReached: missing}, screens: all};
 }
 
@@ -395,8 +398,11 @@ export function summaryMarkdown(merged, {title = 'Phone walk screens', findingRo
     `${Object.entries(s.unreachedBy).map(([kind, count]) => `${kind} ${count}`).join(', ') || 'none'}. ` +
     `Discovered by the crawl and the menus: ${s.discoveredReached} captured of ${s.discovered}. ` +
     `Blank screenshots: ${s.blank}; secure (black by design): ${s.secure}.`, ''];
-  if (merged.routes) {
-    lines.push(`App.tsx routes reached: ${merged.routes.appRoutesNotReached.length ? `all but ${merged.routes.appRoutesNotReached.join(', ')}` : 'all'}.`, '');
+  if (merged.routes?.appRoutesNotReached) {
+    const missing = merged.routes.appRoutesNotReached;
+    lines.push(`App.tsx routes reached: ${missing.length ? `all but ${missing.join(', ')}` : 'all'}.`, '');
+  } else if (merged.routes) {
+    lines.push('App.tsx routes: not counted, as no job of this run walked the web screens in full.', '');
   }
   const byId = new Map();
   for (const item of merged.screens.filter(entry => entry.status !== 'reached' && !entry.discovered)) {
