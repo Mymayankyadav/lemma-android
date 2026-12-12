@@ -74,7 +74,7 @@
       "id": "page-long-scroll",
       "build": "canary",
       "tasks": ["A30"],
-      "steps": "Open {origin}/long.html and swipe up slowly six times inside the page.",
+      "steps": "Open {origin}/long.html and swipe up slowly six times inside the page; if the page does not move, drag it, then tap it and press Page Down six times.",
       "expected": "The top of the page (its marker and paragraph 1) scrolls out of view and later paragraphs show; the walk notes where the address bar sits before and after.",
       "check": {"kind": "page", "open": "view", "url": "{origin}/long.html",
         "ui": {"all": ["WALK-LONG-OK"], "noIds": ["browser_error_page"]},
@@ -86,12 +86,12 @@
       "id": "page-form",
       "build": "canary",
       "tasks": ["A30"],
-      "steps": "Open {origin}/form.html, type a made-up username and password, and tap Sign in.",
+      "steps": "Open {origin}/form.html, tap the username field and type a made-up username, press Tab to move to the password field and type a made-up password, then press Enter (or tap Sign in).",
       "expected": "The form posts to /echo; the server receives the username and password fields (it logs names only) and the echo page shows.",
       "check": {"kind": "page", "open": "view", "url": "{origin}/form.html",
         "ui": {"all": ["WALK-FORM-OK", "Sign in"], "noIds": ["browser_error_page"]},
         "server": [{"path": "/form.html", "status": 200}],
-        "actions": [{"tapInput": 0}, {"type": "walk-user"}, {"tapInput": 1}, {"type": "walk-pass-1"}, {"key": 66}, {"wait": 2500}, {"tapIfPresent": "Sign in"}],
+        "actions": [{"tapInput": 0}, {"type": "walk-user"}, {"key": 61}, {"wait": 800}, {"type": "walk-pass-1"}, {"key": 66}, {"wait": 2500}, {"tapIfPresent": "Sign in"}],
         "afterActions": {"ui": {"all": ["WALK-ECHO-OK"]}, "server": [{"method": "POST", "path": "/echo", "status": 200, "fields": ["username", "password"]}]}}
     },
     {

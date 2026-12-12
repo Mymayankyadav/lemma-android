@@ -558,19 +558,64 @@ async function pageCheck(entry, check, name) {
     const before = findId(nodes(result.xml), bar);
     const area = contentArea(result.xml);
     const markerBefore = nodes(result.xml).find(node => label(node).includes(check.afterScroll.gone?.[0] ?? '\u0000'));
-    // Swipe slowly inside the page itself: a swipe that starts on the bottom omnibox moves nothing.
+    // Scroll the way a person would, trying the next way only when the page has not moved: slow touch swipes inside the
+    // page (not from the bottom omnibox), then a drag made of separate touch events with pauses (GeckoView's panning can
+    // ignore `input swipe` on the emulator; run 48991300749 saw no movement), then the keyboard (tap the page, Page Down).
+    // The summary names which way moved the page, so a page that only scrolls by keyboard is visible as a finding.
+    const marker = check.afterScroll.gone?.[0] ?? '\u0000';
+    const markerBox = xml => nodes(xml).find(node => label(node).includes(marker))?.bounds ?? 'gone';
+    const x = '540';
     const from = area.bottom - 150;
     const to = Math.max(area.top + 150, from - 1000);
-    for (let i = 0; i < check.scroll; i += 1) {
-      sh('input', 'swipe', '540', String(from), '540', String(to), '800');
-      await delay(900);
+    const ways = [
+      ['touch swipes', async () => {
+        for (let i = 0; i < check.scroll; i += 1) {
+          sh('input', 'touchscreen', 'swipe', x, String(from), x, String(to), '1000');
+          await delay(1_200);
+        }
+      }],
+      ['touch drags', async () => {
+        for (let i = 0; i < check.scroll; i += 1) {
+          sh('input', 'touchscreen', 'motionevent', 'DOWN', x, String(from));
+          for (let y = from - 50; y >= to; y -= 50) {
+            sh('input', 'touchscreen', 'motionevent', 'MOVE', x, String(y));
+          }
+          await delay(400);
+          sh('input', 'touchscreen', 'motionevent', 'UP', x, String(to));
+          await delay(1_200);
+        }
+      }],
+      ['Page Down', async () => {
+        // A paragraph's own text, not a link: the long page has no links before its end.
+        sh('input', 'tap', x, String(Math.round((area.top + area.bottom) / 2)));
+        await delay(800);
+        for (let i = 0; i < check.scroll; i += 1) {
+          key(93);
+          await delay(900);
+        }
+      }],
+    ];
+    const tried = [];
+    let xml = result.xml;
+    for (const [way, run] of ways) {
+      const start = markerBox(dump());
+      try {
+        await run();
+      } catch (error) {
+        tried.push(`${way} failed: ${error.message.split('\n')[0].slice(0, 120)}`);
+        continue;
+      }
+      await delay(1_500);
+      xml = dump();
+      const moved = markerBox(xml) !== start;
+      tried.push(`${way}: marker ${start} → ${markerBox(xml)}${moved ? '' : ' (did not move)'}`);
+      if (moved) break;
     }
-    await delay(1_500);
-    const xml = dump();
+    await shot(`${name}-scrolled`, tried.join('; '));
     const problems = scrollProblems(xml, check.afterScroll, contentArea(xml));
     const markerAfter = nodes(xml).find(node => label(node).includes(check.afterScroll.gone?.[0] ?? '\u0000'));
     const folded = findId(nodes(xml), bar);
-    extra.push(`swiped ${check.scroll} times from y=${from} to y=${to} inside the page [${area.top}, ${area.bottom}]`,
+    extra.push(`page area [${area.top}, ${area.bottom}]; ${tried.join('; ')}`,
       `marker ${markerBefore?.bounds ?? 'not found'} before, ${markerAfter?.bounds ?? 'not in the dump'} after`,
       `address bar ${before?.bounds ?? 'not found'} before scrolling, ${folded?.bounds ?? 'not shown'} after`);
     result = {pass: !problems.length, xml, problems: problems.map(text => `after scrolling: ${text}`)};
@@ -598,6 +643,12 @@ async function pageCheck(entry, check, name) {
         await delay(800);
       } else if (action.key) {
         key(action.key);
+        if (action.key === 61) {
+          // Tab: say which field took the focus, so the walk shows the password went into the password field.
+          await delay(600);
+          const focused = nodes(dump()).find(node => node.focused === 'true' && node.class === 'android.widget.EditText');
+          entry.notes.push(`after Tab the focus is on ${focused ? `${focused['resource-id'] || 'a field without an id'} at ${focused.bounds}` : 'no text field'}`);
+        }
       } else if (action.wait) {
         await delay(action.wait);
       } else if (action.tapIfPresent) {
