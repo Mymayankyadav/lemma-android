@@ -126,5 +126,8 @@ Filled in from the walk runs on this branch; see the last run named in the hand-
   every expected request.
 - `ab47-one-launcher`: the Canary has no Browser shortcut (the shortcuts gated on `@bool/lemma_browser_enabled` are
   dropped). App bug, lemma-android #57; the check stays failing until the app is fixed.
-- `share-image-to-ask`: Ask Claude said "This image could not be prepared." for the PNG. `share-jpeg-to-ask` shares the
-  same picture as a JPEG to tell the two apart.
+- Run 48991300749 (f06363b): 28 of 33 checks passed.
+- `share-image-to-ask` and `share-jpeg-to-ask`: Ask Claude says "This image could not be prepared." for the PNG and
+  the JPEG alike, so it is not the format. App bug, lemma-android #59.
+- Blank screens: after the example workspace opens, at night and after a relaunch or a PDF or CSV share, the screen is
+  still one colour 3 s later while the UI dump has the page. App bug, lemma-android #58 (AB58).
