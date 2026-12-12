@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A28 · the v12 detail bar on the native settings screens (lemma-control assets-v12 spec, section 1, night). -->
+<resources>
+    <color name="v12_page">#262624</color>
+    <color name="v12_text">#FAF9F5</color>
+    <color name="v12_muted">#C2C0B6</color>
+    <color name="v12_hairline">#3D3D3A</color>
+</resources>

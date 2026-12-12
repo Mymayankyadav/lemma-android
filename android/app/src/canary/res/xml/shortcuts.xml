@@ -1,17 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Owner, 11 Dec 2026 (#47): one launcher icon, so Browser and Phone data are shortcuts. The Canary keeps four static
+         shortcuts (A23EntryResourcesTest): Capture and Inbox stay in the app (the + menu and Today's Needs you). -->
     <shortcut android:shortcutId="search_lemma" android:enabled="@bool/lemma_browser_enabled"
         android:icon="@drawable/shortcut_search_lemma" android:shortcutShortLabel="@string/shortcut_search_lemma">
         <intent android:action="io.github.mymayankyadav.lemma.action.SEARCH_LEMMA"
             android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.MainActivity" />
     </shortcut>
+    <shortcut android:shortcutId="browser" android:enabled="@bool/lemma_browser_enabled"
+        android:icon="@mipmap/lemma_browser_launcher" android:shortcutShortLabel="@string/shortcut_browser">
+        <intent android:action="android.intent.action.MAIN"
+            android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.browser.BrowserActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="phone_data" android:enabled="true"
+        android:icon="@drawable/ic_launcher_phone_data" android:shortcutShortLabel="@string/shortcut_phone_data">
+        <intent android:action="android.intent.action.MAIN"
+            android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.lifedata.CanaryPhoneDataActivity" />
+    </shortcut>
     <shortcut android:shortcutId="focus" android:enabled="true" android:icon="@drawable/shortcut_focus" android:shortcutShortLabel="@string/shortcut_focus">
         <intent android:action="android.intent.action.VIEW" android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.MainActivity" android:data="https://mymayankyadav.github.io/lemma/#/?quick=1"/>
-    </shortcut>
-    <shortcut android:shortcutId="capture" android:enabled="true" android:icon="@drawable/shortcut_capture" android:shortcutShortLabel="@string/shortcut_capture">
-        <intent android:action="android.intent.action.VIEW" android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.MainActivity" android:data="https://mymayankyadav.github.io/lemma/#/?capture=1"/>
-    </shortcut>
-    <shortcut android:shortcutId="inbox" android:enabled="true" android:icon="@drawable/shortcut_inbox" android:shortcutShortLabel="@string/shortcut_inbox">
-        <intent android:action="android.intent.action.VIEW" android:targetPackage="@string/package_name" android:targetClass="io.github.mymayankyadav.lemma.MainActivity" android:data="https://mymayankyadav.github.io/lemma/#/proposals"/>
     </shortcut>
 </shortcuts>

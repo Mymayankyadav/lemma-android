@@ -137,6 +137,17 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         Files.deleteIfExists(directory.resolve("manual-personal-tabs.v1"));
     }
 
+    /** lemma-android #50: on an edge-to-edge screen the session pane ends above the gesture bar, not under it. */
+    private static void paneClearsTheGestureBar(View pane) {
+        var insets = pane.getRootWindowInsets();
+        if (android.os.Build.VERSION.SDK_INT < 30 || insets == null) return;
+        int bar = insets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
+        int[] at = new int[2];
+        pane.getLocationInWindow(at);
+        require(at[1] + pane.getHeight() <= pane.getRootView().getHeight() - bar,
+                "The session pane sits under the gesture bar");
+    }
+
     private void missingLifeContractKeepsTheMountedBrowserManual() throws IOException {
         resetFixturePersonalTabs(getTargetContext());
         var launcher = new Intent(getTargetContext(), BrowserActivity.class).setAction(Intent.ACTION_MAIN)
@@ -150,6 +161,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 if (pane == null || !pane.visibleAndUnlocked()) return false;
                 var startWatch = label(pane, "Watch with Claude");
                 if (startWatch == null) return false;
+                paneClearsTheGestureBar(pane);
                 startWatch.performClick();
                 var task = find(pane, EditText.class, view -> true);
                 require(task != null, "The installed browser did not show session setup");
@@ -197,11 +209,16 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     private void filtersResolveToTheBrowser() {
         PackageManager packages = getTargetContext().getPackageManager();
         String appId = getTargetContext().getPackageName();
+        // Owner, 11 Dec 2026 (lemma-android #47): one Lemma icon. The alias is no launcher entry, but it still opens
+        // the browser when started explicitly (the dock and the long-press shortcut open BrowserActivity).
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(appId);
-        require(packages.queryIntentActivities(launcher, 0).stream().anyMatch(resolved ->
-            (appId + ".LemmaBrowserLauncher").equals(resolved.activityInfo.name)
-                && BrowserActivity.class.getName().equals(resolved.activityInfo.targetActivity)
-                && "Lemma Browser".contentEquals(resolved.loadLabel(packages))), "Launcher alias did not resolve");
+        require(packages.queryIntentActivities(launcher, 0).stream().noneMatch(resolved ->
+            BrowserActivity.class.getName().equals(resolved.activityInfo.targetActivity)
+                || BrowserActivity.class.getName().equals(resolved.activityInfo.name)), "The browser has a launcher icon");
+        Intent alias = new Intent(Intent.ACTION_MAIN).setClassName(appId, appId + ".LemmaBrowserLauncher");
+        var aliasResolved = packages.resolveActivity(alias, 0);
+        require(aliasResolved != null && BrowserActivity.class.getName().equals(aliasResolved.activityInfo.targetActivity)
+            && "Lemma Browser".contentEquals(aliasResolved.loadLabel(packages)), "Browser alias did not resolve");
 
         for (String scheme : new String[] {"http", "https"}) {
             Intent link = linkIntent(scheme + "://example.invalid/");

@@ -37,6 +37,12 @@ public final class LifePhoneDataFacadeTest {
                 .put("imap", new JSObject().put("available", true).put("permission", "granted")));
         }
         @Override public void phoneDataSessionChanged() {}
+        int opened;
+        boolean opens = true;
+        @Override public boolean phoneDataOpen(Activity activity) {
+            opened++;
+            return opens;
+        }
     }
 
     private static final class Facade extends LifeBridgeFacade {
@@ -170,5 +176,55 @@ public final class LifePhoneDataFacadeTest {
             assertTrue(name, values.getJSONObject(name).getBoolean("available"));
         }
         assertFalse(values.getJSONObject("activityIntake").getBoolean("available"));
+    }
+
+    // A29: More › Phone data opens the installed phone data screen.
+    @Test public void phoneDataOpenStartsTheInstalledScreenOnceAndResolvesOk() throws Exception {
+        Facade facade = new Facade();
+        Backend backend = new Backend();
+        facade.backend = backend;
+        facade.enabled = false;
+        Reply reply = new Reply("phoneDataOpen", new JSObject());
+        facade.phoneDataOpen(reply);
+        assertEquals(1, backend.opened);
+        assertEquals(1, reply.replies);
+        assertTrue(reply.value.getBoolean("ok"));
+        assertTrue(backend.methods.isEmpty());
+    }
+
+    @Test public void phoneDataOpenWithoutAProviderIsUnsupportedBeforeTheSessionGuard() throws Exception {
+        Facade facade = new Facade();
+        facade.guardMustNotRun = true;
+        Reply reply = new Reply("phoneDataOpen", new JSObject());
+        facade.phoneDataOpen(reply);
+        assertEquals(1, reply.replies);
+        assertEquals("unsupported", reply.value.getString("error"));
+    }
+
+    @Test public void phoneDataOpenRefusesArgumentsWithoutStartingTheScreen() throws Exception {
+        Facade facade = new Facade();
+        Backend backend = new Backend();
+        facade.backend = backend;
+        Reply reply = new Reply("phoneDataOpen", new JSObject().put("screen", "health"));
+        facade.phoneDataOpen(reply);
+        assertEquals("invalid_request", reply.value.getString("error"));
+        assertEquals(0, backend.opened);
+    }
+
+    @Test public void phoneDataOpenReportsAScreenThatCouldNotStartOrAChangedSession() throws Exception {
+        Facade facade = new Facade();
+        Backend backend = new Backend();
+        facade.backend = backend;
+        backend.opens = false;
+        Reply failed = new Reply("phoneDataOpen", new JSObject());
+        facade.phoneDataOpen(failed);
+        assertEquals("unavailable", failed.value.getString("error"));
+
+        backend.opens = true;
+        facade.current.set(false);
+        Reply changed = new Reply("phoneDataOpen", new JSObject());
+        facade.phoneDataOpen(changed);
+        assertEquals("state_changed", changed.value.getString("error"));
+        assertEquals(1, backend.opened);
     }
 }

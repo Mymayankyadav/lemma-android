@@ -1,6 +1,8 @@
 package io.github.mymayankyadav.lemma.lifedata;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import io.github.mymayankyadav.lemma.CanaryLifeRuntime;
 import io.github.mymayankyadav.lemma.LemmaApplication;
 import io.github.mymayankyadav.lemma.health.HealthHost;
@@ -93,6 +95,15 @@ public final class CanaryLemmaApplication extends LemmaApplication
             }
         } catch (JSONException | RuntimeException unavailable) {
             reply.accept(failure("unavailable"));
+        }
+    }
+
+    @Override public boolean phoneDataOpen(Activity activity) {
+        try {
+            activity.startActivity(new Intent(activity, CanaryPhoneDataActivity.class));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            return false;
         }
     }
 

@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Insets
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -19,6 +20,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -194,6 +196,7 @@ class BrowserActivity : Activity() {
             addView(page, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(whatItSaw, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(pane, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            setOnApplyWindowInsetsListener(::bottomBarInsets)
         }
         pane.setNotificationsAvailable(AndroidLifeGateway.instance()?.notificationsConfigured() == true)
         setContentView(root)
@@ -782,6 +785,21 @@ class BrowserActivity : Activity() {
             try { old.retained.close() } finally { page.removeAllViews() }
         }
         if ((pending != null || old != null || parkedBrowser != null) && !destroyed) restoreBrowser()
+    }
+
+    /**
+     * lemma-android #50: Android draws this screen edge to edge, and the shell pads only itself for the gesture bar,
+     * so the session pane below it sat under the bar. The root takes the bottom inset; the shell gets the rest.
+     */
+    private fun bottomBarInsets(view: View, insets: WindowInsets): WindowInsets {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return insets
+        val nav = insets.getInsets(WindowInsets.Type.navigationBars())
+        val ime = insets.getInsets(WindowInsets.Type.ime())
+        view.setPadding(nav.left, 0, nav.right, nav.bottom)
+        return WindowInsets.Builder(insets)
+            .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, nav.top, 0, 0))
+            .setInsets(WindowInsets.Type.ime(), Insets.of(ime.left, ime.top, ime.right, (ime.bottom - nav.bottom).coerceAtLeast(0)))
+            .build()
     }
 
     private fun enterBrowserPictureInPicture() {
