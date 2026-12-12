@@ -74,13 +74,13 @@
       "id": "page-long-scroll",
       "build": "canary",
       "tasks": ["A30"],
-      "steps": "Open {origin}/long.html and swipe up six times.",
-      "expected": "The top of the page (its marker) scrolls out of view and later paragraphs show; the walk notes where the address bar sits before and after.",
+      "steps": "Open {origin}/long.html and swipe up slowly six times inside the page.",
+      "expected": "The top of the page (its marker and paragraph 1) scrolls out of view and later paragraphs show; the walk notes where the address bar sits before and after.",
       "check": {"kind": "page", "open": "view", "url": "{origin}/long.html",
         "ui": {"all": ["WALK-LONG-OK"], "noIds": ["browser_error_page"]},
         "server": [{"path": "/long.html", "status": 200}],
         "scroll": 6,
-        "afterScroll": {"none": ["WALK-LONG-OK"], "any": ["Paragraph 2", "Paragraph 3", "Paragraph 4", "Paragraph 5", "Paragraph 6"]}}
+        "afterScroll": {"gone": ["WALK-LONG-OK", "Paragraph 1 of 150"], "shown": ["of 150"]}}
     },
     {
       "id": "page-form",
@@ -224,7 +224,7 @@
       "expected": "The v12 chrome: a focus bar with Close, the page title over the domain and Site information; on a phone the omnibox sits above a bottom band with Back, Forward, Tabs, Ask and Menu.",
       "check": {"kind": "chrome", "beta": true, "url": "{origin}/article.html",
         "ui": {"ids": ["browser_v12_focus_bar", "browser_v12_close", "browser_v12_title", "browser_v12_domain", "browser_v12_band"],
-          "all": ["Site information"], "exact": ["Back", "Forward", "Tabs", "Ask", "Menu"]},
+          "all": ["Site information"], "named": ["Back", "Forward", "Tabs", "Ask", "Menu"], "within": "browser_v12_band"},
         "above": ["browser_omnibox|browser_address|browser_omnibox_pill", "browser_v12_band"]}
     },
     {
@@ -282,6 +282,15 @@
         "resumed": "AskClaudeShareActivity", "ui": {"all": ["Shared JPEG image preview", "Continue to Companion"]}}
     },
     {
+      "id": "share-jpeg-to-ask",
+      "build": "canary",
+      "tasks": ["A27"],
+      "steps": "Share walk/datasets/share-image.jpg (the same picture as a JPEG) to Ask Claude.",
+      "expected": "The Ask Claude sheet prepares the image and shows its preview (Shared JPEG image preview) with Continue to Companion.",
+      "check": {"kind": "share", "target": "ask", "payload": "share-image.jpg", "as": "image/jpeg", "timeout": 20000,
+        "resumed": "AskClaudeShareActivity", "ui": {"all": ["Shared JPEG image preview", "Continue to Companion"]}}
+    },
+    {
       "id": "share-notes-to-lemma",
       "build": "canary",
       "tasks": ["N4"],
@@ -295,18 +304,20 @@
       "build": "canary",
       "tasks": ["N4"],
       "steps": "Share walk/datasets/walk-handout.pdf (a one-page PDF) to Add to Lemma Canary.",
-      "expected": "Lemma comes to the front and offers to add walk-handout.pdf as a source.",
+      "expected": "Lemma comes to the front and offers to add walk-handout.pdf as a source (with Show file names tapped, as file names are hidden by default).",
       "check": {"kind": "share", "target": "main", "payload": "walk-handout.pdf", "as": "application/pdf",
-        "resumed": "lemma.MainActivity", "ui": {"any": ["walk-handout.pdf", "walk-handout", "Walk handout"]}}
+        "resumed": "lemma.MainActivity", "tapIfPresent": "Show file names",
+        "ui": {"all": ["walk-handout.pdf", "Use as a study source"]}}
     },
     {
       "id": "share-statement-to-lemma",
       "build": "canary",
       "tasks": ["N4"],
       "steps": "Share walk/datasets/walk-statement.csv (a fictional bank statement) to Add to Lemma Canary.",
-      "expected": "Lemma comes to the front and offers walk-statement.csv to Money.",
+      "expected": "Lemma comes to the front and offers walk-statement.csv to Money as a bank or card statement (with Show file names tapped, as file names are hidden by default).",
       "check": {"kind": "share", "target": "main", "payload": "walk-statement.csv", "as": "text/csv",
-        "resumed": "lemma.MainActivity", "ui": {"any": ["walk-statement.csv", "walk-statement", "WALK-STATEMENT"]}}
+        "resumed": "lemma.MainActivity", "tapIfPresent": "Show file names",
+        "ui": {"all": ["walk-statement.csv", "Bank or card statement"]}}
     }
   ]
 }

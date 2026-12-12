@@ -65,9 +65,10 @@ typed without a scheme gets `https://` (lemma-browser `AskRouting.addressBarInpu
 | `share-text.txt` | Add to Lemma Canary; Ask Claude | `share-text-to-lemma`, `share-text-to-ask` | Several lines starting `WALK-SHARE-TEXT:`; the app shows the text |
 | `share-link.txt` | Add to Lemma Canary | `share-link-to-lemma` | One link to the fixture article |
 | `share-image.png` | Ask Claude | `share-image-to-ask` | A 480 x 320 PNG (17 KB); Ask Claude shows its preview |
+| `share-image.jpg` | Ask Claude | `share-jpeg-to-ask` | The same picture as a JPEG (7 KB), to tell a PNG problem from a share problem |
 | `walk-notes.md` | Add to Lemma Canary (study source) | `share-notes-to-lemma` | Markdown notes; Lemma offers them as a source |
-| `walk-handout.pdf` | Add to Lemma Canary (study source) | `share-pdf-to-lemma` | A one-page PDF; Lemma offers it as a source |
-| `walk-statement.csv` | Add to Lemma Canary (Money) | `share-statement-to-lemma` | A fictional bank statement in INR; Lemma offers it to Money |
+| `walk-handout.pdf` | Add to Lemma Canary (study source) | `share-pdf-to-lemma` | A one-page PDF; after Show file names, Lemma offers it as a study source |
+| `walk-statement.csv` | Add to Lemma Canary (Money) | `share-statement-to-lemma` | A fictional bank statement in INR; after Show file names, Lemma offers it as a bank or card statement |
 
 Why these: `MainActivity`'s share filters and `ShareIntake` accept text and links, study sources (`.pdf`, `.tex`,
 `.md`) and Money files (`.csv`, `.tsv`, `.xls(x)`, JPEG, PNG, WebP); the Canary's `AskClaudeShareActivity` accepts text
@@ -98,10 +99,17 @@ Each entry has `id`, `build` ("canary"), `tasks`, `steps` and `expected` in plai
 | `pane` | Compares the bottom of the browser's session pane with the top of the navigation bar |
 | `chrome` | Sets Beta testing in the app, lets the host copy it to the browser kit, opens a page and checks the chrome; `above` compares two views' tops |
 | `phone-data` | Calls `LemmaLife.phoneDataOpen`; if that does not open the screen, starts the Phone data shortcut's target |
-| `share` | Shares a dataset (above) and wants `resumed` in front and `ui` on screen |
+| `share` | Shares a dataset (above), taps `tapIfPresent` if it shows, and wants `resumed` in front and `ui` on screen. Before and after, it backs out and taps Discard changes on a left-over draft, so each share starts clean |
 
 A `ui` block: `all` (every text must appear in some node's text or content description, ignoring case), `any` (at least
-one), `none` (none), `exact` (a node labelled exactly so), `ids` and `noIds` (view ids, `a|b` for either). A `server`
+one), `none` (none), `exact` (a node labelled exactly so), `named` (a node whose name contains the word, as "Go back"
+for Back; with `within`, only inside that view id), `ids` and `noIds` (view ids, `a|b` for either). After `scroll`,
+`afterScroll` uses `gone` and `shown`: GeckoView keeps nodes for text scrolled off screen, so these look at whether a
+node's centre lies between the browser's top and bottom chrome, not at whether the text is in the dump.
+
+After a launch, a relaunch or a share the walk shoots twice, 3 s apart (`<name>` and `<name>-settled`), because the
+first shot can land during the window transition. It notes how many colours each shot has; a second shot that still
+looks blank while the UI dump has the page is an app paint problem, not a walk problem. A `server`
 entry matches a logged request by `method`, `path`, `status`, `complete` and `fields`; `anyOf` lists alternatives.
 
 ## Results
@@ -113,3 +121,10 @@ when they differ; the walk goes on either way. The summary table has an Expected
 ## Findings
 
 Filled in from the walk runs on this branch; see the last run named in the hand-off.
+
+- Run 48982697989 (ec30fb2) and run 48985494184 (baf244f): the fixture site loads over plain http; the server log had
+  every expected request.
+- `ab47-one-launcher`: the Canary has no Browser shortcut (the shortcuts gated on `@bool/lemma_browser_enabled` are
+  dropped). App bug, lemma-android #57; the check stays failing until the app is fixed.
+- `share-image-to-ask`: Ask Claude said "This image could not be prepared." for the PNG. `share-jpeg-to-ask` shares the
+  same picture as a JPEG to tell the two apart.

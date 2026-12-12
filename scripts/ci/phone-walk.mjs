@@ -78,6 +78,49 @@ async function shot(name, note = '') {
   return xml;
 }
 
+/**
+ * How many colours the middle of the screen has, from a raw screencap (sampled on a grid): a page with text has many,
+ * a blank card or a black (FLAG_SECURE) window one or two.
+ */
+function screenColours() {
+  try {
+    const raw = adb(['exec-out', 'screencap'], {binary: true});
+    const width = raw.readUInt32LE(0);
+    const height = raw.readUInt32LE(4);
+    const header = raw.length - width * height * 4;
+    if (width <= 0 || height <= 0 || header < 12 || header > 64) return undefined;
+    const colours = new Set();
+    for (let y = Math.round(height * 0.15); y < height * 0.8; y += Math.round(height / 60)) {
+      for (let x = Math.round(width * 0.1); x < width * 0.9; x += Math.round(width / 40)) {
+        colours.add(raw.readUInt32LE(header + (y * width + x) * 4) & 0xffffff);
+      }
+    }
+    return colours.size;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A screenshot after a launch, relaunch or share: the first shot can land during the window transition (a blank card
+ * over the dimmed dock while the UI dump already has the page). Shoot, wait 3 s and shoot again, keeping both, and note
+ * when the screen still looks blank although the dump has text (an app paint problem, not a walk problem).
+ */
+async function settledShot(entry, name, note) {
+  const first = screenColours();
+  await shot(name, `${note} (first shot)`);
+  await delay(3_000);
+  const second = screenColours();
+  const xml = await shot(`${name}-settled`, `${note} (3 s later)`);
+  const texts = nodes(xml).map(label).filter(Boolean).length;
+  const blank = count => count !== undefined && count <= 3;
+  entry?.notes.push(`${name}: ${first ?? '?'} colours in the first shot, ${second ?? '?'} 3 s later; ${texts} labelled nodes`);
+  if (blank(second) && texts > 5) {
+    entry?.notes.push(`${name}: the screen still looks blank 3 s later while the UI dump has the page (app paint problem?)`);
+  }
+  return xml;
+}
+
 function tapBox([x1, y1, x2, y2]) {
   sh('input', 'tap', String(Math.round((x1 + x2) / 2)), String(Math.round((y1 + y2) / 2)));
 }
@@ -342,6 +385,16 @@ function uiProblems(xml, ui = {}) {
   if (ui.any?.length && !ui.any.some(seen)) problems.push(`none of ${ui.any.map(text => `"${text}"`).join(', ')}`);
   for (const needle of ui.none ?? []) if (seen(needle)) problems.push(`unexpected "${needle}"`);
   for (const needle of ui.exact ?? []) if (!labels.includes(needle)) problems.push(`no control labelled exactly "${needle}"`);
+  if (ui.named?.length) {
+    // Label in name: a control whose accessible name contains the visible label as a word ("Go back" for Back,
+    // "11 tabs" for Tabs), optionally only inside one view (the v12 band).
+    const within = ui.within ? findId(all, ui.within) : undefined;
+    const pool = all.filter(node => !within || (node.box[0] >= within.box[0] && node.box[2] <= within.box[2] &&
+      node.box[1] >= within.box[1] && node.box[3] <= within.box[3]));
+    const word = text => new RegExp(`(^|\\W)${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\W|$)`, 'i');
+    if (ui.within && !within) problems.push(`no view id ${ui.within} to look in`);
+    else for (const name of ui.named) if (!pool.some(node => word(name).test(label(node)))) problems.push(`no control named "${name}"${ui.within ? ` in ${ui.within}` : ''}`);
+  }
   for (const id of ui.ids ?? []) if (!hasId(all, id)) problems.push(`no view id ${id}`);
   for (const id of ui.noIds ?? []) if (hasId(all, id)) problems.push(`unexpected view id ${id}`);
   return problems;
@@ -364,6 +417,41 @@ function loadingShown(xml) {
   return nodes(xml).some(node => (node.package === pkg && /ProgressBar/.test(node.class ?? '')) ||
     /:id\/(browser_load_progress|mini_loading)$/.test(node['resource-id'] ?? '') ||
     /^(Loading page|Stop loading|Stop|Loading…)$/.test(label(node)));
+}
+
+/**
+ * The page area between the browser's top and bottom chrome (GeckoView keeps nodes for text scrolled off screen, so
+ * "visible" means a node's centre lies inside this area).
+ */
+function contentArea(xml) {
+  const all = nodes(xml);
+  const [, screenHeight] = /(\d+)x(\d+)/.exec(sh('wm', 'size'))?.slice(1).map(Number) ?? [1080, 2400];
+  const bottomIds = ['browser_omnibox', 'browser_omnibox_pill', 'browser_address', 'browser_v12_band'];
+  const tops = bottomIds.map(id => findId(all, id)).filter(node => node && node.box[1] > screenHeight / 2)
+    .map(node => node.box[1]);
+  const topIds = ['browser_v12_focus_bar', 'browser_toolbar', 'browser_omnibox'];
+  const bottoms = topIds.map(id => findId(all, id)).filter(node => node && node.box[3] < screenHeight / 2)
+    .map(node => node.box[3]);
+  return {top: bottoms.length ? Math.max(...bottoms) : 300, bottom: tops.length ? Math.min(...tops) : screenHeight - 400};
+}
+
+/** `gone`: no node with this text inside the page area; `shown`: some node with this text inside it. */
+function scrollProblems(xml, wanted = {}, area) {
+  const inside = node => {
+    const middle = (node.box[1] + node.box[3]) / 2;
+    return middle >= area.top && middle <= area.bottom;
+  };
+  const all = nodes(xml);
+  const problems = [];
+  if (!xml) return ['no UI dump'];
+  for (const text of wanted.gone ?? []) {
+    const still = all.find(node => label(node).includes(text) && inside(node));
+    if (still) problems.push(`"${text}" is still on screen at ${still.bounds}`);
+  }
+  for (const text of wanted.shown ?? []) {
+    if (!all.some(node => label(node).includes(text) && inside(node))) problems.push(`no "${text}" on screen`);
+  }
+  return problems;
 }
 
 /** Fixture server log lines from a byte offset (see walk/fixtures/serve.mjs). */
@@ -466,26 +554,43 @@ async function pageCheck(entry, check, name) {
   }
   let result = await until({ui: check.ui, server: check.server, since, timeout: check.timeout});
   if (result.pass && check.scroll) {
-    const before = findId(nodes(result.xml), 'browser_omnibox|browser_omnibox_pill|browser_address|browser_v12_band');
+    const bar = 'browser_omnibox|browser_omnibox_pill|browser_address|browser_v12_band';
+    const before = findId(nodes(result.xml), bar);
+    const area = contentArea(result.xml);
+    const markerBefore = nodes(result.xml).find(node => label(node).includes(check.afterScroll.gone?.[0] ?? '\u0000'));
+    // Swipe slowly inside the page itself: a swipe that starts on the bottom omnibox moves nothing.
+    const from = area.bottom - 150;
+    const to = Math.max(area.top + 150, from - 1000);
     for (let i = 0; i < check.scroll; i += 1) {
-      sh('input', 'swipe', '540', '1700', '540', '600', '300');
-      await delay(700);
+      sh('input', 'swipe', '540', String(from), '540', String(to), '800');
+      await delay(900);
     }
     await delay(1_500);
-    const after = await until({ui: check.afterScroll, timeout: 6_000});
-    const folded = findId(nodes(after.xml), 'browser_omnibox|browser_omnibox_pill|browser_address|browser_v12_band');
-    extra.push(`address bar ${before?.bounds ?? 'not found'} before scrolling, ${folded?.bounds ?? 'not shown'} after`);
-    result = {...after, problems: after.problems.map(text => `after scrolling: ${text}`)};
+    const xml = dump();
+    const problems = scrollProblems(xml, check.afterScroll, contentArea(xml));
+    const markerAfter = nodes(xml).find(node => label(node).includes(check.afterScroll.gone?.[0] ?? '\u0000'));
+    const folded = findId(nodes(xml), bar);
+    extra.push(`swiped ${check.scroll} times from y=${from} to y=${to} inside the page [${area.top}, ${area.bottom}]`,
+      `marker ${markerBefore?.bounds ?? 'not found'} before, ${markerAfter?.bounds ?? 'not in the dump'} after`,
+      `address bar ${before?.bounds ?? 'not found'} before scrolling, ${folded?.bounds ?? 'not shown'} after`);
+    result = {pass: !problems.length, xml, problems: problems.map(text => `after scrolling: ${text}`)};
   }
   if (result.pass && check.actions) {
     await shot(`${name}-before-actions`, 'before typing in the page');
     const actionSince = serverOffset();
     for (const action of check.actions) {
       if (action.tapInput !== undefined) {
-        // The page's own fields: Gecko's virtual nodes have no view id, unlike the browser's address field.
-        const inputs = nodes(dump()).filter(node => node.class === 'android.widget.EditText' && !node['resource-id']);
+        // The page's own fields: Gecko's virtual nodes carry the HTML id (username, password) as their view id, so
+        // leave out only the browser's own fields. Wait for them: the page's accessibility tree can come late.
+        let inputs = [];
+        for (let i = 0; i < 8 && inputs.length <= action.tapInput; i += 1) {
+          if (i) await delay(1_250);
+          inputs = nodes(dump()).filter(node => node.class === 'android.widget.EditText' &&
+            !/:id\/(browser|mini)_\w+$/.test(node['resource-id'] ?? ''));
+        }
         const input = inputs[action.tapInput];
-        if (!input) throw new Error(`No input ${action.tapInput} on the page (${inputs.length} EditTexts)`);
+        if (!input) throw new Error(`No input ${action.tapInput} on the page (${inputs.length} EditTexts after 10 s)`);
+        entry.notes.push(`input ${action.tapInput}: ${input['resource-id'] || 'no id'} at ${input.bounds}`);
         tapBox(input.box);
         await delay(1_200);
       } else if (action.type) {
@@ -564,7 +669,7 @@ await checkStep('ab47-one-launcher', async (entry, check) => {
 
 await step('first-launch', async entry => {
   await launchMain(entry);
-  await shot('first-launch', 'first launch after the Welcome sheet, Beta testing as installed');
+  await settledShot(entry, 'first-launch', 'first launch after the Welcome sheet, Beta testing as installed');
 });
 
 await step('beta-testing-on', async () => {
@@ -579,7 +684,7 @@ await step('beta-testing-on', async () => {
 await step('example-workspace', async entry => {
   exampleWorkspace = true;
   await enterExample(entry);
-  await shot('example-today', 'Today in the example workspace, Beta testing on');
+  await settledShot(entry, 'example-today', 'Today in the example workspace, Beta testing on');
 });
 
 await step('lemma-bar', async entry => {
@@ -727,7 +832,7 @@ await step('relaunch', async entry => {
   key(3);
   await delay(1_500);
   await launchMain(entry);
-  await shot('relaunch', 'reopening the app from the launcher');
+  await settledShot(entry, 'relaunch', 'reopening the app from the launcher');
 });
 
 /** Share a dataset to Lemma (Add to Lemma Canary) or to Ask Claude, as another app would. */
@@ -746,18 +851,61 @@ async function share(check) {
   return `shared ${uri} as ${check.as}`;
 }
 
+/**
+ * Leave a share the way the Owner would: Back, and Discard on the "Discard changes?" sheet a shared draft leaves, so the
+ * next share starts from a clean Lemma (a left-over sheet hid share-link-to-lemma in run 48985494184).
+ */
+async function leaveShare(entry) {
+  for (let i = 0; i < 3; i += 1) {
+    const xml = dump();
+    if (/Discard changes\?/.test(xml)) {
+      const discard = nodes(xml).find(node => /^Discard( changes)?$/.test(label(node)));
+      if (discard) {
+        tapBox(discard.box);
+        entry.notes.push(`tapped ${label(discard)} on Discard changes?`);
+        await delay(2_000);
+        continue;
+      }
+    }
+    if (i > 0) return;
+    key(4);
+    await delay(2_000);
+  }
+}
+
 for (const id of ['share-text-to-lemma', 'share-link-to-lemma', 'share-text-to-ask', 'share-image-to-ask',
-  'share-notes-to-lemma', 'share-pdf-to-lemma', 'share-statement-to-lemma']) {
+  'share-jpeg-to-ask', 'share-notes-to-lemma', 'share-pdf-to-lemma', 'share-statement-to-lemma']) {
   await checkStep(id, async (entry, check) => {
     if (!resumedActivity().includes('lemma.MainActivity')) await launchMain(entry);
+    if (/Discard changes\?/.test(dump())) await leaveShare(entry);
     entry.notes.push(await share(check));
+    if (check.as !== 'text') {
+      try {
+        entry.notes.push(`in the app's cache: ${sh('run-as', pkg, 'ls', '-l', `cache/walk/${check.payload}`).replace(/\s+/g, ' ')}`);
+      } catch (error) {
+        entry.notes.push(`the shared file is not in the app's cache: ${error.message.split('\n')[0]}`);
+      }
+    }
     let resumed = '';
     try { await waitForResumed(check.resumed, 20_000); } catch (error) { resumed = error.message; }
+    if (check.tapIfPresent) {
+      await delay(3_000);
+      const button = findLabel(dump(), check.tapIfPresent);
+      entry.notes.push(button ? `tapped ${label(button)}` : `no "${check.tapIfPresent}" to tap`);
+      if (button) { tapBox(button.box); await delay(1_500); }
+    }
     const result = await until({ui: check.ui, timeout: check.timeout ?? 15_000});
     if (resumed) result.problems.unshift(resumed);
     const outcome = await finish(entry, id, {...result, pass: result.pass && !resumed});
-    key(4);
-    await delay(2_000);
+    await settledShot(entry, `${id}-later`, 'the same screen 3 s later');
+    if (check.target === 'ask') {
+      try {
+        const lines = adb(['logcat', '-d', '-v', 'brief', '-t', '400']).split('\n')
+          .filter(line => /AskClaude|AskShare|FileProvider|SecurityException|Unreadable shared image/.test(line)).slice(-6);
+        if (lines.length) entry.notes.push(`logcat: ${lines.join(' / ').slice(0, 600)}`);
+      } catch { /* logs are in logcat.txt */ }
+    }
+    await leaveShare(entry);
     return outcome;
   });
 }
@@ -889,7 +1037,7 @@ await step('night', async entry => {
   sh('cmd', 'uimode', 'night', 'yes');
   sh('am', 'force-stop', pkg);
   await launchMain(entry);
-  await shot('night-today', 'Today at night');
+  await settledShot(entry, 'night-today', 'Today at night');
   entry.notes.push(await tap('Browser'));
   await delay(7_000);
   await shot('night-browser', 'Browser at night');
