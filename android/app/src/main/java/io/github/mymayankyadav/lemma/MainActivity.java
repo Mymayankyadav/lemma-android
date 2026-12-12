@@ -37,6 +37,16 @@ public class MainActivity extends BridgeActivity {
     private final CompletableFuture<Boolean> miniBrowserReady = new CompletableFuture<>();
     private UUID pendingWatchAttachment;
     private boolean resumed;
+    /** lemma-android #46: Back reaches a floating mini browser before Capacitor's App plugin handles it. */
+    private final OnBackPressedCallback miniBack = new OnBackPressedCallback(true) {
+        @Override
+        public void handleOnBackPressed() {
+            if (miniBrowser != null && miniBrowser.handleBack()) return;
+            setEnabled(false);
+            getOnBackPressedDispatcher().onBackPressed();
+            setEnabled(true);
+        }
+    };
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -66,6 +76,9 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         resumed = true;
+        // The App plugin re-adds its Back callback at every start; re-adding this one after it keeps it first.
+        miniBack.remove();
+        getOnBackPressedDispatcher().addCallback(miniBack);
         if (miniBrowser != null) miniBrowser.onResume();
         deliverMenuMini();
         readLook();
