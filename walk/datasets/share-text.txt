@@ -1,0 +1,4 @@
+WALK-SHARE-TEXT: Why can't the Varnholt bridge walk be done?
+Four pieces of land, seven bridges.
+Every piece of land touches an odd number of bridges.
+A walk over every bridge once allows at most two odd places.
