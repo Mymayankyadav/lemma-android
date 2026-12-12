@@ -11,6 +11,7 @@ import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -53,12 +54,23 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
         String photoTest = A27PhotoShareDevice.class.getName();
         boolean requireDelivery = photoTest.equals(selectedTest);
         boolean requireRefusal = (photoTest + "#retainsUnavailablePreview").equals(selectedTest);
+        boolean imageShare = A33ImageShareDevice.class.getName().equals(selectedTest);
         try {
-            if (requireDelivery || requireRefusal) {
-                A27PhotoShareDevice.run(this, requireDelivery, arguments);
-                result.putString(REPORT_KEY_STREAMRESULT, requireDelivery
-                    ? "A27_PHOTO_PASS exact preview text and JPEG at the B41 entry"
-                    : "A27_PHOTO_REFUSAL_PASS preview retained on a Kit without the B41 entry");
+            if (requireDelivery || requireRefusal || imageShare) {
+                // The photo fixtures share MediaStore pictures, which carry a real read grant (lemma-android #59).
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    throw new AssertionError("The photo fixtures share MediaStore pictures: use Android 10 or later");
+                }
+                if (imageShare) {
+                    A33ImageShareDevice.run(this);
+                    result.putString(REPORT_KEY_STREAMRESULT, "A33_IMAGE_SHARE_PASS a granted PNG and JPEG shared from the"
+                        + " shell reach the Ask Claude preview; the walk's ungranted own-provider picture is refused");
+                } else {
+                    A27PhotoShareDevice.run(this, requireDelivery, arguments);
+                    result.putString(REPORT_KEY_STREAMRESULT, requireDelivery
+                        ? "A27_PHOTO_PASS exact preview text and JPEG at the B41 entry"
+                        : "A27_PHOTO_REFUSAL_PASS preview retained on a Kit without the B41 entry");
+                }
                 finish(Activity.RESULT_OK, result);
                 return;
             }
@@ -82,7 +94,8 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                 + "\nA26_MENU_PASS cold Preview and warm Open in mini browser on a long-pressed Personal link");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
-            result.putString(REPORT_KEY_STREAMRESULT, (requireDelivery || requireRefusal ? "A27_PHOTO_FAIL " : "A24_MEDIA_FAIL ")
+            result.putString(REPORT_KEY_STREAMRESULT, (imageShare ? "A33_IMAGE_SHARE_FAIL "
+                : requireDelivery || requireRefusal ? "A27_PHOTO_FAIL " : "A24_MEDIA_FAIL ")
                 + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
         }
@@ -201,6 +214,13 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
                     && state != null && state.getState() == PlaybackState.STATE_PLAYING) return media;
         }
         return null;
+    }
+
+    /** Runs a command as the shell, the way adb does, and returns what it printed. */
+    String shell(String command) throws Exception {
+        try (var stream = new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(command))) {
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        }
     }
 
     private void home() throws Exception {
