@@ -273,13 +273,9 @@ androidComponents {
                     assert phoneDataEntry.'@android:icon'.text() == '@drawable/ic_launcher_phone_data'
                     assert phoneDataEntry.'@android:label'.text() == '@string/phone_data_launcher'
                     assert phoneDataEntry.'@android:taskAffinity'.text() == "${applicationId}.phone_data"
-                    assert phoneDataEntry.'intent-filter'.size() == 1
-                    def launcher = phoneDataEntry.'intent-filter'[0]
-                    assert launcher.action.collect { it.'@android:name'.text() } == ['android.intent.action.MAIN']
-                    assert launcher.category.collect { it.'@android:name'.text() } == ['android.intent.category.LAUNCHER']
-                    assert launcher.data.isEmpty()
+                    // lemma-android #47: Phone data opens from the Lemma Canary shortcut menu, not a second launcher icon.
+                    assert phoneDataEntry.'intent-filter'.size() == 0
                     assert (mainLauncher.'@android:priority'.text() ?: '0') == '0'
-                    assert launcher.'@android:priority'.text() == '-1'
                 }
                 def healthPrefix = 'io.github.mymayankyadav.lemma.health.'
                 def nativeSettings = [healthPrefix + 'HealthSettingsActivity',
@@ -308,9 +304,14 @@ androidComponents {
                     assert usageAlias.'@android:targetActivity'.text() == healthPrefix + 'HealthPrivacyActivity'
                 }
                 assert !shortcutIntents.isEmpty()
+                // lemma-android #47: the Canary menu also opens the Browser and Phone data, which have no launcher icons.
+                def shortcutTargets = [activity.'@android:name'.text()] + (canary
+                    ? ['io.github.mymayankyadav.lemma.browser.BrowserActivity',
+                       'io.github.mymayankyadav.lemma.lifedata.CanaryPhoneDataActivity']
+                    : [])
                 assert shortcutIntents.every { intent ->
                     intent.'@android:targetPackage'.text() == (canary ? '@string/package_name' : applicationId) &&
-                        intent.'@android:targetClass'.text() == activity.'@android:name'.text()
+                        shortcutTargets.contains(intent.'@android:targetClass'.text())
                 }
                 assert callbacks.size() == 1
                 assert callbacks[0].data.size() == 1
