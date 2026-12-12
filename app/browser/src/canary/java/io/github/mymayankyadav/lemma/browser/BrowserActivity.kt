@@ -5,6 +5,7 @@ import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Insets
@@ -61,10 +62,14 @@ import org.lemma.browser.guard.DrivePolicy
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.shell.ManualTabView
+import org.lemma.browser.shell.MenuContext
+import org.lemma.browser.shell.MenuHost
+import org.lemma.browser.shell.MenuIds
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
+import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
@@ -96,7 +101,7 @@ class BrowserActivity : Activity() {
     private var features: AutoCloseable? = null
     private var featureContext: BrowserFeatureContext? = null
     private var started = false
-    private var menuMiniWhenFocused: Runnable? = null
+    private var menuRowWhenFocused: Runnable? = null
     private lateinit var fileRequests: BrowserFileRequests
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
@@ -114,6 +119,17 @@ class BrowserActivity : Activity() {
     private var miniBack: AutoCloseable? = null
     private val hostRequests = linkedSetOf<String>()
     private lateinit var accessDelivery: NotificationRequestDelivery<InstalledBrowserGateway.PendingRequest?>
+    // A32: the kit's v12 look (A28 copies Beta testing into it). The kit redraws its own chrome when it changes.
+    private var v12Look = false
+    private var chromeLook: SharedPreferences? = null
+    private val lookChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == BrowserChromePreferences.KEY_V12_LOOK) applyLook()
+    }
+    private var pictureInPictureButton: View? = null
+    private var pictureInPictureRow: ManualTabView? = null
+    private var sessionRows: MenuHost? = null
+    private val watchRow: (MenuContext) -> Unit = { openMenuSetup(Mode.WATCH) }
+    private val driveRow: (MenuContext) -> Unit = { openMenuSetup(Mode.DRIVE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -199,6 +215,11 @@ class BrowserActivity : Activity() {
             setOnApplyWindowInsetsListener(::bottomBarInsets)
         }
         pane.setNotificationsAvailable(AndroidLifeGateway.instance()?.notificationsConfigured() == true)
+        pane.setOnLaunchChanged { syncSessionRows() }
+        chromeLook = applicationContext.getSharedPreferences(BrowserChromePreferences.FILE_NAME, Context.MODE_PRIVATE).also {
+            it.registerOnSharedPreferenceChangeListener(lookChanged)
+        }
+        applyLook()
         setContentView(root)
         if (savedInstanceState == null) {
             incomingAddress = launch.address()
@@ -212,7 +233,7 @@ class BrowserActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        menuMiniWhenFocused = null
+        menuRowWhenFocused = null
         if (!::pane.isInitialized) return
         val launch = BrowserIntent.parse(intent.action, intent.dataString) ?: return
         setIntent(intent)
@@ -268,7 +289,7 @@ class BrowserActivity : Activity() {
 
     override fun onPause() {
         featureContext?.stopProvenance?.invoke()
-        menuMiniWhenFocused = null
+        menuRowWhenFocused = null
         if (::pane.isInitialized) pane.setResumed(false)
         super.onPause()
     }
@@ -290,8 +311,8 @@ class BrowserActivity : Activity() {
         if (hasFocus && ::pane.isInitialized) main.post {
             deliverAccessRequest()
             deliverHostRequests()
-            val pending = menuMiniWhenFocused
-            menuMiniWhenFocused = null
+            val pending = menuRowWhenFocused
+            menuRowWhenFocused = null
             pending?.run()
         }
     }
@@ -339,6 +360,7 @@ class BrowserActivity : Activity() {
         destroyed = true
         if (activeBrowser.get() === this) activeBrowser.clear()
         try {
+            chromeLook?.unregisterOnSharedPreferenceChangeListener(lookChanged)
             miniBack?.close()
             miniBack = null
             if (!isChangingConfigurations) hostRequests.forEach(BrowserSearch::abandon)
@@ -394,21 +416,18 @@ class BrowserActivity : Activity() {
                     hostRequests.clear()
                     return@post
                 }
-                val controls = if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-                    listOf(Button(this).apply {
-                        setText(R.string.lemma_browser_picture_in_picture)
-                        isAllCaps = false
-                        setOnClickListener { enterBrowserPictureInPicture() }
-                    })
-                } else emptyList()
                 val shell = parkedBrowser?.also {
                     it.resumeAfterSession()
                     parkedBrowser = null
-                } ?: personalTabs?.let { registry ->
-                    ManualTabView.sharedPersonal(this, START_PAGE, registry, { PrivateTabsActivity.open(this, START_PAGE) },
-                        controls, ::returnToMini)
-                } ?: ManualTabView.personal(this, START_PAGE, { PrivateTabsActivity.open(this, START_PAGE) }, controls)
+                } ?: run {
+                    val controls = pictureInPictureControls()
+                    personalTabs?.let { registry ->
+                        ManualTabView.sharedPersonal(this, START_PAGE, registry, { PrivateTabsActivity.open(this, START_PAGE) },
+                            controls, ::returnToMini)
+                    } ?: ManualTabView.personal(this, START_PAGE, { PrivateTabsActivity.open(this, START_PAGE) }, controls)
+                }
                 browser = shell
+                if (v12Look) takePictureInPictureRow(shell)
                 page.removeAllViews()
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 attachFeatures(shell)
@@ -427,6 +446,7 @@ class BrowserActivity : Activity() {
         features = BrowserFeatures.attach(context)
         featureContext = context
         context.mediaForeground?.invoke(started)
+        syncSessionRows()
     }
 
     internal fun startCompanionWatch(watch: CompanionPersonalWatch): Boolean {
@@ -469,12 +489,89 @@ class BrowserActivity : Activity() {
     }
 
     internal fun closeFeatures() {
-        menuMiniWhenFocused = null
+        menuRowWhenFocused = null
         fileRequests.abandon()
         featureContext = null
         val previous = features
         features = null
         previous?.close()
+        syncSessionRows()
+    }
+
+    /** A32: the host's part of the v12 look follows the kit's switch without a reload, as the kit's chrome does. */
+    private fun applyLook() {
+        if (destroyed || !::pane.isInitialized) return
+        val look = BrowserChromePreferences(this).v12Look
+        v12Look = look
+        pictureInPictureButton?.visibility = if (look) View.GONE else View.VISIBLE
+        if (look) browser?.let(::takePictureInPictureRow)
+        pane.setV12Look(look)
+        syncSessionRows()
+    }
+
+    /**
+     * The page's Picture in picture button, built for a new shell. It sits in a slot of its own: the kit hides and
+     * restores the slot in fullscreen, and the v12 look hides the button inside it (A32).
+     */
+    private fun pictureInPictureControls(): List<View> {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            pictureInPictureButton = null
+            return emptyList()
+        }
+        val button = Button(this).apply {
+            setText(R.string.lemma_browser_picture_in_picture)
+            isAllCaps = false
+            setOnClickListener { enterBrowserPictureInPicture() }
+            visibility = if (v12Look) View.GONE else View.VISIBLE
+        }
+        pictureInPictureButton = button
+        return listOf(FrameLayout(this).apply { addView(button, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) })
+    }
+
+    /**
+     * A32: with the v12 look the Menu's Picture-in-picture row does what the page's button did. The row replaces the
+     * kit's handler once per shell; if the look is turned off again, it keeps the kit's rule of web pages only.
+     */
+    private fun takePictureInPictureRow(shell: ManualTabView) {
+        if (pictureInPictureRow === shell || !packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        pictureInPictureRow = shell
+        shell.menuRegistry.register(MenuIds.PagePictureInPicture, { v12Look || shell.selectedPersonalTab() != null }) {
+            if (browser === shell) enterBrowserPictureInPicture()
+        }
+    }
+
+    /**
+     * A32: with the v12 look the Menu's Watch with Claude and Let Claude drive rows stand in for the pane's buttons.
+     * They show on the mounted Personal shell exactly while a tap on those buttons would open setup.
+     */
+    private fun syncSessionRows() {
+        val host = browser?.menuHost?.takeIf {
+            v12Look && !destroyed && features != null && ::pane.isInitialized && pane.launchAvailable()
+        }
+        val previous = sessionRows
+        if (previous != null && previous !== host) {
+            if (previous.watchWithClaude === watchRow) previous.watchWithClaude = null
+            if (previous.letClaudeDrive === driveRow) previous.letClaudeDrive = null
+        }
+        host?.watchWithClaude = watchRow
+        host?.letClaudeDrive = driveRow
+        sessionRows = host
+    }
+
+    /** The kit dismisses its menu dialog just before it runs a row, so the setup waits for this window's focus. */
+    private fun openMenuSetup(mode: Mode) {
+        val shell = browser ?: return
+        val mount = features ?: return
+        fun current() = !destroyed && !isFinishing && features === mount && browser === shell
+        if (!current()) return
+        if (pane.visibleAndUnlocked()) {
+            pane.startSetup(mode)
+            return
+        }
+        if (hasWindowFocus()) return
+        val pending = Runnable { if (current() && pane.visibleAndUnlocked()) pane.startSetup(mode) }
+        menuRowWhenFocused = pending
+        main.postDelayed({ if (menuRowWhenFocused === pending) menuRowWhenFocused = null }, 1_000L)
     }
 
     internal fun pickFile(kind: CompanionFilePicker, receive: (Uri?) -> Unit) {
@@ -551,8 +648,8 @@ class BrowserActivity : Activity() {
         val pending = Runnable {
             if (current() && pane.visibleAndUnlocked()) transferToMini(shell, selected.id, startWorkspace)
         }
-        menuMiniWhenFocused = pending
-        main.postDelayed({ if (menuMiniWhenFocused === pending) menuMiniWhenFocused = null }, 1_000L)
+        menuRowWhenFocused = pending
+        main.postDelayed({ if (menuRowWhenFocused === pending) menuRowWhenFocused = null }, 1_000L)
         return true
     }
 

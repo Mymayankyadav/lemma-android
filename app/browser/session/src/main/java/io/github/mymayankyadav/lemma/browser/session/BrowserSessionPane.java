@@ -32,6 +32,7 @@ import java.time.Instant;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
+import io.github.mymayankyadav.lemma.browser.session.V12PaneLook.Role;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
 import static io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.*;
@@ -55,7 +56,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private final LinearLayout share;
     private final Button resume;
     private final Button stop;
+    private final V12PaneLook look;
     private LinearLayout setup;
+    private TextView setupNotice;
     private View pageSelection;
     private java.util.concurrent.CompletableFuture<Boolean> knownChat;
     private Runnable companionFinished;
@@ -63,6 +66,13 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private boolean topResumed = Build.VERSION.SDK_INT < 29;
     private boolean addedKeepOn;
     private boolean closed;
+    // A32: the kit's v12 look. launchShown is the state the Watch and Drive buttons show in either look.
+    private boolean v12;
+    private boolean launchShown = true;
+    private boolean launchReported = true;
+    private boolean notificationsUnavailable;
+    private boolean raised;
+    private Runnable launchChanged;
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
@@ -80,6 +90,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         this.hasStartPage = hasStartPage;
         gateway.bindSiteAccessOwner(this::visibleAndUnlocked);
         setOrientation(VERTICAL);
+        look = new V12PaneLook(activity);
         Clock clock = Clock.systemUTC();
         host = new BrowserSessionHost(gateway, this, kit, new ApprovalStore(clock), clock, main::post,
                 (delay, run) -> {
@@ -90,7 +101,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         controls.addView(button("Watch with Claude", () -> setup(Mode.WATCH, null)));
         controls.addView(button("Let Claude drive", () -> setup(Mode.DRIVE, null)));
         addView(controls);
-        status = new TextView(activity);
+        status = look.role(new TextView(activity), Role.STATUS);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         addView(status);
         notifications = new TextView(activity);
@@ -106,6 +117,10 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         actions.addView(resume);
         actions.addView(stop);
         addView(actions);
+        // A32: in the v12 look Give back to Claude is the filled accent button and Stop a tonal button.
+        look.role(actions, Role.ROW);
+        look.role(resume, Role.PRIMARY);
+        look.role(stop, Role.TONAL);
         setState("", true, false, false);
         unregisterPromptForeground = TrustedBrowserPrompt.registerForeground(activity, this::foregroundForPicker);
         if (Build.VERSION.SDK_INT >= 33) {
@@ -179,7 +194,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     /** The Kit calls this only for the owner's Keep here gesture on a Personal tab. */
     public boolean startCompanionWatch(Setup selection, Runnable finished) {
         if (selection.mode() != Mode.WATCH || selection.request() != null || setup != null
-                || companionFinished != null || controls.getVisibility() != VISIBLE || !visibleAndUnlocked()
+                || companionFinished != null || !launchShown || !visibleAndUnlocked()
                 || !hasStartPage.getAsBoolean()) return false;
         companionFinished = finished;
         host.start(selection);
@@ -226,7 +241,44 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     public void setNotificationsAvailable(boolean available) {
-        notifications.setVisibility(available ? GONE : VISIBLE);
+        notificationsUnavailable = !available;
+        showNotifications();
+        changed();
+    }
+
+    /** A32: the Activity passes the kit's v12 look. With it on the pane has no buttons and takes no space at rest. */
+    public void setV12Look(boolean on) {
+        if (v12 == on) return;
+        v12 = on;
+        if (on && launchShown && status.getVisibility() == VISIBLE) {
+            // A line left by an ended session in the earlier look: nothing stays on screen at rest.
+            status.setText("");
+            status.setVisibility(GONE);
+        }
+        showLaunch(launchShown);
+        showNotifications();
+        look.apply(this, on);
+        changed();
+    }
+
+    /** A32: the Menu's Watch with Claude and Let Claude drive rows open the same setup as the pane's buttons. */
+    public void startSetup(Mode mode) {
+        setup(mode, null);
+    }
+
+    /** A32: true while a tap on Watch with Claude or Let Claude drive would open setup. */
+    public boolean launchAvailable() {
+        return launchShown && setup == null && !closed;
+    }
+
+    /** A32: runs on the activity thread whenever {@link #launchAvailable()} changes. */
+    public void setOnLaunchChanged(Runnable listener) {
+        launchChanged = listener;
+    }
+
+    private void showNotifications() {
+        notifications.setVisibility(notificationsUnavailable && !v12 ? VISIBLE : GONE);
+        if (setupNotice != null) setupNotice.setVisibility(notificationsUnavailable && v12 ? VISIBLE : GONE);
     }
 
     public void guardReady() {
@@ -255,7 +307,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     @Override public void reviewAttach(AccessRequest request) {
         if (!host.mayApproveAttach(request) || setup != null) return;
         var form = setupForm("Allow this chat to attach?");
-        var client = new TextView(activity);
+        var client = look.role(new TextView(activity), Role.BODY);
         client.setText(request.label());
         form.addView(client);
         showSetup(form, "Not now", "Allow", () -> {
@@ -278,26 +330,26 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     private void setup(Mode mode, AccessRequest request) {
-        if (!visibleAndUnlocked() || setup != null || controls.getVisibility() != VISIBLE) return;
+        if (!visibleAndUnlocked() || setup != null || !launchShown) return;
         var form = setupForm(mode == Mode.DRIVE ? "Let Claude drive" : "Watch with Claude");
-        var client = new TextView(activity);
+        var client = look.role(new TextView(activity), Role.MUTED);
         client.setText(request == null ? "Attach a chat after starting" : request.label());
         form.addView(client);
-        var pageNotice = new TextView(activity);
+        var pageNotice = look.role(new TextView(activity), Role.MUTED);
         pageNotice.setText("Start opens the selected page again in a session tab. Your personal tabs return when you stop.");
         form.addView(pageNotice);
-        var task = new EditText(activity);
+        var task = look.role(new EditText(activity), Role.FIELD);
         task.setHint("Task");
         task.setFilters(new InputFilter[] { new InputFilter.LengthFilter(200) });
         if (request != null) task.setText(request.task());
         form.addView(task);
-        var presetLabel = new TextView(activity);
+        var presetLabel = look.role(new TextView(activity), Role.LABEL);
         presetLabel.setText("Rules preset");
         form.addView(presetLabel);
         var presets = new RadioGroup(activity);
         presets.setOrientation(VERTICAL);
         for (int index = 0; index < PRESETS.length; index++) {
-            var option = new RadioButton(activity);
+            var option = look.role(new RadioButton(activity), Role.CHOICE);
             option.setId(View.generateViewId());
             option.setText(PRESET_LABELS[index]);
             option.setTag(PRESETS[index]);
@@ -305,12 +357,18 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             if (index == 0) presets.check(option.getId());
         }
         form.addView(presets);
-        var duration = new TextView(activity);
+        var duration = look.role(new TextView(activity), Role.BODY);
         duration.setText("15 minutes");
         form.addView(duration);
-        var history = new CheckBox(activity);
+        var history = look.role(new CheckBox(activity), Role.CHOICE);
         history.setText("Allow history search");
         form.addView(history);
+        // A32: in the v12 look the notifications line belongs to this form, shown only when they are unavailable.
+        var notice = look.role(new TextView(activity), Role.MUTED);
+        notice.setText(notifications.getText());
+        form.addView(notice);
+        setupNotice = notice;
+        showNotifications();
         showSetup(form, "Cancel", "Start", () -> {
             if (!requestAvailable(request)) return;
             if (!hasStartPage.getAsBoolean()) {
@@ -340,35 +398,38 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
 
     private void choosePage(LinearLayout form, AccessRequest request) {
         var chooser = setupForm("Open an HTTPS page in this browser");
-        var actions = new LinearLayout(activity);
-        actions.addView(button("Cancel", this::dismissSetup));
-        actions.addView(button("Continue setup", () -> {
+        var actions = look.role(new LinearLayout(activity), Role.ROW);
+        actions.addView(look.role(button("Cancel", this::dismissSetup), Role.OUTLINE));
+        actions.addView(look.role(button("Continue setup", () -> {
             if (pageSelection != chooser || !visibleAndUnlocked() || !requestAvailable(request)) return;
             if (!hasStartPage.getAsBoolean()) return;
             clearPageSelection();
             form.setVisibility(VISIBLE);
-        }));
+            changed();
+        }), Role.PRIMARY));
         chooser.addView(actions);
         // The retained draft carries no consent. The owner must return and tap Start.
         pageSelection = chooser;
         form.setVisibility(GONE);
-        controls.setVisibility(GONE);
+        showLaunch(false);
         addView(chooser);
+        if (v12) look.apply(chooser, true);
+        changed();
     }
 
     private void clearPageSelection() {
         if (pageSelection == null) return;
         removeView(pageSelection);
         pageSelection = null;
-        controls.setVisibility(VISIBLE);
+        showLaunch(true);
     }
 
     private LinearLayout setupForm(String title) {
-        var form = new LinearLayout(activity);
+        var form = look.role(new LinearLayout(activity), Role.FORM);
         form.setOrientation(VERTICAL);
         int padding = Math.round(16 * getResources().getDisplayMetrics().density);
         form.setPadding(padding, padding, padding, padding);
-        var heading = new TextView(activity);
+        var heading = look.role(new TextView(activity), Role.HEADING);
         heading.setText(title);
         heading.setTextSize(18);
         form.addView(heading);
@@ -376,15 +437,17 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     private void showSetup(LinearLayout form, String cancel, String confirm, Runnable onConfirm) {
-        var actions = new LinearLayout(activity);
-        actions.addView(button(cancel, this::dismissSetup));
-        actions.addView(button(confirm, () -> {
+        var actions = look.role(new LinearLayout(activity), Role.ROW);
+        actions.addView(look.role(button(cancel, this::dismissSetup), Role.OUTLINE));
+        actions.addView(look.role(button(confirm, () -> {
             if (setup == form && form.isShown() && visibleAndUnlocked()) onConfirm.run();
-        }));
+        }), Role.PRIMARY));
         form.addView(actions);
         // A confirmation is only accepted in the visible, unlocked browser's window.
         setup = form;
         addView(form);
+        if (v12) look.apply(form, true);
+        changed();
     }
 
     private void dismissSetup() {
@@ -394,7 +457,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         clearPageSelection();
         var form = setup;
         setup = null;
+        setupNotice = null;
         if (form != null) removeView(form);
+        changed();
     }
 
     @Override public void prepare(Setup selection) { setState("Starting session…", false, false, true); }
@@ -417,12 +482,15 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
 
     @Override public void attach(Attach line) {
         share.removeAllViews();
-        if (line == null) return;
-        var text = new TextView(activity);
+        if (line == null) {
+            changed();
+            return;
+        }
+        var text = look.role(new TextView(activity), Role.BODY);
         text.setText(line.line());
         share.addView(text);
-        var buttons = new LinearLayout(activity);
-        buttons.addView(button("Open Claude", () -> {
+        var buttons = look.role(new LinearLayout(activity), Role.ROW);
+        buttons.addView(look.role(button("Open Claude", () -> {
             if (!host.mayShare(line)) return;
             try {
                 var link = new Intent(Intent.ACTION_VIEW, Uri.parse(line.claudeLink().toASCIIString()))
@@ -433,8 +501,8 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             } catch (ActivityNotFoundException unavailable) {
                 status.setText("Claude could not be opened. Copy the line to paste it into a chat.");
             }
-        }));
-        buttons.addView(button("Copy", () -> {
+        }), Role.TONAL));
+        buttons.addView(look.role(button("Copy", () -> {
             if (!host.mayShare(line)) return;
             var clipboard = activity.getSystemService(ClipboardManager.class);
             if (clipboard == null) return;
@@ -443,8 +511,10 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
             clip.getDescription().setExtras(extras);
             clipboard.setPrimaryClip(clip);
-        }));
+        }), Role.OUTLINE));
         share.addView(buttons);
+        if (v12) look.apply(share, true);
+        changed();
     }
 
     @Override public void attachApproval(boolean approved) {
@@ -485,11 +555,51 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     private void setState(String text, boolean launch, boolean canResume, boolean canStop) {
+        if (v12 && launch && !text.isEmpty()) {
+            // A32: in the v12 look nothing stays on screen at rest, so an ended or failed session is a toast.
+            if (foregroundForPicker()) Toast.makeText(activity, text, Toast.LENGTH_SHORT).show();
+            text = "";
+        }
         status.setText(text);
         status.setVisibility(text.isEmpty() ? GONE : VISIBLE);
-        controls.setVisibility(launch ? VISIBLE : GONE);
+        showLaunch(launch);
         resume.setVisibility(canResume ? VISIBLE : GONE);
         stop.setVisibility(canStop ? VISIBLE : GONE);
+        changed();
+    }
+
+    private void showLaunch(boolean shown) {
+        launchShown = shown;
+        controls.setVisibility(shown && !v12 ? VISIBLE : GONE);
+    }
+
+    /** A32: keeps the v12 sheet in step with what the pane holds and tells the Activity when launch changes. */
+    private void changed() {
+        boolean holds = v12 && holdsContent();
+        if (holds != raised) {
+            raised = holds;
+            look.surface(this, holds);
+        }
+        boolean available = launchAvailable();
+        if (available == launchReported) return;
+        launchReported = available;
+        if (launchChanged != null) launchChanged.run();
+    }
+
+    private boolean holdsContent() {
+        for (int index = 0; index < getChildCount(); index++) {
+            if (shows(getChildAt(index))) return true;
+        }
+        return false;
+    }
+
+    private static boolean shows(View view) {
+        if (view.getVisibility() != VISIBLE) return false;
+        if (!(view instanceof android.view.ViewGroup group)) return true;
+        for (int index = 0; index < group.getChildCount(); index++) {
+            if (shows(group.getChildAt(index))) return true;
+        }
+        return false;
     }
 
     private Button button(String title, Runnable click) {
