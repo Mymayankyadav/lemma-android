@@ -305,7 +305,7 @@ export function expectedRows(doc, jobs) {
       const key = `${entry.id}|${job.device}|${job.mode}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      rows.push(row(entry, job.device, job.mode, {status: 'unreached', kind: 'not-run',
+      rows.push(row(entry, job.device, job.mode, {status: 'unreached', kind: 'not-run', job: job.name,
         reason: `the ${job.name} job left no result for it (the job failed, was cancelled or ran out of time)`}));
     }
   }
@@ -350,24 +350,37 @@ export function summarise(rows) {
   };
 }
 
+/**
+ * The screens an earlier attempt of a job reached (its screens.json, WALK_DONE), as `id|mode`: a second attempt leaves
+ * them out. A screen it reached but stopped looking inside (`explored: false`) is walked again, and so is a capture of
+ * something no entry names (it is found again from its screen).
+ */
+export function walkedBefore(done) {
+  return new Set((done?.screens ?? []).filter(item => item.status === 'reached' && !item.discovered && item.explored !== false)
+    .map(item => `${item.id}|${item.mode}`));
+}
+
 /** Merge the jobs' screens.json files: the rows they wrote, and a not-run row for each capture none of them wrote. */
 export function merge(doc, jobs, results) {
   const rows = new Map(expectedRows(doc, jobs).map(item => [`${item.id}|${item.device}|${item.mode}`, item]));
-  const extra = [];
+  const extra = new Map();
   const routes = new Set();
   const meta = [];
   for (const result of results) {
     meta.push({part: result.part, device: result.device, mode: result.mode, web: result.web ?? null, kit: result.kit ?? null,
       startedAt: result.startedAt, finishedAt: result.finishedAt, file: result.file});
     for (const route of result.routes ?? []) routes.add(route);
-    for (const item of result.screens ?? []) {
+    for (const found of result.screens ?? []) {
+      // `source`: the screens.json the row came from; its png and xml are in that file's folder.
+      const item = result.file && !found.source ? {...found, source: result.file} : found;
       const key = `${item.id}|${item.device}|${item.mode}`;
-      if (item.discovered) extra.push(item);
-      // A reached capture wins over another job's unreached one (the same screen in two parts).
-      else if (!rows.has(key) || rows.get(key).status !== 'reached') rows.set(key, item);
+      const into = item.discovered ? extra : rows;
+      // A reached capture wins over another job's or attempt's unreached one (the same screen in two parts, or a
+      // screen walked again after the emulator was gone).
+      if (!into.has(key) || into.get(key).status !== 'reached') into.set(key, item);
     }
   }
-  const all = [...rows.values(), ...extra];
+  const all = [...rows.values(), ...extra.values()];
   const appRoutes = doc.routes ?? [];
   // Only a job that walked every web screen (the web part, or all screens, with no filter) shows which routes the walk
   // reaches; a browser or native part alone reaches none of them.
@@ -404,16 +417,28 @@ export function summaryMarkdown(merged, {title = 'Phone walk screens', findingRo
   } else if (merged.routes) {
     lines.push('App.tsx routes: not counted, as no job of this run walked the web screens in full.', '');
   }
+  // A job that failed, was cancelled or ran out of time before writing its screens leaves them not-run: each such job
+  // once here, with its count, and by job in the table.
+  const silent = new Map();
+  for (const entry of merged.screens.filter(item => item.kind === 'not-run' && item.job)) {
+    silent.set(entry.job, (silent.get(entry.job) ?? 0) + 1);
+  }
+  if (silent.size) {
+    lines.push(`Captures their job left no result for (it failed, was cancelled or ran out of time first): ` +
+      `${[...silent].map(([job, count]) => `${job} ${count}`).join(', ')}.`, '');
+  }
   const byId = new Map();
   for (const item of merged.screens.filter(entry => entry.status !== 'reached' && !entry.discovered)) {
-    const group = byId.get(item.id) ?? {item, where: [], reasons: new Set()};
+    const group = byId.get(item.id) ?? {item, where: [], reasons: new Set(), silent: []};
     group.where.push(`${item.device} ${item.mode}`);
-    group.reasons.add(`${item.kind}: ${item.reason}`);
+    if (item.kind === 'not-run' && item.job) group.silent.push(item.job);
+    else group.reasons.add(`${item.kind}: ${item.reason}`);
     byId.set(item.id, group);
   }
   lines.push(`### Unreached screens (${byId.size})`, '', '| Screen | Frame | Where | Why |', '| --- | --- | --- | --- |');
-  for (const {item, where, reasons} of byId.values()) {
-    lines.push(`| ${cell(`${item.id}: ${item.name}`)} | ${cell(item.family ?? '')} | ${cell(where.join(', '))} | ${cell([...reasons].join('; '))} |`);
+  for (const {item, where, reasons, silent: jobs} of byId.values()) {
+    const why = [...reasons, ...(jobs.length ? [`not-run: no result from the ${jobs.join(', ')} job${jobs.length > 1 ? 's' : ''}`] : [])];
+    lines.push(`| ${cell(`${item.id}: ${item.name}`)} | ${cell(item.family ?? '')} | ${cell(where.join(', '))} | ${cell(why.join('; '))} |`);
   }
   const rules = Object.entries(s.findings).sort((a, b) => b[1] - a[1]);
   lines.push('', `### Layout findings (${s.withFindings} captures with at least one)`, '');

@@ -105,7 +105,7 @@ Each entry has `id`, `build` ("canary"), `tasks`, `steps` and `expected` in plai
 | `download` | Opens the download, taps Save in Download file?, then wants the file in `/sdcard/Download` or a saved notice, and the server to have sent the whole file |
 | `peek` | Opens the mini browser with `LemmaLife.browserPeek` (as the Lemma bar does) and checks `ui`; `back` presses Back once and checks the activity in front and the dump |
 | `launcher` | Counts launcher entries, reads the Canary's shortcuts (`dumpsys shortcut`) and long-presses the icon in All apps |
-| `pane` | Compares the bottom of the browser's session pane with the top of the navigation bar |
+| `pane` | Compares the bottom of the browser's session pane with the top of the navigation bar; with the v12 look (A32), where the pane shows only during setup, it opens the setup from the Menu's Watch with Claude row and compares the setup sheet (`setup`: its buttons) |
 | `chrome` | Sets Beta testing in the app, lets the host copy it to the browser kit, opens a page and checks the chrome; `above` compares two views' tops |
 | `phone-data` | Calls `LemmaLife.phoneDataOpen`; if that does not open the screen, starts the Phone data shortcut's target |
 | `share` | Shares a dataset (above), taps `tapIfPresent` if it shows, and wants `resumed` in front and `ui` on screen. Before and after, it backs out and taps Discard changes on a left-over draft, so each share starts clean |
@@ -236,9 +236,13 @@ screen, device and mode with `id`, `name`, `area`, `device`, `mode`, `family`, `
 assets-v12, `v12/png/<mode>/<frame>.png`), `status` (`reached` or `unreached`), `kind` and `reason` when unreached,
 `how` (how it was reached, in words), `png` and `xml` (`screens/<mode>/<id>.png` and `.xml`; an unreached screen keeps
 a capture of where the walk stopped), `shot` (`ok`, `blank`, `secure`, `unread`), `route` (an app screen's route),
-`findings`, `notes` and `seconds`. A capture of something no entry names has `discovered: true`. `summary` gives the
-counts (reached, unreached by kind, with a frame, without, discovered, blank, findings), and `routes` the App.tsx
-routes the run reached and any it did not.
+`findings`, `notes` and `seconds`. A capture of something no entry names has `discovered` (the id of the screen it
+was found on). A reached screen with `explored: false` was cut short while the walk looked inside it (its menus, rows
+or tabs), so a second attempt walks it again. `summary` gives the counts (reached, unreached by kind, with a frame,
+without, discovered, blank, findings), and `routes` the App.tsx routes the run reached and any it did not (only when a
+job walked every web screen). In the report's merged `screens.json` each row also has `source`, the job's
+`screens.json` it came from (its `png` and `xml` are in that folder of the job's artifact); a reached capture wins over
+an unreached one of the same screen, device and mode.
 
 Findings are the layout problems a capture shows, grouped by rule with examples. On the app's page
 (`web-helpers.js`, `measure()`): `target-44`, `unnamed-control`, `cut-off`, `overlap`, `text-12`, `maths-16`,

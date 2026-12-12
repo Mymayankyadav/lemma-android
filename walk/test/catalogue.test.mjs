@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {catalogueProblems, entryProblems, expectedRows, merge, plan, routeRegex, row, select, staticRow, summarise,
-  summaryMarkdown, uncoveredRoutes} from '../screens/catalogue.mjs';
+  summaryMarkdown, uncoveredRoutes, walkedBefore} from '../screens/catalogue.mjs';
 
 const doc = JSON.parse(readFileSync(new URL('../screens.json', import.meta.url), 'utf8'));
 const web = {id: 'a-screen', area: 'web', name: 'A screen', open: {route: '/review'}};
@@ -119,7 +119,8 @@ test('merge counts reached and unreached captures, with and without a frame, and
   const md = summaryMarkdown(merged);
   assert.match(md, /\| Reached \| 1 \| 0 \| 1 \|/);
   assert.match(md, /\| Unreached \| 0 \| 2 \| 2 \|/);
-  assert.match(md, /review: Review .*not-run/);
+  assert.match(md, /review: Review .*not-run: no result from the web phone day job/);
+  assert.match(md, /Captures their job left no result for \(it failed, was cancelled or ran out of time first\): web phone day 1\./);
   assert.match(md, /gone: Gone .*no-screen: not in the app yet/);
   assert.match(md, /\| target-44 \| 1 \|/);
   assert.match(md, /App.tsx routes reached: all but \/review/);
@@ -140,6 +141,37 @@ test('App.tsx routes are only counted when a job walked the web screens in full'
   const walked = merge(small, plan({scope: 'web', devices: 'phone', modes: 'day'}),
     [{part: 'web', device: 'phone', mode: 'day', filter: '', routes: ['/'], screens: [reached]}]);
   assert.deepEqual(walked.routes.appRoutesNotReached, ['/review']);
+});
+
+test('a second attempt keeps what the first reached, walks again what it cut short, and the report says where rows are', () => {
+  const small = {routes: ['/'], screens: [
+    {id: 'menu', area: 'browser', name: 'Menu', open: {view: '{origin}/article.html'}, discover: 'menu'},
+    {id: 'page', area: 'browser', name: 'Page', open: {view: '{origin}/article.html'}},
+    {id: 'other', area: 'browser', name: 'Other', open: {view: '{origin}/index.html'}},
+  ]};
+  const [menu, page, other] = small.screens;
+  const first = {part: 'browser', device: 'phone', mode: 'day', file: 'index-a/phone-walk-1/screens.json', screens: [
+    row(menu, 'phone', 'day', {status: 'reached', explored: false}),
+    {...row(menu, 'phone', 'day', {status: 'unreached', kind: 'device', reason: 'gone'}), id: 'menu--settings', discovered: 'menu'},
+    row(page, 'phone', 'day', {status: 'reached'}),
+    row(other, 'phone', 'day', {status: 'unreached', kind: 'device', reason: 'gone'}),
+  ]};
+  assert.deepEqual([...walkedBefore(first)], ['page|day']);
+  assert.equal(walkedBefore(null).size, 0);
+  const second = {part: 'browser', device: 'phone', mode: 'day', file: 'index-a/phone-walk-2/screens.json', screens: [
+    row(menu, 'phone', 'day', {status: 'reached'}),
+    {...row(menu, 'phone', 'day', {status: 'reached'}), id: 'menu--settings', discovered: 'menu'},
+    row(other, 'phone', 'day', {status: 'reached'}),
+  ]};
+  const merged = merge(small, plan({scope: 'browser', devices: 'phone', modes: 'day'}), [first, second]);
+  assert.equal(merged.screens.filter(item => item.id === 'menu--settings').length, 1, 'one row per capture');
+  assert.equal(merged.summary.discovered, 1);
+  assert.equal(merged.summary.discoveredReached, 1);
+  assert.equal(merged.summary.reached, 3);
+  const source = id => merged.screens.find(item => item.id === id).source;
+  assert.equal(source('page'), 'index-a/phone-walk-1/screens.json');
+  assert.equal(source('other'), 'index-a/phone-walk-2/screens.json');
+  assert.equal(source('menu--settings'), 'index-a/phone-walk-2/screens.json');
 });
 
 test('a reached capture wins over an unreached one of the same screen from another job', () => {

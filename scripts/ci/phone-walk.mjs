@@ -31,7 +31,8 @@ import {execFileSync} from 'node:child_process';
 import {existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
-import {catalogueProblems, merge, plan, row, select, staticRow, summaryMarkdown, uncoveredRoutes} from '../../walk/screens/catalogue.mjs';
+import {catalogueProblems, merge, plan, row, select, staticRow, summaryMarkdown, uncoveredRoutes, walkedBefore}
+  from '../../walk/screens/catalogue.mjs';
 import {runScreens} from '../../walk/screens/pass.mjs';
 
 const walkDir = new URL('../../walk/', import.meta.url);
@@ -1118,13 +1119,55 @@ await checkStep('fixture-origin', async (entry, check) => {
   return {pass: false, actual: `neither address reached the fixture server: ${tried.join(' | ')}`};
 });
 
+/**
+ * Open the browser's Menu and tap the row named `name` (exactly), expanding the Menu and scrolling it to find the row;
+ * returns a note, or '' when the Menu has no such row (the Menu is closed again).
+ */
+async function menuRow(name) {
+  const menu = findId(nodes(dump()), 'browser_menu') ?? findLabel(dump(), 'Menu');
+  if (!menu) return '';
+  tapBox(menu.box);
+  await delay(1_500);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const xml = dump();
+    const row = nodes(xml).find(node => label(node) === name);
+    if (row) {
+      tapBox(row.box);
+      return `Menu › ${name}`;
+    }
+    const expand = attempt === 0 ? findLabel(xml, 'Expand menu') : undefined;
+    if (expand) tapBox(expand.box);
+    else {
+      const {width, height} = screen();
+      sh('input', 'swipe', String(Math.round(width / 2)), String(Math.round(height * 0.8)), String(Math.round(width / 2)),
+        String(Math.round(height * 0.45)), '400');
+    }
+    await delay(1_200);
+  }
+  key(4);
+  await delay(800);
+  return '';
+}
+
 await checkStep('ab50-pane-above-gesture-bar', async (entry, check) => {
   openInBrowser(check.url);
   await delay(8_000);
-  const xml = await shot('browser-session-pane', 'the browser\'s session pane and the gesture bar');
+  let xml = await shot('browser-session-pane', 'the browser\'s session pane and the gesture bar');
+  const paneOf = list => list.filter(node => node.package === pkg && (check.pane.some(text => label(node).startsWith(text)) ||
+    (check.setup ?? []).includes(label(node)) || /^Notifications are/.test(label(node))));
+  let pane = paneOf(nodes(xml));
+  let setup = '';
+  if (!pane.length) {
+    // A32: with the v12 look the pane takes no space at rest and shows as a sheet during setup, which the Menu's
+    // "Watch with Claude" row opens; the setup sheet is measured, then cancelled.
+    setup = await menuRow(check.pane[0]);
+    if (setup) {
+      await delay(2_500);
+      xml = await shot('browser-session-setup', `the session pane's setup sheet (${setup}) and the gesture bar`);
+      pane = paneOf(nodes(xml));
+    }
+  }
   const all = nodes(xml);
-  const pane = all.filter(node => node.package === pkg &&
-    (check.pane.some(text => label(node).startsWith(text)) || /^Notifications are/.test(label(node))));
   const navNode = all.find(node => node['resource-id'] === 'android:id/navigationBarBackground');
   let navTop = navNode?.box[1];
   if (navTop === undefined) {
@@ -1132,11 +1175,21 @@ await checkStep('ab50-pane-above-gesture-bar', async (entry, check) => {
       .map(match => Number(match[2]));
     navTop = frames.length ? Math.min(...frames) : undefined;
   }
-  if (!pane.length) return {pass: false, actual: `no session pane on screen (${check.pane.join(', ')}); ${uiSummary(xml)}`};
-  if (navTop === undefined) return {pass: false, actual: 'could not find the navigation bar\'s bounds'};
+  if (setup) {
+    const cancel = nodes(dump()).find(node => label(node) === 'Cancel');
+    if (cancel) tapBox(cancel.box);
+    else key(4);
+    await delay(1_000);
+  }
+  const how = setup ? `no pane at rest (the v12 look); measured the setup sheet after ${setup}; ` : '';
+  if (!pane.length) {
+    return {pass: false, actual: `${how}no session pane on screen (${check.pane.join(', ')})` +
+      `${setup ? '' : ', and no Menu row to open its setup'}; ${uiSummary(xml)}`};
+  }
+  if (navTop === undefined) return {pass: false, actual: `${how}could not find the navigation bar's bounds`};
   const bottom = Math.max(...pane.map(node => node.box[3]));
   return {pass: bottom <= navTop,
-    actual: `the pane's lowest control ends at y=${bottom}; the navigation bar starts at y=${navTop} ` +
+    actual: `${how}the pane's lowest control ends at y=${bottom}; the navigation bar starts at y=${navTop} ` +
       `(${pane.map(node => `"${label(node).slice(0, 30)}" ${node.bounds}`).join(', ')})`};
 });
 
@@ -1653,8 +1706,7 @@ try {
 } catch (error) {
   console.log(`WALK_DONE could not be read: ${error.message}`);
 }
-const reachedBefore = new Set((done?.screens ?? []).filter(item => item.status === 'reached' && !item.discovered)
-  .map(item => `${item.id}|${item.mode}`));
+const reachedBefore = walkedBefore(done);
 let screenRows = [];
 
 /** This job's screens.json: every screen it walked (and listed), with how it was reached, its files and its frame. */

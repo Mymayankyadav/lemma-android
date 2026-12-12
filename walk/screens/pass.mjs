@@ -662,8 +662,21 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
       }
       case 'menu':
         return openMenu(value);
-      case 'agent':
-        return openMenu(value === 'watch' ? 'Watch with Claude' : 'Let Claude drive');
+      case 'agent': {
+        const name = value === 'watch' ? 'Watch with Claude' : 'Let Claude drive';
+        try {
+          return await openMenu(name);
+        } catch (error) {
+          // Before A32 the Menu has no such row and the session pane's own buttons open the setup.
+          w.key(4);
+          await delay(1_000);
+          const button = w.nodes(w.dump()).find(node => w.label(node) === name && node.clickable === 'true');
+          if (!button) throw new Error(`${short(error)}; and no "${name}" button in the session pane`);
+          w.tapBox(button.box);
+          await delay(2_000);
+          return `no "${name}" row in the Menu, so the session pane's button`;
+        }
+      }
       case 'session':
         return value === 'fake' ? nativeCall('setSession', fakeSessionArgs()) : nativeCall('clearSession');
       case 'call':
@@ -801,6 +814,9 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
     return notes.filter(Boolean).join('; ');
   }
 
+  /** Why a screen or a capture failed: its own kind, else the walk's stop (the emulator gone, out of time), else failed. */
+  const failKind = error => error?.kind ?? (w.stopReason() || 'failed');
+
   // --- crawl and discovery -----------------------------------------------------------------------------------------
   const discoveredRow = (parent, name, fields) => row({id: name, name: `${parent.name}: ${fields.how}`, area: parent.area},
     device, mode, {discovered: parent.id, ...fields});
@@ -816,7 +832,7 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
       shot: async ({screen: name, steps, note}) => {
         rows.push(discoveredRow(item, name, {status: 'reached', how: steps, note, ...(await capture(name, item))}));
       },
-      unreached: async (name, steps, reason) => rows.push(discoveredRow(item, name, {status: 'unreached', kind: 'failed', how: steps, reason})),
+      unreached: async (name, steps, reason) => rows.push(discoveredRow(item, name, {status: 'unreached', kind: failKind(), how: steps, reason})),
       escape: async () => w.key(111),
       back: async () => w.key(4),
       wait: ms => delay(ms),
@@ -852,7 +868,7 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
         await delay(pressed === 'picker' ? 1_800 : 1_300);
         rows.push(discoveredRow(item, name, {status: 'reached', how, ...(await capture(name, item))}));
       } catch (error) {
-        rows.push(discoveredRow(item, name, {status: 'unreached', kind: 'failed', how, reason: short(error)}));
+        rows.push(discoveredRow(item, name, {status: 'unreached', kind: failKind(error), how, reason: short(error)}));
       } finally {
         if (!mainInFront()) w.key(4);
         await delay(600);
@@ -902,7 +918,7 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
         }
         rows.push(discoveredRow(item, name, {status: 'reached', how, ...(await capture(name, item))}));
       } catch (error) {
-        rows.push(discoveredRow(item, name, {status: 'unreached', kind: 'failed', how, reason: short(error)}));
+        rows.push(discoveredRow(item, name, {status: 'unreached', kind: failKind(error), how, reason: short(error)}));
       }
       if (/private/i.test(label)) {
         w.openInBrowser(`${w.fixture.origin}/index.html?walk=leave-private`, {clear: true});
@@ -946,8 +962,11 @@ export async function runScreens(w, {doc, entries, device, mode, out, onRow = ()
       } catch (error) {
         notes.push(`crawl: ${short(error)}`);
       }
+      // Stopped while looking inside (the emulator gone, the job out of time): another attempt (WALK_DONE) walks the
+      // screen again for what it did not look at.
+      if ((item.crawl || item.tabs || item.discover) && w.stopReason()) result.explored = false;
     } catch (error) {
-      Object.assign(result, {status: 'unreached', kind: error.kind ?? 'failed', reason: short(error)});
+      Object.assign(result, {status: 'unreached', kind: failKind(error), reason: short(error)});
       try {
         Object.assign(result, await capture(item.id, item), {shows: 'where the walk stopped'});
       } catch (shotError) {

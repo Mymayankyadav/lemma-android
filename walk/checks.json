@@ -212,9 +212,9 @@
       "id": "ab50-pane-above-gesture-bar",
       "build": "canary",
       "tasks": ["AB50"],
-      "steps": "Open the browser on {origin}/article.html and compare the session pane (Watch with Claude, Let Claude drive) with the navigation bar.",
+      "steps": "Open the browser on {origin}/article.html and compare the session pane (Watch with Claude, Let Claude drive) with the navigation bar. With the v12 look (A32) the pane takes no space at rest, so open its setup from the Menu's Watch with Claude row, compare the setup sheet, then cancel it.",
       "expected": "The session pane ends at or above the top of the gesture (navigation) bar.",
-      "check": {"kind": "pane", "url": "{origin}/article.html", "pane": ["Watch with Claude", "Let Claude drive"]}
+      "check": {"kind": "pane", "url": "{origin}/article.html", "pane": ["Watch with Claude", "Let Claude drive"], "setup": ["Cancel", "Start"]}
     },
     {
       "id": "a28-a30-v12-chrome-on",
