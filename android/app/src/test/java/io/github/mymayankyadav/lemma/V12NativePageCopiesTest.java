@@ -36,4 +36,13 @@ public final class V12NativePageCopiesTest {
         assertEquals(V12Look.HOST_PREFERENCES, V12NativePage.PREFERENCES);
         assertEquals(V12Look.HOST_KEY, V12NativePage.KEY);
     }
+
+    /** The walk (run 49042652271) found the IMSc login's two fields unnamed in the UI dump: the label was a separate view. */
+    @Test public void aFieldIsNamedByItsLabelAndItsHint() throws IOException {
+        String source = String.join("\n", Files.readAllLines(checkout.resolve(APP)));
+        String field = source.substring(source.indexOf("public EditText field("));
+        field = field.substring(0, field.indexOf("return field;"));
+        org.junit.Assert.assertTrue(field.contains("name.setLabelFor(field.getId())"));
+        org.junit.Assert.assertTrue(field.contains("field.setHint(label)"));
+    }
 }
