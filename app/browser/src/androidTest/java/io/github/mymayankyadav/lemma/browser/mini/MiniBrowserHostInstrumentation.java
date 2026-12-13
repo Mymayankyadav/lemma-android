@@ -476,6 +476,10 @@ public final class MiniBrowserHostInstrumentation {
     private static void require(boolean condition, String message) { if (!condition) throw new AssertionError(message); }
 
     public static final class FixtureActivity extends Activity {
+        /** Start with the mini membership that the last fixture kept, as a relaunch does (lemma-android #58). */
+        static final String RESTORE_MEMBERSHIP = "io.github.mymayankyadav.lemma.browser.test.RESTORE_MEMBERSHIP";
+        /** Keep this fixture's mini membership for the next launch. */
+        static final String KEEP_MEMBERSHIP = "io.github.mymayankyadav.lemma.browser.test.KEEP_MEMBERSHIP";
         private Resources flagged;
         FrameLayout content;
         WebView web;
@@ -500,7 +504,9 @@ public final class MiniBrowserHostInstrumentation {
         @Override
         public void onCreate(Bundle saved) {
             super.onCreate(saved);
-            getSharedPreferences(MiniBrowserLayer.SETTINGS, MODE_PRIVATE).edit().clear().apply();
+            if (!getIntent().getBooleanExtra(RESTORE_MEMBERSHIP, false)) {
+                getSharedPreferences(MiniBrowserLayer.SETTINGS, MODE_PRIVATE).edit().clear().apply();
+            }
             getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             content = new FrameLayout(this);
             web = new WebView(this);
@@ -553,7 +559,9 @@ public final class MiniBrowserHostInstrumentation {
             if (layer != null) layer.close();
             content.removeView(web);
             web.destroy();
-            getSharedPreferences(MiniBrowserLayer.SETTINGS, MODE_PRIVATE).edit().clear().apply();
+            if (!getIntent().getBooleanExtra(KEEP_MEMBERSHIP, false)) {
+                getSharedPreferences(MiniBrowserLayer.SETTINGS, MODE_PRIVATE).edit().clear().apply();
+            }
             super.onDestroy();
         }
     }

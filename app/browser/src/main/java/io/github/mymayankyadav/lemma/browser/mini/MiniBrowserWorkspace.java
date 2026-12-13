@@ -48,6 +48,8 @@ final class MiniBrowserWorkspace extends ViewGroup {
         this.listener = listener;
         setClipChildren(true);
         overlay = new CaptureSafeFrame();
+        // Laid out but not drawn until a snapshot shows a window or bubble (lemma-android #58).
+        overlay.setVisibility(INVISIBLE);
         options = new ImageButton(activity);
         options.setImageResource(android.R.drawable.ic_menu_more);
         options.setContentDescription(activity.getText(R.string.mini_host_options));
@@ -78,7 +80,8 @@ final class MiniBrowserWorkspace extends ViewGroup {
         snapshot = next;
         obscured = covered;
         pictureInPicture = pip;
-        overlay.setVisibility(covered ? INVISIBLE : VISIBLE);
+        // INVISIBLE, not GONE: the kit still needs its size to place a window or bubble when one opens.
+        overlay.setVisibility(MiniBrowserHostLayout.showsNativeLayer(next, covered, pip) ? VISIBLE : INVISIBLE);
         webView.setVisibility(pip ? INVISIBLE : VISIBLE);
         if (changed) requestLayout();
     }

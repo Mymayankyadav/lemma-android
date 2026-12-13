@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -21,6 +22,8 @@ import java.util.TreeMap;
 
 public final class ScreenTimeSettingsActivity extends Activity {
     private static final String OWNER = "owner";
+    private static final String DISCLOSURE = "When you turn on Screen time, Lemma syncs daily minutes by app category "
+        + "and separate totals for any apps you choose. Pending daily totals stay on this phone until they sync.";
     private record App(String id, String label) {}
 
     private UsageHost host;
@@ -30,6 +33,14 @@ public final class ScreenTimeSettingsActivity extends Activity {
     private Button toggle;
     private Button permission;
     private Button choose;
+    /** VP09: the v12 page (lemma-control assets-v12 frames native-screen-time*); null with the v12 look off. */
+    private V12NativePage page;
+    private V12NativePage.Notice notice;
+    private V12NativePage.Row accessRow;
+    private V12NativePage.Row turnOff;
+    private TextView chosen;
+    private View off;
+    private View[] on;
 
     public static Intent forOwner(Activity activity, String owner) {
         return new Intent(activity, ScreenTimeSettingsActivity.class).putExtra(OWNER, owner);
@@ -43,13 +54,17 @@ public final class ScreenTimeSettingsActivity extends Activity {
             owner = state == null ? getIntent().getStringExtra(OWNER) : state.getString(OWNER);
             if (owner != null && !owner.isEmpty()) settings = new UsageSettings(this, owner);
         }
+        if (V12NativePage.enabled(this)) showV12();
+        else show();
+    }
+
+    private void show() {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         int padding = (int) (24 * getResources().getDisplayMetrics().density);
         content.setPadding(padding, padding, padding, padding);
         TextView disclosure = new TextView(this);
-        disclosure.setText("When you turn on Screen time, Lemma syncs daily minutes by app category "
-            + "and separate totals for any apps you choose. Pending daily totals stay on this phone until they sync.");
+        disclosure.setText(DISCLOSURE);
         content.addView(disclosure);
         status = new TextView(this);
         content.addView(status);
@@ -61,6 +76,40 @@ public final class ScreenTimeSettingsActivity extends Activity {
         setContentView(scroll);
     }
 
+    /** The same controls on the v12 page: Screen time off (native-screen-time) and on (native-screen-time-enabled). */
+    private void showV12() {
+        page = new V12NativePage(this);
+        page.kicker("Phone data");
+        notice = page.notice(page.body, V12NativePage.Glyph.CLOCK, V12NativePage.Tone.NEUTRAL, "", "");
+        permission = notice.action(page.secondary("Open Android Usage Access", null, this::askForAccess));
+        status = page.status(page.body);
+
+        LinearLayout setUp = page.card(page.section("Set up Usage Access"));
+        page.paragraph(setUp, DISCLOSURE);
+        toggle = page.start(setUp, page.primary("Turn Screen time on", V12NativePage.Glyph.SHIELD, this::toggle));
+        off = section(setUp);
+
+        LinearLayout apps = page.card(page.section("Show individual apps"));
+        page.paragraph(apps, "Choose apps whose daily minutes sync separately from their category.");
+        choose = page.full(apps, page.primary("Choose apps", null, this::chooseApps));
+
+        LinearLayout totals = page.card(page.section("Daily totals"));
+        page.fact(totals, "Category totals", "All apps grouped by category");
+        chosen = page.fact(totals, "Shown separately", "");
+
+        LinearLayout connection = page.rows(page.section("Connection"));
+        accessRow = page.row(connection, V12NativePage.Glyph.CLOCK, false, "Android Usage Access",
+            "Allow or remove Lemma's access in Android settings", this::askForAccess);
+        turnOff = page.row(connection, V12NativePage.Glyph.CLOCK, false, "Turn Screen time off",
+            "Stop syncing daily minutes", this::toggle);
+        on = new View[] {section(apps), section(totals), section(connection)};
+        setContentView(page.scroll);
+    }
+
+    private static View section(View content) {
+        return (View) content.getParent().getParent();
+    }
+
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putString(OWNER, owner);
         super.onSaveInstanceState(state);
@@ -68,6 +117,10 @@ public final class ScreenTimeSettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if ((page != null) != V12NativePage.enabled(this)) {
+            recreate();
+            return;
+        }
         refresh();
     }
 
@@ -83,16 +136,44 @@ public final class ScreenTimeSettingsActivity extends Activity {
         boolean access = enabled && settings.access();
         if (enabled) settings.schedulePendingSync(this);
         toggle.setEnabled(signedIn && supported);
-        toggle.setText(enabled ? "Turn Screen time off" : "Turn Screen time on");
         permission.setEnabled(enabled);
         choose.setEnabled(enabled);
-        if (!signedIn) status.setText("Sign in to set up Screen time.");
-        else if (!supported) status.setText("Screen time requires Android 9 or later.");
-        else if (!enabled) status.setText("Screen time is off.");
-        else if (!access) status.setText("Allow Usage Access in Android settings.");
-        else if (scheduled) status.setText("Daily Screen time sync is scheduled.");
-        else status.setText("Daily Screen time sync could not be scheduled.");
+        String state;
+        if (!signedIn) state = "Sign in to set up Screen time.";
+        else if (!supported) state = "Screen time requires Android 9 or later.";
+        else if (!enabled) state = "Screen time is off.";
+        else if (!access) state = "Allow Usage Access in Android settings.";
+        else if (scheduled) state = "Daily Screen time sync is scheduled.";
+        else state = "Daily Screen time sync could not be scheduled.";
+        if (page != null) {
+            showState(signedIn && supported, enabled, access, scheduled, state);
+            return access;
+        }
+        toggle.setText(enabled ? "Turn Screen time off" : "Turn Screen time on");
+        status.setText(state);
         return access;
+    }
+
+    /** The v12 page for the same state: the notice says it; the controls follow the old buttons' rules. */
+    private void showState(boolean usable, boolean enabled, boolean access, boolean scheduled, String state) {
+        String title = state.substring(0, state.length() - 1);
+        if (!enabled) {
+            notice.set(V12NativePage.Tone.NEUTRAL, title, usable
+                ? "Daily category totals can sync once Android Usage Access is granted." : "");
+        } else if (!access) {
+            notice.set(V12NativePage.Tone.NEUTRAL, title, "Screen time is on. Lemma needs Usage Access to read daily minutes.");
+        } else {
+            notice.set(scheduled ? V12NativePage.Tone.SUCCESS : V12NativePage.Tone.NEUTRAL, "Screen time is on",
+                state);
+        }
+        permission.setVisibility(enabled && !access ? View.VISIBLE : View.GONE);
+        V12NativePage.say(status, "");
+        accessRow.setEnabled(enabled);
+        turnOff.setEnabled(usable);
+        int apps = enabled ? settings.apps().size() : 0;
+        chosen.setText(apps == 0 ? "None" : apps == 1 ? "1 app" : apps + " apps");
+        off.setVisibility(enabled ? View.GONE : View.VISIBLE);
+        for (View view : on) view.setVisibility(enabled ? View.VISIBLE : View.GONE);
     }
 
     private void toggle() {

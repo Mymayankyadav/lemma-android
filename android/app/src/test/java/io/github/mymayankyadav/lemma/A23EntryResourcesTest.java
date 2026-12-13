@@ -65,12 +65,15 @@ public final class A23EntryResourcesTest {
         String id = shortcut.getString("id");
         assertNull(named(xml(MAIN + SHORTCUTS), "shortcut", "shortcutId", id));
         Element entry = named(xml(CANARY + SHORTCUTS), "shortcut", "shortcutId", id);
-        assertEquals(BROWSER_ENABLED, android(entry, "enabled"));
+        // lemma-android #57: the shortcut service reads these with the system's resources, so they are literals.
+        // The search shortcut still follows the Canary's browser flag (LauncherShortcutLiteralsTest).
+        assertEquals("true", android(entry, "enabled"));
+        assertEquals(browserFlag(CANARY), android(entry, "enabled"));
         assertEquals(shortcut.getString("label"), canaryString(android(entry, "shortcutShortLabel")));
         assertEquals(1, entry.getElementsByTagName("intent").getLength());
         Element intent = (Element) entry.getElementsByTagName("intent").item(0);
         assertEquals(shortcut.getString("action"), android(intent, "action"));
-        assertEquals("io.github.mymayankyadav.lemma.canary", canaryString(android(intent, "targetPackage")));
+        assertEquals("io.github.mymayankyadav.lemma.canary", android(intent, "targetPackage"));
         assertEquals("io.github.mymayankyadav.lemma.MainActivity", android(intent, "targetClass"));
         assertEquals("", android(intent, "data"));
 

@@ -203,8 +203,9 @@ androidComponents {
                 def applicationId = canary ? 'io.github.mymayankyadav.lemma.canary' : 'io.github.mymayankyadav.lemma'
                 def label = canary ? 'Lemma Canary' : 'Lemma'
                 def stringValues = new XmlSlurper().parse(strings).string
-                def shortcutIntents = new XmlSlurper().parse(shortcuts)
-                    .declareNamespace(android: androidNamespace).shortcut.intent
+                def shortcutEntries = new XmlSlurper().parse(shortcuts)
+                    .declareNamespace(android: androidNamespace).shortcut
+                def shortcutIntents = shortcutEntries.intent
                 def mainLauncher = activity.'intent-filter'.find { filter ->
                     filter.action.any { it.'@android:name'.text() == 'android.intent.action.MAIN' } &&
                         filter.category.any { it.'@android:name'.text() == 'android.intent.category.LAUNCHER' }
@@ -309,8 +310,11 @@ androidComponents {
                     ? ['io.github.mymayankyadav.lemma.browser.BrowserActivity',
                        'io.github.mymayankyadav.lemma.lifedata.CanaryPhoneDataActivity']
                     : [])
+                // lemma-android #57: the shortcut service reads android:enabled and the intent with the system's
+                // resources, so both are literals (LauncherShortcutLiteralsTest).
+                assert shortcutEntries.every { it.'@android:enabled'.text() in ['true', 'false'] }
                 assert shortcutIntents.every { intent ->
-                    intent.'@android:targetPackage'.text() == (canary ? '@string/package_name' : applicationId) &&
+                    intent.'@android:targetPackage'.text() == applicationId &&
                         shortcutTargets.contains(intent.'@android:targetClass'.text())
                 }
                 assert callbacks.size() == 1

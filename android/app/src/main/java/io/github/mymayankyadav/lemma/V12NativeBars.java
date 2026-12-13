@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
@@ -102,21 +101,23 @@ final class V12NativeBars implements Application.ActivityLifecycleCallbacks {
         back.setBackground(new RippleDrawable(ColorStateList.valueOf((muted & 0x00FFFFFF) | 0x33000000), null, new ColorDrawable(0xFFFFFFFF)));
         back.setContentDescription(activity.getString(R.string.v12_back));
         back.setTooltipText(back.getContentDescription());
-        back.setOnClickListener(view -> activity.finish());
+        // VP09: Back goes through the screen's own back handling, so a screen showing a step (Health's access review,
+        // the IMSc login) returns to its first view, as the system Back does.
+        back.setOnClickListener(view -> goBack(activity));
         bar.addView(back, new LinearLayout.LayoutParams(px(48, density), px(48, density)));
 
         LinearLayout titles = new LinearLayout(activity);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setPadding(px(4, density), 0, 0, 0);
         TextView title = line(activity, screen.title, 17, text);
-        if (Build.VERSION.SDK_INT >= 28) {
-            title.setTypeface(Typeface.create(Typeface.DEFAULT, 600, false));
-            title.setAccessibilityHeading(true);
-        } else {
-            title.setTypeface(Typeface.DEFAULT_BOLD);
-        }
+        // VP09: Instrument Sans, as the frames draw the bar; the screen may retitle it (V12NativePage.barTitle).
+        title.setTypeface(V12NativePage.strongFont(activity));
+        title.setTag(V12NativePage.BAR_TITLE_TAG);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         titles.addView(title);
-        titles.addView(line(activity, screen.parent, 12, muted));
+        TextView parent = line(activity, screen.parent, 12, muted);
+        parent.setTypeface(V12NativePage.regularFont(activity));
+        titles.addView(parent);
         bar.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(56, density)));
 
@@ -131,6 +132,11 @@ final class V12NativeBars implements Application.ActivityLifecycleCallbacks {
         activity.setTitle(screen.title);
         lightBars(activity);
         root.requestApplyInsets();
+    }
+
+    @SuppressWarnings("deprecation") // The same path as the system Back on every Android version this app supports.
+    private static void goBack(Activity activity) {
+        activity.onBackPressed();
     }
 
     private static void unwrap(ViewGroup content, LinearLayout root) {

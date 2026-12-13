@@ -20,6 +20,11 @@ public final class HealthSettings {
         return new Intent(context, HealthSettingsActivity.class).putExtra(EXTRA_OWNER, owner);
     }
 
+    /** Whether the owner has turned Health on: this phone's setting, read without Health Connect (VP09 Phone data). */
+    public static boolean enabled(Context context, String owner) {
+        return owner != null && new HealthConsent(context, owner).enabled();
+    }
+
     /** Reads permission metadata from a worker. The owner must come from the native session. */
     public static Status status(Context context, String owner) throws IOException, InterruptedException {
         return status(new HealthConsent(context, owner), new HealthConnectSource(context));

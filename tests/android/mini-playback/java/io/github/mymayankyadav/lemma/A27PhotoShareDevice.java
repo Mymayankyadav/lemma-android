@@ -5,6 +5,7 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
@@ -12,17 +13,20 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.TextView;
-import androidx.core.content.FileProvider;
+import androidx.annotation.RequiresApi;
 import io.github.mymayankyadav.lemma.browser.A23BrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.BrowserActivity;
-import java.io.File;
-import java.io.FileOutputStream;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
-/** Exercise the real share Activity, then inspect the argument array at the actual reflective Kit call. */
+/**
+ * Exercise the real share Activity, then inspect the argument array at the actual reflective Kit call. The photo is a
+ * MediaStore picture, which records the read grant Ask Claude requires: a file in Lemma's own cache records none, so Ask
+ * Claude refused it with "This image could not be prepared." (lemma-android #59).
+ */
+@RequiresApi(Build.VERSION_CODES.Q)
 final class A27PhotoShareDevice {
     private static final String CAPTION = " A∩B  +  α\nsecond line ";
     private static final String SHELL = "org.lemma.browser.shell.ManualTabView";
@@ -38,11 +42,11 @@ final class A27PhotoShareDevice {
         require((kit != null) == requireDelivery, requireDelivery
             ? "Strict delivery requires a Kit with openCompanionHandoff(String, byte[])"
             : "The unavailable-preview fixture requires a Kit without the B41 entry");
-        var source = File.createTempFile("a27-preview-", ".png", context.getCacheDir());
+        Uri photo = null;
         BrowserActivity browser = null;
         AskClaudeShareActivity share = null;
         try {
-            writePhoto(source);
+            photo = GrantedImageFixture.insert(context, "image/png", GrantedImageFixture.encode(Bitmap.CompressFormat.PNG));
             // B41 requires an eligible HTTPS Personal page. Older Kits refuse before launching the browser.
             if (requireDelivery) {
                 Uri uri = Uri.parse(page);
@@ -53,7 +57,7 @@ final class A27PhotoShareDevice {
             }
             BrowserActivity full = browser;
             View shell = full == null ? null : awaitEligibleTab(test, full, shellType, page, pageTitle);
-            var uri = FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", source);
+            var uri = photo;
             var incoming = new Intent(Intent.ACTION_SEND).setClass(context, AskClaudeShareActivity.class)
                 .setType("image/png").putExtra(Intent.EXTRA_TEXT, CAPTION).putExtra(Intent.EXTRA_STREAM, uri)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -132,7 +136,7 @@ final class A27PhotoShareDevice {
                 if (full != null && !full.isDestroyed()) full.finish();
                 return null;
             });
-            source.delete();
+            GrantedImageFixture.delete(context, photo);
         }
     }
 
@@ -152,17 +156,6 @@ final class A27PhotoShareDevice {
     private static Method handoffMethod(Class<?> shellType) {
         try { return shellType.getMethod("openCompanionHandoff", String.class, byte[].class); }
         catch (NoSuchMethodException beforeB41) { return null; }
-    }
-
-    private static void writePhoto(File file) throws Exception {
-        Bitmap pixels = Bitmap.createBitmap(24, 15, Bitmap.Config.ARGB_8888);
-        try (var output = new FileOutputStream(file)) {
-            pixels.eraseColor(0xff187c52);
-            pixels.setPixel(4, 7, 0xffd33426);
-            require(pixels.compress(Bitmap.CompressFormat.PNG, 100, output), "Could not create test photo");
-        } finally {
-            pixels.recycle();
-        }
     }
 
     private static Object invoke(Method method, Object receiver, Object... arguments) {
