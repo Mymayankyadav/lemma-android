@@ -9,6 +9,7 @@ import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Snapshot
+import io.github.mymayankyadav.lemma.browser.session.V12DriveSpec
 import org.lemma.browser.agent.watch.WatchSession
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.PersonalAddressOverlay
@@ -21,6 +22,7 @@ import org.lemma.browser.shell.mini.MiniBrowserController
 import org.lemma.browser.shell.mini.MiniBrowserHost
 import org.lemma.browser.shell.mini.MiniBrowserSnapshot
 import org.lemma.browser.shell.mini.MiniBrowserView
+import org.lemma.browser.shell.mini.MiniHostRow
 import org.lemma.browser.shell.mini.MiniLinkResult
 import org.lemma.browser.shell.mini.MiniPlaybackState
 import org.lemma.browser.shell.mini.MiniState
@@ -78,6 +80,9 @@ internal class MiniBrowserKitAdapter private constructor(
         }
         override fun onMiniPictureInPictureChanged(inPictureInPicture: Boolean) = host.onPictureInPictureChanged(inPictureInPicture)
         override fun focusWorkspace() = host.focusWorkspace()
+        override fun miniMenuRows(tab: MiniPersonalTab<GeckoSession>) =
+            host.menuRows(tab.id).map { MiniHostRow(it.label(), it.enabled()) { it.run().run() } }
+        override fun onMiniMenuShown(shown: Boolean) = host.onMenuShown(shown)
         override fun presentationFor(tab: MiniPersonalTab<GeckoSession>) = presentation(tabs.page(tab.id))
         override fun playbackFor(tab: MiniPersonalTab<GeckoSession>) = playback(tabs.page(tab.id))
         override val askTutor: (() -> Unit)? get() = if (host.canFocusTutor()) host::focusTutor else null
@@ -116,6 +121,8 @@ internal class MiniBrowserKitAdapter private constructor(
     }
 
     override fun view() = kit
+
+    override fun v12PageColor(night: Boolean) = (if (night) V12DriveSpec.NIGHT else V12DriveSpec.DAY).page.toInt()
 
     override fun open(address: String, mode: Mode): String? {
         // The bridge accepts IDNA addresses; B39 requires an already canonical ASCII URI.
