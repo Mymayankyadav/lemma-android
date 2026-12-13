@@ -450,6 +450,8 @@ public final class V12NativePage {
         // One line from the input type itself: setSingleLine would drop a hidden-text type's masking.
         field.setInputType(inputType);
         field.setHintTextColor(tertiary);
+        // The label above is the field's TalkBack name; the hint names it too for tools that read only the field.
+        field.setHint(label);
         field.setMinHeight(dp(48));
         field.setPadding(dp(12), dp(11), dp(12), dp(11));
         field.setBackground(shape(card, control, dp(8)));
