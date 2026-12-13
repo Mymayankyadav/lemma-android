@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walk · Sign in</title>
+<style>body{font:18px/1.5 system-ui,sans-serif;margin:24px;max-width:28em;color:#141413;background:#faf9f5}
+.marker{font:600 14px monospace;color:#5e5d59}label{display:block;margin-top:1em}
+input{font:inherit;width:100%;padding:.5em;box-sizing:border-box}button{font:inherit;margin-top:1.2em;padding:.5em 1.2em}</style>
+</head>
+<body>
+<p class="marker">WALK-FORM-OK</p>
+<h1>Sign in to the fixture site</h1>
+<p>A fictional sign-in form. The server only reports which field names it received, never their values.</p>
+<form method="post" action="/echo" autocomplete="on">
+  <label for="username">Username</label>
+  <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password">
+  <label><input name="remember" type="checkbox" value="yes" style="width:auto"> Remember this device</label>
+  <button type="submit">Sign in</button>
+</form>
+<p><a href="/index.html">Back to the walk index</a></p>
+</body>
+</html>
