@@ -248,7 +248,9 @@ class SharedPersonalTabs(
 
         internal fun setRetainedForUndo(retained: Boolean) {
             mediaDelegate.setRetained(retained)
-            if (retained) (browser?.view as? GeckoView)?.session?.setActive(false)
+            // A34: a tab brought back by Undo must be drawn again. Leaving the session inactive showed a black page until
+            // the owner reloaded it.
+            (browser?.view as? GeckoView)?.session?.setActive(!retained)
         }
 
         internal fun suspend(state: GeckoSession.SessionState) {

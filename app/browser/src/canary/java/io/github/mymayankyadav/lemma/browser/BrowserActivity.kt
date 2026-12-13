@@ -37,6 +37,7 @@ import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPolicy
 import io.github.mymayankyadav.lemma.browser.session.RetainedSessionSeat
+import io.github.mymayankyadav.lemma.browser.session.V12DriveColors
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitCommands
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitHistory
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
@@ -56,7 +57,6 @@ import org.lemma.browser.agent.GeckoDriveBrowser
 import org.lemma.browser.agent.PauseReason
 import org.lemma.browser.approvals.DriveSetupPreset
 import org.lemma.browser.approvals.DriveSetupRequest
-import org.lemma.browser.approvals.LemmaTokens
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.core.InstalledDriveRuntime.SeatRuntime
 import org.lemma.browser.guard.DrivePolicy
@@ -808,7 +808,8 @@ class BrowserActivity : Activity() {
         val policy = binding.policy
         val policies = AtomicReference<BrowserSessionPolicy?>(policy)
         val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        val colors = if (night) LemmaTokens.warmGraphite else LemmaTokens.warmPaper
+        // A34: the v12 tokens with the v12 look on (frames native-drive-*), the warm palettes otherwise.
+        val colors = V12DriveColors.forLook(v12Look, night)
         val setup = binding.setup
         val seat = GeckoKitSeat(this, runtime.runtime, runtime.pageMap, address, colors, policy.engine,
             { site, action -> policies.get()?.inputs(site, action) }, { target -> policies.get()?.classify(target) },

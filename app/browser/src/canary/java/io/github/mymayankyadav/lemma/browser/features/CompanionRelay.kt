@@ -220,12 +220,17 @@ internal class CompanionRelay private constructor(
     }
 
     companion object {
+        /** A34: what the live path can do on this device (see [CompanionAvailability]). */
+        fun availability(c: BrowserFeatureContext): CompanionAvailability = CompanionAvailability.of(
+            Build.VERSION.SDK_INT, c.activity is BrowserActivity, AndroidLifeGateway.instance() != null,
+            CompanionCore.access != null, CompanionCore.access?.current() != null,
+        )
+
         fun forPersonal(c: BrowserFeatureContext): CompanionRelay? {
-            if (Build.VERSION.SDK_INT < 30) return null
+            if (availability(c) != CompanionAvailability.READY) return null
             val activity = c.activity as? BrowserActivity ?: return null
             val gateway = AndroidLifeGateway.instance() ?: return null
             val core = CompanionCore.access ?: return null
-            if (core.current() == null) return null
             return CompanionRelay(c, activity, gateway, core)
         }
 

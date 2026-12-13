@@ -81,7 +81,8 @@ public class MainActivity extends BridgeActivity {
         getOnBackPressedDispatcher().addCallback(miniBack);
         if (miniBrowser != null) miniBrowser.onResume();
         deliverMenuMini();
-        readLook();
+        // A34: follow the Beta testing switch while the app is in front (see V12LookSync).
+        lookSync().start();
     }
 
     @Override
@@ -91,7 +92,21 @@ public class MainActivity extends BridgeActivity {
         if (miniBrowser != null) miniBrowser.onPause();
         // A28: before the browser or a native screen opens, copy the app's look (Beta testing turns on v12).
         readLook();
+        lookSync().stop();
         super.onPause();
+    }
+
+    private V12LookSync lookSync;
+
+    private V12LookSync lookSync() {
+        if (lookSync == null) {
+            android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+            lookSync = new V12LookSync(new V12LookSync.Scheduler() {
+                @Override public void postDelayed(Runnable work, long delayMillis) { handler.postDelayed(work, delayMillis); }
+                @Override public void cancel(Runnable work) { handler.removeCallbacks(work); }
+            }, this::readLook);
+        }
+        return lookSync;
     }
 
     private void readLook() {
