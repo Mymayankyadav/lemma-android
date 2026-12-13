@@ -15,7 +15,7 @@ what the walk compares against:
 | `datasets/` | Files the walk (and the Owner, by hand) shares to the app |
 | `checks.json` | One entry per check: steps, expected result and the machine check |
 | `screens.json` | Every screen and menu the walk captures, how to reach it and its v12 frame, or why the walk cannot reach it |
-| `screens/` | The screens pass: the catalogue's checks, plan and merge (`catalogue.mjs`), the walk on the device (`pass.mjs`), the in-page helpers (`web-helpers.js`, `crawl.mjs`), native layout findings (`findings.mjs`) and PNG reading (`png.mjs`) |
+| `screens/` | The scenarios (`scenarios.mjs`) and the screens pass: the catalogue's checks, plan and merge (`catalogue.mjs`), the walk on the device (`pass.mjs`), the in-page helpers (`web-helpers.js`, `crawl.mjs`), native layout findings (`findings.mjs`) and PNG reading (`png.mjs`) |
 | `test/` | `node --test` tests for all of it; no device |
 
 Everything here is fictional: no real people, places, accounts or secrets.
@@ -152,8 +152,9 @@ and `filter` make the plan (`--plan`): one job per part, device and mode, each w
 | `browser` | The `browser` screens: the browser, its sheets, menus, panels, the mini browser and the fixture pages that bring up page tools | 120 |
 | `native` | The `native` screens: Phone data, Health, Screen time, mail, the share screens, the launcher and its shortcuts, tiles, notifications and system prompts | 90 |
 | `frames` | Only the screens with a v12 frame for the device, of every area | 150 |
+| `scenarios` | The user flows of walk/screens/scenarios.mjs: Ask, Let Claude drive, coming back to the browser (below) | 90 |
 
-Scope `full` is checks, web, browser and native; `screens` is web, browser and native; the others are one part each.
+Scope `full` is checks, web, browser, native and scenarios; `screens` is web, browser and native; the others are one part each.
 Without `WALK_PART` the script walks the checks and then every screen in one go (`WALK_SCOPE=frames` still means
 `frames`), which is what a local run does.
 
@@ -249,6 +250,41 @@ Findings are the layout problems a capture shows, grouped by rule with examples.
 `one-bar`, `bar-height`, `icon-22`, `hub-name`, `mark`, `overflow-x`, `broken-image`. On a native screen
 (`findings.mjs`, from the UI dump): `target-48`, `unnamed`, `off-screen`, `under-bars`, `overlap`, `blank`. The summary
 lists every unreached screen with its reason and the captures with findings.
+
+## Scenarios (A34, B45): Ask and Let Claude drive
+
+Owner, 13 Dec 2026: "You have design a simulation to see if the workflow actually works and not full of bugs." The screens
+part captures each screen once; the scenarios part (`WALK_PART=scenarios`, workflow scope `scenarios`, also in `full`)
+runs user flows from start to finish in the real app on the fixture site (`walk/screens/scenarios.mjs`). Each step does
+what the Owner does, asserts what is on screen (the UI dump's text, ids and states, the screenshot's colours, the intents
+the app starts), and is one entry of the job's `checks.json` named `scenario-<scenario>-<step>` with its `expected` and
+`actual`, a screenshot and a UI dump (`NN-scenario-<mode>-<scenario>-<step>.png`). A step that fails does not stop the
+scenario: the steps that depend on it say "not run", the others run. Every step also fails when one of the Owner's bug
+phrases is on screen: "Could not send your question.", "Could not prepare this attachment." or "The attached chat is
+unavailable." They run by day and by night on the phone and the tablet, one job per device and mode (`filter` names
+scenarios: `ask`, `drive`, `return`). The walk sets `show_ime_with_hard_keyboard` first: the emulator has a hardware
+keyboard, and without the setting the keyboard never shows and the keyboard steps would prove nothing (the step that
+types says so when the keyboard did not come up).
+
+| Scenario | Steps (check ids `scenario-ask-...`) |
+| --- | --- |
+| `ask` | `open-page` (the article is drawn, Ask is there); `companion-opens` (v12 Companion with its head, the not-attached state, the composer and Send to Claude, not an empty sheet, not unavailable); `new-tab-unavailable` ("This page is unavailable to Ask." with its explanation on a new tab); `back-to-page`; `context-selection-empty` ("Nothing is selected." and how to select); `context-selection` (press and hold a word, Add context › Selection: a chip); `context-element`, `context-image` (the PNG of the images page), `context-whole-page` (a chip each); `context-another-tab` (the tab list, a chip); `context-drawing` (Draw to Ask: Ask starts disabled, enabled after strokes, a drawing chip); `type-question` (the question stays in the composer when the keyboard is hidden); `send` (Send to Claude hands off: a VIEW intent to `https://claude.ai/new?q=` carries the question and the page address) |
+| `drive` | `menu-row` (Menu › Let Claude drive opens the drawer with its Task field, Start and Cancel); `name-keyboard` (the keyboard comes up, the task name is typed); `hide-back` (Back once hides the keyboard; the drawer and the name stay, checked at 1 s and 3 s); `hide-outside` (the keyboard up again, a tap outside; the drawer and the name stay); `rotate` (the screen turned and back; the drawer and the name stay); `cancel`; `start` (an https page, a named task, Start: the setup closes and the states the pane shows are listed, or the state it ends in); `stop` (Stop when a session runs, and the Menu offers Let Claude drive again) |
+| `return` | `page-drawn`; `visit-another-app` (Home, Settings); `return-page-drawn` (back to the browser: the screenshot is not one flat colour at once, 3 s and 8 s later: the black page of the Owner's report); `recents-round-trip`; `tab-thumbnails` (the tab switcher's cards: the top 112 dp of each is not one flat colour) |
+
+### Where the simulation stops
+
+There is no Claude app on the emulator, and the Canary debug build cannot be pointed at a fake Claude without a code change
+in `app/**`, so the simulation stops at the boundary the real Claude uses. For Ask that boundary is the hand-off link
+(`CompanionChatLink`, `https://claude.ai/new?q=`, started as a VIEW intent first for the Claude app, then for any app): the
+walk reads the intent from the activity manager's events log (`logcat -b events`, `wm_create_activity` and `wm_new_intent`,
+which keep the whole data string; the system log cuts the query) and checks that its query holds the question and the page
+address. Whichever app answers it (the emulator may answer with the Lemma browser itself, which opens the link in a tab) is
+not part of the check. An attached chat (Keep Claude here, answers pinned to the page, Add context pictures reaching Claude)
+and a running Drive session need a signed-in Lemma account, the enrolled device and the gateway; `start` records the state
+the host reaches without them (a named state, not a pass for a real session). The fixture site is plain http: Start needs an
+https page, so the walk uses `https://example.com/` for it (the address is what Start checks; the page does not have to load).
+`serve.mjs` serves no fake Claude: nothing in the app can be pointed at it.
 
 ## Results
 
