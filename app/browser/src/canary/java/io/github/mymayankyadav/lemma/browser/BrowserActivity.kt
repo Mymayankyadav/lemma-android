@@ -31,6 +31,7 @@ import android.window.OnBackInvokedDispatcher
 import io.github.mymayankyadav.lemma.browser.features.CompanionPersonalWatch
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
+import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
 import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
@@ -428,6 +429,7 @@ class BrowserActivity : Activity() {
                 }
                 browser = shell
                 if (v12Look) takePictureInPictureRow(shell)
+                shell.workspaceDestination = workspaceDestination()
                 page.removeAllViews()
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 attachFeatures(shell)
@@ -498,6 +500,25 @@ class BrowserActivity : Activity() {
         syncSessionRows()
     }
 
+    /**
+     * A33 (B43): the v12 tablet rail's Today, Study, Calendar, Life and Progress rows open their route in the web
+     * workspace. With the look off the kit has no rail, and no destination leaves it to Back to workspace.
+     */
+    private fun workspaceDestination(): ((String) -> Unit)? = if (!v12Look) null else { row ->
+        val url = WorkspaceRoutes.url(row)
+        if (url != null && !destroyed && !isFinishing) {
+            val opened = try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .setClassName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                true
+            } catch (_: RuntimeException) {
+                false
+            }
+            if (opened) finish()
+        }
+    }
+
     /** A32: the host's part of the v12 look follows the kit's switch without a reload, as the kit's chrome does. */
     private fun applyLook() {
         if (destroyed || !::pane.isInitialized) return
@@ -505,6 +526,7 @@ class BrowserActivity : Activity() {
         v12Look = look
         pictureInPictureButton?.visibility = if (look) View.GONE else View.VISIBLE
         if (look) browser?.let(::takePictureInPictureRow)
+        browser?.workspaceDestination = workspaceDestination()
         pane.setV12Look(look)
         syncSessionRows()
     }
