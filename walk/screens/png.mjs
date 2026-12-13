@@ -66,3 +66,30 @@ export function flatness(buffer) {
   const share = total ? best / total : 1;
   return {share, colour: `#${colour.toString(16).padStart(6, '0')}`, colours: counts.size, blank: share >= 0.975 && counts.size < 8};
 }
+
+/**
+ * How flat one rectangle of the screenshot is (a tab's thumbnail, the page under a sheet): the same measure as
+ * flatness(), over `box` = [left, top, right, bottom] in pixels, clipped to the screen, sampled every 2 pixels. A
+ * rectangle smaller than 8 x 8 pixels is `unread`, not blank.
+ */
+export function regionFlatness(buffer, box) {
+  const {width, height, bpp, pixels} = readPng(buffer);
+  const [left, top, right, bottom] = [Math.max(0, Math.round(box[0])), Math.max(0, Math.round(box[1])),
+    Math.min(width, Math.round(box[2])), Math.min(height, Math.round(box[3]))];
+  if (right - left < 8 || bottom - top < 8) return {share: 1, colour: '#000000', colours: 0, blank: false, unread: true};
+  const counts = new Map();
+  let total = 0;
+  for (let y = top; y < bottom; y += 2) {
+    for (let x = left; x < right; x += 2) {
+      const at = (y * width + x) * bpp;
+      const key = (pixels[at] << 16) | (pixels[at + 1] << 8) | pixels[at + 2];
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      total += 1;
+    }
+  }
+  let best = 0, colour = 0;
+  for (const [key, count] of counts) if (count > best) { best = count; colour = key; }
+  const share = total ? best / total : 1;
+  return {share, colour: `#${colour.toString(16).padStart(6, '0')}`, colours: counts.size, blank: share >= 0.975 && counts.size < 8,
+    unread: false};
+}

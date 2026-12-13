@@ -14,6 +14,11 @@ name: phone-walk
 # with the reason. A run is split into jobs (scripts/ci/phone-walk.mjs --plan): the checks once per device, and each
 # screens part (web, browser, native) per device and mode, each job with its own time limit. One build serves them all;
 # the last job merges the jobs' screens.json into one, with the counts (reached, unreached, with a frame, without).
+# A34 and B45 (Owner, 13 Dec 2026: "design a simulation to see if the workflow actually works and not full of bugs"): the
+# scenarios part runs Ask (Add context, Send to Claude, the hand-off), Let Claude drive (the setup drawer, the keyboard,
+# rotation, Start, Stop) and coming back to the browser (the page and the tab thumbnails drawn) in the real app on the
+# fixture site, by day and by night, on the phone and the tablet, each step a named check with a screenshot
+# (walk/screens/scenarios.mjs; checks.json of the job's artifact lists them).
 on:
   pull_request:
     paths:
@@ -28,10 +33,11 @@ on:
         default: ''
       scope:
         description: >-
-          full (the checks, then every screen), checks, screens (web, browser and native), web, browser, native, or
-          frames (only the screens with a v12 frame)
+          full (the checks, every screen, then the scenarios), checks, screens (web, browser and native), web, browser,
+          native, frames (only the screens with a v12 frame), or scenarios (the user flows of Ask and Let Claude drive,
+          A34 and B45)
         type: choice
-        options: [full, checks, screens, web, browser, native, frames]
+        options: [full, checks, screens, web, browser, native, frames, scenarios]
         default: full
       devices:
         description: Which emulators to walk
@@ -44,7 +50,9 @@ on:
         options: [both, day, night]
         default: both
       filter:
-        description: Only these screens of walk/screens.json (ids, or prefixes ending in *, comma separated); empty for all
+        description: >-
+          Only these screens of walk/screens.json, or with scope scenarios these scenarios (ask, drive, return); ids, or
+          prefixes ending in *, comma separated; empty for all
         required: false
         default: ''
 permissions:

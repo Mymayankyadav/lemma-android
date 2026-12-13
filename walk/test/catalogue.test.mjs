@@ -70,11 +70,15 @@ test('a route of App.tsx that no screen reaches is a problem', () => {
 
 test('plan splits a run into jobs that each fit their time limit', () => {
   const full = plan({});
-  assert.equal(full.length, 2 + 3 * 2 * 2);
+  assert.equal(full.length, 2 + 4 * 2 * 2);
   assert.deepEqual(full.filter(job => job.part === 'checks').map(job => `${job.device} ${job.mode}`), ['phone day', 'tablet day']);
   assert.ok(full.every(job => job.minutes <= 180));
   assert.deepEqual(plan({scope: 'web', devices: 'tablet', modes: 'night'}).map(job => job.name), ['web tablet night']);
   assert.deepEqual(plan({scope: 'frames', devices: 'phone'}).map(job => job.name), ['frames phone day', 'frames phone night']);
+  assert.deepEqual(plan({scope: 'scenarios', devices: 'tablet', modes: 'night', filter: 'drive'}).map(job => `${job.name}|${job.filter}`),
+    ['scenarios tablet night|drive']);
+  assert.deepEqual(plan({}).filter(job => job.part === 'scenarios').map(job => job.name),
+    ['scenarios phone day', 'scenarios phone night', 'scenarios tablet day', 'scenarios tablet night']);
   assert.throws(() => plan({scope: 'everything'}), /scope is/);
   assert.throws(() => plan({devices: 'watch'}), /devices is/);
 });

@@ -23,15 +23,17 @@ const entryFields = new Set(['id', 'area', 'name', 'family', 'frames', 'devices'
   'steps', 'after', 'ready', 'expect', 'settle', 'timeout', 'crawl', 'tabs', 'secure', 'discover', 'covers']);
 const uiFields = new Set(['all', 'any', 'none', 'exact', 'named', 'within', 'ids', 'noIds', 'web']);
 /** Minutes each part gets on one device in one mode (its job's timeout); the walk keeps 12 for its own wrap-up. */
-export const partMinutes = {checks: 100, web: 175, browser: 120, native: 90, frames: 150};
+export const partMinutes = {checks: 100, web: 175, browser: 120, native: 90, frames: 150, scenarios: 90};
 export const scopes = {
-  full: ['checks', 'web', 'browser', 'native'],
+  full: ['checks', 'web', 'browser', 'native', 'scenarios'],
   checks: ['checks'],
   screens: ['web', 'browser', 'native'],
   web: ['web'],
   browser: ['browser'],
   native: ['native'],
   frames: ['frames'],
+  // A34/B45: the user flows of Ask and Let Claude drive (walk/screens/scenarios.mjs); `filter` names scenarios.
+  scenarios: ['scenarios'],
 };
 
 const isRegex = source => {
@@ -300,7 +302,7 @@ export function row(entry, device, mode, fields = {}) {
 export function expectedRows(doc, jobs) {
   const rows = [];
   const seen = new Set();
-  for (const job of jobs.filter(item => item.part !== 'checks')) {
+  for (const job of jobs.filter(item => !['checks', 'scenarios'].includes(item.part))) {
     for (const entry of select(doc, job)) {
       const key = `${entry.id}|${job.device}|${job.mode}`;
       if (seen.has(key)) continue;

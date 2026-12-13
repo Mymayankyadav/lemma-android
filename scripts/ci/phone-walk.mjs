@@ -34,6 +34,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {catalogueProblems, merge, plan, row, select, staticRow, summaryMarkdown, uncoveredRoutes, walkedBefore}
   from '../../walk/screens/catalogue.mjs';
 import {runScreens} from '../../walk/screens/pass.mjs';
+import {runScenarios, scenarioProblems, scenarios} from '../../walk/screens/scenarios.mjs';
 
 const walkDir = new URL('../../walk/', import.meta.url);
 const checkList = JSON.parse(readFileSync(new URL('checks.json', walkDir), 'utf8')).checks;
@@ -60,7 +61,7 @@ function dataProblems() {
     if (!kinds.includes(item?.check?.kind)) problems.push(`checks.json ${item?.id}: unknown kind ${item?.check?.kind}`);
     if (typeof item?.expected !== 'string' || !Array.isArray(item?.tasks)) problems.push(`checks.json ${item?.id}: needs expected and tasks`);
   }
-  problems.push(...(screensError ? [screensError] : catalogueProblems(screensDoc)));
+  problems.push(...(screensError ? [screensError] : catalogueProblems(screensDoc)), ...scenarioProblems());
   return problems;
 }
 
@@ -72,7 +73,8 @@ if (process.argv[2] === '--check-data') {
     `walk data: ${checkList.length} checks; ` +
     `${listed.length} screens (${reachable.length} the walk opens, ${listed.length - reachable.length} listed with the reason it ` +
     `cannot; ${devices.map(name => `${listed.filter(item => item.frames?.[name]).length} with a ${name} frame`).join(', ')}); ` +
-    `${(screensDoc.routes ?? []).length - uncoveredRoutes(screensDoc).length} of ${(screensDoc.routes ?? []).length} App.tsx routes reached`);
+    `${(screensDoc.routes ?? []).length - uncoveredRoutes(screensDoc).length} of ${(screensDoc.routes ?? []).length} App.tsx routes reached; ` +
+    `${scenarios.length} scenarios (${scenarios.map(item => item.id).join(', ')})`);
   process.exit(problems.length ? 1 : 0);
 }
 
@@ -102,7 +104,7 @@ if (process.argv[2] === '--report') {
   const merged = merge(screensDoc, jobs, loaded);
   mkdirSync(outDir, {recursive: true});
   writeFileSync(join(outDir, 'screens.json'), `${JSON.stringify({walk: 'phone walk screens (VP00)', ...merged}, null, 2)}\n`);
-  const markdown = summaryMarkdown(merged, {title: `Phone walk screens: ${jobs.filter(job => job.part !== 'checks').length} ` +
+  const markdown = summaryMarkdown(merged, {title: `Phone walk screens: ${jobs.filter(job => !['checks', 'scenarios'].includes(job.part)).length} ` +
     `jobs planned, ${loaded.length} reported`});
   writeFileSync(join(outDir, 'summary.md'), markdown);
   console.log(markdown);
@@ -116,7 +118,7 @@ mkdirSync(out, {recursive: true});
 
 const device = process.env.WALK_DEVICE || 'phone';
 assert(devices.includes(device), `WALK_DEVICE must be ${devices.join(' or ')}`);
-const parts = ['checks', 'web', 'browser', 'native', 'frames', 'screens', 'full'];
+const parts = ['checks', 'web', 'browser', 'native', 'frames', 'screens', 'scenarios', 'full'];
 const part = process.env.WALK_PART || (process.env.WALK_SCOPE === 'frames' ? 'frames' : 'full');
 assert(parts.includes(part), `WALK_PART must be ${parts.join(', ')}`);
 const scope = part;
@@ -125,7 +127,10 @@ assert(['both', 'day', 'night'].includes(modesInput), 'WALK_MODES must be both, 
 const walkModes = modesInput === 'both' ? ['day', 'night'] : [modesInput];
 const filter = process.env.WALK_FILTER || '';
 const runsChecks = part === 'checks' || part === 'full';
-const runsScreens = part !== 'checks';
+// A scenarios job walks the user flows of walk/screens/scenarios.mjs (Ask, Let Claude drive, coming back) by day and
+// by night; a full local walk does the screens and then the scenarios.
+const runsScenarios = part === 'scenarios' || part === 'full';
+const runsScreens = !['checks', 'scenarios'].includes(part);
 // The checks are phone checks (the band at the bottom, the gesture bar, the launcher's coordinates): a tablet, and a
 // screens part, walks only the steps every part needs: the launch, Beta testing, the navigation and the fixture site.
 const fullWalk = runsChecks && device === 'phone';
@@ -137,7 +142,7 @@ const pkg = 'io.github.mymayankyadav.lemma.canary';
 const mainActivity = `${pkg}/io.github.mymayankyadav.lemma.MainActivity`;
 const betaKey = 'lemma.v7.beta-testing';
 const adbPath = join(sdk, 'platform-tools', 'adb');
-const report = {apk, device, part, modes: runsScreens ? walkModes : [], filter, startedAt: new Date().toISOString(), launchers: [],
+const report = {apk, device, part, modes: runsScreens || runsScenarios ? walkModes : [], filter, startedAt: new Date().toISOString(), launchers: [],
   steps: []};
 try { report.kit = readFileSync(new URL('../../app/browser/kit.sha', import.meta.url), 'utf8').trim(); } catch { /* not in this tree */ }
 const checks = new Map(checkList.map(item => [item.id, item]));
@@ -621,7 +626,7 @@ let exampleWorkspace = false;
 
 /** Whether this walk runs a step: the checks on a phone run every step; a tablet and the screens parts only the launch,
  *  Beta testing, the navigation check and the fixture address, then their screens. */
-const runsStep = name => fullWalk || baseSteps.has(name) || name.startsWith('screens');
+const runsStep = name => fullWalk || baseSteps.has(name) || name.startsWith('screens') || (runsScenarios && name.startsWith('scenario'));
 
 /** Run one step; returns its report entry, or nothing when this walk does not run it. */
 async function step(name, action) {
@@ -1009,7 +1014,7 @@ await step('setup', async () => {
   try { report.web = JSON.parse(readFileSync(`${apk}.sources.json`, 'utf8')).upstreamWeb; } catch { /* not recorded */ }
   // A tablet walks on its side, like the v12 tablet frames, from the first launch on.
   const turned = device === 'tablet' ? turnScreen() : '';
-  return `${device} walk, part ${part}${runsScreens ? ` (${walkModes.join(' and ')}${filter ? `, screens ${filter}` : ''})` : ''}; ` +
+  return `${device} walk, part ${part}${runsScreens || runsScenarios ? ` (${walkModes.join(' and ')}${filter ? `, screens ${filter}` : ''})` : ''}; ` +
     `installed ${apk}; web build ${report.web ?? 'not recorded'}; browser kit ${report.kit ?? 'not recorded'}; ` +
     `screen ${screenNote()}${turned}; fixture server log ${serverLog}` +
     (existsSync(serverLog) ? '' : ' (missing: the fixture checks will fail)');
@@ -1719,6 +1724,9 @@ const walkKit = {
   adb, sh, key, dump, nodes, label, findLabel, findId, tapBox, evaluate, waitForApp, waitForResumed, resumedActivity,
   ensureMain, goRoute, tapNav, appLook, openBrowserFromApp, openInBrowser, peek, share, leaveShare, passWelcome, until,
   uiSummary, fill, quote, screen, act, stopReason, appPid, restoreApp, app, pkg, mainActivity, fixture,
+  // The scenarios (walk/screens/scenarios.mjs): a step of the report, a screenshot on it, a file in the artifact.
+  step, shot, browserActivity,
+  save: (name, text) => writeFileSync(join(out, name), text),
 };
 
 const jobFile = join(out, 'screens.json');
@@ -1798,6 +1806,39 @@ async function screensPass() {
 
 const screensMerged = runsScreens ? await screensPass() : undefined;
 
+/**
+ * The scenarios (Ask, Let Claude drive, coming back to the browser; walk/screens/scenarios.mjs), by day and then by night,
+ * as the screens are walked: Beta testing on, the example workspace, at the frames' width, with the soft keyboard allowed
+ * although the emulator has a hardware keyboard (the keyboard steps prove nothing without it).
+ */
+async function scenariosPass() {
+  const scenarioResults = [];
+  try {
+    for (const mode of walkModes) {
+      const ready = await step(`scenarios-${mode}`, async entry => {
+        if (stopReason()) throw new Error(stopReason() === 'device' ? 'the emulator is gone' : 'out of time');
+        sh('cmd', 'uimode', 'night', mode === 'night' ? 'yes' : 'no');
+        sh('settings', 'put', 'secure', 'show_ime_with_hard_keyboard', '1');
+        entry.notes.push(frameScale());
+        entry.notes.push(await prepareApp(entry));
+        return `scenarios ${selectScenarioIds()}`;
+      });
+      if (!ready?.ok) continue;
+      scenarioResults.push(...await runScenarios(walkKit, {device, mode, filter}));
+    }
+  } finally {
+    for (const undo of [['wm', 'density', 'reset'], ['cmd', 'uimode', 'night', 'no']]) {
+      try { sh(...undo); } catch { /* the emulator may be gone */ }
+    }
+  }
+  writeFileSync(join(out, 'scenarios.json'), `${JSON.stringify({walk: 'phone walk scenarios (A34, B45)', device, modes: walkModes,
+    filter, fixture: {...fixture}, kit: report.kit ?? null, web: report.web ?? null, results: scenarioResults}, null, 1)}\n`);
+  return scenarioResults;
+}
+const selectScenarioIds = () => scenarios.filter(item => !filter || filter.split(',').map(text => text.trim())
+  .some(text => text.endsWith('*') ? item.id.startsWith(text.slice(0, -1)) : item.id === text)).map(item => item.id).join(', ');
+const scenarioResults = runsScenarios ? await scenariosPass() : undefined;
+
 current = 'logs';
 try {
   writeFileSync(join(out, 'logcat.txt'), adb(['logcat', '-d', '-v', 'threadtime']));
@@ -1814,7 +1855,7 @@ writeFileSync(join(out, 'checks.json'), `${JSON.stringify(checked.map(entry => (
   pass: entry.ok, expected: entry.expected, actual: entry.actual, shots: entry.shots.map(item => item.file)})), null, 2)}\n`);
 const failed = report.steps.filter(entry => !entry.ok);
 const cell = text => String(text ?? '').replace(/\|/g, '/').replace(/\n/g, ' ');
-const lines = [`## Phone walk (${device}, ${part}${runsScreens ? `, ${walkModes.join(' and ')}` : ''}${filter ? `, ${filter}` : ''})`, '',
+const lines = [`## Phone walk (${device}, ${part}${runsScreens || runsScenarios ? `, ${walkModes.join(' and ')}` : ''}${filter ? `, ${filter}` : ''})`, '',
   ...(report.launchers.length ? [`Launcher entries: ${report.launchers.length} (${report.launchers.join(', ')})`, ''] : []),
   `Fixture site: ${report.fixture.origin} (${report.fixture.via})`, '',
   `Web build: ${report.web ?? 'not recorded'}; browser kit: ${report.kit ?? 'not recorded'}; with Beta testing on: ${describeLook(report.look)}`, '',
