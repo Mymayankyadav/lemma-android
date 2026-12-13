@@ -247,17 +247,19 @@ index 524d976..5807d9f 100644
          fun suspendBrowser(checkpoint: GeckoSession.SessionState) {
              restoration = checkpoint
              cancelOwnerInteraction()
-@@ -3376,7 +3450,9 @@ class ManualTabView private constructor(
-             painted = false
+@@ -3469,9 +3543,11 @@ class ManualTabView private constructor(
              gecko?.close()
              gecko = null
--            browser?.close()
+             // B44 (#86): the peers were asked to disconnect above; the session closes once they have.
 +            val shared = sharedPage
-+            if (shared == null) browser?.close() else shared.detach(this)
 +            sharedPage = null
+             val closing = browser
              browser = null
+-            if (closing != null) portDrain.closeThen({}) { closing.close() }
++            if (shared != null) shared.detach(this) else if (closing != null) portDrain.closeThen({}) { closing.close() }
          }
  
+         override fun onTitle(title: String) {
 @@ -3400,7 +3476,7 @@ class ManualTabView private constructor(
          }
  
