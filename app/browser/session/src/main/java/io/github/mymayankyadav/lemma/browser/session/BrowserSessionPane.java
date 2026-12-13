@@ -32,6 +32,7 @@ import java.time.Instant;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
+import io.github.mymayankyadav.lemma.browser.session.SetupDrawerPolicy.Departure;
 import io.github.mymayankyadav.lemma.browser.session.V12PaneLook.Role;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode;
@@ -133,13 +134,13 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     /** The Activity calls this for its own lifecycle, never for another app window. */
     public void setResumed(boolean value) {
         resumed = value;
-        if (!resumed) leftBrowser();
+        if (!resumed) leftBrowser(Departure.ACTIVITY_PAUSED);
     }
 
     /** The Activity forwards onTopResumedActivityChanged on Android 10 and later. */
     public void setTopResumed(boolean value) {
         topResumed = value;
-        if (!value) leftBrowser();
+        if (!value) leftBrowser(Departure.NOT_TOP_RESUMED);
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
@@ -155,25 +156,25 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         if (gateway.siteAccessAuthenticating()) {
             main.postDelayed(promptFocusRecheck, PROMPT_FOCUS_RECHECK_MS);
         } else {
-            leftBrowser();
+            leftBrowser(Departure.WINDOW_FOCUS_LOST);
         }
     }
 
     public void enteredPictureInPicture() {
-        leftBrowser();
+        leftBrowser(Departure.PICTURE_IN_PICTURE);
     }
 
     @Override public void onVisibilityAggregated(boolean visible) {
         super.onVisibilityAggregated(visible);
-        if (!visible && host != null) leftBrowser();
+        if (!visible && host != null) leftBrowser(Departure.VISIBILITY_LOST);
     }
 
     @Override protected void onDetachedFromWindow() {
-        leftBrowser();
+        leftBrowser(Departure.DETACHED);
         super.onDetachedFromWindow();
     }
 
-    private void leftBrowser() {
+    private void leftBrowser(Departure departure) {
         main.removeCallbacks(promptFocusRecheck);
         if (!closed && TrustedBrowserPrompt.ownsFocus(activity)) {
             // This preserves the already-running step only. mayRoute, Start, Give back and
@@ -181,7 +182,9 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             main.postDelayed(promptFocusRecheck, PROMPT_FOCUS_RECHECK_MS);
             return;
         }
-        if (pageSelection == null) dismissSetup();
+        // A34: the session pauses on every departure; the setup form (and the task typed into it) goes only when the
+        // owner really left, not when the keyboard took the window's focus for a moment.
+        if (pageSelection == null && SetupDrawerPolicy.dismissesSetup(departure)) dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
 
