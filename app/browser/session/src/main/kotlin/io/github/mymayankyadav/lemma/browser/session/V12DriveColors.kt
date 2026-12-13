@@ -4,54 +4,57 @@ import org.lemma.browser.approvals.LemmaColors
 import org.lemma.browser.approvals.LemmaTokens
 
 /**
- * A34 · the Drive seat (the kit's setup sheet, band and stopped screens) drawn on the v12 tokens when the v12 look is
- * on (frames native-drive-*), as the kit draws its own LemmaColors surfaces: page, surface and sunken fills, hairline
- * and border edges, text, muted and tertiary ink, the accent for actions and links and its soft tint for selection,
- * and the status colours. With the look off the seat keeps the warm palettes it had.
+ * A34 · the v12 tokens the Drive seat takes (frames native-drive-*), as ARGB longs. Plain data, so a unit test can
+ * check it without the kit: page, surface and sunken fills, hairline and border edges, text, muted and tertiary ink,
+ * the accent for actions and links and its soft tint for selection, and the status colours (assets-v12 v12.css).
  */
+data class V12DriveSpec(
+    val page: Long, val surface: Long, val sunken: Long, val hairline: Long, val border: Long,
+    val text: Long, val muted: Long, val tertiary: Long, val accent: Long, val accentSoft: Long,
+    val accentInk: Long, val onAccent: Long, val success: Long, val warning: Long, val danger: Long,
+) {
+    companion object {
+        @JvmField val DAY = V12DriveSpec(0xFFFAF9F5, 0xFFFFFFFF, 0xFFF0EEE6, 0xFFE3E0D7, 0xFFD4D1C9, 0xFF141413,
+            0xFF5E5D59, 0xFF6C6B66, 0xFFA8476D, 0xFFF3E4E8, 0xFF7E3150, 0xFFFFFFFF, 0xFF3C744A, 0xFF935F04, 0xFFB83A2E)
+        @JvmField val NIGHT = V12DriveSpec(0xFF262624, 0xFF30302E, 0xFF1F1E1D, 0xFF3D3D3A, 0xFF50504D, 0xFFFAF9F5,
+            0xFFC2C0B6, 0xFF9C9A92, 0xFFD885A2, 0xFF443138, 0xFFF2B8CB, 0xFF141413, 0xFF8BAF78, 0xFFE0A84F, 0xFFF28570)
+
+        /** The v12 tokens for this look, or null when the look is off and the seat keeps its warm palettes. */
+        @JvmStatic
+        fun forLook(v12Look: Boolean, night: Boolean): V12DriveSpec? =
+            if (!v12Look) null else if (night) NIGHT else DAY
+    }
+}
+
 object V12DriveColors {
-    private fun argb(color: Int): Long = color.toLong() and 0xFFFFFFFFL
-
-    /** Spec section 1 status tokens (assets-v12 v12.css), the ones [V12PaneLook.Palette] does not carry. */
-    private const val DAY_SUCCESS = 0xFF3C744A.toInt()
-    private const val DAY_WARNING = 0xFF935F04.toInt()
-    private const val DAY_DANGER = 0xFFB83A2E.toInt()
-    private const val NIGHT_SUCCESS = 0xFF8BAF78.toInt()
-    private const val NIGHT_WARNING = 0xFFE0A84F.toInt()
-    private const val NIGHT_DANGER = 0xFFF28570.toInt()
-
+    /** The seat's palette: the v12 tokens with the v12 look on, the warm paper or graphite otherwise. */
     @JvmStatic
     fun forLook(v12Look: Boolean, night: Boolean): LemmaColors {
         val base = if (night) LemmaTokens.warmGraphite else LemmaTokens.warmPaper
-        return if (v12Look) v12(base, night) else base
-    }
-
-    @JvmStatic
-    fun v12(base: LemmaColors, night: Boolean): LemmaColors {
-        val p = if (night) V12PaneLook.NIGHT else V12PaneLook.DAY
+        val spec = V12DriveSpec.forLook(v12Look, night) ?: return base
         return base.copy(
-            surfacePage = argb(p.page()),
-            surfaceSunken = argb(p.sunken()),
-            surfaceRaised = argb(p.surface()),
-            surfaceOverlay = argb(p.surface()),
-            surfaceTrack = argb(p.sunken()),
-            surfaceLifted = argb(p.surface()),
-            surfaceMuted = argb(p.sunken()),
-            borderSubtle = argb(p.hairline()),
-            borderDefault = argb(p.border()),
-            borderStrong = argb(p.border()),
-            textPrimary = argb(p.text()),
-            textSecondary = argb(p.muted()),
-            textTertiary = argb(p.tertiary()),
-            textOnAction = argb(p.onAccent()),
-            actionBg = argb(p.accent()),
-            selectionSubtle = argb(p.accentSoft()),
-            selectionFg = argb(p.accentInk()),
-            focusRing = argb(p.accent()),
-            linkFg = argb(p.accent()),
-            statusSuccess = argb(if (night) NIGHT_SUCCESS else DAY_SUCCESS),
-            statusWarning = argb(if (night) NIGHT_WARNING else DAY_WARNING),
-            statusDanger = argb(if (night) NIGHT_DANGER else DAY_DANGER),
+            surfacePage = spec.page,
+            surfaceSunken = spec.sunken,
+            surfaceRaised = spec.surface,
+            surfaceOverlay = spec.surface,
+            surfaceTrack = spec.sunken,
+            surfaceLifted = spec.surface,
+            surfaceMuted = spec.sunken,
+            borderSubtle = spec.hairline,
+            borderDefault = spec.border,
+            borderStrong = spec.border,
+            textPrimary = spec.text,
+            textSecondary = spec.muted,
+            textTertiary = spec.tertiary,
+            textOnAction = spec.onAccent,
+            actionBg = spec.accent,
+            selectionSubtle = spec.accentSoft,
+            selectionFg = spec.accentInk,
+            focusRing = spec.accent,
+            linkFg = spec.accent,
+            statusSuccess = spec.success,
+            statusWarning = spec.warning,
+            statusDanger = spec.danger,
         )
     }
 }
