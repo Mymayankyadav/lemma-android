@@ -31,12 +31,13 @@ diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/C
 index 98273aab..cf921476 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
-@@ -44,6 +44,7 @@ import org.lemma.browser.shell.MenuIds
+@@ -44,7 +44,8 @@ import org.lemma.browser.shell.MenuIds
  import org.lemma.browser.shell.MenuQuote
  import org.lemma.browser.shell.MenuTarget
  import org.lemma.browser.shell.PersonalTabStore
 +import org.lemma.browser.shell.SharedPersonalTabs
  import org.lemma.browser.shell.R
+ import org.lemma.browser.shell.ask.AskProvider
  import org.lemma.browser.shell.ask.AskSayAnswer
  import org.lemma.browser.shell.ask.AskSource
 @@ -70,6 +71,7 @@ class CompanionBrowser private constructor(
