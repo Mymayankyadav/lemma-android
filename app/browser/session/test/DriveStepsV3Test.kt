@@ -115,6 +115,8 @@ object DriveStepsV3Test {
         check(runCatching { batch() }.exceptionOrNull() is IllegalArgumentException)
         check(runCatching { batch(click, click, click, click, click, click) }.exceptionOrNull() is IllegalArgumentException)
         check(runCatching { batch(step("future_step")) }.exceptionOrNull() is DriveStepsV3.UnsupportedStep)
+        check(runCatching { batch(step("click", "target_ref" to "e99"), step("future_step")) }
+            .exceptionOrNull() is DriveStepsV3.UnsupportedStep)
         check(runCatching { parse(step("click", "target_ref" to "e99")) }.exceptionOrNull() is DriveStepsV3.StaleRef)
         println("A36_DRIVE_STEPS_V3_PASS")
     }
