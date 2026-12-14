@@ -26,15 +26,15 @@ internal object DriveStepsV3 {
 
     fun parseBatch(steps: JSONArray, snapshot: (String) -> Target?): List<DriveStep> {
         require(steps.length() in 1..5)
+        val items = List(steps.length()) { steps.getJSONObject(it) }
+        val names = items.map { WireValues.text(it, "kind") }
+        if (names.any { it !in kinds }) throw UnsupportedStep()
         var point = false
-        return List(steps.length()) { i ->
-            val step = steps.getJSONObject(i)
-            val kind = WireValues.text(step, "kind")
-            if (kind !in kinds) throw UnsupportedStep()
+        for (kind in names) {
             require(!point || kind in setOf("key", "type_focused", "wait"))
             if (kind in points) point = true
-            parse(step, snapshot)
         }
+        return items.map { parse(it, snapshot) }
     }
 
     fun parse(step: JSONObject, snapshot: (String) -> Target?): DriveStep {
