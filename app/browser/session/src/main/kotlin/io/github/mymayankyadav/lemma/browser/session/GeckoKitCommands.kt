@@ -132,6 +132,29 @@ class GeckoKitCommands(
 
     private fun run(work: Work, seat: GeckoKitSeat, args: JSONObject): CompletableFuture<Outcome> {
         if (work.permit().mode() != Mode.DRIVE) return completed(Outcome.refused("denied"))
+        if (work.command().protocol() == 3) {
+            require(args.length() == if (args.has("snapshot_ref")) 2 else 1)
+            val ref = if (args.has("snapshot_ref")) WireValues.text(args, "snapshot_ref").also {
+                require(WireValues.opaque(it))
+            } else null
+            val current = snapshot?.takeIf { it.publicRef == ref }
+            val typed = try {
+                DriveStepsV3.parseBatch(args.getJSONArray("steps")) { targetRef ->
+                    current?.targets?.get(targetRef)?.let { target ->
+                        DriveStepsV3.Target(ElementRef(current.kitRef, targetRef),
+                            target.kind, target.options, target.secureKind)
+                    }
+                }
+            } catch (_: DriveStepsV3.UnsupportedStep) {
+                return completed(Outcome.refused("unsupported_step"))
+            } catch (stale: DriveStepsV3.StaleRef) {
+                return completed(Outcome("stale_ref", JSONObject().put("target_ref", stale.ref)))
+            }
+            // B48's guarded seat validates document and screenshot binding at dispatch.
+            // No alternate input path: the command fence and audited receipt still own the batch.
+            return if (work.active().asBoolean) seat.run(work, typed)
+                else completed(Outcome.refused("owner_required"))
+        }
         val ref = WireValues.text(args, "snapshot_ref")
         require(WireValues.opaque(ref) && args.length() == 2)
         val current = snapshot?.takeIf { it.publicRef == ref }
