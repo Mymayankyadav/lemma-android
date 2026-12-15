@@ -43,6 +43,8 @@ public final class CommandGatewayTest {
         connectionFollowsAWindow();
         idleWindowEndsOnExpiryAndSignOut();
         rejectionsBeforeClaim();
+        driveV3IsBoundToTheCurrentCommand();
+        pausedDriveV3ExcludesPageContent();
         watchRejectsWritesBeforeClaim();
         BrowserViewStepsTest.main(args);
         watchViewActsRequireMatchingSessionAndLiveWindow();
@@ -141,6 +143,95 @@ public final class CommandGatewayTest {
                     && !window.active(), "idle Realtime survived sign-out");
             fixture.noEffects();
         }
+    }
+
+    static void driveV3IsBoundToTheCurrentCommand() throws Exception {
+        for (Kind kind : List.of(Kind.ACT, Kind.SNAPSHOT, Kind.SCREENSHOT)) {
+            Queued command = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 3,
+                    kind, GOOD.issued(), GOOD.expires(), GOOD.nonce());
+            try (var fixture = new Fixture()) {
+                fixture.core.commands = List.of(command);
+                fixture.result = new CompletableFuture<>();
+                fixture.open();
+                var work = fixture.work.poll(3, TimeUnit.SECONDS);
+                check(work != null && work.claim().kind() == kind && work.claim().protocol() == 3,
+                        "unexpected v3 claim");
+                JSONObject payload = json("kind", kind == Kind.ACT ? "steps" : kind.name().toLowerCase(java.util.Locale.ROOT));
+                if (kind == Kind.SCREENSHOT) {
+                    payload.put("screenshot", json("id", "s1")).put("image", json("mime", "image/jpeg").put("bytes", 4));
+                    var envelope = json("payload", payload).put("image_base64", "iVBORw==");
+                    check(Outcome.screenshot(work, envelope).status().equals("refused"), "accepted PNG bytes");
+                    fixture.result.complete(Outcome.screenshot(work, envelope.put("image_base64", "/9j/2Q==")));
+                } else {
+                    fixture.result.complete(Outcome.done(payload));
+                }
+                var signed = fixture.core.uploads.poll(3, TimeUnit.SECONDS);
+                check(signed != null && signed.context().sessionId().equals(SESSION)
+                        && signed.context().commandId().equals(COMMAND), "unsigned v3 result");
+                var result = new JSONObject(new String(signed.resultUtf8(), StandardCharsets.UTF_8));
+                check(result.getInt("protocol_version") == 3 && result.getJSONObject("payload").toString().equals(payload.toString())
+                        && (kind == Kind.SCREENSHOT ? "/9j/2Q==".equals(result.opt("image_base64"))
+                        : !result.has("image_base64")), "image must be signed beside payload");
+                fixture.core.broadcast();
+                fixture.refused(Refusal.NONCE);
+                check(fixture.signed.get() == 1 && fixture.ran.get() == 1, "v3 command replayed");
+            }
+            try (var fixture = new Fixture()) {
+                fixture.core.commands = List.of(command);
+                fixture.core.mutate = claim -> new Claimed(COMMAND, DEVICE, SESSION, 1, kind, claim.issued(),
+                        claim.expires(), claim.nonce(), claim.args());
+                fixture.open();
+                fixture.refused(Refusal.CLAIM);
+                check(fixture.ran.get() == 0 && fixture.signed.get() == 0, "accepted downgraded claim");
+            }
+            try (var fixture = new Fixture()) {
+                fixture.core.commands = List.of(command);
+                fixture.open(new Permit(Mode.WATCH, SESSION, CLIENT, GRANT, 2, DRIVE.ends()), fixture.recipient);
+                fixture.refused(Refusal.SESSION);
+                fixture.noEffects();
+            }
+            reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 3,
+                    kind, GOOD.issued(), NOW, GOOD.nonce()), Refusal.EXPIRED);
+        }
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1,
+                Kind.SCREENSHOT, GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.VERSION);
+        reject(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 3,
+                Kind.HISTORY, GOOD.issued(), GOOD.expires(), GOOD.nonce()), Refusal.VERSION);
+        try (var fixture = new Fixture()) {
+            fixture.core.commands = List.of(new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 3,
+                    Kind.SCREENSHOT, GOOD.issued(), GOOD.expires(), GOOD.nonce()));
+            fixture.result = new CompletableFuture<>();
+            fixture.open();
+            var work = fixture.work.poll(3, TimeUnit.SECONDS);
+            check(work != null, "missing v3 read");
+            fixture.gateway.stopLocal();
+            fixture.result.complete(Outcome.done(json("kind", "screenshot")));
+            check(!work.active().getAsBoolean() && fixture.core.uploads.poll(200, TimeUnit.MILLISECONDS) == null,
+                    "Stop leaked a screenshot");
+        }
+    }
+
+    static void pausedDriveV3ExcludesPageContent() throws Exception {
+        var queued = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 3, Kind.ACT,
+                GOOD.issued(), GOOD.expires(), GOOD.nonce());
+        var args = json("steps", new JSONArray().put(json("kind", "back")).put(json("kind", "reload")));
+        var claim = new Claimed(COMMAND, DEVICE, SESSION, 3, Kind.ACT, queued.issued(), queued.expires(), queued.nonce(), args);
+        var changed = json("title", true).put("url", true).put("content", true);
+        var first = json("step_index", 0).put("outcome", "applied").put("changed", changed).put("settled", true);
+        var last = json("step_index", 1).put("outcome", "paused").put("changed", changed)
+                .put("settled", false).put("code", "human_check");
+        var rows = new JSONArray().put(first).put(last);
+        var payload = json("kind", "steps").put("results", rows);
+        var outcome = new Outcome("paused", payload);
+        check(ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "lost v3 pause statuses");
+        payload.put("page", json("title", "Private page data"));
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "v3 pause disclosed page");
+        payload.remove("page");
+        changed.put("title", "Private page data");
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "v3 pause disclosed text as flags");
+        changed.put("title", false);
+        last.put("code", "private");
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "v3 pause disclosed a free-text code");
     }
 
     static void rejectionsBeforeClaim() throws Exception {

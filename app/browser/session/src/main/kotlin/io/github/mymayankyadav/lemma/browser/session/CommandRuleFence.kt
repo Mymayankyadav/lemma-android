@@ -9,8 +9,11 @@ import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
+import org.lemma.browser.agent.StepKind
 import org.lemma.browser.agent.StepPermission
 import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.agent.classify.ClassifiedDrivePolicy
+import org.lemma.browser.agent.classify.DriveClassifier
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
@@ -26,6 +29,27 @@ internal class CommandRuleFence {
     private val bound = AtomicReference<Bound?>()
     val idle: Boolean get() = bound.get() == null
     val active: Boolean get() = bound.get()?.let(::current) == true
+
+    /** Only the exact live v3 ACT family moves to B48's classifier. Snapshot, payment, secure-fill
+     * and earlier command paths retain their installed policy and proof handling. */
+    fun dispatchPolicy(legacy: DrivePolicy, inputs: PolicyInputs): DrivePolicy {
+        val classified = ClassifiedDrivePolicy(DriveClassifier(), inputs.engine, inputs.rules, inputs.expectedScriptWrite)
+        return DrivePolicy { context ->
+            val call = bound.get()
+            // ReadMap is internal to browser-core. Its public action distinguishes it from MediaInfo,
+            // which also has the READ_MAP kind. Neither can substitute for an ACT step.
+            val mapRead = context.step.kind == StepKind.READ_MAP && context.step.action == "read_map"
+            if (call == null || call.work.command().protocol() != 3 || mapRead) {
+                legacy.evaluate(context)
+            } else if (call.work.command().kind() != Kind.ACT || call.work.permit().mode() != Mode.DRIVE ||
+                !current(call) || context.step is DriveStep.SecureFill || call.steps.none { it === context.step }) {
+                StepPermission.Block
+            } else {
+                val decision = classified.evaluate(context)
+                if (current(call)) decision else StepPermission.Block
+            }
+        }
+    }
 
     /** Identifiers needed to look up an owner-trusted plan. No page text or form fields cross this boundary. */
     internal data class ApprovalTarget(val command: UUID, val rule: RuleRequest, val element: ElementRef, val tabId: String)
@@ -58,8 +82,14 @@ internal class CommandRuleFence {
         check(work.active().asBoolean && bound.compareAndSet(null, call)) { "The command cannot be bound to the Kit" }
         try {
             val reply = execute()
-            reply.whenComplete { _, _ -> bound.compareAndSet(call, null) }
-            return reply
+            // Release before a dependent stage can start a guarded follow-up read.
+            // CompletableFuture invokes sibling callbacks in no guaranteed order.
+            val released = reply.whenComplete { _, _ -> bound.compareAndSet(call, null) }
+            released.whenComplete { _, _ -> if (released.isCancelled) {
+                reply.cancel(false)
+                bound.compareAndSet(call, null)
+            } }
+            return released
         } catch (failure: Throwable) {
             bound.compareAndSet(call, null)
             throw failure

@@ -1,8 +1,8 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index 717be2a..777873e 100644
+index 8cdabde0..b1f3fdd7 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
-@@ -42,6 +42,8 @@ import kotlin.math.abs
+@@ -56,6 +56,8 @@ import kotlin.math.floor
  /** A refreshed approval, with the verified crop included for a held request. */
  class ApprovalPreview(val bitmap: Bitmap?)
  
@@ -11,7 +11,7 @@ index 717be2a..777873e 100644
  /** The activity owns a private Gecko seat and supplies its foreground and origin checks. */
  class GeckoDriveBrowser(
      val view: DriveGeckoView,
-@@ -54,6 +56,20 @@ class GeckoDriveBrowser(
+@@ -68,6 +70,20 @@ class GeckoDriveBrowser(
      private val onTabSession: (String, GeckoSession) -> Unit = { _, _ -> },
  ) : DriveBrowser, AutoCloseable {
      var onBlockedDestination: (URI) -> Unit = {}
@@ -32,7 +32,7 @@ index 717be2a..777873e 100644
  
      constructor(
          view: DriveGeckoView,
-@@ -281,6 +297,9 @@ class GeckoDriveBrowser(
+@@ -300,6 +316,9 @@ class GeckoDriveBrowser(
      }
  
      private inner class Opening(val tab: Tab, val previous: Tab)
@@ -40,9 +40,9 @@ index 717be2a..777873e 100644
 +        var valid = true
 +    }
  
-     private data class FormCrop(val tabId: String, val target: ElementRef, val request: RequestApprovalLease, val bitmap: Bitmap)
-     private data class StagedRequest(val step: Prepared, val lease: RequestApprovalLease)
-@@ -315,6 +334,8 @@ class GeckoDriveBrowser(
+     /** B48 Part B: a point step's aim, in the view's own pixels, bound to the screenshot it was aimed with. */
+     private class PointPlan(
+@@ -342,6 +361,8 @@ class GeckoDriveBrowser(
      private val downloadChecks = java.util.concurrent.Executors.newSingleThreadExecutor()
      private var elementOperation: ElementOperation? = null
      private var agentLoad: GeckoSession? = null
@@ -51,15 +51,15 @@ index 717be2a..777873e 100644
      private var opening: Opening? = null
      private var formCrop: FormCrop? = null
      private var stagedRequest: StagedRequest? = null
-@@ -464,6 +485,7 @@ class GeckoDriveBrowser(
- 
-     override fun onDriveModeChanged(mode: DriveMode) {
-         this.mode = mode
+@@ -677,6 +698,7 @@ class GeckoDriveBrowser(
+         if (mode == DriveMode.STOPPED || mode == DriveMode.YOUR_TURN || mode == DriveMode.YOU_ARE_DRIVING) {
+             screenshotStore.clear()
+         }
 +        driveGeneration++
          view.updateKeyboardMode(mode)
      }
  
-@@ -540,8 +562,12 @@ class GeckoDriveBrowser(
+@@ -763,8 +785,12 @@ class GeckoDriveBrowser(
              } else done(null)
              evidence.thenApply { media ->
                  if (source.navigation != revision || source.uri != page || initial.id != activeId) null
@@ -74,7 +74,7 @@ index 717be2a..777873e 100644
              }
          }
      }
-@@ -575,6 +601,70 @@ class GeckoDriveBrowser(
+@@ -1074,6 +1100,70 @@ class GeckoDriveBrowser(
          }
      }
  
@@ -145,8 +145,8 @@ index 717be2a..777873e 100644
      override fun holdRequest(
          step: PreparedBrowserStep,
          network: GuardLease,
-@@ -1075,15 +1165,19 @@ class GeckoDriveBrowser(
-                 if (tab.id == activeId) seatEpoch++
+@@ -1762,15 +1852,19 @@ class GeckoDriveBrowser(
+                 tab.mapper.releaseSnapshot()
                  tab.location++
                  tab.uri = parseUri(url)
 +                ownerNavigation?.takeIf { it.tab === tab && it.address != tab.uri }?.valid = false
@@ -169,7 +169,7 @@ index 717be2a..777873e 100644
  
              override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
                  if (!allowOwnedPopups) return null
-@@ -1104,12 +1198,14 @@ class GeckoDriveBrowser(
+@@ -1791,12 +1885,14 @@ class GeckoDriveBrowser(
                  tab.navigation++
                  tab.loading = true
                  tab.loaded = false
@@ -184,19 +184,19 @@ index 717be2a..777873e 100644
                  if (agentLoad === session) agentLoad = null
              }
          }
-@@ -1208,6 +1304,7 @@ class GeckoDriveBrowser(
-     }
- 
+@@ -1898,6 +1994,7 @@ class GeckoDriveBrowser(
      override fun cancelInput() {
+         waiting?.complete(false)
+         waiting = null
 +        ownerNavigation?.valid = false
          clearFormCrop()
          stagedRequest = null
          requestTransports.keys.toList().forEach { lease -> runCatching { lease.cancel() } }
 diff --git a/agent/PageMapper.kt b/agent/PageMapper.kt
-index e35f98c..d516a4f 100644
+index 9b28a4e9..6d59c3a0 100644
 --- a/agent/PageMapper.kt
 +++ b/agent/PageMapper.kt
-@@ -296,6 +296,14 @@ class PageMapper(
+@@ -513,6 +513,14 @@ class PageMapper(
          return send(active, "hold-request", JSONObject().put("token", token).put("target", display)).thenApply { it.optBoolean("data") }
      }
  
@@ -212,10 +212,10 @@ index e35f98c..d516a4f 100644
          val active = port ?: return CompletableFuture.completedFuture(null)
          val coordinates = JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom))
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 4eb8208..6cd8140 100644
+index a42ed236..b7cef8cb 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -76,7 +76,7 @@ class GeckoDriveSeat(
+@@ -80,7 +80,7 @@ class GeckoDriveSeat(
      extension: WebExtension,
      private val initialPage: URI,
      theme: LemmaColors,
@@ -224,7 +224,7 @@ index 4eb8208..6cd8140 100644
      private val guard: DriveGuard,
      private val audit: DriveAudit,
      allowsUri: (URI) -> Boolean,
-@@ -88,6 +88,7 @@ class GeckoDriveSeat(
+@@ -92,6 +92,7 @@ class GeckoDriveSeat(
      private val deferOwnerPage: Boolean = false,
      private val supervisedAutofill: Boolean = false,
      onBlockedDestination: (URI) -> Unit = {},
@@ -232,7 +232,7 @@ index 4eb8208..6cd8140 100644
  ) : AutoCloseable {
      constructor(
          activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
-@@ -147,7 +148,10 @@ class GeckoDriveSeat(
+@@ -151,7 +152,10 @@ class GeckoDriveSeat(
          { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
          onTabSession(id, session)
          payment?.bind(session)
@@ -245,7 +245,7 @@ index 4eb8208..6cd8140 100644
      private var started = false
      private var expiry: AutoCloseable? = null
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index 25a4c98..f7738ed 100644
+index 25a4c98d..f7738edb 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 @@ -99,7 +99,8 @@ function decideDrive(details, url, policy) {
@@ -350,7 +350,7 @@ index 25a4c98..f7738ed 100644
  
    function connect() {
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index ac9a20a..1e883c0 100644
+index ac9a20a5..1e883c01 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 @@ -14,6 +14,7 @@ import org.lemma.browser.agent.OwnedWriteFence
@@ -463,7 +463,7 @@ index ac9a20a..1e883c0 100644
                      GeckoResult.fromValue(if (raw.string("method") == "GET" && raw.string("source") == "tab" &&
                          driveScope?.safeRead?.invoke(raw.string("initiator"), raw.string("destination")) == true)
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 3fee166..cdee736 100644
+index 3fee1660..cdee7365 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 @@ -57,6 +57,16 @@ class DrivePolicy(
@@ -484,19 +484,19 @@ index 3fee166..cdee736 100644
          when {
              !siteAccessEnabled() || action == null -> true
 diff --git a/guard-extension/pagemap/lemma-page-map/bridge.js b/guard-extension/pagemap/lemma-page-map/bridge.js
-index 7638e60..be762f5 100644
+index 656d305c..4fbfd0c8 100644
 --- a/guard-extension/pagemap/lemma-page-map/bridge.js
 +++ b/guard-extension/pagemap/lemma-page-map/bridge.js
-@@ -187,6 +187,7 @@ function connectLemmaPage() {
+@@ -542,6 +542,7 @@ function connectLemmaPage() {
+         data = await frameInput.operate(operation, options, stage => { frameRefusal = stage; });
        }
-       else if (operation === 'read-review') data = await lemmaPageMap.review();
        else if (operation === 'read-validate') data = lemmaPageMap.validateRead(options.snapshot);
 +      else if (operation === 'owner-open-tab') data = await browser.runtime.sendMessage({ type: 'lemma-owner-open-tab', page: location.href });
        else if (operation === 'screenshot-mask') data = lemmaPageMap.screenshotMask();
        else if (operation === 'capture-begin') data = options.requestCrop === true ? await beginRequestCrop(options.crop) :
          await lemmaPageCapture.begin(options.crop, options.readSnapshot);
 diff --git a/guard-extension/pagemap/lemma-page-map/owned-request.js b/guard-extension/pagemap/lemma-page-map/owned-request.js
-index 8b10d8c..2717332 100644
+index 8b10d8ca..27173329 100644
 --- a/guard-extension/pagemap/lemma-page-map/owned-request.js
 +++ b/guard-extension/pagemap/lemma-page-map/owned-request.js
 @@ -274,6 +274,9 @@ function installOwnedRequestHold(api) {

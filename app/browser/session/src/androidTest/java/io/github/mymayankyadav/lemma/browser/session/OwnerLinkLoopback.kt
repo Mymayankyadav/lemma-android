@@ -22,10 +22,15 @@ import javax.net.ssl.X509ExtendedKeyManager
 import javax.security.auth.x500.X500Principal
 
 /** Two isolated HTTPS origins with an ephemeral certificate for the device-only Gecko fixture. */
-internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
-    private val certificate = Certificate()
-    private val start = Page(certificate.tls, "/source")
-    private val catalogue = Page(certificate.tls, "/catalogue")
+internal class OwnerLinkLoopback(
+    cache: File,
+    fixture: ((URI) -> String)? = null,
+    secondOrigin: String? = null,
+    host: OwnerLinkHost = OwnerLinkHost.DEFAULT,
+) : AutoCloseable {
+    private val certificate = Certificate(host)
+    private val start = Page(certificate.tls, host, "/source")
+    private val catalogue = Page(certificate.tls, host, "/catalogue")
     val source = start.address
     val destination = catalogue.address
     val destinationRequests = catalogue.requests
@@ -37,8 +42,8 @@ internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
         File(profile, "cert_override.txt").writeText(listOf(source, destination).joinToString("\n", postfix = "\n") {
             "${it.host}:${it.port}\tOID.2.16.840.1.101.3.4.2.1\t${certificate.fingerprint}\tMU\t"
         })
-        start.serve("Public source", "Cross origin book", destination)
-        catalogue.serve("Approved catalogue", "Back to source", source)
+        start.serve("Public source", "Cross origin book", destination, fixture?.invoke(destination))
+        catalogue.serve("Approved catalogue", "Back to source", source, secondOrigin)
     }
 
     override fun close() {
@@ -48,21 +53,23 @@ internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
         profile.deleteRecursively()
     }
 
-    private class Page(tls: SSLContext, private val path: String) : AutoCloseable {
+    private class Page(tls: SSLContext, host: OwnerLinkHost, private val path: String) : AutoCloseable {
         private val server = tls.serverSocketFactory.createServerSocket(0, 4, InetAddress.getByName("127.0.0.1")) as SSLServerSocket
-        val address = URI("https://127.0.0.1:${server.localPort}$path")
+        val address = host.address(server.localPort, path)
         val requests = AtomicInteger()
 
-        fun serve(heading: String, label: String, link: URI) {
+        fun serve(heading: String, label: String, link: URI, fixture: String?) {
             server.enabledProtocols = arrayOf("TLSv1.2")
-            val body = "<!doctype html><title>$heading</title><h1>$heading</h1><a href='$link'>$label</a>".toByteArray()
+            val body = (fixture ?: "<!doctype html><title>$heading</title><h1>$heading</h1><a href='$link'>$label</a>").toByteArray()
             Thread({
                 while (!server.isClosed) {
                     try {
                         server.accept().use { client ->
                             client.soTimeout = 3_000
                             val reader = client.getInputStream().bufferedReader()
-                            val requested = reader.readLine() == "GET $path HTTP/1.1"
+                            val request = reader.readLine()
+                            val requested = request == "GET $path HTTP/1.1" ||
+                                (fixture != null && request?.matches(Regex("GET $path[?]scene=[a-z]+ HTTP/1[.]1")) == true)
                             while (!reader.readLine().isNullOrEmpty()) { /* Consume the request headers. */ }
                             if (requested) requests.incrementAndGet()
                             val status = if (requested) "200 OK" else "404 Not Found"
@@ -84,7 +91,7 @@ internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
         override fun close() = server.close()
     }
 
-    private class Certificate : AutoCloseable {
+    private class Certificate(host: OwnerLinkHost) : AutoCloseable {
         private val alias = "a20-https-${UUID.randomUUID()}"
         private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val fingerprint: String
@@ -93,7 +100,7 @@ internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
         init {
             val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore")
             generator.initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
-                .setKeySize(2048).setCertificateSubject(X500Principal("CN=127.0.0.1"))
+                .setKeySize(2048).setCertificateSubject(X500Principal("CN=${host.hostname}"))
                 .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
                 .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS).build())
             val key = generator.generateKeyPair().private
