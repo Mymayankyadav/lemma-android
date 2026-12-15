@@ -7,6 +7,7 @@ import org.json.JSONObject
 
 /** Only the kit's already redacted map is accepted; no DOM or Android access here. */
 internal object DriveProjection {
+    class InvalidOffset : IllegalArgumentException("Offset exceeds the published target count")
     data class Target(val kind: String, val options: Set<String>, val secureKind: String?)
     data class Projection(val kitRef: String, val targets: Map<String, Target>, val document: JSONObject)
 
@@ -183,7 +184,7 @@ internal object DriveProjection {
             if (sourceStates?.optBoolean("disabled") != true && sourceStates?.optBoolean("readonly") != true &&
                 (!masked || secureKind != null)) targets[ref] = Target(kind, options, secureKind)
         }
-        require(from <= all.size)
+        if (from > all.size) throw InvalidOffset()
         val entries = JSONArray()
         // Even 150 selects with 50 Unicode labels each must fit in the signed result.
         // Reserve space for the bounded document header, text and envelope.

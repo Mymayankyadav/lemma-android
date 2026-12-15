@@ -74,6 +74,7 @@ object DriveProjectionTest {
             .put("targets", JSONArray().put(JSONObject().put("target_ref", "e1").put("kind", "button").put("label", "Item 1")))
         check(DriveProjection.v1("session", "public", simple).document.toString() == legacy.toString())
         semanticRuns()
+        stablePagination()
         commands(source)
         println("A36_DRIVE_PROJECTION_PASS")
     }
@@ -102,6 +103,30 @@ object DriveProjectionTest {
         val ordinary = JSONArray(entries.toString())
         for (index in 0 until ordinary.length()) ordinary.getJSONObject(index).remove("text_kind")
         check(old.toString() == DriveProjection.v1("session", "public", map(entries = ordinary)).document.toString())
+    }
+
+    private fun stablePagination() {
+        val elements = JSONArray()
+        for (index in 1..151) elements.put(element(index, "button"))
+        val fixture = DriveCommandFixture(map(entries = elements))
+        fun read(from: Int) = fixture.execute(Kind.SNAPSHOT, JSONObject().put("scope", "page").put("from", from))
+        val first = read(0).payload().getJSONObject("document")
+        val ref = first.getString("snapshot_ref")
+        check(first.getInt("next_from") == 150)
+        // The same mutable page object can be re-used by the seat. A later slice must
+        // still point at the published e151, even after a refused out-of-range request.
+        elements.getJSONObject(150).put("ref", "e152").put("name", "Changed after publication")
+        val past = read(152)
+        check(past.status() == "refused" && past.payload().getString("code") == "invalid_request")
+        val last = read(150).payload().getJSONObject("document")
+        check(last.getString("snapshot_ref") == ref && !last.getBoolean("more"))
+        val target = last.getJSONArray("targets").getJSONObject(0)
+        check(target.getString("target_ref") == "e151" && target.getString("label") == "Item 151")
+        fixture.data.put("url", "https://example.invalid/next")
+        check(read(150).payload().getString("code") == "stale_ref")
+        val act = JSONObject().put("snapshot_ref", ref).put("steps",
+            JSONArray().put(JSONObject().put("kind", "click").put("target_ref", "e151")))
+        check(fixture.execute(Kind.ACT, act).status() == "stale_ref" && fixture.actions == 0)
     }
 
     private fun commands(source: JSONObject) {
