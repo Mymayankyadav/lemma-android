@@ -82,10 +82,12 @@ object DriveProjectionTest {
         val page = JSONObject().put("scope", "page").put("from", 0)
         val result = fixture.execute(Kind.SNAPSHOT, page).payload().getJSONObject("document")
         check(fixture.request.scope == PageScope.PAGE)
+        check(fixture.request.publish)
         val ref = result.getString("snapshot_ref")
         fixture.data = map("123-456:2", JSONArray().put(element(1, "button")))
         val next = fixture.execute(Kind.SNAPSHOT, JSONObject().put("scope", "page").put("from", 150))
             .payload().getJSONObject("document")
+        check(!fixture.request.publish)
         check(next.getString("snapshot_ref") == ref && next.getJSONArray("targets").length() == 50)
         val act = JSONObject().put("snapshot_ref", ref).put("steps",
             JSONArray().put(JSONObject().put("kind", "click").put("target_ref", "e1")))
@@ -94,7 +96,20 @@ object DriveProjectionTest {
         check(fixture.execute(Kind.ACT, act).status() == "done")
         check(fixture.execute(Kind.ACT, act).status() == "stale_ref")
         check(fixture.actions == 2)
+        // A page turn and post-action reads must never replace the document's public map.
+        val lifetime = DriveCommandFixture(source)
+        val retained = lifetime.execute(Kind.SNAPSHOT, page).payload().getJSONObject("document")
+        val target = JSONObject(act.toString()).put("snapshot_ref", retained.getString("snapshot_ref"))
+        repeat(12) { index ->
+            lifetime.data = map("123-456:${index + 2}", JSONArray().put(element(2, "button")))
+            check(lifetime.execute(Kind.ACT, target).status() == "done")
+            check(!lifetime.request.publish)
+            check(lifetime.lastTarget?.snapshotId == "123-456:1")
+        }
+        lifetime.execute(Kind.SCREENSHOT, JSONObject().put("marks", true))
+        check(!lifetime.request.publish)
         val legacyRead = fixture.execute(Kind.SNAPSHOT, JSONObject(), 1).payload().getJSONObject("document")
+        check(!fixture.request.publish)
         act.put("snapshot_ref", legacyRead.getString("snapshot_ref"))
         check(fixture.execute(Kind.ACT, act, 3).status() == "done")
         val fullRead = fixture.execute(Kind.SNAPSHOT, page).payload().getJSONObject("document")
@@ -120,6 +135,7 @@ object DriveProjectionTest {
 /** Only the guarded I/O port is substituted. All command parsing and projection uses production code. */
 internal class DriveCommandFixture(var data: JSONObject) : GeckoKitCommands.Seat {
     var actions = 0
+    var lastTarget: org.lemma.browser.agent.ElementRef? = null
     var active = true
     var request = PageRead()
     override val ownerOpening = false
@@ -130,6 +146,7 @@ internal class DriveCommandFixture(var data: JSONObject) : GeckoKitCommands.Seat
     }
     override fun listTabs(work: Work) = CompletableFuture.completedFuture(emptyList<DriveTab>())
     override fun run(work: Work, steps: List<DriveStep>): CompletableFuture<Outcome> {
+        lastTarget = (steps.firstOrNull() as? DriveStep.Click)?.target
         actions++
         return CompletableFuture.completedFuture(Outcome.done(JSONObject().put("kind", "steps")))
     }
