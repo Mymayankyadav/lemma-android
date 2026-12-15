@@ -9,6 +9,7 @@ import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
+import org.lemma.browser.agent.StepKind
 import org.lemma.browser.agent.StepPermission
 import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.agent.classify.ClassifiedDrivePolicy
@@ -35,7 +36,10 @@ internal class CommandRuleFence {
         val classified = ClassifiedDrivePolicy(DriveClassifier(), inputs.engine, inputs.rules, inputs.expectedScriptWrite)
         return DrivePolicy { context ->
             val call = bound.get()
-            if (call == null || call.work.command().protocol() != 3 || context.step == DriveStep.ReadMap) {
+            // ReadMap is internal to browser-core. Its public action distinguishes it from MediaInfo,
+            // which also has the READ_MAP kind. Neither can substitute for an ACT step.
+            val mapRead = context.step.kind == StepKind.READ_MAP && context.step.action == "read_map"
+            if (call == null || call.work.command().protocol() != 3 || mapRead) {
                 legacy.evaluate(context)
             } else if (call.work.command().kind() != Kind.ACT || call.work.permit().mode() != Mode.DRIVE ||
                 !current(call) || context.step is DriveStep.SecureFill || call.steps.none { it === context.step }) {

@@ -22,7 +22,11 @@ import javax.net.ssl.X509ExtendedKeyManager
 import javax.security.auth.x500.X500Principal
 
 /** Two isolated HTTPS origins with an ephemeral certificate for the device-only Gecko fixture. */
-internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
+internal class OwnerLinkLoopback(
+    cache: File,
+    fixture: ((URI) -> String)? = null,
+    secondOrigin: String? = null,
+) : AutoCloseable {
     private val certificate = Certificate()
     private val start = Page(certificate.tls, "/source")
     private val catalogue = Page(certificate.tls, "/catalogue")
@@ -37,8 +41,8 @@ internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
         File(profile, "cert_override.txt").writeText(listOf(source, destination).joinToString("\n", postfix = "\n") {
             "${it.host}:${it.port}\tOID.2.16.840.1.101.3.4.2.1\t${certificate.fingerprint}\tMU\t"
         })
-        start.serve("Public source", "Cross origin book", destination)
-        catalogue.serve("Approved catalogue", "Back to source", source)
+        start.serve("Public source", "Cross origin book", destination, fixture?.invoke(destination))
+        catalogue.serve("Approved catalogue", "Back to source", source, secondOrigin)
     }
 
     override fun close() {
@@ -53,16 +57,18 @@ internal class OwnerLinkLoopback(cache: File) : AutoCloseable {
         val address = URI("https://127.0.0.1:${server.localPort}$path")
         val requests = AtomicInteger()
 
-        fun serve(heading: String, label: String, link: URI) {
+        fun serve(heading: String, label: String, link: URI, fixture: String?) {
             server.enabledProtocols = arrayOf("TLSv1.2")
-            val body = "<!doctype html><title>$heading</title><h1>$heading</h1><a href='$link'>$label</a>".toByteArray()
+            val body = (fixture ?: "<!doctype html><title>$heading</title><h1>$heading</h1><a href='$link'>$label</a>").toByteArray()
             Thread({
                 while (!server.isClosed) {
                     try {
                         server.accept().use { client ->
                             client.soTimeout = 3_000
                             val reader = client.getInputStream().bufferedReader()
-                            val requested = reader.readLine() == "GET $path HTTP/1.1"
+                            val request = reader.readLine()
+                            val requested = request == "GET $path HTTP/1.1" ||
+                                (fixture != null && request?.matches(Regex("GET $path[?]scene=[a-z]+ HTTP/1[.]1")) == true)
                             while (!reader.readLine().isNullOrEmpty()) { /* Consume the request headers. */ }
                             if (requested) requests.incrementAndGet()
                             val status = if (requested) "200 OK" else "404 Not Found"

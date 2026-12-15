@@ -24,18 +24,21 @@ mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt'
     "$sources/java/$browser/securefill/MaskedFillTarget.java" \
     "$bridge/bridge/PolicyEditStatement.java" "$bridge/gateway/keys/PolicyEditVerifier.java"
 cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
-kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "${rule_sources[@]}" \
+# Match Gradle's browser-core boundary. App code cannot use internal kit declarations.
+kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
     "$kit/agent/classify/"{ClassifiedDrivePolicy,DriveClassifier,ProviderOrigins}.kt \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
-    "$session/"{CommandRuleFence,SessionPage,BrowserSessionTarget}.kt \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
-    "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
+    "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt
+cp="$classes/core:$cp"
+kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
+    "$session/"{CommandRuleFence,SessionPage,BrowserSessionTarget}.kt \
     "$session/"{GeckoKitCommands,DriveStepsV3,DriveProjection,DriveScreenshotUpload}.kt \
     "$session/../securefill/"{BrowserActReceipt,SecureFillFrame}.kt \
     "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest,DriveResultTest,DriveDispatchTest}.kt
 # The host-only golden writer uses JDK Files.writeString, absent from the platform stubs.
-kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$classes/kotlin:$LEMMA_JSON_JAR" \
+kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$classes/core:$classes/kotlin:$LEMMA_JSON_JAR" \
     -d "$classes/receipt" "$here/BrowserActReceiptTest.kt"
 for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest; do
     args=()

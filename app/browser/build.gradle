@@ -137,6 +137,9 @@ if (miniKitHook.isFile()) {
             }
             from(browserShell.file('../testing/watch/fixture-extension'))
         }
+        into('a36-hard') {
+            from(file('../../walk/fixtures/a36-hard'))
+        }
         into('a24-fixture') {
             from(browserShell.file('../testing/fixtures/bf4-watch.html'))
         }
