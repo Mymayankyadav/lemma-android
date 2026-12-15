@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Host runner for the real Kit types used by Drive. Supply the checkout and the classes.jar
+# of the GeckoView AAR already used by that Kit.
+set -euo pipefail
+: "${ANDROID_HOME:?Set ANDROID_HOME to the SDK with platform 36}"
+: "${JAVA_HOME:?Set JAVA_HOME to a JDK with Java 17 support}"
+: "${LEMMA_JSON_JAR:?Set LEMMA_JSON_JAR to org.json:json:20240303}"
+: "${LEMMA_GECKO_JAR:?Set LEMMA_GECKO_JAR to the Kit GeckoView classes.jar}"
+kit=$(cd "${1:?Supply the pinned lemma-browser checkout}" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(git -C "$here" rev-parse --show-toplevel)
+classes=$(mktemp -d)
+trap 'rm -rf -- "$classes"' EXIT
+mkdir "$classes/java" "$classes/kotlin"
+android="$ANDROID_HOME/platforms/android-36/android.jar"
+sources="$here/../src/main"
+browser=io/github/mymayankyadav/lemma/browser
+session="$sources/kotlin/$browser/session"
+bridge="$root/bridge/native/src/main/java/io/github/mymayankyadav/lemma"
+mapfile -d '' -t java_sources < <(find "$root/gateway/keys/src/main/java" "$root/gateway/src/main/java" -name '*.java' -print0 | sort -z)
+mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
+"$JAVA_HOME/bin/javac" --release 17 -cp "$android:$LEMMA_JSON_JAR" -sourcepath "$sources/java" -d "$classes/java" \
+    "${java_sources[@]}" "$sources/java/$browser/session/BrowserSessionHost.java" \
+    "$sources/java/$browser/securefill/MaskedFillTarget.java" \
+    "$bridge/bridge/PolicyEditStatement.java" "$bridge/gateway/keys/PolicyEditVerifier.java"
+cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
+kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "${rule_sources[@]}" \
+    "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
+    "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
+    "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
+    "$session/"{GeckoKitCommands,DriveStepsV3,DriveProjection,DriveScreenshotUpload}.kt \
+    "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest}.kt
+for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest; do
+    kotlin -cp "$classes/kotlin:$cp" "io.github.mymayankyadav.lemma.browser.session.$suite"
+done

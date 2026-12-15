@@ -14,6 +14,7 @@ import org.lemma.browser.agent.DriveRulePolicy
 import org.lemma.browser.agent.DriveState
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.GeckoDriveBrowser
+import org.lemma.browser.agent.PageRead
 import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepTarget
@@ -56,7 +57,7 @@ class GeckoKitSeat(
     onStop: () -> Unit,
     expectedScriptWrite: (StepContext) -> RequestEndpoint? = { null },
     onOwnerOpen: ((GeckoDriveBrowser.OwnerOpen) -> Unit)? = null,
-) : AutoCloseable {
+) : AutoCloseable, GeckoKitCommands.Seat {
     private val fence = CommandRuleFence()
     private val actReceipt = AtomicReference<BrowserActReceipt?>()
     private val tabs = mutableMapOf<String, GeckoSession>()
@@ -66,7 +67,7 @@ class GeckoKitSeat(
         OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now, SystemClock::elapsedRealtime) { true }
     }
     private var ports = paymentBinding?.let(::openPorts)
-    internal var ownerOpening = false
+    override var ownerOpening = false
         private set
     private val seat = run {
         val supervised = ports?.ownsDriveAutofill() == true
@@ -201,11 +202,23 @@ class GeckoKitSeat(
         retiring?.close()
     }
 
-    internal fun read(work: Work) = fence.run(work) { seat.read() }
+    override fun read(work: Work, request: PageRead) = fence.run(work) {
+        seat.read(request).thenApply { page ->
+            if (work.active().asBoolean) {
+                page.data.put("tab", activeTab())
+            }
+            page
+        }
+    }
 
-    internal fun listTabs(work: Work) = fence.run(work) { seat.listTabs() }
+    override fun activeTab(): String? {
+        val current = autofillView().session ?: return null
+        return tabs.entries.firstOrNull { it.value === current && it.value.isOpen }?.key
+    }
 
-    internal fun run(work: Work, steps: List<DriveStep>) = fence.run(work, steps) {
+    override fun listTabs(work: Work) = fence.run(work) { seat.listTabs() }
+
+    override fun run(work: Work, steps: List<DriveStep>) = fence.run(work, steps) {
         val capture = BrowserActReceipt(work, steps)
         check(actReceipt.compareAndSet(null, capture))
         fun release() {

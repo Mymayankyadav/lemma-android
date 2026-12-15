@@ -92,9 +92,9 @@ internal object DriveProjection {
         val sourceViewport = data.getJSONObject("viewport")
         val viewport = JSONObject()
         for (key in listOf("width", "height", "scroll_y", "page_height")) {
-            val number = sourceViewport.get(key) as? Number ?: throw IllegalArgumentException("Invalid viewport")
-            require(number.toDouble().isFinite() && number.toDouble() >= 0)
-            if (key == "width" || key == "height") require(number.toDouble() > 0)
+            val number = WireValues.integer(sourceViewport, key)
+            require(number in 0..Int.MAX_VALUE.toLong())
+            if (key == "width" || key == "height") require(number > 0)
             viewport.put(key, number)
         }
         val elements = data.getJSONArray("elements")
@@ -128,6 +128,7 @@ internal object DriveProjection {
             val kind = when (role) {
                 "link", "button", "checkbox", "radio", "switch", "tab", "menuitem", "option", "slider", "clickable", "select" -> role
                 "summary" -> "button"
+                "listbox" -> "select"
                 "combobox" -> if (sourceOptions != null) "select" else "field"
                 "textbox", "spinbutton", "searchbox", "field" -> "field"
                 else -> continue
@@ -144,7 +145,7 @@ internal object DriveProjection {
             val sourceStates = element.optJSONObject("states")
             for (key in stateNames) {
                 val state = sourceStates?.opt(key)
-                if (state is Boolean || key == "checked" && state == "mixed") states.put(key, state)
+                if (state is Boolean || (key == "checked" || key == "pressed") && state == "mixed") states.put(key, state)
             }
             if (states.length() != 0) target.put("states", states)
             val frame = element.opt("frame") as? String
@@ -171,18 +172,27 @@ internal object DriveProjection {
         }
         require(from <= all.size)
         val entries = JSONArray()
-        val end = minOf(all.size, from + minOf(150, all.size - from))
+        // Even 150 selects with 50 Unicode labels each must fit in the signed result.
+        // Reserve space for the bounded document header, text and envelope.
+        var targetBudget = 720_000
+        var end = from
+        val limit = from + minOf(150, all.size - from)
         val pageTargets = linkedMapOf<String, Target>()
-        for (index in from until end) {
-            val entry = all[index]
+        while (end < limit) {
+            val entry = all[end]
+            val size = entry.toString().toByteArray().size + 1
+            if (size > targetBudget) break
+            targetBudget -= size
+            end++
             entries.put(entry)
             val ref = entry.getString("target_ref")
             targets[ref]?.let { pageTargets[ref] = it }
         }
+        require(end > from || from == all.size)
         val more = end < all.size
         val document = JSONObject().put("version", 3).put("session_id", session)
             .put("snapshot_ref", publicRef).put("url", data.optString("url"))
-            .put("title", clean(data.optString("title"))).put("tab", tab)
+            .put("title", clean(data.optString("title"), 500)).put("tab", tab)
             .put("viewport", viewport).put("text", text).put("targets", entries)
             .put("more", more).put("next_from", if (more) end else JSONObject.NULL)
         return Projection(kitRef, pageTargets, document)

@@ -1,0 +1,126 @@
+package io.github.mymayankyadav.lemma.browser.session
+
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.*
+import org.json.JSONArray
+import org.json.JSONObject
+import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.DriveTab
+import org.lemma.browser.agent.MappedPage
+import org.lemma.browser.agent.PageRead
+import org.lemma.browser.agent.PageScope
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+
+object DriveProjectionTest {
+    private fun element(i: Int, role: String) = JSONObject()
+        .put("ref", "e$i").put("role", role).put("name", "Item $i").put("where", "in_view")
+
+    private fun map(id: String = "123-456:1", entries: JSONArray = JSONArray()) = JSONObject()
+        .put("id", id).put("scope", "page").put("untrusted", true).put("title", "Schedule")
+        .put("tab", "t1").put("url", "https://example.invalid/")
+        .put("viewport", JSONObject("""{"width":400,"height":800,"page_height":4200,"scroll_y":0}"""))
+        .put("elements", entries)
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val items = JSONArray()
+        val kinds = listOf("checkbox", "radio", "tab", "clickable", "link", "switch", "button",
+            "slider", "menuitem", "option")
+        kinds.forEachIndexed { index, kind ->
+            items.put(element(index + 1, kind).put("states", JSONObject().put("checked", false)
+                .put("selected", true).put("filled", true)))
+        }
+        items.put(element(11, "textbox").put("value", "••••").put("name", "Password field"))
+        items.put(element(12, "textbox").put("value", "Pune").put("frame", "https://widget.example"))
+        items.put(element(13, "combobox").put("options", JSONArray((1..70).map { element(300 + it, "option") })))
+        for (index in 14..200) items.put(element(index, "button"))
+        items.put(element(201, "heading").put("level", 2).put("name", "Heading"))
+        items.put(element(202, "text").put("value", "hidden").put("name", "Hidden"))
+        repeat(20) { items.put(element(203 + it, "text").put("name", "🌻".repeat(600))) }
+        val source = map(entries = items)
+        val first = DriveProjection.v3("session", "public", source, 0)
+        val controls = first.document.getJSONArray("targets")
+        check(controls.length() == 150 && first.document.getBoolean("more") && first.document.getInt("next_from") == 150)
+        kinds.forEachIndexed { index, kind ->
+            val target = controls.getJSONObject(index)
+            val states = target.getJSONObject("states")
+            check(target.getString("kind") == kind && !states.getBoolean("checked") && states.getBoolean("selected"))
+            check(!states.has("filled"))
+        }
+        check(!controls.getJSONObject(10).has("value") && first.targets.getValue("e11").secureKind == "password")
+        check(controls.getJSONObject(11).getString("value") == "Pune")
+        check(controls.getJSONObject(11).getString("frame") == "https://widget.example")
+        check(controls.getJSONObject(12).getJSONArray("choices").length() == 50)
+        val text = first.document.getJSONArray("text")
+        check(text.getJSONObject(0).getString("t") == "h2" && !text.toString().contains("Hidden"))
+        check((0 until text.length()).sumOf {
+            val value = text.getJSONObject(it).getString("s")
+            value.codePointCount(0, value.length).also { length -> check(length <= 500) }
+        } == 8000)
+        val second = DriveProjection.v3("session", "public", source, 150)
+        check(second.targets.size == 50 && second.targets.keys.first() == "e151")
+        check(!second.document.getBoolean("more") && second.document.isNull("next_from"))
+        val simple = map(entries = JSONArray().put(element(1, "button")).put(element(2, "text")))
+        val legacy = JSONObject().put("session_id", "session").put("snapshot_ref", "public").put("summary", "Schedule Item 2")
+            .put("targets", JSONArray().put(JSONObject().put("target_ref", "e1").put("kind", "button").put("label", "Item 1")))
+        check(DriveProjection.v1("session", "public", simple).document.toString() == legacy.toString())
+        commands(source)
+        println("A36_DRIVE_PROJECTION_PASS")
+    }
+
+    private fun commands(source: JSONObject) {
+        val fixture = DriveCommandFixture(source)
+        val page = JSONObject().put("scope", "page").put("from", 0)
+        val result = fixture.execute(Kind.SNAPSHOT, page).payload().getJSONObject("document")
+        check(fixture.request.scope == PageScope.PAGE)
+        val ref = result.getString("snapshot_ref")
+        fixture.data = map("123-456:2", JSONArray().put(element(1, "button")))
+        val next = fixture.execute(Kind.SNAPSHOT, JSONObject().put("scope", "page").put("from", 150))
+            .payload().getJSONObject("document")
+        check(next.getString("snapshot_ref") == ref && next.getJSONArray("targets").length() == 50)
+        val act = JSONObject().put("snapshot_ref", ref).put("steps",
+            JSONArray().put(JSONObject().put("kind", "click").put("target_ref", "e1")))
+        check(fixture.execute(Kind.ACT, act).status() == "done")
+        fixture.data = map("999-999:1", JSONArray().put(element(1, "button")))
+        check(fixture.execute(Kind.ACT, act).status() == "done")
+        check(fixture.execute(Kind.ACT, act).status() == "stale_ref")
+        check(fixture.actions == 2)
+        for (version in listOf(1, 2)) {
+            val doc = fixture.execute(Kind.SNAPSHOT, JSONObject(), version).payload().getJSONObject("document")
+            check(doc.has("summary") && !doc.has("version"))
+            act.put("snapshot_ref", doc.getString("snapshot_ref"))
+            check(fixture.execute(Kind.ACT, act, version).status() == "done")
+            check(fixture.execute(Kind.ACT, act, version).status() == "stale_ref")
+        }
+    }
+}
+
+/** Only the guarded I/O port is substituted. All command parsing and projection uses production code. */
+internal class DriveCommandFixture(var data: JSONObject) : GeckoKitCommands.Seat {
+    var actions = 0
+    var active = true
+    var request = PageRead()
+    override val ownerOpening = false
+    override fun activeTab() = "t1"
+    override fun read(work: Work, request: PageRead): CompletableFuture<MappedPage> {
+        this.request = request
+        return CompletableFuture.completedFuture(MappedPage(data))
+    }
+    override fun listTabs(work: Work) = CompletableFuture.completedFuture(emptyList<DriveTab>())
+    override fun run(work: Work, steps: List<DriveStep>): CompletableFuture<Outcome> {
+        actions++
+        return CompletableFuture.completedFuture(Outcome.done(JSONObject().put("kind", "steps")))
+    }
+    private val commands = GeckoKitCommands({ this }, {}, null) { false }
+    private val now = Instant.now()
+    private val permit = Permit(Mode.DRIVE, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 1, now.plusSeconds(60))
+    fun work(kind: Kind, args: JSONObject, protocol: Int = 3): Work {
+        val command = Queued(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+            permit.session(), permit.grant(), 1, 1, protocol, kind, now, permit.ends(), "nonce")
+        val claim = Claimed(command.id(), command.device(), command.session(), protocol, kind, now, permit.ends(), "nonce", args)
+        return Work(command, claim, permit) { active }
+    }
+    fun execute(kind: Kind, args: JSONObject, protocol: Int = 3): Outcome =
+        commands.execute(work(kind, args, protocol)).join()
+}

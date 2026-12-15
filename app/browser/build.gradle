@@ -71,6 +71,22 @@ browserCore.tasks.matching { it.name == 'secureFillPageMapAssets' }.configureEac
             if (source.count(marker) != 1) throw new GradleException("Update the drawing hook in ${name}")
             script.setText(source.replace(marker, replacement), 'UTF-8')
         }
+        // The installed Drive map needs CSS geometry and heading levels. Only copy numbers
+        // from the already scoped read. The Kit still owns all text, field and frame redaction.
+        addHook('page-map.js', '    // Reserve space for the false/true truncation change and separators.',
+            '''    if (!semanticOnly && !companion) {
+      const height = Math.max(1, Math.round(view.height));
+      map.viewport = { width: Math.max(1, Math.round(view.width)), height,
+        scroll_y: Math.max(0, Math.round(view.pageTop)),
+        page_height: Math.max(height, document.scrollingElement?.scrollHeight || 0) };
+    }
+    // Reserve space for the false/true truncation change and separators.''')
+        addHook('page-map.js', "      if (!semanticOnly && entry.role !== 'text') entry.where = where;",
+            '''      if (!semanticOnly && entry.role !== 'text') entry.where = where;
+      if (!semanticOnly && !companion && entry.role === 'heading') {
+        const level = Number(item.node.getAttribute('aria-level') || item.node.localName.slice(1));
+        if (Number.isInteger(level) && level >= 1 && level <= 6) entry.level = level;
+      }''')
         def exports = '  return { mediaInfo, mediaDownloadProof,'
         addHook('page-map.js', exports, drawingGeometry.getText('UTF-8') + '\n  return { drawingGeometry, mediaInfo, mediaDownloadProof,')
         // Only the internal geometry call requests placement. Every screenshot keeps B34's media masks.

@@ -58,8 +58,14 @@ internal class CommandRuleFence {
         check(work.active().asBoolean && bound.compareAndSet(null, call)) { "The command cannot be bound to the Kit" }
         try {
             val reply = execute()
-            reply.whenComplete { _, _ -> bound.compareAndSet(call, null) }
-            return reply
+            // Release before a dependent stage can start a guarded follow-up read.
+            // CompletableFuture invokes sibling callbacks in no guaranteed order.
+            val released = reply.whenComplete { _, _ -> bound.compareAndSet(call, null) }
+            released.whenComplete { _, _ -> if (released.isCancelled) {
+                reply.cancel(false)
+                bound.compareAndSet(call, null)
+            } }
+            return released
         } catch (failure: Throwable) {
             bound.compareAndSet(call, null)
             throw failure
