@@ -13,7 +13,6 @@ import android.util.Log
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
-import org.lemma.browser.shell.profiles.TabTransferOrigin
 
 /** Only this non-exported Activity can consume the private process's one-use Binder. */
 class PersonalHandoffReceiver : Activity() {
@@ -30,12 +29,21 @@ class PersonalHandoffReceiver : Activity() {
     private fun forward(launch: Intent) {
         try {
             val now = SystemClock.elapsedRealtime()
-            val request = if (enabled(this)) runCatching { PersonalHandoff.receiveRequest(launch) }.getOrNull() else null
-            if (request == null) {
+            val valid = enabled(this) && runCatching {
+                val extras = launch.extras ?: return@runCatching false
+                val key = extras.keySet().singleOrNull() ?: return@runCatching false
+                launch.action == PersonalHandoff.ACTION && launch.data == null && launch.clipData == null &&
+                    launch.selector == null && extras.getBinder(key) != null
+            }.getOrDefault(false)
+            if (!valid) {
                 rejected()
                 return
             }
-            val transfer = PersonalOpen(request.url, request.origin, now, request::complete)
+            // Keep only the opaque source request. The Kit checks its original deadline
+            // when the foreground shell performs READ, even after a slow cold start.
+            val transfer = PersonalOpen(now, { PersonalHandoff.receiveRequest(launch) }) { request, selected ->
+                request?.complete(selected)
+            }
             // Reuse the single Personal task. It is exported, so pass only the identity
             // of an in-process Binder. An arbitrary caller cannot supply its own URL.
             val key = Binder()
@@ -60,7 +68,7 @@ class PersonalHandoffReceiver : Activity() {
 
     companion object {
         private const val TICKET = "io.github.mymayankyadav.lemma.browser.PERSONAL_TICKET"
-        private val pending = mutableMapOf<Binder, PersonalOpen<TabTransferOrigin>>()
+        private val pending = mutableMapOf<Binder, PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>>()
 
         internal fun component(activity: Activity) = ComponentName(activity, PersonalHandoffReceiver::class.java)
 
@@ -71,7 +79,7 @@ class PersonalHandoffReceiver : Activity() {
             PrivateTabsActivity.open(activity, url, personalHost = component(activity))
         }
 
-        internal fun take(intent: Intent): PersonalOpen<TabTransferOrigin>? {
+        internal fun take(intent: Intent): PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? {
             val key = runCatching {
                 if (intent.action != PersonalHandoff.ACTION || intent.data != null || intent.clipData != null ||
                     intent.selector != null || intent.extras?.keySet() != setOf(TICKET)) return@runCatching null
