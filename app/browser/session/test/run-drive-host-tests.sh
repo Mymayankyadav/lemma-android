@@ -26,6 +26,7 @@ mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt'
 cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "${rule_sources[@]}" \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
+    "$kit/agent/tabs/"*.kt "$session/../drive/"{DriveTaskBinding,DriveCapabilities,DriveTabOpening}.kt \
     "$kit/agent/classify/"{ClassifiedDrivePolicy,DriveClassifier,ProviderOrigins}.kt \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$session/"{CommandRuleFence,SessionPage,BrowserSessionTarget}.kt \
@@ -33,12 +34,14 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "${rule_sources[@]}" \
     "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
     "$session/"{GeckoKitCommands,DriveStepsV3,DriveProjection,DriveScreenshotUpload}.kt \
     "$session/../securefill/"{BrowserActReceipt,SecureFillFrame}.kt \
-    "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest,DriveResultTest,DriveDispatchTest}.kt
+    "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest,DriveResultTest,DriveDispatchTest,A38TabOpenTest,A38CapabilityTest}.kt
 # The host-only golden writer uses JDK Files.writeString, absent from the platform stubs.
 kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$classes/kotlin:$LEMMA_JSON_JAR" \
     -d "$classes/receipt" "$here/BrowserActReceiptTest.kt"
-for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest; do
+for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest A38TabOpenTest A38CapabilityTest; do
     args=()
+    if [[ "$suite" == A38TabOpenTest ]]; then args+=("$here/resources/drive-v7/tab_open_examples.json"); fi
+    if [[ "$suite" == A38* && -n "${A38_WIRE_OUT:-}" ]]; then args+=("$A38_WIRE_OUT"); fi
     if [[ "$suite" == DriveProjectionTest && -n "${A36_WIRE_OUT:-}" ]]; then args+=("$A36_WIRE_OUT"); fi
     kotlin -cp "$classes/kotlin:$cp" "io.github.mymayankyadav.lemma.browser.session.$suite" "${args[@]}"
 done

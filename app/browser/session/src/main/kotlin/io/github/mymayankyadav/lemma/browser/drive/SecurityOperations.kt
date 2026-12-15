@@ -36,6 +36,7 @@ internal data class OwnerOperationCard(
     val generation: Int,
     val expiresAt: Instant,
     val appointmentRef: String? = null,
+    val scope: String? = null,
 )
 
 /** Session memory only. All entry points can run on either side of a
@@ -43,7 +44,7 @@ internal data class OwnerOperationCard(
 internal class OwnerOperationGate(private val now: () -> Instant = Instant::now) {
     internal class Ticket internal constructor(val card: OwnerOperationCard, val action: String)
     private data class Key(val task: String, val generation: Int, val domain: String, val ref: String)
-    private data class Attempt(val key: Key, val revision: Int, val ending: Boolean)
+    private data class Attempt(val key: Key, val revision: Int, val ending: Boolean, val scope: String?)
 
     private val pending = mutableMapOf<Attempt, Ticket>()
     private val sent = mutableSetOf<Attempt>()
@@ -56,16 +57,17 @@ internal class OwnerOperationGate(private val now: () -> Instant = Instant::now)
         appointmentRef?.let { Key(task, generation, APPOINTMENT, it) }
 
     private fun Ticket.attempt() = Attempt(card.key(), card.revision,
-        action == "revoke" || action == "replace" || action == "handle_myself")
+        action == "revoke" || action == "replace" || action == "handle_myself", card.scope)
 
     private fun valid(card: OwnerOperationCard, action: String): Boolean {
         if (card.revision < 1 || card.generation < 0 || !reference.matches(card.task) ||
             !reference.matches(card.ref) || !digest.matches(card.digest) || now() >= card.expiresAt) return false
+        if ((action == "grant_scope") != (card.scope != null)) return false
         return when (card.domain) {
             CASE_RELEASE -> card.appointmentRef?.matches(reference) == true &&
                 card.revision <= 2 && action in setOf("release", "handle_myself")
             APPOINTMENT -> action in setOf("confirm", "decline", "revoke", "replace")
-            "drive-participant-v1" -> action in setOf("confirm", "decline", "revoke")
+            "drive-participant-v1" -> action in setOf("confirm", "decline", "revoke", "grant_scope")
             "drive-decision-v1" -> action == "approve" || action == "deny"
             else -> false
         }

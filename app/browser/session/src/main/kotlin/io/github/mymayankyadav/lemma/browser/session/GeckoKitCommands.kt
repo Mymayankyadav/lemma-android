@@ -1,5 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.session
 
+import io.github.mymayankyadav.lemma.browser.drive.DriveTaskBinding
+import io.github.mymayankyadav.lemma.browser.drive.DriveTabOpening
 import io.github.mymayankyadav.lemma.browser.securefill.MaskedFillTarget
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
@@ -28,6 +30,7 @@ class GeckoKitCommands(
 ) : BrowserSessionHost.Kit {
     interface Seat {
         val ownerOpening: Boolean
+        val driveTask: DriveTaskBinding? get() = null
         fun activeTab(): String?
         fun read(work: Work, request: PageRead = PageRead()): CompletableFuture<MappedPage>
         fun listTabs(work: Work): CompletableFuture<List<DriveTab>>
@@ -55,8 +58,16 @@ class GeckoKitCommands(
         if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
         val seat = guardedSeat() ?: return completed(Outcome.refused("offline"))
         if (seat.ownerOpening) return completed(Outcome.refused("owner_required"))
-        val args = work.claim().args()
         return try {
+            val original = work.claim().args()
+            val task = seat.driveTask
+            val args = if (original.has("task_ref") || original.has("generation")) {
+                if (task?.matches(work, original) != true) return completed(Outcome.refused("denied"))
+                JSONObject(original.toString()).apply { remove("task_ref"); remove("generation") }
+            } else {
+                if (task != null) return completed(Outcome.refused("denied"))
+                original
+            }
             when (work.command().kind()) {
                 Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(work, seat, args)
                 Kind.TABS -> {
@@ -124,7 +135,9 @@ class GeckoKitCommands(
             val projection = DriveProjection.v3(session.toString(), ref, source, from)
             snapshot = Snapshot(session, ref, projection.kitRef,
                 previous?.targets.orEmpty() + projection.targets, source, scope)
-            snapshotResult(projection)
+            snapshotResult(projection).also {
+                if (seat.driveTask != null) it.payload().put("page", pageIdentity(page.data))
+            }
         }
     }
 
@@ -143,6 +156,8 @@ class GeckoKitCommands(
         .put("title", DriveProjection.clean(data.optString("title"), 500))
         .put("tab", WireValues.text(data, "tab").also { require(it.matches(Regex("t[1-5]"))) })
 
+        .also { result -> if (data.has("profile")) result.put("profile", WireValues.text(data, "profile")) }
+
     private fun snapshotResult(projection: DriveProjection.Projection): Outcome =
         Outcome.done(JSONObject().put("kind", "snapshot").put("document", projection.document))
 
@@ -156,6 +171,7 @@ class GeckoKitCommands(
             val visual = page.visual ?: return@thenApply Outcome.refused("unavailable")
             if (visual.tabId != seat.activeTab()) return@thenApply Outcome.refused("stale_screenshot")
             val envelope = DriveScreenshotUpload.from(page) ?: return@thenApply Outcome.refused("unavailable")
+            if (seat.driveTask != null) envelope.getJSONObject("payload").put("page", pageIdentity(page.data))
             val outcome = Outcome.screenshot(work, envelope)
             if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
             if (outcome.status() == "done") {
@@ -168,7 +184,9 @@ class GeckoKitCommands(
     private fun run(work: Work, seat: Seat, args: JSONObject): CompletableFuture<Outcome> {
         if (work.permit().mode() != Mode.DRIVE) return completed(Outcome.refused("denied"))
         if (work.command().protocol() == 3) {
-            require(args.length() == if (args.has("snapshot_ref")) 2 else 1)
+            val task = seat.driveTask
+            require(args.keys().asSequence().all { it == "steps" || it == "snapshot_ref" ||
+                (it == "opening" && task != null) })
             val ref = if (args.has("snapshot_ref")) WireValues.text(args, "snapshot_ref").also {
                 require(WireValues.opaque(it))
             } else null
@@ -194,7 +212,9 @@ class GeckoKitCommands(
             if (typed.any { !DriveScreenshotUpload.validPoint(latest, work.command().session(), seat.activeTab(), it) }) return completed(Outcome.refused("stale_screenshot"))
             // B48's guarded seat validates document and screenshot binding at dispatch.
             // No alternate input path: the command fence and audited receipt still own the batch.
-            return perform(work, seat, typed)
+            val bound = if (task == null) typed else DriveTabOpening.bind(typed,
+                if (args.has("opening")) args.getJSONObject("opening") else null)
+            return perform(work, seat, bound)
         }
         val ref = WireValues.text(args, "snapshot_ref")
         require(WireValues.opaque(ref) && args.length() == 2)

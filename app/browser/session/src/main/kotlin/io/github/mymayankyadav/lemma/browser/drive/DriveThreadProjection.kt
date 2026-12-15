@@ -1,0 +1,184 @@
+package io.github.mymayankyadav.lemma.browser.drive
+
+import java.time.Instant
+import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
+import org.lemma.browser.shell.companion.DriveTaskHeaderState
+import org.lemma.browser.shell.companion.drive.*
+import org.lemma.browser.shell.profiles.TabProfileKind
+
+internal fun JSONArray.objects() = List(length()) { getJSONObject(it) }
+private fun JSONArray?.strings() = this?.let { array -> List(array.length()) { array.getString(it) } }.orEmpty()
+private fun JSONObject.text(name: String) = opt(name) as? String
+private fun JSONObject.ends() = Instant.parse(getString("expires_at"))
+private fun String.profile() = TabProfileKind.entries.single { it.wire == this }
+private inline fun <reified T : Enum<T>> String.wire(): T = enumValueOf(uppercase(Locale.ROOT))
+
+/** A signed-in device status is the only source of actionable cards. Event text never becomes authority. */
+internal class DriveThreadProjection(
+    private val base: DriveTaskSnapshot,
+    private val status: JSONObject,
+    private val now: Instant,
+) {
+    private val task = base.task
+    private val generation = status.getInt("generation")
+    private val cards = mutableListOf<OwnerOperationCard>()
+    private val events = mutableListOf<DriveTaskEvent>()
+    private val participants = mutableListOf<DriveParticipant>()
+    private val live = base.liveTabs
+    private val session = base.sessionRef
+    private var securityParticipant: Pair<ParticipantRef, NominationRef>? = null
+
+    init {
+        check(status.getString("task") == task.value && generation >= 0)
+        if (session != null) check(generation > 0 && status.text("browser_session_ref") == session)
+    }
+
+    data class State(val snapshot: DriveTaskSnapshot, val generation: Int, val cards: List<OwnerOperationCard>,
+                     val securityParticipant: Pair<ParticipantRef, NominationRef>?)
+
+    private fun card(row: JSONObject, domain: String, parent: String? = null): OwnerOperationCard =
+        OwnerOperationCard(task.value, domain, row.getString("ref"), row.getInt("revision"),
+            row.getString("digest"), generation, row.ends(), parent)
+
+    private fun bound(tab: String?, profile: TabProfileKind?): Boolean =
+        if (profile == null) tab == null else session != null && live.singleOrNull { it.ref == tab }?.profile == profile
+
+    private fun scope(id: Long, tab: String? = null, profile: TabProfileKind? = null, ends: Instant? = null) =
+        DriveEventScope(task, id, profile == TabProfileKind.PRIVATE, tab, profile, session, ends)
+
+    private fun fromEvent(row: JSONObject) {
+        if (row.getString("task") != task.value) return
+        val profile = row.text("profile")?.profile()
+        val tab = row.text("tab_ref")
+        if (!bound(tab, profile) || row.getBoolean("transient") != (profile == TabProfileKind.PRIVATE)) return
+        val ends = Instant.parse(row.getString("expires"))
+        if (ends <= now) return
+        val scope = scope(row.getLong("sequence"), tab, profile, ends)
+        val body = row.getJSONObject("body")
+        val sender = row.getString("from")
+        val from = if (sender == "owner") null else ParticipantRef(sender)
+        when (body.getString("kind")) {
+            "message", "answer" -> events += DriveTaskEvent.Message(scope, from, body.getString("text"))
+            "question" -> events += DriveTaskEvent.Question(scope, body.getString("id"), from ?: return,
+                body.getString("question"), body.getJSONArray("choices").objects().map { it.getString("label") },
+                body.getBoolean("allow_text"), false, ends)
+            "report" -> events += DriveTaskEvent.Report(scope, ResearchReport(body.getString("provider"),
+                body.getString("claim") + "\n" + body.getString("source"), 1, 1))
+            "handover" -> events += DriveTaskEvent.HandOver(scope, body.optJSONArray("checklist").strings(),
+                body.getString("detail"))
+            "assessment" -> events += DriveTaskEvent.Assessment(scope, body.getString("assessment").wire(),
+                verified = false, endsAt = ends)
+        }
+    }
+
+    private fun decision(row: JSONObject, id: Long) {
+        val binding = row.getJSONObject("binding")
+        val profile = binding.getString("profile").profile()
+        val tab = binding.getString("tab_ref")
+        if (row.getString("task") != task.value || binding.getInt("generation") != generation ||
+            row.getBoolean("transient") != (profile == TabProfileKind.PRIVATE) || !bound(tab, profile)) return
+        val card = card(row, "drive-decision-v1")
+        val review = row.getString("review")
+        val state = if (review == "held" || review == "blocked") DecisionState.CHANGED else when (val state = row.getString("state")) {
+            "stale" -> DecisionState.CHANGED
+            "executed", "confirmed", "failed" -> DecisionState.DONE
+            else -> state.wire<DecisionState>()
+        }
+        val site = binding.getString("site")
+        val field = binding.getString("field")
+        val request = DecisionRequest(task, DecisionRef(card.ref), card.revision, card.digest,
+            row.getString("tier").wire(), row.getString("consequence"), tab, profile, binding.getInt("tab_version"),
+            site, field, row.text("file"), binding.opt("file_version")?.let { binding.getInt("file_version") },
+            null, card.expiresAt, row.getString("consequence"), row.getBoolean("transient"),
+            row.getString("effect").wire(), state, binding.text("file_ref"), session)
+        val scope = scope(id, tab, profile)
+        events += DriveTaskEvent.Decision(scope, request)
+        val receipt = row.optJSONObject("receipt")
+        if (receipt != null) {
+            // A phone acknowledgement is never a site receipt.
+            events += DriveTaskEvent.Receipt(scope.copy(sequence = id + 1), request.ref, card.revision,
+                card.digest, receipt.getString("outcome").wire(), request.file, request.fileVersion, site,
+                receipt.getString("claim"))
+        } else if (state == DecisionState.WAITING && card.expiresAt > now && binding.getString("frame") == "top" &&
+            binding.getString("recipient") == site && DecisionBinding.matches(request, base, now)) cards += card
+    }
+
+    private fun participant(row: JSONObject, id: Long) {
+        val role = row.getString("role").wire<ParticipantRole>()
+        val ref = ParticipantRef(row.getString("ref"))
+        val inputs = row.optJSONArray("inputs").strings()
+        val output = listOfNotNull(row.text("output"))
+        val ends = row.ends()
+        val active = row.getString("state") == "active"
+        if (ends <= now) return
+        participants += DriveParticipant(ref, row.getString("display_name"), role, inputs + output, ends, active)
+        if (role == ParticipantRole.SECURITY) return
+        if (row.getString("state") == "requested") events += DriveTaskEvent.Participant(scope(id, ends = ends),
+            join = ParticipantJoin(JoinRef(ref.value), role.label, "Main", inputs, output, ends, true))
+        if (row.text("digest") != null) cards += card(row, "drive-participant-v1")
+    }
+
+    private fun security(row: JSONObject, id: Long) {
+        val authority = status.optJSONObject("security_request") ?: return
+        val held = status.getJSONArray("requests").objects().singleOrNull { request ->
+            request.opt("state") == "waiting" && request.opt("review") == "held" &&
+                listOf("ref", "revision", "digest").all { request.get(it) == authority.get(it) }
+        } ?: return
+        val binding = held.getJSONObject("binding")
+        val current = live.singleOrNull { tab ->
+            tab.ref == binding.getString("tab_ref") && tab.version == binding.getInt("tab_version") &&
+                tab.profile.wire == binding.getString("profile") && tab.site == binding.getString("site") &&
+                tab.field == binding.getString("field") && binding.getInt("generation") == generation &&
+                binding.getString("frame") == "top" && binding.getString("recipient") == tab.site &&
+                (!binding.has("file_ref") || tab.fileVersions[binding.getString("file_ref")] == binding.getInt("file_version"))
+        } ?: return
+        val scope = scope(id, current.ref, current.profile, row.ends())
+        val candidate = row.text("candidate")?.let(::ParticipantRef) ?: return
+        val appointment = card(row, APPOINTMENT)
+        val nomination = NominationRef(appointment.ref)
+        securityParticipant = candidate to nomination
+        val candidateName = participants.singleOrNull { it.ref == candidate }?.name ?: candidate.value
+        events += DriveTaskEvent.SecurityStatus(scope, appointment = SecurityAppointment(nomination,
+            row.getString("provider"), candidateName, row.getString("purpose"), listOf("This task"),
+            row.optJSONArray("evidence_classes").strings(), row.ends(), row.getString("state") == "reserved"))
+        cards += appointment
+        val detail = row.optJSONObject("case") ?: return
+        val case = card(detail, CASE_RELEASE, appointment.ref)
+        val preview = detail.optJSONObject("preview") ?: return
+        if (detail.getString("state") == "clarification") {
+            events += DriveTaskEvent.Question(scope.copy(sequence = id + 1), detail.getString("answer_to"),
+                candidate, detail.getString("question"), listOf("Yes", "No"), false, true, case.expiresAt)
+            return
+        }
+        if (detail.getString("state") != "preview") return
+        val observations = preview.getJSONArray("observations").strings().map {
+            if (it == "owner_request") SecurityObservation.SCOPE_UNCLEAR else it.wire<SecurityObservation>()
+        }
+        events += DriveTaskEvent.SecurityCase(scope.copy(sequence = id + 1), SecurityCasePreview(CaseRef(case.ref),
+            preview.getString("goal").wire(), preview.getString("operation").wire(), observations,
+            preview.getString("target_relation").wire(), case.expiresAt, true))
+        cards += case
+    }
+
+    fun project(feed: List<JSONObject>): State {
+        feed.forEach(::fromEvent)
+        status.getJSONArray("participants").objects().forEachIndexed { index, row ->
+            participant(row, 1_000_000_000_000L + index)
+        }
+        status.getJSONArray("requests").objects().forEachIndexed { index, row ->
+            decision(row, 2_000_000_000_000L + index * 2)
+        }
+        status.optJSONObject("security")?.let { security(it, 3_000_000_000_000L) }
+        val decisions = cards.count { it.domain == "drive-decision-v1" }
+        val header = when {
+            decisions > 0 -> DriveTaskHeaderState.PausedDecisions(decisions)
+            session != null -> DriveTaskHeaderState.PausedTabs(live.size, live.count { it.profile == TabProfileKind.PRIVATE })
+            else -> DriveTaskHeaderState.Planning
+        }
+        val result = base.copy(state = header, participants = participants, events = events,
+            reports = events.filterIsInstance<DriveTaskEvent.Report>().filterNot { it.transient }.map { it.report })
+        return State(result, generation, cards, securityParticipant)
+    }
+}

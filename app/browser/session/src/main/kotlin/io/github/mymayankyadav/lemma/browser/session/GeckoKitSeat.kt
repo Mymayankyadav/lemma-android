@@ -7,6 +7,10 @@ import io.github.mymayankyadav.lemma.browser.securefill.AndroidPasswordFill
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserPorts
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
+import io.github.mymayankyadav.lemma.browser.drive.DriveTaskBinding
+import org.lemma.browser.agent.BoundDriveStep
+import org.lemma.browser.agent.tabs.DriveTabBinding
+import org.lemma.browser.approvals.DriveEndFile
 import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveGuard
 import org.lemma.browser.agent.DriveRuleInputs
@@ -57,6 +61,7 @@ class GeckoKitSeat(
     onStop: () -> Unit,
     expectedScriptWrite: (StepContext) -> RequestEndpoint? = { null },
     onOwnerOpen: ((GeckoDriveBrowser.OwnerOpen) -> Unit)? = null,
+    override val driveTask: DriveTaskBinding? = null,
 ) : AutoCloseable, GeckoKitCommands.Seat {
     private val fence = CommandRuleFence()
     private val actReceipt = AtomicReference<BrowserActReceipt?>()
@@ -90,7 +95,7 @@ class GeckoKitSeat(
         } else policy
         val installedPolicy = fence.dispatchPolicy(legacyPolicy, guarded)
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
-            policy = installedPolicy,
+            policy = installedPolicy, taskTabsEnabled = driveTask != null,
             guard = guard, audit = DriveAudit { event ->
                 val performedAt = System.currentTimeMillis()
                 audit.record(event)
@@ -117,6 +122,40 @@ class GeckoKitSeat(
                 { link -> if (fence.active && InstalledRuleEvaluation.siteAccessEnabled(engine)) offer(link) }
             })
     }
+    init {
+        driveTask?.let { task ->
+            seat.configureTaskGroup({ task.files().map { (name, expiry) -> DriveEndFile(name, expiry) } }, task.showThread)
+        }
+    }
+
+    private data class DeviceTab(val current: DriveTabBinding, val origin: String, val live: List<DriveTabBinding>)
+    private var reported: DeviceTab? = null
+
+    /** No Work exists at bootstrap. Only B50's owner-only, content-free state may be read here. */
+    private fun deviceTab(): DeviceTab? {
+        val task = driveTask ?: return null
+        if (closed || !task.current()) return null
+        val state = seat.taskTabState() ?: return null
+        val origin = SessionPage.selected(state.origin.toString())?.let(SessionPage::origin)?.value ?: return null
+        if (origin != state.origin.toString() || state.live.singleOrNull { it == state.current } == null) return null
+        return DeviceTab(state.current, origin, state.live.toList())
+    }
+
+    internal fun observeTaskTab() {
+        val task = driveTask ?: return
+        val live = deviceTab()
+        if (live != reported) {
+            reported = live
+            if (live != null) task.observe(live.current, live.origin, live.live)
+        }
+    }
+
+    internal fun currentTaskTab(session: java.util.UUID, ref: String, profile: String, version: Int, site: String): Boolean {
+        val live = deviceTab() ?: return false
+        return driveTask?.session == session && live.current.tabRef == ref && live.current.profile.wireName == profile &&
+            live.current.tabVersion == version.toLong() && live.origin == site && live == reported
+    }
+
     private var paymentWatch = paymentBinding?.let(::watchPayments)
     private val paymentOwnership = paymentBinding?.let {
         try {
@@ -204,9 +243,18 @@ class GeckoKitSeat(
     }
 
     override fun read(work: Work, request: PageRead) = fence.run(work) {
+        val before = deviceTab()
         seat.read(request).thenApply { page ->
-            if (work.active().asBoolean) {
-                page.data.put("tab", activeTab())
+            val tab = activeTab()
+            if (work.active().asBoolean) page.data.put("tab", tab)
+            val task = driveTask
+            if (task != null && work.active().asBoolean) {
+                val live = checkNotNull(deviceTab())
+                check(before == live && work.command().session() == task.session && live.current.tabRef == tab &&
+                    SessionPage.selected(page.data.getString("url"))?.let(SessionPage::origin)?.value == live.origin)
+                page.data.put("profile", live.current.profile.wireName)
+                task.observe(live.current, live.origin, live.live)
+                reported = live
             }
             page
         }
@@ -227,7 +275,13 @@ class GeckoKitSeat(
             capture.close()
         }
         try {
-            val running = seat.run(steps)
+            val task = driveTask
+            val running = if (task == null) seat.run(steps) else {
+                val binding = checkNotNull(deviceTab()).current
+                check(binding.tabRef == activeTab() && task.current() && work.active().asBoolean &&
+                    work.command().session() == task.session)
+                seat.runBound(steps.map { BoundDriveStep(it, binding) })
+            }
             val reply = running.thenApply { results -> capture.outcome(results, InstalledDriveRuntime.paymentOrigin(seat)) }
             reply.whenComplete { _, _ ->
                 release()
@@ -260,6 +314,7 @@ class GeckoKitSeat(
         paymentStop?.close()
         paymentOwnership?.close()
         tabs.clear()
+        driveTask?.retire?.invoke()
         seat.close()
     }
 }

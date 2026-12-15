@@ -58,6 +58,13 @@ internal class CompanionRequest {
         return response(kind, status, body)
     }
 
+    fun drive(core: CoreAccess, owner: UUID, auth: UUID, envelope: JSONObject,
+              allowed: () -> Boolean): JSONObject {
+        val (status, body) = post(core, owner, auth, "/functions/v1/mcp/life/device-result", envelope, allowed)
+        check(status == 200)
+        return JSONObject(body)
+    }
+
     private fun post(core: CoreAccess, owner: UUID, auth: UUID, path: String, json: JSONObject,
                      allowed: () -> Boolean): Pair<Int, String> {
         check(current && allowed())
