@@ -16,3 +16,7 @@ The other seven apply unchanged. `app/browser/session/test/build-wiring.test.mjs
 ## Moved to B52 dcea14d (15 Dec 2026)
 
 kit.sha is now B52's head dcea14d73f971f86a85ce7a66464486c887fd4a0. It joins B50 4041b74 and publishes ProfileManager.adoptPersonal with page.syncCurrentState(), and the Security clarification author. All twelve patches are unchanged and apply to it, giving tree 3e6858bac1a93e9c82ac9d08538b08e1df816ba8, the tree A38's builder reported (lemma-control #1433, QUESTION7744279236).
+
+## Repin to B52 30d92f6 (15 Dec 2026)
+- app/browser/kit.sha moves from dcea14d to 30d92f6a446ea353a79174aa1e7bf4fd242f7229, the B52 head whose 8-case API 35 device run passed (lemma-browser run 49637839227). It adds the native-delegate correction (no synthetic about:blank reload on adoption) and the deferred-adoption fixture start-up fix.
+- The twelve session patches are unchanged. They apply exactly as they did on dcea14d, and build-wiring passes 6/6 against the kit repository at 30d92f6.
