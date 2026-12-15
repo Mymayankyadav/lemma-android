@@ -1,0 +1,152 @@
+name: browser-device
+# Control, 15 Dec 2026: runs the browser host's own device tests (BrowserEntryInstrumentation, which calls the task
+# fixtures such as A32, A35 and A37) on an emulator, by day and by night, on the phone and on the tablet. No other
+# workflow runs :browser-host:connectedCanaryDebugAndroidTest. Started by hand with the commit to test; it never blocks.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to test (40 hex characters)
+        required: true
+      devices:
+        description: Which emulators
+        type: choice
+        options: [both, phone, tablet]
+        default: both
+      modes:
+        description: Day, night or both
+        type: choice
+        options: [both, day, night]
+        default: both
+permissions:
+  contents: read
+concurrency:
+  group: browser-device-${{ inputs.sha }}
+  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.sha }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Check the requested commit
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - id: plan
+        env:
+          DEVICES: ${{ inputs.devices }}
+          MODES: ${{ inputs.modes }}
+        run: |
+          devices='["phone","tablet"]'; modes='["day","night"]'
+          [[ $DEVICES == both ]] || devices="[\"$DEVICES\"]"
+          [[ $MODES == both ]] || modes="[\"$MODES\"]"
+          echo "matrix={\"device\":$devices,\"mode\":$modes}" >> "$GITHUB_OUTPUT"
+
+  device:
+    needs: plan
+    name: browser device (${{ matrix.device }}, ${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Install Android SDK 36 and the emulator
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools' 'emulator' \
+            'system-images;android-35;default;x86_64'
+      - name: Start the walk fixture site
+        run: |
+          mkdir -p build
+          nohup node walk/fixtures/serve.mjs > build/walk-fixtures.log 2>&1 &
+          for attempt in $(seq 1 20); do grep -q '"ready":true' build/walk-fixtures.log && break; sleep 0.5; done
+          cat build/walk-fixtures.log
+      - name: Start the emulator
+        shell: bash
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lemma-android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          image='system-images;android-35;default;x86_64'
+          avd="$ANDROID_AVD_HOME/lemma-device.avd"
+          if [[ $DEVICE == tablet ]]; then
+            printf 'no\n' | "$avdmanager" create avd --name lemma-device --package "$image" --device pixel_tablet \
+              --path "$avd" ||
+              printf 'no\n' | "$avdmanager" create avd --force --name lemma-device --package "$image" --path "$avd"
+            sed -i -e '/^hw\.lcd\.\(width\|height\|density\)=/d' -e '/^skin\./d' "$avd/config.ini"
+            printf 'hw.lcd.width=2360\nhw.lcd.height=1640\nhw.lcd.density=320\nskin.dynamic=yes\nskin.name=2360x1640\nskin.path=_no_skin\n' \
+              >> "$avd/config.ini"
+            printf 'hw.ramSize=4096\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+          else
+            printf 'no\n' | "$avdmanager" create avd --name lemma-device --package "$image" --device pixel_7 \
+              --path "$avd"
+            printf 'hw.ramSize=3072\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+          fi
+          # Vulkan off, as in phone-walk.yml. It boots while the app builds.
+          nohup "$ANDROID_HOME/emulator/emulator" -avd lemma-device -port 5554 -feature -Vulkan -no-window -no-audio \
+            -no-boot-anim -no-snapshot -gpu swiftshader_indirect > build/emulator-full.log 2>&1 &
+      - name: Build the web app and the test APKs
+        run: |
+          npm ci
+          npm run build:android
+          cd android
+          GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon :browser-host:assembleCanaryDebugAndroidTest
+      - name: Run the browser host's device tests
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          deadline=$((SECONDS + 600))
+          until [[ $(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+            if (( SECONDS >= deadline )); then echo 'emulator did not boot'; tail -n 100 build/emulator-full.log; exit 1; fi
+            sleep 2
+          done
+          # The shell service can refuse a command right after boot (lemma-browser, 15 Dec 2026): retry each.
+          retry() { for attempt in 1 2 3 4 5; do "$@" && return 0; sleep 3; done; return 1; }
+          retry "$adb" -s emulator-5554 shell input keyevent KEYCODE_WAKEUP
+          retry "$adb" -s emulator-5554 shell wm dismiss-keyguard
+          if [[ $MODE == night ]]; then retry "$adb" -s emulator-5554 shell cmd uimode night yes
+          else retry "$adb" -s emulator-5554 shell cmd uimode night no; fi
+          "$adb" -s emulator-5554 logcat -v threadtime '*:W' > build/logcat.txt 2>&1 &
+          cd android
+          status=0
+          GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon \
+            :browser-host:connectedCanaryDebugAndroidTest || status=$?
+          tail -n 300 ../build/emulator-full.log > ../build/emulator.log || true
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ env.SHA }}
+          path: |
+            app/browser/build/outputs/androidTest-results/
+            app/browser/build/reports/androidTests/
+            build/logcat.txt
+            build/emulator.log
+            build/walk-fixtures.log
+          retention-days: 7
+          if-no-files-found: warn
