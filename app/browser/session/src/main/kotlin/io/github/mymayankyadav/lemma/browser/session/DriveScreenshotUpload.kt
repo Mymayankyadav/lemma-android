@@ -1,0 +1,47 @@
+package io.github.mymayankyadav.lemma.browser.session
+
+import io.github.mymayankyadav.lemma.gateway.WireValues
+import org.json.JSONArray
+import org.json.JSONObject
+import org.lemma.browser.agent.MappedPage
+import org.lemma.browser.agent.PageRead
+import java.util.Base64
+
+/** Builds the v3 screenshot envelope from the Kit's masked visual only, never from the legacy bitmap. */
+internal object DriveScreenshotUpload {
+    fun request(args: JSONObject): PageRead {
+        require(args.length() == 1 && args.has("marks"))
+        return PageRead(screenshot = true, marks = WireValues.bool(args, "marks"))
+    }
+
+    /** Null means unavailable. URL and title come only from the privacy-screened map of this read. */
+    fun from(page: MappedPage): JSONObject? {
+        val visual = page.visual ?: return null
+        require(page.data.opt("untrusted") == true)
+        return encode(visual.ref.id, visual.width, visual.height, visual.scale, visual.tabId,
+            page.data.opt("url") as? String ?: "", page.data.opt("title") as? String ?: "",
+            visual.marks.map { it.number to it.ref }, visual.jpeg)
+    }
+
+    /** The transport must sign the complete envelope, including image_base64 beside payload. */
+    fun encode(id: String, width: Int, height: Int, scale: Float, tab: String, url: String,
+               title: String, marks: List<Pair<Int, String>>, jpeg: ByteArray): JSONObject {
+        require(id.matches(Regex("s[1-9][0-9]{0,9}")))
+        require(width in 1..1568 && height in 1..1568 && width.toLong() * height <= 1_150_000L)
+        require(scale.isFinite() && scale > 0f && scale <= 1f)
+        require(tab.matches(Regex("t[1-5]")))
+        require(jpeg.size in 1..1_000_000)
+        val labels = JSONArray()
+        for ((number, ref) in marks) {
+            require(number > 0 && ref == "e$number")
+            labels.put(JSONObject().put("n", number).put("target_ref", ref))
+        }
+        val screenshot = JSONObject().put("id", id).put("width", width).put("height", height)
+            .put("scale", scale.toDouble()).put("tab", tab).put("url", url).put("title", title)
+            .put("marks", labels)
+        val payload = JSONObject().put("kind", "screenshot").put("screenshot", screenshot)
+            .put("image", JSONObject().put("mime", "image/jpeg").put("bytes", jpeg.size))
+        return JSONObject().put("payload", payload)
+            .put("image_base64", Base64.getEncoder().encodeToString(jpeg))
+    }
+}
