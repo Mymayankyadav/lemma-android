@@ -26,10 +26,15 @@ on:
         description: Run the full BrowserEntry suite first
         type: boolean
         default: true
+      journey:
+        description: Instead of the BrowserEntry suite, run a focus journey that has its own Gradle init script
+        type: choice
+        options: [none, siteaccess]
+        default: none
 permissions:
   contents: read
 concurrency:
-  group: browser-device-${{ inputs.sha }}
+  group: browser-device-${{ inputs.sha }}-${{ inputs.journey }}
   cancel-in-progress: true
 env:
   SHA: ${{ inputs.sha }}
@@ -178,6 +183,7 @@ jobs:
           MODE: ${{ matrix.mode }}
           RUNNERS: ${{ inputs.runners }}
           SUITE: ${{ inputs.suite }}
+          JOURNEY: ${{ inputs.journey }}
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
           deadline=$((SECONDS + 600))
@@ -196,7 +202,11 @@ jobs:
           cd "$STAGE/android"
           status=0
           if [[ $SUITE == true ]]; then
-            GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true \
+            # A focus journey (Control, 15 Dec 2026, lemma-control #1433 QUESTION7742860420) swaps the instrumentation
+            # runner and test manifest through its own existing init script; the suite run is otherwise the same.
+            init=()
+            if [[ $JOURNEY == siteaccess ]]; then init=(--init-script "$STAGE/app/browser/siteaccess/test/device-fixture.init.gradle"); fi
+            GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true "${init[@]}" \
               :browser-host:connectedCanaryDebugAndroidTest || status=$?
           fi
           # Registered runners (Control, 15 Dec 2026): a task's own instrumentation entry and its Node verifier.
@@ -241,7 +251,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ env.SHA }}
+          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ inputs.journey }}-${{ env.SHA }}
           path: |
             build/results/
             build/runners/
