@@ -72,7 +72,6 @@ import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
-import org.lemma.browser.shell.profiles.TabTransferOrigin
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
@@ -116,7 +115,7 @@ class BrowserActivity : Activity() {
     private var restoringManual = false
     private var destroyed = false
     private var incomingAddress: String? = null
-    private var incomingPersonal: PersonalOpen<TabTransferOrigin>? = null
+    private var incomingPersonal: PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? = null
     private var personalTabs: SharedPersonalTabs? = null
     private var incomingPersonalTab: String? = null
     private var fromMini = false
@@ -426,8 +425,8 @@ class BrowserActivity : Activity() {
         if (pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage() && personalTabs?.canDisplay != false) {
             incomingPersonal?.let { transfer ->
                 incomingPersonal = null
-                val opened = transfer.select(SystemClock.elapsedRealtime()) { address, origin ->
-                    PersonalHandoffReceiver.enabled(this) && shell.openPersonalAddress(address, origin)
+                val opened = transfer.select(SystemClock.elapsedRealtime()) { request ->
+                    PersonalHandoffReceiver.enabled(this) && shell.openPersonalAddress(request.url, request.origin)
                 }
                 if (!opened) PersonalHandoffReceiver.rejected()
             }

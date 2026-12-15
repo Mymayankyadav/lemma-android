@@ -1,31 +1,30 @@
 package io.github.mymayankyadav.lemma.browser
 
-/** A Personal launch is a fresh selection. It cannot forward a referrer, form data or a browsing session. */
-internal class PersonalOpen<T>(
-    url: String,
-    origin: T?,
+/** The local ticket can shorten the source lifetime. Only the source can release a live request. */
+internal class PersonalOpen<T : Any>(
     private val created: Long,
-    complete: (Boolean) -> Unit,
+    read: () -> T?,
+    private val complete: (T?, Boolean) -> Unit,
 ) {
-    private class Pending<T>(val address: String, val origin: T?, val complete: (Boolean) -> Unit)
-    private var pending: Pending<T>? = Pending(url, origin, complete)
+    private var pending: (() -> T?)? = read
 
     fun valid(now: Long): Boolean = pending != null && now - created in 0 until TIMEOUT
 
-    /** Main thread only. Consume before calling the shell, including when it refuses or re-enters. */
-    fun select(now: Long, open: (String, T?) -> Boolean): Boolean {
-        val item = pending ?: return false
+    /** Consume on the main thread only once the shell can select the new tab synchronously. */
+    fun select(now: Long, open: (T) -> Boolean): Boolean {
+        val read = pending ?: return false
         val admitted = valid(now)
         pending = null
-        val opened = admitted && try { open(item.address, item.origin) } catch (_: RuntimeException) { false }
-        item.complete(opened)
+        val request = if (admitted) try { read() } catch (_: RuntimeException) { null } else null
+        val opened = request != null && try { open(request) } catch (_: RuntimeException) { false }
+        complete(request, opened)
         return opened
     }
 
     fun cancel() {
-        val item = pending ?: return
+        if (pending == null) return
         pending = null
-        item.complete(false)
+        complete(null, false)
     }
 
     companion object {
