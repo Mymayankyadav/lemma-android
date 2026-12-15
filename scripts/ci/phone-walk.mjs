@@ -49,6 +49,11 @@ const devices = ['phone', 'tablet'];
 // The v12 frames' sizes in dp (lemma-control assets-v12, v12/docs/v12-spec.md: phone 390 x 844, tablet 1180 x 820).
 const frameSizes = {phone: [390, 844], tablet: [1180, 820]};
 
+/** A check's native evidence descriptor: on the check itself (check.nativeEvidence) or on its row; never both. */
+function nativeOf(item) {
+  return item?.check?.nativeEvidence ?? item?.nativeEvidence;
+}
+
 /** What is wrong with walk/checks.json and walk/screens.json (empty when both are usable). */
 function dataProblems() {
   const problems = [];
@@ -59,9 +64,10 @@ function dataProblems() {
     seen.add(item?.id);
     if (!kinds.includes(item?.check?.kind)) problems.push(`checks.json ${item?.id}: unknown kind ${item?.check?.kind}`);
     if (typeof item?.expected !== 'string' || !Array.isArray(item?.tasks)) problems.push(`checks.json ${item?.id}: needs expected and tasks`);
-    if (item?.nativeEvidence !== undefined && (!/^[a-z0-9-]+$/.test(item.nativeEvidence?.runner ?? '') ||
-        !Array.isArray(item.nativeEvidence?.markers) || !item.nativeEvidence.markers.length ||
-        !item.nativeEvidence.markers.every(marker => typeof marker === 'string' && marker))) {
+    const native = nativeOf(item);
+    if ((item?.nativeEvidence !== undefined && item?.check?.nativeEvidence !== undefined) || (native !== undefined &&
+        (!/^[a-z0-9-]+$/.test(native?.runner ?? '') || !Array.isArray(native?.markers) || !native.markers.length ||
+         !native.markers.every(marker => typeof marker === 'string' && marker)))) {
       problems.push(`checks.json ${item?.id}: nativeEvidence needs a runner id and its markers`);
     }
   }
@@ -662,11 +668,11 @@ async function step(name, action) {
 /** Run one check from walk/checks.json as a step: the action returns {pass, actual}; a mismatch fails the step. */
 async function checkStep(id, action) {
   const check = checks.get(id);
-  if (check?.nativeEvidence) {
+  if (nativeOf(check)) {
     // Native evidence (Control, 15 Dec 2026): only the browser-device registered runner on the same head and
     // device/mode settles this check, through its verifier. A page load here proves nothing, so it is never a pass.
     if (!runsStep(id)) return;
-    const {runner, markers} = check.nativeEvidence;
+    const {runner, markers} = nativeOf(check);
     report.steps.push({step: id, ok: true, native: runner, check: id, tasks: check.tasks, expected: check.expected,
       actual: `settled by browser-device runner ${runner} (markers ${markers.join(', ')}), not by the walk`,
       notes: [], shots: []});
