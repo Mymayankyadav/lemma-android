@@ -112,7 +112,20 @@ internal object DriveProjection {
             val tag = when (role) {
                 "heading" -> element.optInt("level").takeIf { it in 1..6 }?.let { "h$it" } ?: "p"
                 "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "td", "label", "alert", "dialog", "caption" -> role
-                "text", "paragraph" -> "p"
+                // The Kit classifies already-cleaned text runs without changing their legacy role.
+                // Only a Kit-proven label may use a control name. A field value is never text.
+                "text" -> when (element.opt("text_kind")) {
+                    "td" -> "td"
+                    "label" -> "label"
+                    "caption" -> "caption"
+                    "li" -> "li"
+                    "alert" -> "alert"
+                    "dialog" -> "dialog"
+                    else -> "p"
+                }
+                "clickable", "textbox", "searchbox", "spinbutton", "combobox", "checkbox", "radio", "slider" ->
+                    if (element.opt("text_kind") == "label") "label" else null
+                "paragraph" -> "p"
                 "listitem" -> "li"
                 "cell", "gridcell", "columnheader", "rowheader" -> "td"
                 else -> null

@@ -73,8 +73,35 @@ object DriveProjectionTest {
         val legacy = JSONObject().put("session_id", "session").put("snapshot_ref", "public").put("summary", "Schedule Item 2")
             .put("targets", JSONArray().put(JSONObject().put("target_ref", "e1").put("kind", "button").put("label", "Item 1")))
         check(DriveProjection.v1("session", "public", simple).document.toString() == legacy.toString())
+        semanticRuns()
         commands(source)
         println("A36_DRIVE_PROJECTION_PASS")
+    }
+
+    private fun semanticRuns() {
+        val frame = "https://widget.example"
+        val entries = JSONArray()
+            .put(element(1, "heading").put("level", 2).put("frame", frame))
+            .put(element(2, "text").put("text_kind", "td").put("frame", frame))
+            .put(element(3, "text").put("text_kind", "label"))
+            .put(element(4, "text").put("text_kind", "caption"))
+            .put(element(5, "text").put("text_kind", "button"))
+            .put(element(6, "text").put("text_kind", "label").put("value", "redacted"))
+            .put(element(7, "textbox").put("type", "password").put("text_kind", "caption").put("value", "••••"))
+            .put(element(8, "clickable").put("text_kind", "label"))
+            .put(element(9, "textbox").put("text_kind", "label"))
+            .put(element(10, "textbox").put("text_kind", "label").put("value", "Do not read"))
+        val doc = DriveCommandFixture(map(entries = entries)).execute(Kind.SNAPSHOT,
+            JSONObject().put("scope", "viewport").put("from", 0)).payload().getJSONObject("document")
+        val text = doc.getJSONArray("text")
+        check(List(text.length()) { text.getJSONObject(it).getString("t") } ==
+            listOf("h2", "td", "label", "caption", "p", "label", "label"))
+        check(List(text.length()) { text.getJSONObject(it).getString("s") } == listOf(1, 2, 3, 4, 5, 8, 9).map { "Item $it" })
+        check(!doc.getJSONArray("targets").getJSONObject(0).has("value"))
+        val old = DriveProjection.v1("session", "public", map(entries = entries)).document
+        val ordinary = JSONArray(entries.toString())
+        for (index in 0 until ordinary.length()) ordinary.getJSONObject(index).remove("text_kind")
+        check(old.toString() == DriveProjection.v1("session", "public", map(entries = ordinary)).document.toString())
     }
 
     private fun commands(source: JSONObject) {
