@@ -113,7 +113,7 @@ class GeckoKitCommands(
         if (from == 0) snapshot = null
         // Every page gets a guarded current-document check. Pagination itself uses the original
         // immutable read so dynamic insertions cannot shift a control into the requested slice.
-        return seat.read(work, PageRead(scope = scope)).thenApply { page ->
+        return seat.read(work, PageRead(scope = scope, publish = from == 0)).thenApply { page ->
             if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
             if (previous != null && (snapshot !== previous || !sameDocument(previous, page.data))) {
                 snapshot = null
