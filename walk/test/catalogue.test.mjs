@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {catalogueProblems, entryProblems, expectedRows, merge, plan, routeRegex, row, select, staticRow, summarise,
+import {catalogueProblems, entryProblems, expectedRows, merge, nativeEvidenceProblems, plan, routeRegex, row, select, staticRow, summarise,
   summaryMarkdown, uncoveredRoutes, walkedBefore} from '../screens/catalogue.mjs';
 
 const doc = JSON.parse(readFileSync(new URL('../screens.json', import.meta.url), 'utf8'));
@@ -45,6 +45,26 @@ test('entryProblems names what is wrong with an entry', () => {
   assert.match(problems({id: 'x', area: 'web', name: 'X', unreached: 'because', kind: 'needs', open: {route: '/'}}), /has no open/);
   assert.match(problems({...web, crawl: 40}), /0 to 12/);
   assert.match(problems({...web, area: 'native', crawl: 2}), /crawl and tabs are for web screens/);
+});
+
+test('native evidence is a closed runner and ordered-marker descriptor, never a passed page result', () => {
+  const evidence = {runner: 'a37-profiles', markers: ['A37-DONE-switch', 'A37-DONE-plus']};
+  const entry = {...web, nativeEvidence: evidence};
+  assert.deepEqual(nativeEvidenceProblems('check', evidence), []);
+  assert.deepEqual(entryProblems(entry), []);
+  for (const bad of [null, true, 'a37-profiles', [], {}, {runner: '../a37', markers: evidence.markers},
+    {runner: 'A37', markers: evidence.markers}, {runner: evidence.runner, markers: []},
+    {runner: evidence.runner, markers: 'A37-DONE-switch'}, {runner: evidence.runner, markers: ['']},
+    {runner: evidence.runner, markers: [' A37-DONE-switch']}, {runner: evidence.runner, markers: ['A37-DONE-switch\nPASS']},
+    {runner: evidence.runner, markers: ['A37-DONE-switch', 'A37-DONE-switch']}, {...evidence, passed: true}]) {
+    assert.notEqual(nativeEvidenceProblems('check', bad).length, 0, JSON.stringify(bad));
+    assert.notEqual(entryProblems({...web, nativeEvidence: bad}).length, 0, JSON.stringify(bad));
+  }
+  assert.match(entryProblems({id: 'x', area: 'web', name: 'X', kind: 'needs', unreached: 'not available',
+    nativeEvidence: evidence}).join('\n'), /has no nativeEvidence/);
+  const native = row(entry, 'phone', 'day', {status: 'native', runner: evidence.runner});
+  assert.equal(summarise([native]).reached, 0);
+  assert.deepEqual([...walkedBefore({screens: [native]})], []);
 });
 
 test('routeRegex reads App.tsx patterns', () => {

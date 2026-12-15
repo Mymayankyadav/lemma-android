@@ -2,6 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
         <activity
+            android:name="io.github.mymayankyadav.lemma.browser.PersonalHandoffReceiver"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:enabled="@bool/lemma_browser_enabled"
+            android:exported="false"
+            android:noHistory="true"
+            android:persistableMode="persistNever"
+            android:theme="@android:style/Theme.NoDisplay" />
+        <activity
             android:name="io.github.mymayankyadav.lemma.browser.securefill.SmsConsentActivity"
             android:enabled="@bool/lemma_browser_enabled"
             android:exported="false"

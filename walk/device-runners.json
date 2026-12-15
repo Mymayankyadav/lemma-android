@@ -1,0 +1,8 @@
+[
+  {
+    "id": "a37-profiles",
+    "tasks": ["A37"],
+    "component": "io.github.mymayankyadav.lemma.browser.test/io.github.mymayankyadav.lemma.browser.A37ProfilesRunner",
+    "verifier": "walk/a37-profiles.mjs"
+  }
+]

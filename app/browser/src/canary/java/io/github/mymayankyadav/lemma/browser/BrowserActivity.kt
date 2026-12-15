@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.ext.SdkExtensions
 import android.provider.MediaStore
 import android.view.Gravity
@@ -66,11 +67,11 @@ import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuHost
 import org.lemma.browser.shell.MenuIds
-import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
+import org.lemma.browser.shell.profiles.PersonalHandoff
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
@@ -114,6 +115,7 @@ class BrowserActivity : Activity() {
     private var restoringManual = false
     private var destroyed = false
     private var incomingAddress: String? = null
+    private var incomingPersonal: PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? = null
     private var personalTabs: SharedPersonalTabs? = null
     private var incomingPersonalTab: String? = null
     private var fromMini = false
@@ -136,11 +138,13 @@ class BrowserActivity : Activity() {
         super.onCreate(savedInstanceState)
         fileRequests = BrowserFileRequests(savedInstanceState?.getInt(STATE_FILE_PICKER, BrowserFileRequests.FIRST)
             ?: BrowserFileRequests.FIRST)
-        val launch = BrowserIntent.parse(intent?.action, intent?.dataString)
+        val launch = parseLaunch(intent)
         if (launch == null || !BrowserEntry.isAvailable(this)) {
             finish()
             return
         }
+
+        PersonalHandoff.registerHost(this, PersonalHandoffReceiver.component(this))
 
         // A one-use handoff was minted by an already enabled live mini host. Finish that
         // transfer even when this Activity has a different resource configuration.
@@ -223,7 +227,7 @@ class BrowserActivity : Activity() {
         applyLook()
         setContentView(root)
         if (savedInstanceState == null) {
-            incomingAddress = launch.address()
+            if (launch.standalone()) incomingAddress = launch.address()
             accessDelivery.request(BrowserEntry.accessRequest(intent))
         }
         savedInstanceState?.getStringArrayList(STATE_HOST_REQUESTS)?.let { hostRequests.addAll(it) }
@@ -232,11 +236,30 @@ class BrowserActivity : Activity() {
         restoreBrowser()
     }
 
+    private fun parseLaunch(launch: Intent?): BrowserIntent? {
+        if (launch?.action != PersonalHandoff.ACTION) return BrowserIntent.parse(launch?.action, launch?.dataString)
+        val transfer = PersonalHandoffReceiver.take(launch) ?: return null
+        if (!PersonalHandoffReceiver.enabled(this)) {
+            transfer.cancel()
+            return null
+        }
+        incomingPersonal?.cancel()
+        incomingPersonal = transfer
+        incomingAddress = null
+        setIntent(Intent(this, BrowserActivity::class.java).setAction(Intent.ACTION_MAIN))
+        return BrowserIntent(null)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         menuRowWhenFocused = null
         if (!::pane.isInitialized) return
-        val launch = BrowserIntent.parse(intent.action, intent.dataString) ?: return
+        val launch = parseLaunch(intent) ?: return
+        if (intent.action == PersonalHandoff.ACTION) {
+            pane.ownerTookOver()
+            deliverHostRequests()
+            return
+        }
         setIntent(intent)
         if (personalTabs != null) {
             val incoming = PersonalBrowserSession.takeFull(intent)
@@ -248,7 +271,9 @@ class BrowserActivity : Activity() {
                 openIncomingTab()
             }
         }
-        if (launch.address() != null) {
+        if (launch.standalone()) {
+            incomingPersonal?.cancel()
+            incomingPersonal = null
             pane.ownerTookOver()
             incomingAddress = launch.address()
             openIncomingAddress()
@@ -359,6 +384,8 @@ class BrowserActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
+        incomingPersonal?.cancel()
+        incomingPersonal = null
         if (activeBrowser.get() === this) activeBrowser.clear()
         try {
             chromeLook?.unregisterOnSharedPreferenceChangeListener(lookChanged)
@@ -395,6 +422,15 @@ class BrowserActivity : Activity() {
     private fun deliverHostRequests() {
         if (destroyed || openingGuard || mounting != null || parkedBrowser != null) return
         val shell = browser ?: return
+        if (pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage() && personalTabs?.canDisplay != false) {
+            incomingPersonal?.let { transfer ->
+                incomingPersonal = null
+                val opened = transfer.select(SystemClock.elapsedRealtime()) { request ->
+                    PersonalHandoffReceiver.enabled(this) && shell.openPersonalAddress(request.url, request.origin)
+                }
+                if (!opened) PersonalHandoffReceiver.rejected()
+            }
+        }
         while (hostRequests.isNotEmpty() && pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage()) {
             val id = hostRequests.first()
             hostRequests.remove(id)
@@ -423,9 +459,9 @@ class BrowserActivity : Activity() {
                 } ?: run {
                     val controls = pictureInPictureControls()
                     personalTabs?.let { registry ->
-                        ManualTabView.sharedPersonal(this, START_PAGE, registry, { PrivateTabsActivity.open(this, START_PAGE) },
+                        ManualTabView.sharedPersonal(this, START_PAGE, registry, { PersonalHandoffReceiver.openPrivate(this, START_PAGE) },
                             controls, ::returnToMini)
-                    } ?: ManualTabView.personal(this, START_PAGE, { PrivateTabsActivity.open(this, START_PAGE) }, controls)
+                    } ?: ManualTabView.personal(this, START_PAGE, { PersonalHandoffReceiver.openPrivate(this, START_PAGE) }, controls)
                 }
                 browser = shell
                 if (v12Look) takePictureInPictureRow(shell)
@@ -698,7 +734,8 @@ class BrowserActivity : Activity() {
         val address = incomingAddress ?: return
         val shell = browser ?: return
         incomingAddress = null
-        shell.openExternalAddress(address)
+        if (PersonalHandoffReceiver.enabled(this)) PersonalHandoffReceiver.openPrivate(this, address)
+        else shell.openExternalAddress(address)
     }
 
     private fun networkPolicy(policy: BrowserSessionPolicy, origin: Origin): DrivePolicy {

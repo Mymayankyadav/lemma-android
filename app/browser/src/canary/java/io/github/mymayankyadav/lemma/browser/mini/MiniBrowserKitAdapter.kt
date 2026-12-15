@@ -4,15 +4,16 @@ import android.app.Activity
 import android.app.KeyguardManager
 import android.view.KeyEvent
 import io.github.mymayankyadav.lemma.browser.BrowserEntry
+import io.github.mymayankyadav.lemma.browser.PersonalHandoffReceiver
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Frame
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Snapshot
+import io.github.mymayankyadav.lemma.browser.session.V12DriveSpec
 import org.lemma.browser.agent.watch.WatchSession
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.PersonalAddressOverlay
-import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.mini.HandOffToFullDrive
 import org.lemma.browser.shell.mini.MiniAction
@@ -21,6 +22,7 @@ import org.lemma.browser.shell.mini.MiniBrowserController
 import org.lemma.browser.shell.mini.MiniBrowserHost
 import org.lemma.browser.shell.mini.MiniBrowserSnapshot
 import org.lemma.browser.shell.mini.MiniBrowserView
+import org.lemma.browser.shell.mini.MiniHostRow
 import org.lemma.browser.shell.mini.MiniLinkResult
 import org.lemma.browser.shell.mini.MiniPlaybackState
 import org.lemma.browser.shell.mini.MiniState
@@ -68,7 +70,7 @@ internal class MiniBrowserKitAdapter private constructor(
     ) { watch.end() }
     private val kitHost = object : MiniBrowserHost {
         override fun createPersonalTab(address: String) = tabs.create(address)?.let(::handle)
-        override fun openPrivateLink(address: String) { PrivateTabsActivity.open(activity, address) }
+        override fun openPrivateLink(address: String) { PersonalHandoffReceiver.openPrivate(activity, address) }
         override fun openInFull(tab: MiniPersonalTab<GeckoSession>) = openFull(tab.id)
         override fun onMiniPageChanged(tabId: String?, page: MiniTabPresentation?) {
             invalidateSelectionOnPageChange(tabId, page)
@@ -78,6 +80,9 @@ internal class MiniBrowserKitAdapter private constructor(
         }
         override fun onMiniPictureInPictureChanged(inPictureInPicture: Boolean) = host.onPictureInPictureChanged(inPictureInPicture)
         override fun focusWorkspace() = host.focusWorkspace()
+        override fun miniMenuRows(tab: MiniPersonalTab<GeckoSession>) =
+            host.menuRows(tab.id).map { MiniHostRow(it.label(), it.enabled()) { it.run().run() } }
+        override fun onMiniMenuShown(shown: Boolean) = host.onMenuShown(shown)
         override fun presentationFor(tab: MiniPersonalTab<GeckoSession>) = presentation(tabs.page(tab.id))
         override fun playbackFor(tab: MiniPersonalTab<GeckoSession>) = playback(tabs.page(tab.id))
         override val askTutor: (() -> Unit)? get() = if (host.canFocusTutor()) host::focusTutor else null
@@ -116,6 +121,8 @@ internal class MiniBrowserKitAdapter private constructor(
     }
 
     override fun view() = kit
+
+    override fun v12PageColor(night: Boolean) = (if (night) V12DriveSpec.NIGHT else V12DriveSpec.DAY).page.toInt()
 
     override fun open(address: String, mode: Mode): String? {
         // The bridge accepts IDNA addresses; B39 requires an already canonical ASCII URI.
