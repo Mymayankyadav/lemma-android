@@ -109,11 +109,28 @@ jobs:
           nohup "$ANDROID_HOME/emulator/emulator" -avd lemma-device -port 5554 -feature -Vulkan -no-window -no-audio \
             -no-boot-anim -no-snapshot -gpu swiftshader_indirect > build/emulator-full.log 2>&1 &
       - name: Build the web app and the test APKs
+        # The same stage as scripts/build-community-android.sh: the locked public web source with this commit's
+        # Android files on top, and the pinned Kit with its session patches.
         run: |
+          upstream=$(sed -n 's/^upstream=\([0-9a-f]\{40\}\)$/\1/p' scripts/build-community-android.sh)
+          [[ $upstream =~ ^[0-9a-f]{40}$ ]]
+          stage="$RUNNER_TEMP/stage"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          mkdir -p "$stage"
+          git -C "$stage" init -q
+          git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma.git "$upstream"
+          git -C "$stage" checkout --detach --quiet "$upstream"
+          git -C "$stage" rm -r --quiet android
+          git archive "$SHA" android app/browser app/lookup gateway health usage mail bridge beta/host/src/main beta/web \
+            capacitor.config.json package.json package-lock.json tests \
+            scripts/android-icons.mjs scripts/android-web.mjs scripts/build-community-android.sh scripts/generate-icons.mjs \
+            scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
+          bash "$stage/app/browser/session/prepare-kit.sh" "$stage/android/.gradle/browser-kit" --online > /dev/null
+          cd "$stage"
           npm ci
           npm run build:android
           cd android
-          GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon :browser-host:assembleCanaryDebugAndroidTest
+          GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
       - name: Run the browser host's device tests
         shell: bash
         env:
@@ -132,19 +149,21 @@ jobs:
           if [[ $MODE == night ]]; then retry "$adb" -s emulator-5554 shell cmd uimode night yes
           else retry "$adb" -s emulator-5554 shell cmd uimode night no; fi
           "$adb" -s emulator-5554 logcat -v threadtime '*:W' > build/logcat.txt 2>&1 &
-          cd android
+          root=$PWD
+          cd "$STAGE/android"
           status=0
-          GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon \
+          GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true \
             :browser-host:connectedCanaryDebugAndroidTest || status=$?
-          tail -n 300 ../build/emulator-full.log > ../build/emulator.log || true
+          tail -n 300 "$root/build/emulator-full.log" > "$root/build/emulator.log" || true
+          mkdir -p "$root/build/results"
+          cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
           exit "$status"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ env.SHA }}
           path: |
-            app/browser/build/outputs/androidTest-results/
-            app/browser/build/reports/androidTests/
+            build/results/
             build/logcat.txt
             build/emulator.log
             build/walk-fixtures.log
