@@ -9,3 +9,7 @@ The twelve session patches were replayed three-way from `1625b9f` onto `a2808a2`
 - `kit-shared-personal-tabs.patch`. **Interface:** the constructor keeps B49's `ProfileLinkTarget` and adds the patch's two parameters. **Pruning:** keeps B49's profile records and the patch's shared-page pruning. **Shared sessions:** a shared Personal session backs a page only when it is neither a Private root nor in Private mode (`privateContexts == null && !privateMode`), so a Private tab can never attach to a shared Personal session. **Closing:** a shared page detaches; any other page uses B49's counted drain-then-close and root release.
 
 The other nine patches apply unchanged.
+
+## Moved to B49 8b17e38 (15 Dec 2026)
+
+kit.sha is now B49's head 8b17e385b4cce671ab2a35102962df3bd65ae91c, which has B47's merge commit merged in, and main 642d366 is merged into this branch. kit-search.patch stays this branch's version and kit-companion-host.patch is main's; the two versions of each differ only in context lines. All twelve patches apply to 8b17e38 and give tree b389e540797b9c4196d9e6fabed73f133e7bdab2. build-wiring passes 6/6 with the kit repository (lemma-control #1433, QUESTION7744193607).

@@ -1,0 +1,252 @@
+name: browser-device
+# Control, 15 Dec 2026: runs the browser host's own device tests (BrowserEntryInstrumentation, which calls the task
+# fixtures such as A32, A35 and A37) on an emulator, by day and by night, on the phone and on the tablet. No other
+# workflow runs :browser-host:connectedCanaryDebugAndroidTest. Started by hand with the commit to test; it never blocks.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to test (40 hex characters)
+        required: true
+      devices:
+        description: Which emulators
+        type: choice
+        options: [both, phone, tablet]
+        default: both
+      modes:
+        description: Day, night or both
+        type: choice
+        options: [both, day, night]
+        default: both
+      runners:
+        description: Registered runners from walk/device-runners.json to run after the suite (ids, comma separated; all; or none)
+        required: false
+        default: all
+      suite:
+        description: Run the full BrowserEntry suite first
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: browser-device-${{ inputs.sha }}
+  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.sha }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Check the requested commit
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - id: plan
+        env:
+          DEVICES: ${{ inputs.devices }}
+          MODES: ${{ inputs.modes }}
+        run: |
+          devices='["phone","tablet"]'; modes='["day","night"]'
+          [[ $DEVICES == both ]] || devices="[\"$DEVICES\"]"
+          [[ $MODES == both ]] || modes="[\"$MODES\"]"
+          echo "matrix={\"device\":$devices,\"mode\":$modes}" >> "$GITHUB_OUTPUT"
+
+  device:
+    needs: plan
+    name: browser device (${{ matrix.device }}, ${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Use Google's Maven Central mirror
+        # Maven Central answers runners with HTTP 429 at busy times (Control, 15 Dec 2026). The script is written here, not
+        # read from the checkout, so it also applies to older PR heads.
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'GRADLE'
+          // CI only (Control, 15 Dec 2026): Maven Central answers CI runners with HTTP 429 at busy times. Fetch the same
+          // artifacts from Google's mirror of Maven Central instead. --dependency-verification strict still checks every
+          // artifact's checksum, so the bytes cannot differ from the ones recorded in gradle/verification-metadata.xml.
+          def central = ~/^https?:\/\/repo(1)?\.maven\.(apache\.)?org\/maven2\/?$/
+          def mirror = URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+          def redirect = { RepositoryHandler repositories ->
+              repositories.withType(MavenArtifactRepository).configureEach { repository ->
+                  if (repository.url.toString() ==~ central) repository.url = mirror
+              }
+          }
+          beforeSettings { settings ->
+              redirect(settings.pluginManagement.repositories)
+              redirect(settings.dependencyResolutionManagement.repositories)
+              redirect(settings.buildscript.repositories)
+          }
+          allprojects { project ->
+              redirect(project.buildscript.repositories)
+              redirect(project.repositories)
+          }
+          GRADLE
+      - name: Install Android SDK 36 and the emulator
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools' 'emulator' \
+            'system-images;android-35;default;x86_64'
+      - name: Start the walk fixture site
+        run: |
+          mkdir -p build
+          nohup node walk/fixtures/serve.mjs > build/walk-fixtures.log 2>&1 &
+          for attempt in $(seq 1 20); do grep -q '"ready":true' build/walk-fixtures.log && break; sleep 0.5; done
+          cat build/walk-fixtures.log
+      - name: Start the emulator
+        shell: bash
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          export ANDROID_USER_HOME="$RUNNER_TEMP/lemma-android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          image='system-images;android-35;default;x86_64'
+          avd="$ANDROID_AVD_HOME/lemma-device.avd"
+          if [[ $DEVICE == tablet ]]; then
+            printf 'no\n' | "$avdmanager" create avd --name lemma-device --package "$image" --device pixel_tablet \
+              --path "$avd" ||
+              printf 'no\n' | "$avdmanager" create avd --force --name lemma-device --package "$image" --path "$avd"
+            sed -i -e '/^hw\.lcd\.\(width\|height\|density\)=/d' -e '/^skin\./d' "$avd/config.ini"
+            printf 'hw.lcd.width=2360\nhw.lcd.height=1640\nhw.lcd.density=320\nskin.dynamic=yes\nskin.name=2360x1640\nskin.path=_no_skin\n' \
+              >> "$avd/config.ini"
+            printf 'hw.ramSize=4096\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+          else
+            printf 'no\n' | "$avdmanager" create avd --name lemma-device --package "$image" --device pixel_7 \
+              --path "$avd"
+            printf 'hw.ramSize=3072\ndisk.dataPartition.size=8G\nhw.keyboard=yes\n' >> "$avd/config.ini"
+          fi
+          # Vulkan off, as in phone-walk.yml. It boots while the app builds.
+          nohup "$ANDROID_HOME/emulator/emulator" -avd lemma-device -port 5554 -feature -Vulkan -no-window -no-audio \
+            -no-boot-anim -no-snapshot -gpu swiftshader_indirect > build/emulator-full.log 2>&1 &
+      - name: Build the web app and the test APKs
+        # The same stage as scripts/build-community-android.sh: the locked public web source with this commit's
+        # Android files on top, and the pinned Kit with its session patches.
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          upstream=$(sed -n 's/^upstream=\([0-9a-f]\{40\}\)$/\1/p' scripts/build-community-android.sh)
+          [[ $upstream =~ ^[0-9a-f]{40}$ ]]
+          stage="$RUNNER_TEMP/stage"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          mkdir -p "$stage"
+          git -C "$stage" init -q
+          git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma.git "$upstream"
+          git -C "$stage" checkout --detach --quiet "$upstream"
+          git -C "$stage" rm -r --quiet android
+          git archive "$SHA" android app/browser app/lookup gateway health usage mail bridge beta/host/src/main beta/web \
+            capacitor.config.json package.json package-lock.json tests \
+            scripts/android-icons.mjs scripts/android-web.mjs scripts/build-community-android.sh scripts/generate-icons.mjs \
+            scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
+          bash "$stage/app/browser/session/prepare-kit.sh" "$stage/android/.gradle/browser-kit" --online > /dev/null
+          cd "$stage"
+          npm ci
+          npm run build:android
+          cd android
+          # One Gradle invocation per run (Control, 15 Dec 2026, QUESTION7742723657): the first build regenerates the kit's
+          # Room schema outputs, and a second invocation then fails prepare-kit's source check. With the suite on, the
+          # connected task below builds the test APK itself; without it, assemble here.
+          if [[ $SUITE != true ]]; then
+            GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
+          fi
+      - name: Run the browser host's device tests
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+          RUNNERS: ${{ inputs.runners }}
+          SUITE: ${{ inputs.suite }}
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          deadline=$((SECONDS + 600))
+          until [[ $(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+            if (( SECONDS >= deadline )); then echo 'emulator did not boot'; tail -n 100 build/emulator-full.log; exit 1; fi
+            sleep 2
+          done
+          # The shell service can refuse a command right after boot (lemma-browser, 15 Dec 2026): retry each.
+          retry() { for attempt in 1 2 3 4 5; do "$@" && return 0; sleep 3; done; return 1; }
+          retry "$adb" -s emulator-5554 shell input keyevent KEYCODE_WAKEUP
+          retry "$adb" -s emulator-5554 shell wm dismiss-keyguard
+          if [[ $MODE == night ]]; then retry "$adb" -s emulator-5554 shell cmd uimode night yes
+          else retry "$adb" -s emulator-5554 shell cmd uimode night no; fi
+          "$adb" -s emulator-5554 logcat -v threadtime '*:W' > build/logcat.txt 2>&1 &
+          root=$PWD
+          cd "$STAGE/android"
+          status=0
+          if [[ $SUITE == true ]]; then
+            GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true \
+              :browser-host:connectedCanaryDebugAndroidTest || status=$?
+          fi
+          # Registered runners (Control, 15 Dec 2026): a task's own instrumentation entry and its Node verifier.
+          # A runner passes only when `am instrument` ends OK and the verifier exits 0.
+          registry="$root/walk/device-runners.json"
+          if [[ $RUNNERS != none && -f $registry ]]; then
+            test_apk=$(ls "$STAGE"/app/browser/build/outputs/apk/androidTest/canary/debug/*.apk | head -n 1)
+            retry "$adb" -s emulator-5554 install -r -t "$test_apk"
+            node -e '
+              const [file, wanted] = process.argv.slice(1);
+              const all = JSON.parse(require("fs").readFileSync(file, "utf8"));
+              const ids = wanted === "all" ? null : new Set(wanted.split(",").map(s => s.trim()).filter(Boolean));
+              for (const r of all) {
+                if (!/^[a-z0-9-]+$/.test(r.id) || !/^[\w.]+\/[\w.$]+$/.test(r.component) ||
+                    !/^walk\/[\w./-]+\.mjs$/.test(r.verifier)) throw new Error("Invalid runner entry " + JSON.stringify(r));
+                if (!ids || ids.has(r.id)) console.log([r.id, r.component, r.verifier].join("\t"));
+              }' "$registry" "$RUNNERS" > "$root/build/runners.tsv"
+            while IFS=$'\t' read -r id component verifier; do
+              out="$root/build/runners/$id"
+              mkdir -p "$out"
+              echo "::group::runner $id"
+              runner_status=0
+              timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "$component" > "$out/instrument.txt" 2>&1 ||
+                runner_status=$?
+              tail -n 40 "$out/instrument.txt"
+              if (( runner_status == 0 )) && grep -q 'INSTRUMENTATION_CODE: -1' "$out/instrument.txt" &&
+                  ! grep -q 'INSTRUMENTATION_FAILED\|FAILURES!!!' "$out/instrument.txt"; then
+                (cd "$root" && ANDROID_SERIAL=emulator-5554 INSTRUMENT_OUTPUT="$out/instrument.txt" DEVICE_MODE="$MODE" \
+                  node "$verifier" "$out") || runner_status=$?
+              else
+                runner_status=1
+              fi
+              echo "::endgroup::"
+              if (( runner_status == 0 )); then echo "runner $id passed"; else echo "::error::runner $id failed"; status=1; fi
+              echo "$id $runner_status" >> "$root/build/runners/summary.txt"
+            done < "$root/build/runners.tsv"
+          fi
+          tail -n 300 "$root/build/emulator-full.log" > "$root/build/emulator.log" || true
+          mkdir -p "$root/build/results"
+          cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ env.SHA }}
+          path: |
+            build/results/
+            build/runners/
+            build/logcat.txt
+            build/emulator.log
+            build/walk-fixtures.log
+          retention-days: 7
+          if-no-files-found: warn
