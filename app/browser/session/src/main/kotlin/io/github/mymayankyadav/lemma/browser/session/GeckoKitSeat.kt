@@ -74,6 +74,7 @@ class GeckoKitSeat(
     private var ports = paymentBinding?.let(::openPorts)
     override var ownerOpening = false
         private set
+    private var approvedFiles: GeckoApprovedFiles? = null
     private val seat = run {
         val supervised = ports?.ownsDriveAutofill() == true
         val guarded = fence.policy(engine, { origin, action ->
@@ -95,7 +96,14 @@ class GeckoKitSeat(
         } else policy
         val installedPolicy = fence.dispatchPolicy(legacyPolicy, guarded)
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
-            policy = installedPolicy, taskTabsEnabled = driveTask != null,
+            policy = org.lemma.browser.agent.DrivePolicy { context ->
+                val files = approvedFiles
+                when {
+                    files == null || !files.busy -> installedPolicy.evaluate(context)
+                    !fence.idle -> org.lemma.browser.agent.StepPermission.Block
+                    else -> files.permission(context, engine, inputs)
+                }
+            }, taskTabsEnabled = driveTask != null,
             guard = guard, audit = DriveAudit { event ->
                 val performedAt = System.currentTimeMillis()
                 audit.record(event)
@@ -124,6 +132,9 @@ class GeckoKitSeat(
     }
     init {
         driveTask?.let { task ->
+            approvedFiles = GeckoApprovedFiles(task, seat) { target ->
+                fence.idle && currentTaskTab(target.session, target.tab.ref, target.tab.profile.wire, target.tab.version, target.tab.site)
+            }
             seat.configureTaskGroup({ task.files().map { (name, expiry) -> DriveEndFile(name, expiry) } }, task.showThread)
         }
     }
@@ -146,7 +157,7 @@ class GeckoKitSeat(
         val live = deviceTab()
         if (live != reported) {
             reported = live
-            if (live != null) task.observe(live.current, live.origin, live.live)
+            if (live != null) task.observe(live.current, live.origin, live.live) else task.unavailable()
         }
     }
 
@@ -244,6 +255,7 @@ class GeckoKitSeat(
 
     override fun read(work: Work, request: PageRead) = fence.run(work) {
         val before = deviceTab()
+        check(driveTask == null || before != null)
         seat.read(request).thenApply { page ->
             val tab = activeTab()
             if (work.active().asBoolean) page.data.put("tab", tab)
@@ -253,8 +265,10 @@ class GeckoKitSeat(
                 check(before == live && work.command().session() == task.session && live.current.tabRef == tab &&
                     SessionPage.selected(page.data.getString("url"))?.let(SessionPage::origin)?.value == live.origin)
                 page.data.put("profile", live.current.profile.wireName)
-                task.observe(live.current, live.origin, live.live)
-                reported = live
+                if (reported != live) {
+                    task.observe(live.current, live.origin, live.live)
+                    reported = live
+                }
             }
             page
         }

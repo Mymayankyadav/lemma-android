@@ -74,6 +74,17 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private boolean notificationsUnavailable;
     private boolean raised;
     private Runnable launchChanged;
+    public interface TaskChoice {
+        String title();
+        boolean select(Setup selection);
+    }
+    private java.util.function.Supplier<TaskChoice> taskChoice = () -> null;
+    private java.util.function.BooleanSupplier taskPrompt = () -> false;
+
+    public void taskHost(java.util.function.Supplier<TaskChoice> choice, java.util.function.BooleanSupplier prompt) {
+        taskChoice = choice;
+        taskPrompt = prompt;
+    }
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
@@ -153,7 +164,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private void recheckPromptFocus() {
         main.removeCallbacks(promptFocusRecheck);
         if (closed || visibleAndUnlocked()) return;
-        if (gateway.siteAccessAuthenticating()) {
+        if (gateway.siteAccessAuthenticating() || (foregroundForPicker() && taskPrompt.getAsBoolean())) {
             main.postDelayed(promptFocusRecheck, PROMPT_FOCUS_RECHECK_MS);
         } else {
             leftBrowser(Departure.WINDOW_FOCUS_LOST);
@@ -346,6 +357,13 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         task.setFilters(new InputFilter[] { new InputFilter.LengthFilter(200) });
         if (request != null) task.setText(request.task());
         form.addView(task);
+        var group = mode == Mode.DRIVE ? taskChoice.get() : null;
+        var useTask = look.role(new CheckBox(activity), Role.CHOICE);
+        if (group != null) {
+            useTask.setText("Use Drive task · " + group.title());
+            useTask.setSaveEnabled(false);
+            form.addView(useTask);
+        }
         var presetLabel = look.role(new TextView(activity), Role.LABEL);
         presetLabel.setText("Rules preset");
         form.addView(presetLabel);
@@ -387,6 +405,10 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             View preset = presets.findViewById(presets.getCheckedRadioButtonId());
             var selection = new Setup(mode, requestId, clientId, task.getText().toString(),
                     (String) preset.getTag(), history.isChecked());
+            if (group != null && useTask.isChecked() && !group.select(selection)) {
+                task.setError("That Drive task is no longer available");
+                return;
+            }
             dismissSetup();
             host.start(selection);
         });

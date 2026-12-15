@@ -31,7 +31,10 @@ cp="$classes/java:$LEMMA_JSON_JAR:$android"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "$classes/"*.kt \
     "$drive/"{DriveTaskHost,DriveTaskFiles,DriveTaskCompanionHost,DriveEvents,DecisionBinding}.kt \
     "$shell/tabs/src/main/java/org/lemma/browser/shell/profiles/TabProfiles.kt" \
-    "${rule_sources[@]}" "$host/../session/SessionPage.kt" "$kit/agent/tabs/"*.kt \
-    "$host/"{DriveCapabilities,DriveGrants,DriveTaskBinding,DriveThreadProjection,DriveStaging,AndroidDriveTaskHost,ParticipantOperations,SecurityOperations}.kt "$features/"{DriveDeviceChannel,CompanionRequest}.kt "$here/"{A38SecurityOperationsTest,A38TaskHostTest}.kt
+    "${rule_sources[@]}" "$host/../session/SessionPage.kt" "$kit/agent/tabs/"{DriveTabRules,DriveTabs}.kt \
+    "$host/../securefill/DriveOwnerApproval.kt" "$host/"{DriveFileExecution,DriveDecisions,DriveCapabilities,DriveGrants,DriveTaskBinding,DriveThreadProjection,DriveStaging,AndroidDriveTaskHost,ParticipantOperations,SecurityOperations}.kt "$features/"{DriveDeviceChannel,CompanionRequest,DriveInboxRoute}.kt "$here/"{A38SecurityOperationsTest,A38TaskHostTest,A38DecisionTest,A38InboxRouteTest,A38FileExecutionTest}.kt
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38SecurityOperationsTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38TaskHostTest
+kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38DecisionTest
+kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38InboxRouteTest
+kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38FileExecutionTest

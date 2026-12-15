@@ -20,6 +20,7 @@ internal class DriveThreadProjection(
     private val base: DriveTaskSnapshot,
     private val status: JSONObject,
     private val now: Instant,
+    private val classified: DriveFileTarget? = null,
 ) {
     private val task = base.task
     private val generation = status.getInt("generation")
@@ -73,6 +74,19 @@ internal class DriveThreadProjection(
         }
     }
 
+    private fun mapped(row: JSONObject): Boolean {
+        val binding = row.getJSONObject("binding")
+        if (row.opt("effect") != "send") return binding.opt("frame") == "top" && binding.opt("recipient") == binding.opt("site")
+        val target = classified ?: return false
+        return target.ref == row.opt("ref") && target.revision == row.getInt("revision") &&
+            target.digest == row.opt("digest") && target.generation == generation &&
+            target.session.toString() == session && target.field == binding.opt("field") &&
+            target.frame == binding.opt("frame") && target.recipient == binding.opt("recipient") &&
+            target.file.ref == binding.opt("file_ref") && target.file.version == binding.getInt("file_version") &&
+            target.file.name == row.opt("file") && target.file.size == row.getLong("size") &&
+            target.tab == live.lastOrNull()
+    }
+
     private fun decision(row: JSONObject, id: Long) {
         val binding = row.getJSONObject("binding")
         val profile = binding.getString("profile").profile()
@@ -81,7 +95,7 @@ internal class DriveThreadProjection(
             row.getBoolean("transient") != (profile == TabProfileKind.PRIVATE) || !bound(tab, profile)) return
         val card = card(row, "drive-decision-v1")
         val review = row.getString("review")
-        val state = if (review == "held" || review == "blocked") DecisionState.CHANGED else when (val state = row.getString("state")) {
+        val state = if (review == "held" || review == "blocked" || row.opt("state") == "waiting" && !mapped(row)) DecisionState.CHANGED else when (val state = row.getString("state")) {
             "stale" -> DecisionState.CHANGED
             "executed", "confirmed", "failed" -> DecisionState.DONE
             else -> state.wire<DecisionState>()
@@ -101,8 +115,8 @@ internal class DriveThreadProjection(
             events += DriveTaskEvent.Receipt(scope.copy(sequence = id + 1), request.ref, card.revision,
                 card.digest, receipt.getString("outcome").wire(), request.file, request.fileVersion, site,
                 receipt.getString("claim"))
-        } else if (state == DecisionState.WAITING && card.expiresAt > now && binding.getString("frame") == "top" &&
-            binding.getString("recipient") == site && DecisionBinding.matches(request, base, now)) cards += card
+        } else if (state == DecisionState.WAITING && card.expiresAt > now && mapped(row) &&
+            DecisionBinding.matches(request, base, now)) cards += card
     }
 
     private fun participant(row: JSONObject, id: Long) {
@@ -127,11 +141,11 @@ internal class DriveThreadProjection(
                 listOf("ref", "revision", "digest").all { request.get(it) == authority.get(it) }
         } ?: return
         val binding = held.getJSONObject("binding")
-        val current = live.singleOrNull { tab ->
+        val current = live.lastOrNull()?.takeIf { tab ->
             tab.ref == binding.getString("tab_ref") && tab.version == binding.getInt("tab_version") &&
                 tab.profile.wire == binding.getString("profile") && tab.site == binding.getString("site") &&
                 tab.field == binding.getString("field") && binding.getInt("generation") == generation &&
-                binding.getString("frame") == "top" && binding.getString("recipient") == tab.site &&
+                mapped(held) &&
                 (!binding.has("file_ref") || tab.fileVersions[binding.getString("file_ref")] == binding.getInt("file_version"))
         } ?: return
         val scope = scope(id, current.ref, current.profile, row.ends())

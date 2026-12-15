@@ -1,0 +1,77 @@
+package io.github.mymayankyadav.lemma.browser.drive
+
+import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
+import io.github.mymayankyadav.lemma.gateway.keys.DriveDeviceSigner
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.Executor
+import org.json.JSONObject
+import org.lemma.browser.shell.companion.drive.DecisionOutcome
+
+object A38DecisionTest {
+    @JvmStatic fun main(args: Array<String>) {
+        val direct = Executor(Runnable::run)
+        val first = Instant.now()
+        var now = first
+        var owner = true
+        var version = 1
+        val card = OwnerOperationCard("task_12345", "drive-decision-v1", "request_1234", 1, "a".repeat(64),
+            4, now.plusSeconds(60))
+        var current = card
+        var pending: ((JSONObject?) -> Unit)? = null
+        var sent = 0
+        val replies = mutableListOf<DecisionOutcome>()
+        val gate = DriveDecisions(direct, direct, { owner }, { _, _ -> current }, { version == 1 },
+            { _, action, valid, reply ->
+                check(action == "approve" && valid())
+                pending = reply
+            }, { _, valid -> check(valid()); sent++; true }, {}, { now })
+        fun approve() = gate.submit(card.domain, card.ref, "approve", 1, replies::add)
+        approve()
+        approve()
+        check(replies.single() == DecisionOutcome.REFUSED)
+        version = 2
+        pending!!(JSONObject())
+        check(sent == 0 && replies.last() == DecisionOutcome.CHANGED)
+        version = 1
+        approve()
+        owner = false
+        pending!!(JSONObject())
+        check(sent == 0)
+        owner = true
+        approve()
+        current = card.copy(digest = "b".repeat(64))
+        pending!!(JSONObject())
+        check(sent == 0)
+        current = card
+        approve()
+        now = card.expiresAt
+        pending!!(JSONObject())
+        check(sent == 0 && replies.last() == DecisionOutcome.EXPIRED)
+        now = first
+        approve()
+        pending!!(JSONObject())
+        pending!!(JSONObject())
+        check(sent == 1 && replies.last() == DecisionOutcome.ACCEPTED)
+        approve()
+        check(sent == 1 && replies.last() == DecisionOutcome.REFUSED)
+        gate.close()
+        val account = UUID.randomUUID()
+        val enrollment = UUID.randomUUID()
+        val device = UUID.randomUUID()
+        val id = UUID.randomUUID()
+        val exact = DriveOwnerApproval.statement(card, "approve", device, enrollment, "key", id, card.expiresAt.toEpochMilli())
+        val json = JSONObject(exact)
+        check(json.length() == 12 && json.getString("digest") == card.digest && json.getString("action") == "approve")
+        val bytes = DriveDeviceSigner.approvalFrame(card.domain, account, device, id, exact)
+        check(!bytes.contentEquals(DriveDeviceSigner.approvalFrame(card.domain, account, device, id, exact + " ")))
+        check(!bytes.contentEquals(DriveDeviceSigner.approvalFrame(APPOINTMENT, account, device, id, exact)))
+        val grant = card.copy(domain = "drive-participant-v1", scope = """{"resource":"file","resource_ref":"file12345","file_version":4,"access":"upload"}""")
+        val signed = DriveOwnerApproval.statement(grant, "grant_scope", device, enrollment, "key", id, card.expiresAt.toEpochMilli())
+        check(JSONObject(signed).getJSONObject("scope").getInt("file_version") == 4)
+        check(runCatching {
+            DriveOwnerApproval.statement(grant, "confirm", device, enrollment, "key", id, card.expiresAt.toEpochMilli())
+        }.isFailure)
+        println("A38_DECISION_PASS")
+    }
+}

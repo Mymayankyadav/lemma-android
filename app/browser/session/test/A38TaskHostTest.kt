@@ -19,6 +19,11 @@ object A38TaskHostTest {
         val session = UUID.randomUUID()
         val participant = ParticipantRef("main_12345")
         val operations = mutableListOf<String>()
+        val ephemeral = JSONObject().put("task", task.value).put("sequence", 1).put("from", "owner")
+            .put("profile", "private").put("tab_ref", "t1").put("transient", true)
+            .put("expires", expires.toString()).put("body", JSONObject().put("kind", "message").put("text", "Private"))
+        var privateRows = false
+        var closedTabs = 0
         val status = JSONObject().put("task", task.value).put("state", "planning").put("generation", 0)
             .put("requests", JSONArray()).put("participants", JSONArray().put(JSONObject()
                 .put("ref", participant.value).put("role", "main").put("display_name", "Main")
@@ -32,8 +37,13 @@ object A38TaskHostTest {
                     check(ref == null && body.getString("goal") == "Find a course")
                     JSONObject().put("ref", task.value)
                 }
+                "invite" -> {
+                    check(body.length() == 4 && body.getString("role") == "main")
+                    check(body.getJSONArray("inputs").length() == 0 && body.isNull("output") && body.isNull("reports_to"))
+                    JSONObject().put("invitation", "join_one").put("expires_at", expires.toString())
+                }
                 "status" -> status
-                "events" -> JSONArray()
+                "events" -> if (privateRows && body.getLong("after") < ephemeral.getLong("sequence")) JSONArray().put(ephemeral) else JSONArray()
                 "session_start", "session_end" -> {
                     check(body.getString("browser_session_ref") == session.toString())
                     val start = op == "session_start"
@@ -43,6 +53,10 @@ object A38TaskHostTest {
                 }
                 "tab" -> {
                     check(body.getString("tab_ref") == "t1")
+                    if (body.isNull("snapshot")) {
+                        closedTabs++
+                        return@DriveTaskChannel true
+                    }
                     val observation = body.getJSONObject("snapshot")
                     check(observation.getString("site") == "https://one.example.org")
                     check(!observation.toString().contains("sensitive"))
@@ -67,6 +81,18 @@ object A38TaskHostTest {
         val host = AndroidDriveTaskHost(channel, same, same, { _, _, _ -> null }, owner, {}, {})
         host.createTask(DriveTaskDraft("Course", "Find a course")) { check(it == task) }
         check(host.snapshot()?.task == task && operations.none { it == "session_start" })
+        host.inviteMain { check(it == null) }
+        val slots = status.getJSONArray("participants")
+        status.put("participants", JSONArray())
+        host.refresh()
+        host.inviteMain { check(it?.role == "Main" && it.prompt == "join_one") }
+        status.put("participants", slots)
+        slots.getJSONObject(0).put("state", "requested")
+        host.refresh()
+        host.inviteMain { check(it == null) }
+        check(operations.count { it == "invite" } == 1)
+        slots.getJSONObject(0).put("state", "active")
+        host.refresh()
         val binding = checkNotNull(host.session(session))
         check(!binding.current())
         binding.activate()
@@ -100,6 +126,40 @@ object A38TaskHostTest {
             url + "&next=evil", url + "#fragment", url.replace("version1", "version2"))) {
             check(runCatching { DriveStaging.deadline(URI(bad), "version1", now) }.isFailure)
         }
+        val receipt = JSONObject().put("task", task.value).put("ref", "decision_123")
+            .put("revision", 1).put("digest", "b".repeat(64)).put("expires_at", expires.toString())
+            .put("review", "unneeded").put("state", "done").put("tier", "screen_lock")
+            .put("effect", "save").put("consequence", "Save").put("transient", true)
+            .put("binding", JSONObject().put("generation", 1).put("tab_ref", "t1").put("profile", "private")
+                .put("tab_version", 7).put("site", live.site).put("field", "page"))
+            .put("receipt", JSONObject().put("outcome", "confirmed").put("claim", UUID.randomUUID().toString()))
+        status.put("requests", JSONArray().put(receipt))
+        host.refresh()
+        val privateReceipt = host.snapshot()!!.events.filterIsInstance<DriveTaskEvent.Receipt>().single()
+        check(privateReceipt.transient && privateReceipt.state == ReceiptState.CONFIRMED)
+        status.put("requests", JSONArray())
+        privateRows = true
+        host.refresh()
+        check(host.snapshot()!!.events.single().transient)
+        val next = tab.copy(tabVersion = 8)
+        binding.observe(next, "https://one.example.org", listOf(next))
+        check(host.snapshot()!!.events.single().transient)
+        privateRows = false
+        val other = DriveTabBinding("t1", 9, DriveTabProfile.PERSONAL)
+        binding.observe(other, "https://one.example.org", listOf(other))
+        check(host.snapshot()!!.events.isEmpty())
+        val back = tab.copy(tabVersion = 10)
+        binding.observe(back, "https://one.example.org", listOf(back))
+        check(host.snapshot()!!.events.isEmpty())
+        ephemeral.put("sequence", 2)
+        privateRows = true
+        host.refresh()
+        check(host.snapshot()!!.events.single().transient)
+        privateRows = false
+        binding.unavailable()
+        check(closedTabs == 1 && host.snapshot()!!.liveTabs.isEmpty() && host.snapshot()!!.events.isEmpty())
+        binding.observe(back, "https://one.example.org", listOf(back))
+        check(host.snapshot()!!.events.isEmpty())
         binding.retire()
         check(!binding.current() && host.snapshot()?.liveTabs?.isEmpty() == true)
         check(operations.count { it == "session_end" } == 1)

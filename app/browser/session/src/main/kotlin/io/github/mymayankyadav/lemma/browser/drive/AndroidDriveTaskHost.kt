@@ -28,6 +28,7 @@ internal class AndroidDriveTaskHost(
         state?.securityParticipant?.takeIf { it.first == candidate }?.second
     }
     private val creating = AtomicBoolean()
+    private val inviting = AtomicBoolean()
     private val refreshing = AtomicBoolean()
     @Volatile private var closed = false
     @Volatile private var state: DriveThreadProjection.State? = null
@@ -36,20 +37,25 @@ internal class AndroidDriveTaskHost(
     @Volatile private var tabs: List<DriveLiveTab> = emptyList()
     @Volatile private var files: List<StagedFile> = emptyList()
     private var title = ""
+    @Volatile private var observationEpoch = 0L
+    @Volatile private var after = 0L
     @Volatile private var workerRequests = emptyList<WorkerRequest>()
     data class WorkerRequest(val role: String, val inputs: List<String>, val output: String, val reportsTo: ParticipantRef)
     fun workers() = workerRequests
     @Volatile private var feed = emptyList<JSONObject>()
     @Volatile private var linked: UUID? = null
     @Volatile private var activeGeneration: Int? = null
-    @Volatile private var policy: Pair<DriveTabBinding, List<String>>? = null
+    @Volatile internal var filePort: DriveFilePort? = null
+    internal var fileFetch: ((java.net.URI, ByteArray, () -> Boolean) -> Unit)? = null
+    @Volatile private var classified: DriveFileTarget? = null
     var showThread: () -> Unit = {}
+    var eligible: () -> Boolean = { true }
     var nativeCurrent: (UUID, DriveLiveTab) -> Boolean = { _, _ -> false }
 
     fun snapshot(): DriveTaskSnapshot? = state?.snapshot?.takeIf {
         live(it.task) && it.sessionRef == active?.toString()
     }
-    fun live(task: DriveTaskRef) = !closed && task == selected
+    fun live(task: DriveTaskRef) = !closed && task == selected && eligible()
 
     override fun createTask(draft: DriveTaskDraft, done: (DriveTaskRef?) -> Unit) {
         if (closed || selected != null || !creating.compareAndSet(false, true)) return done(null)
@@ -113,16 +119,34 @@ internal class AndroidDriveTaskHost(
 
     fun invite(role: String, inputs: List<String>, output: String, reportsTo: ParticipantRef, done: (String?) -> Unit) {
         val requested = WorkerRequest(role, inputs.toList(), output, reportsTo)
+        requestInvitation(requested) { done(it?.prompt) }
+    }
+
+    fun needsMain() = snapshot()?.participants?.none { it.role == ParticipantRole.MAIN } == true
+
+    fun inviteMain(done: (WorkerInvitation?) -> Unit) = requestInvitation(null, done)
+
+    fun requestInvitation(request: WorkerRequest?, done: (WorkerInvitation?) -> Unit) {
         val task = selected ?: return done(null)
-        if (requested !in workers() || !live(task)) return done(null)
+        fun valid() = live(task) && (if (request == null) needsMain() else request in workers())
+        if (!valid() || !inviting.compareAndSet(false, true)) return done(null)
         worker.execute {
             val invitation = runCatching {
-                check(live(task) && requested in workers())
-                val body = JSONObject().put("role", role).put("inputs", JSONArray(requested.inputs))
-                    .put("output", output).put("reports_to", reportsTo.value)
-                (channel.invoke("invite", task.value, body) as JSONObject).getString("invitation")
+                check(valid())
+                val body = JSONObject().put("role", request?.role ?: "main")
+                    .put("inputs", JSONArray(request?.inputs.orEmpty()))
+                    .put("output", request?.output ?: JSONObject.NULL)
+                    .put("reports_to", request?.reportsTo?.value ?: JSONObject.NULL)
+                val result = channel.invoke("invite", task.value, body) as JSONObject
+                val expires = Instant.parse(result.getString("expires_at"))
+                check(expires > Instant.now())
+                WorkerInvitation(request?.role ?: "Main", request?.inputs?.joinToString() ?: "None",
+                    request?.output ?: "None", expires, result.getString("invitation"))
             }.getOrNull()
-            main.execute { done(invitation?.takeIf { live(task) }) }
+            main.execute {
+                inviting.set(false)
+                done(invitation?.takeIf { live(task) && (request != null || needsMain()) })
+            }
             refresh()
         }
     }
@@ -176,7 +200,8 @@ internal class AndroidDriveTaskHost(
             val request = view.events.filterIsInstance<DriveTaskEvent.Decision>().singleOrNull {
                 it.request.ref.value == ref && it.request.revision == card.revision
             }?.request ?: return null
-            if (!DecisionBinding.matches(request, view.copy(liveTabs = currentTabs()), Instant.now()) ||
+            if (request.tabRef != currentTabs().lastOrNull()?.ref ||
+                !DecisionBinding.matches(request, view.copy(liveTabs = currentTabs()), Instant.now()) ||
                 !DecisionBinding.current(request, view)) return null
         }
         return card
@@ -191,6 +216,11 @@ internal class AndroidDriveTaskHost(
         if (!native() || base != presented(card.domain, card.ref) || !scopeLive(card)) return false
         val status = channel.invoke("status", task.value, JSONObject()) as JSONObject
         val fresh = project(task, status, emptyList())
+        if (card.domain == "drive-decision-v1" || card.domain == APPOINTMENT || card.domain == CASE_RELEASE) {
+            val target = classified
+            if (target != null && !targetLive(target)) return false
+            if (target != null && filePort?.read(target)?.facts?.isEmpty() != true) return false
+        }
         return fresh.cards.singleOrNull { it.ref == card.ref && it.domain == card.domain } == base &&
             base == presented(card.domain, card.ref) && scopeLive(card) && native()
     }
@@ -204,27 +234,96 @@ internal class AndroidDriveTaskHost(
         check(live(task))
         val base = DriveTaskSnapshot(task, title, DriveTaskHeaderState.Planning, files,
             sessionRef = active?.toString(), liveTabs = currentTabs())
-        return DriveThreadProjection(base, status, Instant.now()).project(records)
+        return DriveThreadProjection(base, status, Instant.now(), classified).project(records)
     }
+
+    private fun target(task: DriveTaskRef, session: UUID, status: JSONObject, row: JSONObject): DriveFileTarget? {
+        if (row.opt("effect") != "send" || active != session || status.opt("task") != task.value ||
+            status.opt("browser_session_ref") != session.toString()) return null
+        val generation = status.getInt("generation")
+        val binding = row.getJSONObject("binding")
+        val live = currentTabs().lastOrNull() ?: return null
+        if (generation != activeGeneration || binding.getInt("generation") != generation ||
+            binding.getString("tab_ref") != live.ref || binding.getString("profile") != live.profile.wire ||
+            binding.getInt("tab_version") != live.version || binding.getString("site") != live.site) return null
+        val field = binding.getString("field")
+        val file = files.singleOrNull { it.ref == binding.getString("file_ref") &&
+            it.version == binding.getInt("file_version") && it.expiresAt > Instant.now() } ?: return null
+        if (!row.has("sha256") || !row.has("expires_at")) return null
+        val artifact = DriveArtifact(row.getString("file"), row.getLong("size"),
+            row.getString("sha256"), row.getString("mime"))
+        return DriveFileTarget(task.value, session, generation, row.getString("ref"), row.getInt("revision"),
+            row.getString("digest"), live.copy(field = field), binding.getString("frame"), field,
+            binding.getString("recipient"), file, artifact, Instant.parse(row.getString("expires_at")))
+    }
+
+    private fun targetLive(target: DriveFileTarget): Boolean {
+        val actual = currentTabs().lastOrNull() ?: return false
+        return !closed && selected?.value == target.task && active == target.session &&
+            activeGeneration == target.generation && actual.copy(field = target.field) == target.tab &&
+            target.expiresAt > Instant.now() && target.file in files && target.file.expiresAt > Instant.now() && nativeCurrent(target.session, actual)
+    }
+
+    /** One inert proposal at a time. No page-level observation can authorize a concrete operation. */
+    private fun processFiles(task: DriveTaskRef, session: UUID, status: JSONObject): Boolean {
+        val port = filePort ?: return false
+        fun authorized(previous: DriveFileTarget, claim: UUID): Boolean {
+            if (!targetLive(previous)) return false
+            val fresh = channel.invoke("status", task.value, JSONObject()) as JSONObject
+            val row = fresh.getJSONArray("requests").objects().singleOrNull {
+                it.opt("claim") == claim.toString() && it.opt("state") in setOf("claimed", "uncertain") &&
+                    it.opt("review") in setOf("unneeded", "satisfied") && it.opt("tier") == "screen_lock"
+            } ?: return false
+            return target(task, session, fresh, row) == previous && targetLive(previous)
+        }
+        val execution = fileFetch?.let { DriveFileExecution(channel, port, ::targetLive, ::authorized, it) }
+            ?: DriveFileExecution(channel, port, ::targetLive, ::authorized)
+        for (row in status.getJSONArray("requests").objects()) {
+            if (row.opt("state") !in setOf("approved", "claimed", "uncertain")) continue
+            val target = target(task, session, status, row) ?: continue
+            val prior = classified ?: continue
+            if (target != prior) continue
+            if (execution.execute(target, row)) return true
+        }
+        for (row in status.optJSONArray("pending_classifications")?.objects().orEmpty()) {
+            val target = target(task, session, status, row) ?: continue
+            if (!execution.classify(target) || !targetLive(target)) continue
+            synchronized(this) {
+                if (active != session || currentTabs().lastOrNull()?.copy(field = target.field) != target.tab) return false
+                tabs = tabs.dropLast(1) + target.tab.copy(fileVersions = emptyMap())
+                classified = target
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun retain(row: JSONObject) = !row.getBoolean("transient") || active != null &&
+        row.opt("profile") == TabProfileKind.PRIVATE.wire &&
+        tabs.any { it.ref == row.opt("tab_ref") && it.profile == TabProfileKind.PRIVATE }
 
     fun refresh() {
         val task = selected ?: return
         if (!live(task) || !refreshing.compareAndSet(false, true)) return
         worker.execute {
             try {
-                val status = channel.invoke("status", task.value, JSONObject()) as JSONObject
+                val epoch = observationEpoch
+                var status = channel.invoke("status", task.value, JSONObject()) as JSONObject
                 val session = active
                 val linkedId = (status.opt("browser_session_ref") as? String)?.let(UUID::fromString)
-                if (session != null && linkedId != session) return@execute
+                if (session != null && linkedId != session) { state = null; return@execute }
                 linked = linkedId
-                val after = feed.lastOrNull()?.getLong("sequence") ?: 0L
+                if (session != null && processFiles(task, session, status))
+                    status = channel.invoke("status", task.value, JSONObject()) as JSONObject
                 val rows = channel.invoke("events", task.value, JSONObject().put("after", after)) as JSONArray
                 val records = (feed + rows.objects()).filter { row ->
                     row.getString("task") == task.value && Instant.parse(row.getString("expires")) > Instant.now() &&
-                        (!row.getBoolean("transient") || session != null && tabs.any { it.ref == row.opt("tab_ref") })
+                        retain(row)
                 }.takeLast(500)
                 val result = project(task, status, records)
-                if (live(task) && session == active) {
+                synchronized(this) {
+                    if (!live(task) || session != active || epoch != observationEpoch) return@execute
+                    after = rows.objects().maxOfOrNull { it.getLong("sequence") }?.coerceAtLeast(after) ?: after
                     workerRequests = status.optJSONArray("pending_workers")?.objects().orEmpty().map {
                         val inputs = it.getJSONArray("inputs")
                         WorkerRequest(it.getString("role"), List(inputs.length()) { index -> inputs.getString(index) },
@@ -276,8 +375,12 @@ internal class AndroidDriveTaskHost(
             { binding, url, identities -> observe(task, session, generation, binding, url, identities) },
             { if (active == session) endSession() }, ::activate,
             { files.map { it.name to it.expiresAt.toEpochMilli() } }, { showThread() },
-            { binding, facts -> policy = facts?.let { binding to it } })
-            .also { if (linked == session) refresh() }
+            { unavailable(task, session, generation) })
+            .also { binding ->
+                binding.installFiles = { port -> if (selected == task && active == session) filePort = port }
+                binding.fileCurrent = ::targetLive
+                if (linked == session) refresh()
+            }
     }
 
     private fun lifecycle(task: DriveTaskRef, operation: String, session: UUID, generation: Int, state: String): Int {
@@ -287,12 +390,37 @@ internal class AndroidDriveTaskHost(
         return result.getInt("generation").also { require(it == Math.addExact(generation, 1)) }
     }
 
-    private fun observe(task: DriveTaskRef, session: UUID, generation: Int, binding: DriveTabBinding, url: String,
+    /** The kit cannot vouch for even one currently selected HTTPS document. Revoke all old bindings. */
+    @Synchronized private fun unavailable(task: DriveTaskRef, session: UUID, generation: Int) {
+        if (closed || selected != task || active != session) return
+        val prior = tabs
+        if (prior.isEmpty()) return
+        observationEpoch++
+        classified = null
+        tabs = emptyList()
+        feed = feed.filterNot { it.getBoolean("transient") }
+        state = state?.let { old ->
+            val snapshot = old.snapshot.copy(liveTabs = emptyList(), events = old.snapshot.events.filterNot { it.transient })
+            old.copy(snapshot = snapshot, cards = emptyList(), securityParticipant = null)
+        }
+        main.execute { changed(snapshot()) }
+        worker.execute {
+            for (tab in prior) {
+                if (!live(task) || active != session) return@execute
+                runCatching {
+                    channel.invoke("tab", task.value, JSONObject().put("generation", generation)
+                        .put("tab_ref", tab.ref).put("snapshot", JSONObject.NULL))
+                }
+            }
+            refresh()
+        }
+    }
+
+    @Synchronized private fun observe(task: DriveTaskRef, session: UUID, generation: Int, binding: DriveTabBinding, url: String,
                         liveTabs: List<DriveTabBinding>) {
         if (!live(task) || active != session) return
-        val site = checkNotNull(SessionPage.selected(url)?.let(SessionPage::origin)).value
-        val facts = policy?.takeIf { it.first == binding }?.second
-        require(site.length <= 128 && binding.tabVersion in 1..Int.MAX_VALUE.toLong())
+        val site = SessionPage.selected(url)?.let(SessionPage::origin)?.value ?: return unavailable(task, session, generation)
+        if (site.length > 128 || binding.tabVersion !in 1..999_999_999L) return unavailable(task, session, generation)
         val verified = DriveLiveTab(binding.tabRef, TabProfileKind.entries.single { it.wire == binding.profile.wireName },
             binding.tabVersion.toInt(), site, "page")
         val previous = tabs
@@ -300,6 +428,19 @@ internal class AndroidDriveTaskHost(
             it.tabRef == tab.ref && it.tabVersion == tab.version.toLong() && it.profile.wireName == tab.profile.wire
         } }
         tabs = retained + verified
+        if (previous != tabs) {
+            observationEpoch++
+            classified = null
+            feed = feed.filter(::retain)
+            // Invalidate the published cards synchronously, before a poll can complete on the worker.
+            state = state?.let { old ->
+                val snapshot = old.snapshot.copy(liveTabs = currentTabs(), events = old.snapshot.events.filter { event ->
+                    !event.transient || tabs.any { it.ref == event.scope.tabRef && it.profile == event.scope.profile }
+                })
+                old.copy(snapshot = snapshot, cards = emptyList())
+            }
+            main.execute { changed(snapshot()) }
+        }
         val stale = previous.map { it.ref } - liveTabs.map { it.tabRef }.toSet()
         worker.execute {
             if (!live(task) || active != session) return@execute
@@ -312,22 +453,23 @@ internal class AndroidDriveTaskHost(
                 stale.forEach { report(it, JSONObject.NULL) }
                 report(verified.ref, JSONObject().put("profile", verified.profile.wire)
                     .put("tab_version", verified.version).put("site", site).put("frame", "top")
-                    .put("field", verified.field).put("recipient", site).also { observation ->
-                        if (facts != null) observation.put("policy_facts", JSONArray(facts))
-                    })
+                    .put("field", verified.field).put("recipient", site))
             }.onFailure { tabs = emptyList(); state = null }
             refresh()
         }
     }
 
-    private fun endSession() {
+    @Synchronized private fun endSession() {
+        observationEpoch++
+        after = 0L
         val session = active
         val task = selected
         val generation = activeGeneration
         active = null
         linked = null
         activeGeneration = null
-        policy = null
+        filePort = null
+        classified = null
         tabs = emptyList()
         state = null
         workerRequests = emptyList()
@@ -350,8 +492,8 @@ internal class AndroidDriveTaskHost(
 
     override fun close() {
         closed = true
-        selected = null
         endSession()
+        selected = null
         files = emptyList()
         title = ""
     }

@@ -17,8 +17,11 @@ class DriveTaskBinding internal constructor(
     val activate: () -> Unit = {},
     val files: () -> List<Pair<String, Long>> = { emptyList() },
     val showThread: () -> Unit = {},
-    val policyFacts: (DriveTabBinding, List<String>?) -> Unit = { _, _ -> },
+    val unavailable: () -> Unit = {},
 ) {
+    internal var installFiles: (DriveFilePort) -> Unit = {}
+    internal var fileCurrent: (DriveFileTarget) -> Boolean = { false }
+
     fun matches(work: Work, args: JSONObject): Boolean =
         work.command().protocol() == 3 && work.command().session() == session &&
             args.opt("task_ref") == task && WireValues.integer(args, "generation") == generation.toLong() &&
