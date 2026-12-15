@@ -1,8 +1,8 @@
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index b2a7a47..c198cf6 100644
+index a7a7faf8..a7beea1d 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-@@ -15,6 +15,7 @@ import android.content.pm.PackageManager
+@@ -16,6 +16,7 @@ import android.content.pm.PackageManager
  import android.content.res.Configuration
  import android.graphics.Bitmap
  import android.graphics.Color
@@ -10,7 +10,7 @@ index b2a7a47..c198cf6 100644
  import android.graphics.drawable.Drawable
  import android.net.ConnectivityManager
  import android.net.Uri
-@@ -27,6 +28,7 @@ import android.text.TextUtils
+@@ -28,6 +29,7 @@ import android.text.TextUtils
  import android.util.Base64
  import android.view.Gravity
  import android.view.KeyEvent
@@ -18,7 +18,7 @@ index b2a7a47..c198cf6 100644
  import android.view.View
  import android.view.ViewGroup.LayoutParams.MATCH_PARENT
  import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-@@ -47,6 +49,7 @@ import java.io.FileOutputStream
+@@ -48,6 +50,7 @@ import java.io.FileOutputStream
  import java.io.IOException
  import java.io.InputStream
  import java.lang.ref.WeakReference
@@ -26,7 +26,7 @@ index b2a7a47..c198cf6 100644
  import java.util.concurrent.Executors
  import org.json.JSONObject
  import org.lemma.browser.core.BrowserPage
-@@ -238,6 +241,8 @@ class ManualTabView private constructor(
+@@ -286,6 +289,8 @@ class ManualTabView private constructor(
      private var iconExtension: WebExtension? = null
      private var iconInstallStarted = false
      private val pages = mutableMapOf<String, Page>()
@@ -35,39 +35,42 @@ index b2a7a47..c198cf6 100644
      private class CitedPages(val addresses: List<String>, var readingTab: String? = null)
      private val citedGroups = mutableMapOf<String, CitedPages>()
      private val popups = mutableListOf<Page>()
-@@ -495,21 +500,24 @@ class ManualTabView private constructor(
+@@ -634,16 +639,29 @@ class ManualTabView private constructor(
          browserSettingsDialog = dialog
      }
  
--    /** An Android VIEW intent opens its validated address in a new Personal tab. */
+-    /** External VIEW intents are standalone, never an implicit Personal override. */
 +    fun pageBounds(out: Rect): Boolean = viewport.getGlobalVisibleRect(out)
 +
-+    /** An Android VIEW intent reuses an unused start tab or the selected tab at capacity. */
++    /** External VIEW intents are standalone, never an implicit Personal override. With profile routing off (and on
++     *  Android 8/9) the app's VIEW behaviour applies: reuse an unused start tab or the selected tab at capacity. */
      override fun openExternalAddress(location: String) {
 -        if (closed || privateMode) return
 +        if (closed || privateMode || suspending || suspended) return
          val target = webAddress(location)?.toASCIIString() ?: return
--        if (tabs.snapshot.tabs.size >= MAX_TABS) {
--            showNotice(R.string.popup_capacity)
--            return
--        }
-         browserSettingsDialog?.dismiss()
-         siteInformationDialog?.dismiss()
-         navigationDialog?.dismiss()
-         dismissMenuSurfaces()
-         omnibox.dismiss()
-         popups.firstOrNull()?.let(::dismissPopup)
--        if (change { tabs.openAddresses(listOf(target)) }) closeSwitcher()
+         if (chromePreferences.profileRoutingEnabled()) {
+             PrivateTabsActivity.open(activity, target)
+-        } else {
+-            // Android 8/9 have no isolated Strict runtime; keep B47's Personal VIEW behaviour.
+-            openPersonalAddress(target)
++            return
++        }
++        browserSettingsDialog?.dismiss()
++        siteInformationDialog?.dismiss()
++        navigationDialog?.dismiss()
++        dismissMenuSurfaces()
++        omnibox.dismiss()
++        popups.firstOrNull()?.let(::dismissPopup)
 +        val selected = tabs.snapshot.selected
 +        if (pages[selected]?.canReuseStartPage != true && tabs.snapshot.tabs.size < MAX_TABS) {
 +            if (!change { tabs.open(nativeHome = true) } || tabs.snapshot.selected == selected) return
-+        }
+         }
 +        closeSwitcher()
 +        navigate(target)
      }
  
-     /** Presents an already-denied native navigation together with its technical rule reason. */
-@@ -641,6 +649,7 @@ class ManualTabView private constructor(
+     /** Native owner hand-off only; the receiving activity must authenticate its capability first. */
+@@ -843,6 +861,7 @@ class ManualTabView private constructor(
      }
  
      override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -75,7 +78,7 @@ index b2a7a47..c198cf6 100644
          if (event.keyCode == KeyEvent.KEYCODE_BACK && !event.isCanceled &&
              event.action == KeyEvent.ACTION_UP && handleBack()
          ) return true
-@@ -1091,6 +1100,7 @@ class ManualTabView private constructor(
+@@ -1362,6 +1381,7 @@ class ManualTabView private constructor(
      }
  
      private fun renderPage(page: Page) {
@@ -83,16 +86,16 @@ index b2a7a47..c198cf6 100644
          viewport.removeAllViews()
          val failure = page.failure
          when {
-@@ -2133,7 +2143,7 @@ class ManualTabView private constructor(
+@@ -2519,7 +2539,7 @@ class ManualTabView private constructor(
      }
  
-     private fun openPopup(opener: Page, location: String, create: (BrowserPage.Events) -> BrowserPage): BrowserPage? {
--        if (closed || privateLocked || switcherOpen || attached !== opener || !activity.hasWindowFocus()) return null
-+        if (closed || suspending || suspended || privateLocked || switcherOpen || attached !== opener || !activity.hasWindowFocus()) return null
-         if (opener.navigation.atNativeHome || opener.failure != null) return null
-         if (location.isNotEmpty() && location != BLANK && webAddress(location) == null) return null
-         if (tabs.snapshot.tabs.size + popups.size >= MAX_TABS) {
-@@ -2289,6 +2299,39 @@ class ManualTabView private constructor(
+     private fun openPopup(opener: Page, openerVersion: Int, location: String, create: (BrowserPage.Events) -> BrowserPage): BrowserPage? {
+-        if (closed || privateLocked || switcherOpen || !activity.hasWindowFocus()) return null
++        if (closed || suspending || suspended || privateLocked || switcherOpen || !activity.hasWindowFocus()) return null
+         val profilesEnabled = chromePreferences.profileRoutingEnabled()
+         if (!profilesEnabled && attached !== opener) return null
+         if (opener.released || opener.switchingProfile) {
+@@ -2720,6 +2740,39 @@ class ManualTabView private constructor(
          }
      }
  
@@ -132,7 +135,7 @@ index b2a7a47..c198cf6 100644
      override fun close() {
          if (closed) return
          closed = true
-@@ -2358,6 +2401,9 @@ class ManualTabView private constructor(
+@@ -2884,6 +2937,9 @@ class ManualTabView private constructor(
          val scroll = ChromeScroll(dp(16))
          var browser: BrowserPage? = null
              private set
@@ -142,7 +145,7 @@ index b2a7a47..c198cf6 100644
          var tools: PageTools.Document? = null
              private set
          private var gecko: GeckoChromeSession? = null
-@@ -3006,7 +3052,7 @@ class ManualTabView private constructor(
+@@ -3580,7 +3636,7 @@ class ManualTabView private constructor(
          }
  
          private fun ownsVisiblePage(): Boolean = isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
@@ -151,7 +154,7 @@ index b2a7a47..c198cf6 100644
              !released && !retainedForUndo && !pictureInPicture && !omnibox.isShowing && attached === this &&
              !navigation.atNativeHome && failure == null && !activity.isFinishing && !activity.isDestroyed
  
-@@ -3058,13 +3104,18 @@ class ManualTabView private constructor(
+@@ -3636,16 +3692,21 @@ class ManualTabView private constructor(
          }
  
          fun open(): BrowserPage? {
@@ -160,9 +163,12 @@ index b2a7a47..c198cf6 100644
 +            val checkpoint = restoration
              loadAfterBind = false
              return try {
-                 val page = if (privateMode) profiles.openPrivate(activity, address, this)
--                    else profiles.openPersonal(activity, address, this)
-+                    else profiles.openPersonal(activity, if (checkpoint == null) address else BLANK, this)
+                 val page = when {
+                     privateContexts != null -> profiles.openPrivateRoot(activity, address, profile.context, this)
+                     privateMode -> profiles.openPrivate(activity, address, this)
+-                    else -> profiles.openPersonal(activity, address, this)
++                    else -> profiles.openPersonal(activity, if (checkpoint == null) address else BLANK, this)
+                 }
                  bind(page, address)
 -                if (loadAfterBind) page.navigate(address)
 +                if (checkpoint != null) {
@@ -172,15 +178,15 @@ index b2a7a47..c198cf6 100644
                  page
              } catch (_: IllegalStateException) {
                  closeBrowser()
-@@ -3140,6 +3191,7 @@ class ManualTabView private constructor(
-         }
+@@ -3722,6 +3783,7 @@ class ManualTabView private constructor(
  
          fun navigate(address: String, checkInitialAttachment: Boolean) {
+             showPopupOrigin = false
 +            canReuseStartPage = false
              this.checkInitialAttachment = checkInitialAttachment
              val wasHome = navigation.atNativeHome
              val hadFailure = failure != null
-@@ -3262,6 +3314,12 @@ class ManualTabView private constructor(
+@@ -3844,6 +3906,12 @@ class ManualTabView private constructor(
              removeCallbacks(slowNotice)
          }
  
@@ -193,7 +199,7 @@ index b2a7a47..c198cf6 100644
          fun closeBrowser() {
              tabId?.let(::returnMiniTab)
              removeMenuDelegates()
-@@ -3308,6 +3366,7 @@ class ManualTabView private constructor(
+@@ -3903,6 +3971,7 @@ class ManualTabView private constructor(
          }
  
          override fun onLocation(location: String) {
