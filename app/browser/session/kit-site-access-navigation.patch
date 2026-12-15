@@ -1,17 +1,17 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index b1e0d3d..717be2a 100644
+index 4911a116..ab6853a4 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
-@@ -53,6 +53,8 @@ class GeckoDriveBrowser(
-     private val allowOwnedPopups: Boolean,
+@@ -74,6 +74,8 @@ class GeckoDriveBrowser(
      private val onTabSession: (String, GeckoSession) -> Unit = { _, _ -> },
+     private val handoffPersonal: ((String, GeckoSession, URI?) -> Unit)? = null,
  ) : DriveBrowser, AutoCloseable {
 +    var onBlockedDestination: (URI) -> Unit = {}
 +
      constructor(
          view: DriveGeckoView,
          runtime: GeckoRuntime,
-@@ -492,7 +494,7 @@ class GeckoDriveBrowser(
+@@ -847,7 +849,7 @@ class GeckoDriveBrowser(
              DriveStep.Forward -> source.historyTarget(1) ?: return done(null)
              else -> null
          }
@@ -20,25 +20,27 @@ index b1e0d3d..717be2a 100644
          val target = when (step) {
              is DriveStep.Click -> step.target
              is DriveStep.Type -> step.target
-@@ -508,6 +510,10 @@ class GeckoDriveBrowser(
-             return source.mapper.input("origins", origins).handle { reply, _ ->
-                 if (source.navigation != revision || source.uri != page || initial.id != activeId) return@handle null
+@@ -867,6 +869,10 @@ class GeckoDriveBrowser(
                  val proof = reply?.optJSONObject("data")
+                 val showSource = proof?.optBoolean("source") == true
+                 val showDestination = proof?.optBoolean("destination") == true
 +                if (destination != null && !allowsUri(destination)) {
-+                    if (proof?.optBoolean("destination") == true) onBlockedDestination(destination)
++                    if (showDestination) onBlockedDestination(destination)
 +                    return@handle null
 +                }
-                 val context = StepContext(step, tabId, page, destination,
-                     displaySourceOrigin = page.screenedDriveOrigin(proof?.optBoolean("source") == true),
-                     displayDestinationOrigin = destination?.screenedDriveOrigin(proof?.optBoolean("destination") == true))
-@@ -522,9 +528,12 @@ class GeckoDriveBrowser(
-         return source.mapper.input("prepare", options).thenCompose { answer ->
+                 val context = if (step is DriveStep.OpenTab) {
+                     if (requiresTabBinding && (openSource == null || taskTabBinding(source.id) != openSource ||
+                             tabs[source.id] !== source)) return@handle null
+@@ -886,10 +892,14 @@ class GeckoDriveBrowser(
              val data = answer.optJSONObject("data") ?: return@thenCompose done(null)
+             if (data.optString("code") == "stale_ref") return@thenCompose refused("stale_ref")
              val metadata = parseTarget(target, data) ?: return@thenCompose done(null)
 -            if (source.navigation != revision || initial.id != activeId ||
+-                (requiresTabBinding && seatEpoch != initialEpoch) ||
 -                metadata.destination?.let { !allowsUri(it) } == true
--            ) return@thenCompose done(null)
-+            if (source.navigation != revision || source.uri != page || initial.id != activeId) return@thenCompose done(null)
++            if (source.navigation != revision || source.uri != page || initial.id != activeId ||
++                (requiresTabBinding && seatEpoch != initialEpoch)
+             ) return@thenCompose done(null)
 +            val denied = metadata.destination?.takeUnless(allowsUri)
 +            if (denied != null) {
 +                if (metadata.displayAddress?.driveOrigin() == denied.driveOrigin()) onBlockedDestination(denied)
@@ -48,28 +50,28 @@ index b1e0d3d..717be2a 100644
              val evidence = if (step is DriveStep.Download && uri != null && MediaSource.isDirectPath(uri)) {
                  source.mapper.mediaDownloadProof(uri)
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 04a1124..4eb8208 100644
+index 2f55fb45..4a2a8cc3 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -87,6 +87,7 @@ class GeckoDriveSeat(
-     paymentHandover: PaymentHandover?,
+@@ -98,6 +98,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+     private val verifyPersonalScreenLock: ((String, () -> Unit) -> Unit)? = null,
      private val deferOwnerPage: Boolean = false,
      private val supervisedAutofill: Boolean = false,
 +    onBlockedDestination: (URI) -> Unit = {},
  ) : AutoCloseable {
      constructor(
          activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
-@@ -146,7 +147,7 @@ class GeckoDriveSeat(
-         { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
-         onTabSession(id, session)
-         payment?.bind(session)
--    }
-+    }.also { it.onBlockedDestination = onBlockedDestination }
+@@ -158,7 +159,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+         allowOwnedPopups = taskTabsEnabled, onTabSession = { id, session ->
+             onTabSession(id, session)
+             payment?.bind(session)
+-        }, handoffPersonal = personalHandoff)
++        }, handoffPersonal = personalHandoff).also { it.onBlockedDestination = onBlockedDestination }
      private var endAt = 0L
      private var started = false
      private var expiry: AutoCloseable? = null
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index fd361c3..25a4c98 100644
+index fd361c3c..25a4c98d 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 @@ -80,6 +80,7 @@ function normalizePolicy(message) {
@@ -115,7 +117,7 @@ index fd361c3..25a4c98 100644
      const signedRoute = topLevel && routes.length === 1 && routes[0].configuredUrl === url.href &&
        (details.documentUrl == null || originOf(details.documentUrl) === scope.site) &&
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index 83c5181..ac9a20a 100644
+index 83c51812..ac9a20a5 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 @@ -51,6 +51,8 @@ internal class DriveScope(
@@ -159,7 +161,7 @@ index 83c5181..ac9a20a 100644
                      driveScope?.evaluate?.invoke(raw.string("initiator"), raw.string("destination"), raw.string("action"))
                  mode == "read-document" && raw.string("action") == "lookup-redirect" && raw.string("method") == "GET" ->
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 8cfeedd..3fee166 100644
+index 8cfeeddf..3fee1660 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 @@ -3,6 +3,7 @@ package org.lemma.browser.guard
