@@ -9,3 +9,7 @@ Until now no workflow ran these tests: phone-walk builds the Canary APK and walk
 ## One Gradle invocation (15 Dec 2026)
 
 With `suite` on, browser-device no longer assembles the test APK in a separate Gradle run: `connectedCanaryDebugAndroidTest` builds it. The first build regenerates the Kit's Room schema outputs, so a second invocation failed prepare-kit's source check (QUESTION7742723657). With `suite` off, the build step still assembles the APK for the registered runners.
+
+## Focus journey input (15 Dec 2026)
+
+browser-device takes `journey` (none or siteaccess). With `siteaccess`, the suite run adds `--init-script app/browser/siteaccess/test/device-fixture.init.gradle`, the existing script that swaps in SiteAccessApprovalInstrumentation and its test manifest. Everything else in the run stays the same (lemma-control #1433, QUESTION7742860420).
