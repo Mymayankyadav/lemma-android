@@ -5,6 +5,9 @@ import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 export const scenes = ['switch', 'plus', 'popup', 'badges', 'transfer', 'save'];
+// The signed-in popup precedes leaving Personal. The override takes the user
+// back to Personal to inspect its menu before the two destructive switches.
+const nativeOrder = ['popup', 'plus', 'transfer', 'badges', 'switch', 'save'];
 export const runner = 'a37-profiles';
 export const component = 'io.github.mymayankyadav.lemma.browser.test/' +
   'io.github.mymayankyadav.lemma.browser.A37ProfilesRunner';
@@ -16,11 +19,14 @@ export function verifiedScenes(output) {
   assert(/(?:^|\n)(?:INSTRUMENTATION_RESULT: stream=)?A37_PROFILES_PASS\s*(?:\n|$)/.test(output),
     'The complete native A37 runner did not pass');
   assert(/INSTRUMENTATION_CODE: -1\s*(?:\n|$)/.test(output), 'The runner did not return Activity.RESULT_OK');
-  const ordered = output.split('\n').flatMap(line => {
-    const match = /^(?:INSTRUMENTATION_STATUS: stream=)?A37-DONE-([a-z-]+)\s*$/.exec(line);
-    return match ? [match[1]] : [];
-  });
-  assert.deepEqual(ordered, scenes, 'Native A37 completions must occur exactly once in journey order');
+  const events = output.split('\n')
+    .filter(line => /A37-DONE-|A37_PROFILES_PASS|INSTRUMENTATION_CODE:/.test(line))
+    .map(line => line.trimEnd()
+      .replace(/^INSTRUMENTATION_STATUS: stream=(?=A37-DONE-)/, '')
+      .replace(/^INSTRUMENTATION_RESULT: stream=(?=A37_PROFILES_PASS)/, ''));
+  assert.deepEqual(events, [...nativeOrder.map(scene => `A37-DONE-${scene}`),
+    'A37_PROFILES_PASS', 'INSTRUMENTATION_CODE: -1'],
+    'Native A37 completions and success must occur exactly once in journey order');
   return scenes.map(scene => {
     const marker = new RegExp('(?:^|\\n)(?:INSTRUMENTATION_STATUS: stream=)?A37-DONE-' + scene + '\\s*(?:\\n|$)', 'g');
     assert.equal([...output.matchAll(marker)].length, 1, `Missing or repeated native completion for ${scene}`);
