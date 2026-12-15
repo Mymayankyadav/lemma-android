@@ -15,6 +15,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.mini.A35MiniV12Instrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBlankPanelInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniKitInstrumentation;
@@ -77,12 +78,14 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             A32BrowserLookInstrumentation.run(this);
             boolean miniHostRan = MiniBrowserHostInstrumentation.run(this);
             MiniKitInstrumentation.run(this);
+            A35MiniV12Instrumentation.run(this);
             // Last, so that a kit regression here cannot hide the results above.
             boolean blankPanelRan = MiniBlankPanelInstrumentation.run(this);
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
                     + "A26_FEATURES_PASS Personal media, menu hooks and Companion host\n"
                     + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection\n"
+                    + "A35_V12_PASS no options button in the v12 look, the app rows at the end of the kit menu and the Owner gate\n"
                     + "A32_V12_PASS Menu rows for Picture-in-picture, Watch and Drive, the v12 session pane and the look switch\n"
                     + (blankPanelRan ? "AB58_PASS nothing native over the workspace on a cold start or after closing a restored "
                     + "tab, and only the restored bubble on a relaunch\n" : "")
