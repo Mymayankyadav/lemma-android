@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Host runner for the real Kit types used by Drive. Supply the checkout and the classes.jar
+# Host runner for the real Kit types used by Drive. Supply the local repository and classes.jar
 # of the GeckoView AAR already used by that Kit.
 set -euo pipefail
 : "${ANDROID_HOME:?Set ANDROID_HOME to the SDK with platform 36}"
 : "${JAVA_HOME:?Set JAVA_HOME to a JDK with Java 17 support}"
 : "${LEMMA_JSON_JAR:?Set LEMMA_JSON_JAR to org.json:json:20240303}"
 : "${LEMMA_GECKO_JAR:?Set LEMMA_GECKO_JAR to the Kit GeckoView classes.jar}"
-kit=$(cd "${1:?Supply the pinned lemma-browser checkout}" && pwd)
+repository=$(cd "${1:-${LEMMA_BROWSER_KIT_REPOSITORY:?Supply the local lemma-browser repository}}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
 classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
+# Compile against precisely the revision and session patches installed by this build.
+kit=$(LEMMA_BROWSER_KIT_REPOSITORY="$repository" bash "$here/../prepare-kit.sh" "$classes/kit" --offline)
 mkdir "$classes/java" "$classes/kotlin"
 android="$ANDROID_HOME/platforms/android-36/android.jar"
 sources="$here/../src/main"
