@@ -21,3 +21,9 @@ The host supports API 26, but the approval prompt needs the API 30 authenticator
 The host library now declares the same `USE_BIOMETRIC` permission as the app so that lint can check both biometric calls in the library. The app's permission list is unchanged. Control's manifest check permits only that existing permission in the host's main manifest and none in its other manifests.
 
 On devices running API 26–29 the Site Access instrumentation now also asserts immediate fill refusal and fails if a worker or prompt callback runs. A local JVM probe ran the production signing entry with simulated SDK values 26, 27, 28 and 29. All four declined before reaching an Android framework stub. The original implementation reached the main-loop lookup at API 29.
+
+### API 35 startup and focus
+
+The two supplied device logs show the same system window for the self-targeting test package. In run 49609109709, Android opened DeprecatedTargetSdkVersionDialog at 18:06:26.713 and disposed it at 18:06:52.261. BrowserEntryInstrumentation ran and reported A7_FAIL while waiting for the mounted Watch control on a missing Life contract. In run 49609479961 the dialog lasted from 18:06:42.829 to 18:07:00.800. The first Site Access launch failed its real browser-focus check. Both paths require window focus before a signing prompt can run.
+
+The browser-host instrumentation target now follows the application's targetSdkVersion, currently 36. The installed app, minimum SDK, permissions and enrollment checks are unchanged. A build-wiring regression fails against the previous configuration. The local source and host checks cannot prove the system window is gone. Control should inspect the test APK target and run the full suite and Site Access journey on API 35 at the same final head, preserving both raw logs.
