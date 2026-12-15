@@ -66,6 +66,32 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Use Google's Maven Central mirror
+        # Maven Central answers runners with HTTP 429 at busy times (Control, 15 Dec 2026). The script is written here, not
+        # read from the checkout, so it also applies to older PR heads.
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'GRADLE'
+          // CI only (Control, 15 Dec 2026): Maven Central answers CI runners with HTTP 429 at busy times. Fetch the same
+          // artifacts from Google's mirror of Maven Central instead. --dependency-verification strict still checks every
+          // artifact's checksum, so the bytes cannot differ from the ones recorded in gradle/verification-metadata.xml.
+          def central = ~/^https?:\/\/repo(1)?\.maven\.(apache\.)?org\/maven2\/?$/
+          def mirror = URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+          def redirect = { RepositoryHandler repositories ->
+              repositories.withType(MavenArtifactRepository).configureEach { repository ->
+                  if (repository.url.toString() ==~ central) repository.url = mirror
+              }
+          }
+          beforeSettings { settings ->
+              redirect(settings.pluginManagement.repositories)
+              redirect(settings.dependencyResolutionManagement.repositories)
+              redirect(settings.buildscript.repositories)
+          }
+          allprojects { project ->
+              redirect(project.buildscript.repositories)
+              redirect(project.repositories)
+          }
+          GRADLE
       - name: Install Android SDK 36
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
