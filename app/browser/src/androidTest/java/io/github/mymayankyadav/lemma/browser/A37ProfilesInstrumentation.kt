@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -26,6 +27,7 @@ import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.R as KitR
 import org.lemma.browser.shell.features.DownloadController
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
+import org.lemma.browser.shell.profiles.PersonalHandoff
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -40,7 +42,21 @@ object A37ProfilesInstrumentation {
     private const val PERSONAL = "Personal, switch to Private"
     private const val PRIVATE = "Private, switch to Personal"
 
+    private fun handoffEnvelope() {
+        fun request(name: String = "org.lemma.browser.personalHandoff") =
+            Intent(PersonalHandoff.ACTION).putExtras(Bundle().apply { putBinder(name, Binder()) })
+        check(PersonalHandoffReceiver.isSourceRequest(request()))
+        check(!PersonalHandoffReceiver.isSourceRequest(request("foreign")))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().setType("text/plain")))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().setData(Uri.parse("https://example.invalid/"))))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().putExtra(Intent.EXTRA_REFERRER,
+            Uri.parse("https://example.invalid/private"))))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().putExtra(Intent.EXTRA_REFERRER_NAME,
+            "https://example.invalid/private")))
+    }
+
     @JvmStatic fun run(test: Instrumentation) {
+        handoffEnvelope()
         val context = test.targetContext
         val prefs = BrowserChromePreferences(context)
         val previous = prefs.privateByDefault

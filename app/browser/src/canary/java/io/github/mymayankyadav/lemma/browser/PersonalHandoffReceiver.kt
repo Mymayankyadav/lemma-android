@@ -7,6 +7,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -29,13 +30,7 @@ class PersonalHandoffReceiver : Activity() {
     private fun forward(launch: Intent) {
         try {
             val now = SystemClock.elapsedRealtime()
-            val valid = enabled(this) && runCatching {
-                val extras = launch.extras ?: return@runCatching false
-                val key = extras.keySet().singleOrNull() ?: return@runCatching false
-                launch.action == PersonalHandoff.ACTION && launch.data == null && launch.clipData == null &&
-                    launch.selector == null && extras.getBinder(key) != null
-            }.getOrDefault(false)
-            if (!valid) {
+            if (!enabled(this) || !isSourceRequest(launch)) {
                 rejected()
                 return
             }
@@ -67,6 +62,9 @@ class PersonalHandoffReceiver : Activity() {
     }
 
     companion object {
+        // PersonalHandoff.receiveRequest checks this same wire key again at READ.
+        // Reject foreign extras before starting the Personal task or taking owner control.
+        private const val SOURCE = "org.lemma.browser.personalHandoff"
         private const val TICKET = "io.github.mymayankyadav.lemma.browser.PERSONAL_TICKET"
         private val pending = mutableMapOf<Binder, PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>>()
 
@@ -79,12 +77,18 @@ class PersonalHandoffReceiver : Activity() {
             PrivateTabsActivity.open(activity, url, personalHost = component(activity))
         }
 
+        private fun onlyBinder(intent: Intent, name: String): IBinder? = runCatching {
+            if (intent.action != PersonalHandoff.ACTION || intent.data != null || intent.type != null ||
+                intent.clipData != null || intent.selector != null) return@runCatching null
+            val extras = intent.extras ?: return@runCatching null
+            if (extras.keySet() != setOf(name)) return@runCatching null
+            extras.getBinder(name)
+        }.getOrNull()
+
+        internal fun isSourceRequest(intent: Intent): Boolean = onlyBinder(intent, SOURCE) != null
+
         internal fun take(intent: Intent): PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? {
-            val key = runCatching {
-                if (intent.action != PersonalHandoff.ACTION || intent.data != null || intent.clipData != null ||
-                    intent.selector != null || intent.extras?.keySet() != setOf(TICKET)) return@runCatching null
-                intent.extras?.getBinder(TICKET) as? Binder
-            }.getOrNull()
+            val key = onlyBinder(intent, TICKET) as? Binder
             val transfer = key?.let(pending::remove)
             if (transfer == null || !transfer.valid(SystemClock.elapsedRealtime())) {
                 transfer?.cancel()

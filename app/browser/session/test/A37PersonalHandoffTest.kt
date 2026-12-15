@@ -42,6 +42,24 @@ object A37PersonalHandoffTest {
         check(!deferred.select(10_001L) { error("source deadline extended") })
         check(!selected && reads == 1)
         check(!deferred.select(10_002L) { error("replayed expired source") } && reads == 1)
+        // A failed or reentrant Binder READ consumes the ticket before invoking the source.
+        var failures = 0
+        var readsWhileBroken = 0
+        var replayOpened = false
+        lateinit var broken: PersonalOpen<String>
+        broken = PersonalOpen(200L, {
+            readsWhileBroken++
+            broken.select(201L) { replayOpened = true; true }
+            broken.cancel()
+            throw IllegalStateException("abandoned source")
+        }) { request, ok ->
+            check(request == null && !ok)
+            failures++
+        }
+        check(!broken.select(201L) { error("malformed source opened a tab") })
+        check(!broken.select(202L) { error("malformed source was replayed") })
+        broken.cancel()
+        check(failures == 1 && readsWhileBroken == 1 && !replayOpened)
         println("A37_PERSONAL_HANDOFF_PASS")
     }
 }
