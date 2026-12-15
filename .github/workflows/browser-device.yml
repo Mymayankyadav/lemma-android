@@ -18,6 +18,14 @@ on:
         type: choice
         options: [both, day, night]
         default: both
+      runners:
+        description: Registered runners from walk/device-runners.json to run after the suite (ids, comma separated; all; or none)
+        required: false
+        default: all
+      suite:
+        description: Run the full BrowserEntry suite first
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -161,6 +169,8 @@ jobs:
         shell: bash
         env:
           MODE: ${{ matrix.mode }}
+          RUNNERS: ${{ inputs.runners }}
+          SUITE: ${{ inputs.suite }}
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
           deadline=$((SECONDS + 600))
@@ -178,8 +188,45 @@ jobs:
           root=$PWD
           cd "$STAGE/android"
           status=0
-          GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true \
-            :browser-host:connectedCanaryDebugAndroidTest || status=$?
+          if [[ $SUITE == true ]]; then
+            GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true \
+              :browser-host:connectedCanaryDebugAndroidTest || status=$?
+          fi
+          # Registered runners (Control, 15 Dec 2026): a task's own instrumentation entry and its Node verifier.
+          # A runner passes only when `am instrument` ends OK and the verifier exits 0.
+          registry="$root/walk/device-runners.json"
+          if [[ $RUNNERS != none && -f $registry ]]; then
+            test_apk=$(ls "$STAGE"/app/browser/build/outputs/apk/androidTest/canary/debug/*.apk | head -n 1)
+            retry "$adb" -s emulator-5554 install -r -t "$test_apk"
+            node -e '
+              const [file, wanted] = process.argv.slice(1);
+              const all = JSON.parse(require("fs").readFileSync(file, "utf8"));
+              const ids = wanted === "all" ? null : new Set(wanted.split(",").map(s => s.trim()).filter(Boolean));
+              for (const r of all) {
+                if (!/^[a-z0-9-]+$/.test(r.id) || !/^[\w.]+\/[\w.$]+$/.test(r.component) ||
+                    !/^walk\/[\w./-]+\.mjs$/.test(r.verifier)) throw new Error("Invalid runner entry " + JSON.stringify(r));
+                if (!ids || ids.has(r.id)) console.log([r.id, r.component, r.verifier].join("\t"));
+              }' "$registry" "$RUNNERS" > "$root/build/runners.tsv"
+            while IFS=$'\t' read -r id component verifier; do
+              out="$root/build/runners/$id"
+              mkdir -p "$out"
+              echo "::group::runner $id"
+              runner_status=0
+              timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "$component" > "$out/instrument.txt" 2>&1 ||
+                runner_status=$?
+              tail -n 40 "$out/instrument.txt"
+              if (( runner_status == 0 )) && grep -q 'INSTRUMENTATION_CODE: -1' "$out/instrument.txt" &&
+                  ! grep -q 'INSTRUMENTATION_FAILED\|FAILURES!!!' "$out/instrument.txt"; then
+                (cd "$root" && ANDROID_SERIAL=emulator-5554 INSTRUMENT_OUTPUT="$out/instrument.txt" DEVICE_MODE="$MODE" \
+                  node "$verifier" "$out") || runner_status=$?
+              else
+                runner_status=1
+              fi
+              echo "::endgroup::"
+              if (( runner_status == 0 )); then echo "runner $id passed"; else echo "::error::runner $id failed"; status=1; fi
+              echo "$id $runner_status" >> "$root/build/runners/summary.txt"
+            done < "$root/build/runners.tsv"
+          fi
           tail -n 300 "$root/build/emulator-full.log" > "$root/build/emulator.log" || true
           mkdir -p "$root/build/results"
           cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
@@ -190,6 +237,7 @@ jobs:
           name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ env.SHA }}
           path: |
             build/results/
+            build/runners/
             build/logcat.txt
             build/emulator.log
             build/walk-fixtures.log
