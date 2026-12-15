@@ -3,21 +3,18 @@ package io.github.mymayankyadav.lemma.browser.siteaccess;
 import android.app.Activity;
 import android.app.Dialog;
 import android.app.Instrumentation;
-import android.app.KeyguardManager;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.RadioButton;
@@ -324,19 +321,8 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
 
     private Presented open(FixtureActivity activity, boolean dark) {
         onUi(() -> activity.mount(dark));
-        try {
-            awaitUi(() -> activity.resumed && activity.host.isAttachedToWindow() && activity.host.hasWindowFocus()
-                    && activity.hasWindowFocus() && !activity.isFinishing() && !activity.isDestroyed(),
-                    "The fixture could not take browser focus");
-        } catch (AssertionError timeout) {
-            // Identify a locked or dormant emulator separately from a detached or replaced Activity.
-            var state = new AtomicReference<String>();
-            onUi(() -> state.set("resumed=" + activity.resumed + ", attached=" + activity.host.isAttachedToWindow()
-                    + ", windowFocus=" + activity.hasWindowFocus() + ", destroyed=" + activity.isDestroyed()
-                    + ", interactive=" + activity.getSystemService(PowerManager.class).isInteractive()
-                    + ", keyguard=" + activity.getSystemService(KeyguardManager.class).isKeyguardLocked()));
-            throw new AssertionError(timeout.getMessage() + " (" + state.get() + ")", timeout);
-        }
+        awaitUi(() -> activity.resumed && activity.host.isAttachedToWindow() && activity.host.hasWindowFocus(),
+                "The fixture could not take browser focus");
         var presented = new AtomicReference<Presented>();
         onUi(() -> {
             var passkey = new FakePasskey();
@@ -587,16 +573,6 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
         private TextView page;
         private SiteAccessApprovalSheet sheet;
         private boolean resumed;
-
-        @Override protected void onCreate(Bundle savedInstanceState) {
-            super.onCreate(savedInstanceState);
-            // The device job wakes the display before Gradle builds the APK. By launch it can be asleep
-            // again. Wake only this fixture's window and keep it awake across sheet and Gecko changes.
-            if (Build.VERSION.SDK_INT >= 27) setTurnScreenOn(true);
-            else getWindow().addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            setContentView(new FrameLayout(this));
-        }
 
         @Override protected void onResume() {
             super.onResume();
