@@ -36,6 +36,7 @@ public final class CoreTransportTest {
         leaseRequiresFirstPartyPhoneAndExactFields();
         privateChannelJoinDispatchesOnlyItsBroadcasts();
         productionCommandWireRoundTrip();
+        exactDriveUpload();
         ownerPhoneWritesRequireTheRealCoreContract();
         samePhoneAttachSurvivesBackgroundPause();
         lookupApprovalBindsTheReturnedGrantAndLocalStop();
@@ -271,6 +272,37 @@ public final class CoreTransportTest {
                 && upload.getString("signature_der_base64").equals(Base64.getEncoder().encodeToString(signature)),
                 "upload did not retain the original signed bytes and signature");
         check(f.last().getURL().getPath().equals("/functions/v1/mcp/life/device-result"), "result endpoint changed");
+    }
+
+    private static void exactDriveUpload() throws Exception {
+        Fixture f = new Fixture();
+        CoreCommandBackend backend = new CoreCommandBackend(f.core, f.core.current());
+        var claim = new JSONObject().put("command_id", COMMAND).put("device_id", DEVICE).put("session_id", SESSION)
+                .put("protocol_version", 3).put("kind", "screenshot").put("issued_at", GOOD.issued().toString())
+                .put("expires_at", GOOD.expires().toString()).put("correlation_id", GOOD.nonce())
+                .put("args", new JSONObject().put("marks", true));
+        f.body = claim.toString();
+        Queued queued = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 3, Kind.SCREENSHOT,
+                GOOD.issued(), GOOD.expires(), GOOD.nonce());
+        var accepted = backend.claim(PHONE, queued);
+        check(accepted.protocol() == 3 && accepted.kind() == Kind.SCREENSHOT && accepted.args().getBoolean("marks")
+                && accepted.session().equals(SESSION) && accepted.nonce().equals(queued.nonce())
+                && accepted.expires().equals(queued.expires()), "screenshot claim lost its binding");
+        var work = new Work(queued, accepted, DRIVE, () -> true);
+        var payload = json("kind", "screenshot").put("screenshot", json("id", "s4"))
+                .put("image", json("mime", "image/jpeg").put("bytes", 4));
+        byte[] bytes = ResultWire.encode(queued, Outcome.screenshot(work,
+                json("payload", payload).put("image_base64", "/9j/2Q==")), NOW);
+        byte[] signature = new byte[] {48, 6, 2, 1, 1, 2, 1, 1};
+        f.body = "{}";
+        backend.upload(PHONE, new SignedDeviceResult(new SignedDeviceResult.Context(OWNER, DEVICE, COMMAND, SESSION),
+                bytes, signature));
+        JSONObject upload = new JSONObject(f.last().sent.toString(StandardCharsets.UTF_8));
+        String exact = upload.getString("result_json");
+        check(exact.equals(new String(bytes, StandardCharsets.UTF_8))
+                && new JSONObject(exact).getString("image_base64").equals("/9j/2Q==") && upload.length() == 2
+                && upload.getString("signature_der_base64").equals(Base64.getEncoder().encodeToString(signature)),
+                "v3 envelope or signature changed during upload");
     }
 
     private static void malformedRowsCannotBecomeCommands() throws Exception {

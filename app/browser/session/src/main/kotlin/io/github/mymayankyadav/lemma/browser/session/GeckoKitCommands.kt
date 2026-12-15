@@ -48,6 +48,9 @@ class GeckoKitCommands(
     )
     private var snapshot: Snapshot? = null
 
+    /** Keep no pixels. The Kit independently verifies geometry, document epoch, scroll and target at dispatch. */
+    private var latest: DriveScreenshotUpload.Shot? = null
+
     override fun execute(work: Work): CompletableFuture<Outcome> {
         if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
         val seat = guardedSeat() ?: return completed(Outcome.refused("offline"))
@@ -70,6 +73,7 @@ class GeckoKitCommands(
                     if (!allowHistory()) completed(Outcome.refused("denied"))
                     else history?.read(work, count.toInt()) ?: completed(Outcome.refused("unsupported"))
                 }
+                Kind.SCREENSHOT -> screenshot(work, seat, args)
                 Kind.ACT -> run(work, seat, args)
                 else -> completed(Outcome.refused("unsupported"))
             }
@@ -142,6 +146,25 @@ class GeckoKitCommands(
     private fun snapshotResult(projection: DriveProjection.Projection): Outcome =
         Outcome.done(JSONObject().put("kind", "snapshot").put("document", projection.document))
 
+    private fun screenshot(work: Work, seat: Seat, args: JSONObject): CompletableFuture<Outcome> {
+        require(work.command().protocol() == 3 && work.permit().mode() == Mode.DRIVE)
+        val request = DriveScreenshotUpload.request(args)
+        latest = null
+        return seat.read(work, request).thenApply { page ->
+            if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
+            observeDocument(page.data)
+            val visual = page.visual ?: return@thenApply Outcome.refused("unavailable")
+            if (visual.tabId != seat.activeTab()) return@thenApply Outcome.refused("stale_screenshot")
+            val envelope = DriveScreenshotUpload.from(page) ?: return@thenApply Outcome.refused("unavailable")
+            val outcome = Outcome.screenshot(work, envelope)
+            if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
+            if (outcome.status() == "done") {
+                latest = DriveScreenshotUpload.Shot(work.command().session(), visual.tabId, visual.ref.id, visual.width, visual.height)
+            }
+            outcome
+        }
+    }
+
     private fun run(work: Work, seat: Seat, args: JSONObject): CompletableFuture<Outcome> {
         if (work.permit().mode() != Mode.DRIVE) return completed(Outcome.refused("denied"))
         if (work.command().protocol() == 3) {
@@ -165,6 +188,10 @@ class GeckoKitCommands(
             } catch (stale: DriveStepsV3.StaleRef) {
                 return completed(Outcome("stale_ref", JSONObject().put("target_ref", stale.ref)))
             }
+            // L62 keeps secure-fill proofs on the audited v1 claim path. Never run a mixed
+            // batch whose receipt could omit the proof for a completed fill.
+            if (typed.any { it is DriveStep.SecureFill }) return completed(Outcome.refused("unsupported_step"))
+            if (typed.any { !DriveScreenshotUpload.validPoint(latest, work.command().session(), seat.activeTab(), it) }) return completed(Outcome.refused("stale_screenshot"))
             // B48's guarded seat validates document and screenshot binding at dispatch.
             // No alternate input path: the command fence and audited receipt still own the batch.
             return perform(work, seat, typed)
@@ -251,7 +278,9 @@ class GeckoKitCommands(
             seat.read(work).handle { page, failure ->
                 if (failure != null || !work.active().asBoolean || page?.data?.opt("untrusted") != true) {
                     snapshot = null
-                    return@handle outcome
+                    // Never sign a completed v3 batch with invented page information.
+                    return@handle if (work.command().protocol() == 3 && outcome.status() == "done")
+                        Outcome.refused("unavailable") else outcome
                 }
                 observeDocument(page.data)
                 if (work.command().protocol() == 3) result.put("page", pageIdentity(page.data))
@@ -271,6 +300,7 @@ class GeckoKitCommands(
 
     override fun pause() {
         snapshot = null
+        latest = null
         pauseSeat()
     }
 

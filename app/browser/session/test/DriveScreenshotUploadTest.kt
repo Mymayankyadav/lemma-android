@@ -25,6 +25,9 @@ object DriveScreenshotUploadTest {
         check(shot.getString("id") == "s3" && shot.getInt("width") == 780 && shot.getInt("height") == 1400)
         check(shot.getDouble("scale") == 0.75 && shot.getString("tab") == "t1")
         check(shot.getString("url") == "https://example.invalid" && shot.getString("title") == "Fixture")
+        val longTitle = DriveScreenshotUpload.encode("s3", 640, 640, 1f, "t1",
+            "https://example.invalid", "a".repeat(400), emptyList(), jpeg)
+        check(longTitle.getJSONObject("payload").getJSONObject("screenshot").getString("title") == "a".repeat(300))
         val marks = shot.getJSONArray("marks")
         check(marks.length() == 2)
         for ((i, ref) in listOf(12, 14).withIndex()) {

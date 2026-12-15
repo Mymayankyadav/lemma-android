@@ -56,6 +56,15 @@
   "v9-m07-desktop-popout"
  ],
  "screens": [
+  {"id": "a36-div", "area": "browser", "name": "Drive fixture · Garden route", "open": {"view": "{origin}/a36-hard/index.html?scene=div"}, "ready": {"any": ["A36-READY-div"]}},
+  {"id": "a36-shadow", "area": "browser", "name": "Drive fixture · Show timetable", "open": {"view": "{origin}/a36-hard/index.html?scene=shadow"}, "ready": {"any": ["A36-READY-shadow"]}},
+  {"id": "a36-booking", "area": "browser", "name": "Drive fixture · Choose North dock", "open": {"view": "{origin}/a36-hard/index.html?scene=booking"}, "ready": {"any": ["A36-READY-booking"]}},
+  {"id": "a36-canvas", "area": "browser", "name": "Drive fixture · Show map", "open": {"view": "{origin}/a36-hard/index.html?scene=canvas"}, "ready": {"any": ["A36-READY-canvas"]}},
+  {"id": "a36-slider", "area": "browser", "name": "Drive fixture · Distance from 10 to 90 percent", "open": {"view": "{origin}/a36-hard/index.html?scene=slider"}, "ready": {"any": ["A36-READY-slider"]}},
+  {"id": "a36-search", "area": "browser", "name": "Drive fixture · Find a trail, then Enter", "open": {"view": "{origin}/a36-hard/index.html?scene=search"}, "ready": {"any": ["A36-READY-search"]}},
+  {"id": "a36-cookies", "area": "browser", "name": "Drive fixture · Reject optional cookies", "open": {"view": "{origin}/a36-hard/index.html?scene=cookies"}, "ready": {"any": ["A36-READY-cookies"]}},
+  {"id": "a36-nested", "area": "browser", "name": "Drive fixture · Scroll the itinerary and show the last stop", "open": {"view": "{origin}/a36-hard/index.html?scene=nested"}, "ready": {"any": ["A36-READY-nested"]}},
+  {"id": "a36-infinite", "area": "browser", "name": "Drive fixture · Load two more groups of trails", "open": {"view": "{origin}/a36-hard/index.html?scene=infinite"}, "ready": {"any": ["A36-READY-infinite"]}},
   {"id": "today", "area": "web", "name": "Today", "open": {"nav": "Today", "route": "/"}, "crawl": 4, "family": "today-after", "frames": {"phone": "today-after-phone", "tablet": "today-after-ipad"}},
   {"id": "today-lemma-bar-slot", "area": "web", "name": "Today with the Lemma bar slot", "open": {"route": "/"}, "family": "v9-s06-today-bar", "frames": {"phone": "v9-s06-today-bar-phone"}},
   {"id": "today-exams", "area": "web", "name": "Today with an upcoming exam", "open": {"route": "/"}, "steps": [{"show": "exam"}], "family": "today-exam-countdown", "frames": {"phone": "today-exam-countdown-phone", "tablet": "today-exam-countdown-ipad"}},

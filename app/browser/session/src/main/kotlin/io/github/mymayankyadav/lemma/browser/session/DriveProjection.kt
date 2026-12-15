@@ -194,7 +194,7 @@ internal object DriveProjection {
             .put("snapshot_ref", publicRef).put("url", data.optString("url"))
             .put("title", clean(data.optString("title"), 500)).put("tab", tab)
             .put("viewport", viewport).put("text", text).put("targets", entries)
-            .put("more", more).put("next_from", if (more) end else JSONObject.NULL)
+            .put("more", more).also { if (more) it.put("next_from", end) }
         return Projection(kitRef, pageTargets, document)
     }
 

@@ -29,7 +29,15 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "${rule_sources[@]}" \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
     "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
     "$session/"{GeckoKitCommands,DriveStepsV3,DriveProjection,DriveScreenshotUpload}.kt \
-    "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest}.kt
-for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest; do
-    kotlin -cp "$classes/kotlin:$cp" "io.github.mymayankyadav.lemma.browser.session.$suite"
+    "$session/../securefill/"{BrowserActReceipt,SecureFillFrame}.kt \
+    "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest,DriveResultTest}.kt
+# The host-only golden writer uses JDK Files.writeString, absent from the platform stubs.
+kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$classes/kotlin:$LEMMA_JSON_JAR" \
+    -d "$classes/receipt" "$here/BrowserActReceiptTest.kt"
+for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest; do
+    args=()
+    if [[ "$suite" == DriveProjectionTest && -n "${A36_WIRE_OUT:-}" ]]; then args+=("$A36_WIRE_OUT"); fi
+    kotlin -cp "$classes/kotlin:$cp" "io.github.mymayankyadav.lemma.browser.session.$suite" "${args[@]}"
 done
+kotlin -cp "$classes/receipt:$classes/kotlin:$cp:$kit/rules/src/main/resources" \
+    io.github.mymayankyadav.lemma.gateway.BrowserActReceiptTest "$classes/receipts.json"
