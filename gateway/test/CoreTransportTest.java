@@ -36,6 +36,7 @@ public final class CoreTransportTest {
         leaseRequiresFirstPartyPhoneAndExactFields();
         privateChannelJoinDispatchesOnlyItsBroadcasts();
         productionCommandWireRoundTrip();
+        pendingDriveCarriers();
         exactDriveUpload();
         ownerPhoneWritesRequireTheRealCoreContract();
         samePhoneAttachSurvivesBackgroundPause();
@@ -272,6 +273,35 @@ public final class CoreTransportTest {
                 && upload.getString("signature_der_base64").equals(Base64.getEncoder().encodeToString(signature)),
                 "upload did not retain the original signed bytes and signature");
         check(f.last().getURL().getPath().equals("/functions/v1/mcp/life/device-result"), "result endpoint changed");
+    }
+
+    private static void pendingDriveCarriers() throws Exception {
+        Fixture f = new Fixture();
+        CoreCommandBackend backend = new CoreCommandBackend(f.core, f.core.current());
+        for (Kind kind : List.of(Kind.SNAPSHOT, Kind.SCREENSHOT, Kind.ACT)) {
+            String wire = kind.name().toLowerCase(java.util.Locale.ROOT);
+            var row = queued().put("kind", kind == Kind.ACT ? "act" : "snapshot")
+                    .put("drive_protocol", 3).put("drive_kind", wire);
+            f.body = new JSONArray().put(row).toString();
+            var expected = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 3, kind,
+                    GOOD.issued(), GOOD.expires(), GOOD.nonce());
+            check(backend.pending(PHONE).equals(List.of(expected)), "lost pending Drive carrier " + wire);
+            String query = f.last().getURL().getQuery();
+            check(query.contains("drive_protocol:args-%3Edrive_protocol,drive_kind:args-%3E%3Edrive_kind") &&
+                    !query.contains(",args,"), "pending query must fetch only safe Drive markers");
+        }
+        f.body = new JSONArray().put(queued().put("drive_protocol", 3))
+                .put(queued().put("drive_kind", "snapshot"))
+                .put(queued().put("drive_protocol", "3").put("drive_kind", "snapshot"))
+                .put(queued().put("drive_protocol", 3).put("drive_kind", "act"))
+                .put(queued().put("drive_protocol", 3).put("drive_kind", "screenshot").put("kind", "act"))
+                .put(queued().put("drive_protocol", 3).put("drive_kind", "history"))
+                .put(queued().put("drive_protocol", 3).put("drive_kind", "snapshot").put("grant_id", JSONObject.NULL))
+                .put(queued().put("drive_protocol", 3).put("drive_kind", "snapshot").put("session_id", JSONObject.NULL))
+                .put(queued().put("drive_protocol", 3).put("drive_kind", "snapshot").put("protocol_version", 2))
+                .put(queued().put("drive_protocol", 3).put("drive_kind", "snapshot").put("site_request", "request"))
+                .put(queued().put("drive_protocol", JSONObject.NULL).put("drive_kind", JSONObject.NULL)).toString();
+        check(backend.pending(PHONE).equals(List.of(GOOD)), "mixed or malformed Drive carriers reached the gateway");
     }
 
     private static void exactDriveUpload() throws Exception {
