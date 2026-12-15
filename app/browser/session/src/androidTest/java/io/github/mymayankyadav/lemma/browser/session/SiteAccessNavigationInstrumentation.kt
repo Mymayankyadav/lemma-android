@@ -20,7 +20,6 @@ import org.lemma.browser.agent.DriveMode
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.GeckoDriveBrowser
-import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.approvals.DriveSetupPreset
 import org.lemma.browser.approvals.DriveSetupRequest
 import org.lemma.browser.approvals.LemmaTokens
@@ -99,7 +98,10 @@ internal object SiteAccessNavigationInstrumentation {
                             prompt.dismiss()
                             seat.run(fixture.work(), listOf(DriveStep.Click(ref)))
                         }.get(10, TimeUnit.SECONDS)
-                        check(results.single().outcome in setOf(StepOutcome.BLOCKED, StepOutcome.PAUSED)) {
+                        val rows = results.payload().getJSONArray("results")
+                        val row = rows.getJSONObject(0)
+                        check(rows.length() == 1 && (row.getString("outcome") == "paused" ||
+                            row.getString("outcome") == "refused" && row.getString("code") == "denied")) {
                             "The AI click performed the owner navigation directly"
                         }
                         return ui.run {

@@ -51,3 +51,45 @@ export async function driveHardSites({origin, session, read, act, locate}) {
     if (!(await snapshot()).text.some(({s}) => s.includes('A36-DONE-' + scene))) throw new Error('No effect ' + scene);
   }
 }
+
+// Dedicated instrument target. BrowserEntry runs in a different invocation because Gecko permits
+// only one runtime per process and this fixture needs a disposable profile for its HTTPS servers.
+import {execFileSync} from 'node:child_process';
+import {pathToFileURL} from 'node:url';
+
+export const hardSiteRunner = 'io.github.mymayankyadav.lemma.browser.test/' +
+  'io.github.mymayankyadav.lemma.browser.session.A36HardSitesInstrumentation';
+
+export function verifyHardSites(report) {
+  if (/INSTRUMENTATION_FAILED|INSTRUMENTATION_ABORTED|A36_HARD_SITES_FAIL|Process crashed/.test(report)) {
+    throw new Error('A36 Android instrumentation failed');
+  }
+  // Android prefixes the first stream line. Compare whole lines and their order so that
+  // "expected A36-DONE" in an exception can never serve as evidence of an actual effect.
+  const lines = report.replace(/INSTRUMENTATION_RESULT: stream=/g, '').split(/\r?\n/).map(line => line.trim());
+  const expected = scenes.flatMap(scene => ['A36-READY-' + scene, 'A36-DONE-' + scene]);
+  expected.push('A36_HARD_SITES_PASS', 'INSTRUMENTATION_CODE: -1');
+  const observed = lines.filter(line => /^A36-|^A36_HARD_SITES_|^INSTRUMENTATION_CODE:/.test(line));
+  for (const [index, marker] of expected.entries()) {
+    if (observed[index] !== marker) throw new Error('Missing or out-of-order Android effect ' + marker);
+  }
+  if (observed.length !== expected.length) throw new Error('Duplicate or unexpected Android effects');
+  return scenes.map(scene => ({id: 'a36-' + scene, pass: true, actual: 'A36-DONE-' + scene}));
+}
+
+export function runHardSites() {
+  const report = execFileSync('adb', ['shell', 'am', 'instrument', '-w', '-r', hardSiteRunner],
+    {encoding: 'utf8', timeout: 650_000});
+  try {
+    return verifyHardSites(report);
+  } catch (error) {
+    process.stderr.write(report);
+    throw error;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const results = runHardSites();
+  for (const row of results) console.log(row.id, row.actual);
+  console.log('A36_HARD_SITES_PASS');
+}

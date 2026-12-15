@@ -16,9 +16,10 @@ const task = {
   },
   booking() {
     const frame = document.createElement('iframe');
-    const other = new URL('./booking.html', location.href);
-    other.hostname = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
-    // Both loopback names reach the same adb-reversed fixture port, with different origins.
+    const secondOrigin = document.querySelector('meta[name=booking-origin]')?.content;
+    const other = new URL(secondOrigin || './booking.html', location.href);
+    // Instrumentation has a second HTTPS server. The standalone walk uses two loopback names.
+    if (!secondOrigin) other.hostname = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
     frame.title = 'Dock availability';
     frame.src = other.href;
     window.addEventListener('message', event => {
