@@ -5,6 +5,10 @@ import java.util.Objects;
 
 public final class BrowserIntentTest {
     public static void main(String[] args) {
+        assertEquals(false, BrowserIntent.parse(Intent.ACTION_MAIN, null).standalone());
+        assertEquals(true, BrowserIntent.parse(Intent.ACTION_VIEW, "https://example.org/").standalone());
+        assertEquals(null, BrowserIntent.parse("org.lemma.browser.action.OPEN_PERSONAL", "https://example.org/"));
+        assertEquals(null, BrowserIntent.parse("org.lemma.browser.action.OPEN_PERSONAL", null));
         assertEquals(new BrowserIntent(null), BrowserIntent.parse(Intent.ACTION_MAIN, null));
         assertEquals(new BrowserIntent("http://example.org/"),
             BrowserIntent.parse(Intent.ACTION_VIEW, "http://example.org/"));
