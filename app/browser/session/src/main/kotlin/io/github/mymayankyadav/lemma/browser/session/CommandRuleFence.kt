@@ -11,6 +11,8 @@ import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepPermission
 import org.lemma.browser.agent.StepTarget
+import org.lemma.browser.agent.classify.ClassifiedDrivePolicy
+import org.lemma.browser.agent.classify.DriveClassifier
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
@@ -26,6 +28,24 @@ internal class CommandRuleFence {
     private val bound = AtomicReference<Bound?>()
     val idle: Boolean get() = bound.get() == null
     val active: Boolean get() = bound.get()?.let(::current) == true
+
+    /** Only the exact live v3 ACT family moves to B48's classifier. Snapshot, payment, secure-fill
+     * and earlier command paths retain their installed policy and proof handling. */
+    fun dispatchPolicy(legacy: DrivePolicy, inputs: PolicyInputs): DrivePolicy {
+        val classified = ClassifiedDrivePolicy(DriveClassifier(), inputs.engine, inputs.rules, inputs.expectedScriptWrite)
+        return DrivePolicy { context ->
+            val call = bound.get()
+            if (call == null || call.work.command().protocol() != 3 || context.step == DriveStep.ReadMap) {
+                legacy.evaluate(context)
+            } else if (call.work.command().kind() != Kind.ACT || call.work.permit().mode() != Mode.DRIVE ||
+                !current(call) || context.step is DriveStep.SecureFill || call.steps.none { it === context.step }) {
+                StepPermission.Block
+            } else {
+                val decision = classified.evaluate(context)
+                if (current(call)) decision else StepPermission.Block
+            }
+        }
+    }
 
     /** Identifiers needed to look up an owner-trusted plan. No page text or form fields cross this boundary. */
     internal data class ApprovalTarget(val command: UUID, val rule: RuleRequest, val element: ElementRef, val tabId: String)

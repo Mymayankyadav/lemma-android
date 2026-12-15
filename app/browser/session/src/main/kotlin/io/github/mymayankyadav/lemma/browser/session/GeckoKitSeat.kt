@@ -81,13 +81,14 @@ class GeckoKitSeat(
         val policy = DriveRulePolicy(guarded.engine, guarded.rules, guarded.expectedScriptWrite,
             approvalMetadata = { context -> guarded.approvalFrom(context) { ports?.approvalMetadata(it) } },
             passkeyEnabled = supervised, classifyTarget = guarded.classifyTarget)
-        val installedPolicy = if (supervised) {
+        val legacyPolicy = if (supervised) {
             guarded.explainUnverifiedClicks(policy.withSecureFill(BrowserPorts.secureFill { ports })) { reason ->
                 if (ports?.ownsDriveAutofill() == true && activity.hasWindowFocus()) {
                     Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
                 }
             }
         } else policy
+        val installedPolicy = fence.dispatchPolicy(legacyPolicy, guarded)
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
             policy = installedPolicy,
             guard = guard, audit = DriveAudit { event ->
