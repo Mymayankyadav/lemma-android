@@ -145,6 +145,8 @@ jobs:
       - name: Build the web app and the test APKs
         # The same stage as scripts/build-community-android.sh: the locked public web source with this commit's
         # Android files on top, and the pinned Kit with its session patches.
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
           upstream=$(sed -n 's/^upstream=\([0-9a-f]\{40\}\)$/\1/p' scripts/build-community-android.sh)
           [[ $upstream =~ ^[0-9a-f]{40}$ ]]
@@ -164,7 +166,12 @@ jobs:
           npm ci
           npm run build:android
           cd android
-          GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
+          # One Gradle invocation per run (Control, 15 Dec 2026, QUESTION7742723657): the first build regenerates the kit's
+          # Room schema outputs, and a second invocation then fails prepare-kit's source check. With the suite on, the
+          # connected task below builds the test APK itself; without it, assemble here.
+          if [[ $SUITE != true ]]; then
+            GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
+          fi
       - name: Run the browser host's device tests
         shell: bash
         env:
