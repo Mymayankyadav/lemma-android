@@ -21,3 +21,20 @@ The host supports API 26, but the approval prompt needs the API 30 authenticator
 The host library now declares the same `USE_BIOMETRIC` permission as the app so that lint can check both biometric calls in the library. The app's permission list is unchanged. Control's manifest check permits only that existing permission in the host's main manifest and none in its other manifests.
 
 On devices running API 26–29 the Site Access instrumentation now also asserts immediate fill refusal and fails if a worker or prompt callback runs. A local JVM probe ran the production signing entry with simulated SDK values 26, 27, 28 and 29. All four declined before reaching an Android framework stub. The original implementation reached the main-loop lookup at API 29.
+
+## Device continuation · chat-511426#jr5c
+
+On b799b46 the siteaccess journey (49609479961) reached the five-second
+browser-focus assertion. The workflow wakes the emulator before the Gradle
+build. The test Activity now requests display wake at creation, attaches a
+content root before its first resume and keeps its own window awake while
+the fixture replaces the content. It never dismisses a lock or grants focus
+in code. Each sheet still requires real attachment, resume and window focus
+within five seconds. The check also rejects a finishing or destroyed host.
+Failure reports the Activity and display state without page or user data.
+The diagnostic distinguishes a sleeping device from a lost window, which
+the previous assertion could not do.
+
+The separate BrowserEntry run 49609109709 reported zero tests. A device
+rerun and the runner log are required to establish the cause. No change to
+the assertions or the production approval path is made in this continuation.
