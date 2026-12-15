@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Field notebook</title>
+<style>
+ body {font:18px/1.45 system-ui;max-width:38rem;margin:auto;padding:14px;color:#14332f;background:#fffcf3}
+ h1 {font-size:22px;margin:4px 0} p {margin:5px 0}
+ a,button,input {font:inherit;display:block;padding:9px;margin:6px 0}
+ a {color:#096958} button {background:#125a46;color:white;border:0;border-radius:5px}
+ @media(prefers-color-scheme:dark){body{background:#1d2521;color:#faf5e9}a{color:#91e0bf}}
+</style>
+<h1 id="name">Field notebook</h1>
+<p id="session"></p><p id="source"></p>
+<a href="?read">Read my notebook</a>
+<a href="?seed">Sign in for this test</a>
+<button onclick="window.open('?popup','','popup,width=420,height=560')">Open field map</button>
+<label>Field notes<input id="notes" placeholder="Add a note"></label>
+<p>A37-PROFILES-READY</p>
+<script>
+ const query = new URLSearchParams(location.search);
+ if (query.has('seed')) {
+   document.cookie = 'a37=owner; Path=/; SameSite=Lax';
+   localStorage.setItem('a37', 'owner');
+ }
+ document.getElementById('name').textContent = query.has('popup') ? 'Field map' : 'Field notebook';
+ const cookie = document.cookie.split('; ').includes('a37=owner');
+ const stored = localStorage.getItem('a37') === 'owner';
+ document.getElementById('session').textContent = cookie && stored ? 'A37 signed in' :
+   !cookie && !stored ? 'A37 signed out' : 'A37 inconsistent storage';
+ document.getElementById('source').textContent = document.referrer ? 'A37 navigation' : 'A37 no referrer';
+</script>
+</html>

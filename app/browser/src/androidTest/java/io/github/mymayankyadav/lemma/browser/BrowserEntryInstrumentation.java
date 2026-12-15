@@ -76,6 +76,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             unavailableNativeGatewayCompletesWithoutMounting();
             A32PaneLookInstrumentation.run(this);
             A32BrowserLookInstrumentation.run(this);
+            A37ProfilesInstrumentation.run(this);
             boolean miniHostRan = MiniBrowserHostInstrumentation.run(this);
             MiniKitInstrumentation.run(this);
             A35MiniV12Instrumentation.run(this);
