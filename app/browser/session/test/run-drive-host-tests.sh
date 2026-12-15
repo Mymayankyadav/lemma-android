@@ -38,6 +38,7 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
     "$session/"{CommandRuleFence,SessionPage,BrowserSessionTarget}.kt \
     "$session/"{GeckoKitCommands,DriveStepsV3,DriveProjection,DriveScreenshotUpload}.kt \
     "$session/../securefill/"{BrowserActReceipt,SecureFillFrame}.kt \
+    "$here/../src/androidTest/java/$browser/session/OwnerLinkHost.kt" "$here/A36HardSitesOriginTest.kt" \
     "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest,DriveResultTest,DriveDispatchTest}.kt
 # The host-only golden writer uses JDK Files.writeString, absent from the platform stubs.
 kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$classes/core:$classes/kotlin:$LEMMA_JSON_JAR" \
@@ -51,3 +52,5 @@ kotlin -cp "$classes/receipt:$classes/kotlin:$cp:$kit/rules/src/main/resources" 
     io.github.mymayankyadav.lemma.gateway.BrowserActReceiptTest "$classes/receipts.json"
 kotlin -cp "$classes/kotlin:$cp:$kit/rules/src/main/resources" \
     io.github.mymayankyadav.lemma.browser.session.DriveDispatchTest
+kotlin -cp "$classes/kotlin:$cp:$kit/rules/src/main/resources" \
+    io.github.mymayankyadav.lemma.browser.session.A36HardSitesOriginTest

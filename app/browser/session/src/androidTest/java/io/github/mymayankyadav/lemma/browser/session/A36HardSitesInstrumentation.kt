@@ -83,7 +83,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
             OwnerLinkLoopback(activity.cacheDir, { destination ->
                 asset("index.html").replace("<script src=\"site.js\"></script>",
                     "<meta name=\"booking-origin\" content=\"$destination\"><script>" + asset("site.js") + "</script>")
-            }, asset("booking.html")).use(::walk)
+            }, asset("booking.html"), host = OwnerLinkHost.HARD_SITES).use(::walk)
             log.appendLine("A36_HARD_SITES_PASS")
             Activity.RESULT_OK
         } catch (failure: Throwable) {

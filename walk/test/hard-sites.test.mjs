@@ -74,3 +74,16 @@ test('A36 verifies the raw device log including semantic projection and child-fr
     assert.throws(() => runHardSites(path), /Missing/);
   }
 });
+
+test('A36 advertises both guarded pages on the named loopback with per-port certificate overrides', () => {
+  const fixtures = new URL('../../app/browser/session/src/androidTest/java/io/github/mymayankyadav/lemma/browser/session/', import.meta.url);
+  const walk = readFileSync(new URL('A36HardSitesInstrumentation.kt', fixtures), 'utf8');
+  const server = readFileSync(new URL('OwnerLinkLoopback.kt', fixtures), 'utf8');
+  assert.match(walk, /host = OwnerLinkHost\.HARD_SITES\)\.use\(::walk\)/);
+  assert.match(server, /host: OwnerLinkHost = OwnerLinkHost\.DEFAULT/);
+  for (const path of ['source', 'catalogue']) assert.ok(server.includes('Page(certificate.tls, host, "/' + path + '")'));
+  assert.ok(server.includes('createServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))'));
+  assert.ok(server.includes('host.address(server.localPort, path)'));
+  assert.ok(server.includes('File(profile, "cert_override.txt").writeText(listOf(source, destination)'));
+  assert.ok(server.includes('${it.host}:${it.port}\\tOID.2.16.840.1.101.3.4.2.1\\t${certificate.fingerprint}\\tMU\\t'));
+});
