@@ -13,3 +13,11 @@ The Java fixture calls the two public JVM constructors that Kotlin emits for `Ap
 The first dialog makes Gecko unavailable without pausing the Kit. The sheet holds the completion until focus returns. A second dialog opens before the new Kit prompt starts signing and must pause with `LEFT`. Once the second prompt starts signing, detaching Gecko posts the first `LEFT` after view traversal. The fixture waits for the main queue to drain and asserts that Activity pause revokes availability and adds the second `LEFT`. Both prompts are cancelled during cleanup.
 
 The default browser-device workflow builds this source set and invokes `BrowserEntryInstrumentation`. The separate focus journey uses the repository's `app/browser/siteaccess/test/device-fixture.init.gradle` runner selection on an unlocked device. Local compilation alone does not exercise window focus on a phone.
+
+## Browser approval on older Android releases
+
+The host supports API 26, but the approval prompt needs the API 30 authenticator selection. `BrowserFillApprovalPrompt.sign` declines on API 26–29 before it touches the main loop, prepares an enrollment key or schedules a worker. The asynchronous `show` entry also refuses on these versions through the existing cancellation and key cleanup path. Android 11 and newer keep the same per-use crypto object, confirmation, enrollment, focus and deadline checks. `AndroidSiteGrantSigner` retains its existing API 30 guard.
+
+The host library now declares the same `USE_BIOMETRIC` permission as the app so that lint can check both biometric calls in the library. The app's permission list is unchanged. Control's manifest check permits only that existing permission in the host's main manifest and none in its other manifests.
+
+On devices running API 26–29 the Site Access instrumentation now also asserts immediate fill refusal and fails if a worker or prompt callback runs. A local JVM probe ran the production signing entry with simulated SDK values 26, 27, 28 and 29. All four declined before reaching an Android framework stub. The original implementation reached the main-loop lookup at API 29.

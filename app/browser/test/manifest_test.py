@@ -27,6 +27,9 @@ BASE_APP_PERMISSIONS = {
     'android.permission.READ_SMS',
     'android.permission.USE_BIOMETRIC',
 }
+# The only permission the browser host's own manifest may declare; it must already be one of the app's.
+BROWSER_HOST_PERMISSIONS = {'android.permission.USE_BIOMETRIC'}
+assert BROWSER_HOST_PERMISSIONS <= BASE_APP_PERMISSIONS
 
 
 def attributes(element, child, attribute='name'):
@@ -182,8 +185,14 @@ class BrowserManifestTest(unittest.TestCase):
                 root = ElementTree.parse(file).getroot()
                 permissions = [entry.attrib[ANDROID + 'name'] for entry in root
                                if entry.tag.startswith('uses-permission')]
-                expected = BASE_APP_PERMISSIONS if file == checkout / 'android/app/src/main/AndroidManifest.xml' else set()
-                self.assertEqual(expected, set(permissions))
+                if file == checkout / 'app/browser/src/main/AndroidManifest.xml':
+                    # The browser host's own BiometricPrompt signing needs USE_BIOMETRIC declared where its lint reads
+                    # it (Control, 15 Dec 2026, lemma-control #1433 QUESTION7744196281). The app already declares it,
+                    # so the merged app keeps the exact same permission list; nothing else may appear here.
+                    self.assertLessEqual(set(permissions), BROWSER_HOST_PERMISSIONS)
+                else:
+                    expected = BASE_APP_PERMISSIONS if file == checkout / 'android/app/src/main/AndroidManifest.xml' else set()
+                    self.assertEqual(expected, set(permissions))
                 self.assertEqual(len(permissions), len(set(permissions)), 'Duplicate permission declaration')
                 self.assertNotIn('android.permission.SYSTEM_ALERT_WINDOW', permissions)
 
