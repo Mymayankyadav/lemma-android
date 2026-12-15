@@ -10,3 +10,5 @@ The twelve session patches were replayed three-way from the B49 pin (`a2808a2`, 
 - `kit-site-access.patch` and `kit-companion-host.patch`: context only.
 
 The other seven apply unchanged. `app/browser/session/test/build-wiring.test.mjs` passes against these patches.
+
+- `app/browser/session/test/build-wiring.test.mjs`: the seat constructor assertion also accepts B52's `class GeckoDriveSeat @JvmOverloads constructor(` form. It still requires the same `policy: DrivePolicy,` parameter; nothing else changed (QUESTION7742441071).
