@@ -12,3 +12,7 @@ The twelve session patches were replayed three-way from the B49 pin (`a2808a2`, 
 The other seven apply unchanged. `app/browser/session/test/build-wiring.test.mjs` passes against these patches.
 
 - `app/browser/session/test/build-wiring.test.mjs`: the seat constructor assertion also accepts B52's `class GeckoDriveSeat @JvmOverloads constructor(` form. It still requires the same `policy: DrivePolicy,` parameter; nothing else changed (QUESTION7742441071).
+
+## Moved to B52 dcea14d (15 Dec 2026)
+
+kit.sha is now B52's head dcea14d73f971f86a85ce7a66464486c887fd4a0. It joins B50 4041b74 and publishes ProfileManager.adoptPersonal with page.syncCurrentState(), and the Security clarification author. All twelve patches are unchanged and apply to it, giving tree 3e6858bac1a93e9c82ac9d08538b08e1df816ba8, the tree A38's builder reported (lemma-control #1433, QUESTION7744279236).
