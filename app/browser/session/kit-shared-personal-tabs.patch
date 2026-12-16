@@ -1,8 +1,8 @@
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index 524d976..5807d9f 100644
+index 16a60826..fff36762 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-@@ -160,6 +160,8 @@ class ManualTabView private constructor(
+@@ -166,6 +166,8 @@ class ManualTabView private constructor(
      showSwitcherInitially: Boolean = false,
      private val onSystemOwnerInvalidated: (ManualPageFeatures) -> Unit = {},
      private val onSystemOwnerReady: () -> Unit = {},
@@ -11,7 +11,7 @@ index 524d976..5807d9f 100644
  ) : LinearLayout(activity), AutoCloseable, BrowserActivityActions {
      private val profiles = ProfileManager(activity)
      private val downloadOwner = WeakReference(this)
-@@ -207,8 +209,8 @@ class ManualTabView private constructor(
+@@ -214,8 +216,8 @@ class ManualTabView private constructor(
              addView(button(R.string.browser_picture_in_picture) { fullscreen.enterPictureInPicture() })
          }
      }
@@ -22,7 +22,7 @@ index 524d976..5807d9f 100644
          restored = try {
              store?.load()
          } catch (_: IOException) {
-@@ -506,6 +508,7 @@ class ManualTabView private constructor(
+@@ -608,6 +610,7 @@ class ManualTabView private constructor(
      /** Snapshot regular Personal pages, including background tabs that have no Gecko session yet. */
      fun personalSearchTabs(): List<PersonalSearchTab> {
          if (closed) return emptyList()
@@ -30,7 +30,7 @@ index 524d976..5807d9f 100644
          return tabs.personalSearchTabs(privateMode).mapNotNull { tab ->
              val page = pages[tab.id]
              val address = page?.actionAddress ?: pendingTabAddresses[tab.id] ?: tab.address
-@@ -518,7 +521,8 @@ class ManualTabView private constructor(
+@@ -620,7 +623,8 @@ class ManualTabView private constructor(
          val personal = store ?: return false
          if (closed || privateMode || (!background && (suspending || suspended))) return false
          if (background && tabs.snapshot.tabs.size + popups.size >= MAX_TABS) return false
@@ -40,7 +40,7 @@ index 524d976..5807d9f 100644
          if (background) {
              renderWideTabs(tabs.snapshot)
              if (switcherOpen) switcher.refresh()
-@@ -529,6 +533,24 @@ class ManualTabView private constructor(
+@@ -631,6 +635,24 @@ class ManualTabView private constructor(
          return true
      }
  
@@ -65,7 +65,7 @@ index 524d976..5807d9f 100644
      fun pageBounds(out: Rect): Boolean = viewport.getGlobalVisibleRect(out)
  
      /** An Android VIEW intent reuses an unused start tab or the selected tab at capacity. */
-@@ -923,7 +945,11 @@ class ManualTabView private constructor(
+@@ -1110,7 +1132,11 @@ class ManualTabView private constructor(
              browserChrome.visibility = VISIBLE
              val selected = snapshot.tabs.firstOrNull { it.id == snapshot.selected }
              val page = popups.lastOrNull() ?: selected?.let { tab ->
@@ -78,7 +78,7 @@ index 524d976..5807d9f 100644
              }
              if (page != null) showPage(page)
          }
-@@ -942,6 +968,7 @@ class ManualTabView private constructor(
+@@ -1129,6 +1155,7 @@ class ManualTabView private constructor(
          (pages.keys - openId - retained.toSet()).forEach { id ->
              pages.remove(id)?.let(::closePage)
          }
@@ -86,7 +86,7 @@ index 524d976..5807d9f 100644
      }
  
      private fun detachPage(retainOwner: ManualPageFeatures? = null) {
-@@ -953,6 +980,7 @@ class ManualTabView private constructor(
+@@ -1140,6 +1167,7 @@ class ManualTabView private constructor(
          } else page.cancelOwnerInteraction()
          leaveFullscreen()
          hideFind()
@@ -94,7 +94,7 @@ index 524d976..5807d9f 100644
          viewport.removeAllViews()
          attached = null
          syncPageTools()
-@@ -1083,9 +1111,11 @@ class ManualTabView private constructor(
+@@ -1270,9 +1298,11 @@ class ManualTabView private constructor(
                      resources.getString(R.string.new_tab)
                  }
                  else tab.title.ifBlank { tab.host ?: tabNumber(index) }
@@ -107,7 +107,7 @@ index 524d976..5807d9f 100644
                  maxWidth = dp(164)
                  maxLines = 2
                  ellipsize = TextUtils.TruncateAt.END
-@@ -1114,6 +1144,7 @@ class ManualTabView private constructor(
+@@ -1301,6 +1331,7 @@ class ManualTabView private constructor(
              attached?.cancelOwnerInteraction()
              leaveFullscreen()
              hideFind()
@@ -115,7 +115,7 @@ index 524d976..5807d9f 100644
              navigationDialog?.dismiss()
              omnibox.dismiss()
              setAutoHidden(false, animate = false)
-@@ -1387,6 +1418,12 @@ class ManualTabView private constructor(
+@@ -1588,6 +1619,12 @@ class ManualTabView private constructor(
      }
  
      private fun registerMenuActions() {
@@ -128,7 +128,7 @@ index 524d976..5807d9f 100644
          registerMenuAction(MenuIds.Forward) { page, _ ->
              page.move(back = false)
          }
-@@ -2336,6 +2373,20 @@ class ManualTabView private constructor(
+@@ -2582,6 +2619,20 @@ class ManualTabView private constructor(
          suspending = true
          hideFind()
          leaveFullscreen()
@@ -149,7 +149,7 @@ index 524d976..5807d9f 100644
          val live = pages.values.mapNotNull { page -> page.browser?.let { page to it } }
          val captures = live.map { (_, browser) -> browser.captureState() }
          return CompletableFuture.allOf(*captures.toTypedArray()).handle { _, failure ->
-@@ -2357,6 +2408,7 @@ class ManualTabView private constructor(
+@@ -2603,6 +2654,7 @@ class ManualTabView private constructor(
      fun resumeAfterSession() {
          check(!closed && suspended)
          suspended = false
@@ -157,7 +157,7 @@ index 524d976..5807d9f 100644
          attached?.let(::renderPage)
      }
  
-@@ -2369,6 +2421,7 @@ class ManualTabView private constructor(
+@@ -2612,6 +2664,7 @@ class ManualTabView private constructor(
      override fun close() {
          if (closed) return
          closed = true
@@ -165,7 +165,7 @@ index 524d976..5807d9f 100644
          pageTools.close()
          navigationRules.close()
          privateMenuImages.forEach(::deleteMenuImage)
-@@ -2406,7 +2459,7 @@ class ManualTabView private constructor(
+@@ -2649,7 +2702,7 @@ class ManualTabView private constructor(
              runCatching { tabs.ungroup(id) }
          }
          citedGroups.clear()
@@ -174,7 +174,7 @@ index 524d976..5807d9f 100644
      }
  
      private inner class Page(
-@@ -2436,8 +2489,10 @@ class ManualTabView private constructor(
+@@ -2679,8 +2732,10 @@ class ManualTabView private constructor(
          var browser: BrowserPage? = null
              private set
          private var restoration: GeckoSession.SessionState? = null
@@ -187,7 +187,7 @@ index 524d976..5807d9f 100644
          var tools: PageTools.Document? = null
              private set
          private var gecko: GeckoChromeSession? = null
-@@ -2447,7 +2502,7 @@ class ManualTabView private constructor(
+@@ -2690,7 +2745,7 @@ class ManualTabView private constructor(
          private var loadAfterBind = false
          private var documentGeneration = 0L
          private var pdfOfferedGeneration = -1L
@@ -196,7 +196,7 @@ index 524d976..5807d9f 100644
              HistoryVisits(store) { if (!closed) showNotice(R.string.history_unavailable) }
          }
          var title: String = initialTitle.ifBlank { resources.getString(R.string.tab_loading) }
-@@ -3143,6 +3198,15 @@ class ManualTabView private constructor(
+@@ -3438,6 +3493,15 @@ class ManualTabView private constructor(
              val checkpoint = restoration
              loadAfterBind = false
              return try {
@@ -212,7 +212,7 @@ index 524d976..5807d9f 100644
                  val page = if (privateMode) profiles.openPrivate(activity, address, this)
                      else profiles.openPersonal(activity, if (checkpoint == null) address else BLANK, this)
                  bind(page, address)
-@@ -3225,7 +3289,7 @@ class ManualTabView private constructor(
+@@ -3521,7 +3585,7 @@ class ManualTabView private constructor(
          }
  
          fun navigate(address: String, checkInitialAttachment: Boolean) {
@@ -221,7 +221,7 @@ index 524d976..5807d9f 100644
              this.checkInitialAttachment = checkInitialAttachment
              val wasHome = navigation.atNativeHome
              val hadFailure = failure != null
-@@ -3243,7 +3307,10 @@ class ManualTabView private constructor(
+@@ -3539,7 +3603,10 @@ class ManualTabView private constructor(
              pendingAddress = address
              // A first load can be denied by the host. Only a committed location replaces the snapshot.
              val live = browser
@@ -233,7 +233,7 @@ index 524d976..5807d9f 100644
              if (attached !== this) return
              if (wasHome || hadFailure || browser == null) renderPage(this)
              else updateToolbar()
-@@ -3348,6 +3415,13 @@ class ManualTabView private constructor(
+@@ -3644,6 +3711,13 @@ class ManualTabView private constructor(
              removeCallbacks(slowNotice)
          }
  
@@ -247,7 +247,7 @@ index 524d976..5807d9f 100644
          fun suspendBrowser(checkpoint: GeckoSession.SessionState) {
              restoration = checkpoint
              cancelOwnerInteraction()
-@@ -3469,9 +3543,11 @@ class ManualTabView private constructor(
+@@ -3675,9 +3749,11 @@ class ManualTabView private constructor(
              gecko?.close()
              gecko = null
              // B44 (#86): the peers were asked to disconnect above; the session closes once they have.
@@ -260,7 +260,7 @@ index 524d976..5807d9f 100644
          }
  
          override fun onTitle(title: String) {
-@@ -3400,7 +3476,7 @@ class ManualTabView private constructor(
+@@ -3700,7 +3776,7 @@ class ManualTabView private constructor(
          }
  
          override fun onLocation(location: String) {
@@ -269,7 +269,7 @@ index 524d976..5807d9f 100644
              if (location == GeckoChromeSession.ERROR_DOCUMENT || failure != null) return
              val address = geckoWebAddress(location)?.toASCIIString()
                  ?: location.takeIf { it.startsWith("file:") }
-@@ -3742,7 +3818,10 @@ class ManualTabView private constructor(
+@@ -4046,7 +4122,10 @@ class ManualTabView private constructor(
                  host = hostname,
                  preview = page?.preview.takeIf { canRenderThumbnails() },
                  favicon = page?.icon ?: address?.let { faviconCache.get(it) },
@@ -281,7 +281,7 @@ index 524d976..5807d9f 100644
              )
          }
  
-@@ -3760,7 +3839,10 @@ class ManualTabView private constructor(
+@@ -4064,7 +4143,10 @@ class ManualTabView private constructor(
          // A query or fragment must stay in memory until its background tab is first selected.
          private val pendingTabAddresses = java.util.concurrent.ConcurrentHashMap<String, String>()
  
@@ -293,7 +293,7 @@ index 524d976..5807d9f 100644
              address?.takeUnless { it == NATIVE_NEW_TAB_ADDRESS || it == BLANK_TAB_ADDRESS }
  
          fun storeBackgroundPersonalTab(context: Context, address: String): Boolean = try {
-@@ -3780,7 +3862,7 @@ class ManualTabView private constructor(
+@@ -4084,7 +4166,7 @@ class ManualTabView private constructor(
                  }
              }
  
@@ -302,7 +302,7 @@ index 524d976..5807d9f 100644
              val saved = store.addressFor(target)
              val id = tabs.open(saved, background)
              if (id != null && saved == null) pendingTabAddresses[id] = target
-@@ -3806,6 +3888,18 @@ class ManualTabView private constructor(
+@@ -4110,6 +4192,18 @@ class ManualTabView private constructor(
              openPrivate, extraControls,
          )
  
