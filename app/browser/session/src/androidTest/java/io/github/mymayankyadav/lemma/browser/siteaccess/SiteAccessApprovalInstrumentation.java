@@ -22,9 +22,11 @@ import android.widget.TextView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -32,10 +34,26 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import kotlin.Unit;
+import kotlin.jvm.internal.DefaultConstructorMarker;
+import org.lemma.browser.agent.AndroidDriveScheduler;
 import org.lemma.browser.agent.DriveGeckoView;
 import org.lemma.browser.agent.DriveLifecycle;
+import org.lemma.browser.agent.ElementRef;
 import org.lemma.browser.agent.PauseReason;
+import org.lemma.browser.agent.approval.ApprovalAuthority;
+import org.lemma.browser.agent.approval.ApprovalDetails;
+import org.lemma.browser.agent.approval.ApprovalRequestCommitment;
+import org.lemma.browser.agent.approval.ApprovalSignature;
+import org.lemma.browser.agent.approval.ApprovalSummary;
+import org.lemma.browser.agent.approval.P256ApprovalVerifier;
+import org.lemma.browser.agent.approval.PasskeyChoice;
+import org.lemma.browser.agent.approval.PasskeyPrompt;
 import org.lemma.browser.approvals.LemmaTokens;
+import org.lemma.browser.rules.ActionClass;
+import org.lemma.browser.rules.Preset;
+import org.lemma.browser.rules.RuleDefaults;
+import org.lemma.browser.rules.RuleEngine;
+import org.lemma.browser.rules.RuleRequest;
 
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost;
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane;
@@ -44,6 +62,8 @@ import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet.
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet.Selection;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
+import io.github.mymayankyadav.lemma.gateway.keys.ApprovalSigner;
+import io.github.mymayankyadav.lemma.gateway.keys.BrowserFillApprovalPrompt;
 
 /** Runs the real sheet in the disposable browser test APK with a controllable passkey result. */
 public final class SiteAccessApprovalInstrumentation extends Instrumentation {
@@ -69,6 +89,7 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
         try {
             activity = (FixtureActivity) startActivitySync(new Intent(getTargetContext(), FixtureActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            if (Build.VERSION.SDK_INT < 30) unsupportedFillRefusesBeforeKeyPreparation(activity);
             verifyTheme(activity, false);
             verifyTheme(activity, true);
             passkeyWindowFocusKeepsTheKitSession(activity);
@@ -90,6 +111,18 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
             if (activity != null) runOnMainSync(activity::finish);
             finish(exit, result);
         }
+    }
+
+    private void unsupportedFillRefusesBeforeKeyPreparation(FixtureActivity activity) {
+        onUi(() -> {
+            // There is no enrollment on this device. Refusal must precede any attempt to use one.
+            var result = BrowserFillApprovalPrompt.sign(activity, null,
+                    work -> { throw new AssertionError("Scheduled key preparation below API 30"); },
+                    new byte[] { 1 }, System.currentTimeMillis() + 30_000, "Approve", ORIGIN,
+                    () -> true, showing -> { throw new AssertionError("Opened a prompt below API 30"); });
+            check(result.getNow(null) == ApprovalSigner.Refusal.DECLINED,
+                    "Unsupported Android version did not decline fill immediately");
+        });
     }
 
     private void verifyTheme(FixtureActivity activity, boolean dark) throws Exception {
@@ -148,8 +181,8 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
             var gecko = new DriveGeckoView(activity);
             activity.host.addView(gecko, new FrameLayout.LayoutParams(1, 1));
             var pauses = new ArrayList<PauseReason>();
-            var ownsPrompt = new AtomicBoolean();
-            var lifecycle = new DriveLifecycle(activity, gecko, ownsPrompt::get, reason -> {
+            var prompt = new AtomicReference<PasskeyPrompt>();
+            var lifecycle = new DriveLifecycle(activity, gecko, prompt::get, () -> Unit.INSTANCE, reason -> {
                 pauses.add(reason);
                 return Unit.INSTANCE;
             });
@@ -157,20 +190,24 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
             var label = new TextView(activity);
             label.setText("Passkey window fixture");
             dialog.setContentView(label);
-            created.set(new FocusFixture(gecko, lifecycle, dialog, ownsPrompt, pauses));
+            created.set(new FocusFixture(gecko, lifecycle, dialog, prompt, pauses));
         });
         var fixture = created.get();
         try {
             awaitUi(fixture.lifecycle()::isAvailable, "The focused Gecko view was not available");
             var approval = new AtomicReference<CompletableFuture<Outcome<String>>>();
             var passkey = new FakePasskey();
-            onUi(() -> approval.set(activity.sheet.show(ORIGIN, REASON,
-                    () -> activity.resumed && activity.host.hasWindowFocus(), passkey)));
-            awaitUi(() -> button(activity.host, "Approve with passkey").isEnabled(), "The focus fixture could not approve");
+            onUi(() -> {
+                fixture.presentPrompt();
+                approval.set(activity.sheet.show(ORIGIN, REASON,
+                        () -> activity.resumed && activity.host.hasWindowFocus(), passkey));
+            });
+            awaitUi(() -> button(activity.host, "Approve with passkey").isEnabled() && fixture.canLaunch(),
+                    "The focus fixture could not approve");
             onUi(() -> {
                 button(activity.host, "Approve with passkey").performClick();
                 check(activity.sheet.isAuthenticating() && passkey.calls == 1, "Expected a pending passkey");
-                fixture.ownsPrompt().set(true);
+                fixture.launchPrompt();
                 fixture.dialog().show();
             });
             awaitUi(() -> fixture.dialog().isShowing() && !fixture.gecko().hasWindowFocus(), "The passkey fixture did not take window focus");
@@ -188,32 +225,41 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
             awaitUi(fixture.lifecycle()::isAvailable, "The Kit did not become available when focus returned");
             onUi(() -> {
                 check(fixture.pauses().isEmpty(), "The Kit unexpectedly paused after the completed passkey");
-                fixture.ownsPrompt().set(false);
+                fixture.retirePrompt();
+                fixture.presentPrompt();
                 activity.sheet.show(ORIGIN, REASON, () -> activity.resumed && activity.host.hasWindowFocus(), new FakePasskey());
             });
             awaitUi(() -> button(activity.host, "Approve with passkey").isEnabled(), "The pre-launch fixture could not approve");
             onUi(() -> {
                 button(activity.host, "Approve with passkey").performClick();
-                check(activity.sheet.isAuthenticating(), "Expected a signing operation before prompt launch");
+                check(activity.sheet.isAuthenticating() && !fixture.prompt().get().getSigning(),
+                        "Expected a signing operation before prompt launch");
                 fixture.dialog().show();
             });
             awaitUi(() -> !fixture.gecko().hasWindowFocus() && fixture.pauses().contains(PauseReason.LEFT),
                     "Ordinary focus loss during signing preparation did not pause the Kit");
             onUi(() -> fixture.dialog().dismiss());
-            awaitUi(fixture.lifecycle()::isAvailable, "The Gecko view did not regain focus");
+            awaitUi(() -> fixture.lifecycle().isAvailable() && fixture.canLaunch(), "The Gecko view did not regain focus");
             onUi(() -> {
                 check(activity.sheet.isAuthenticating(), "The detach fixture lacks a pending passkey");
-                fixture.ownsPrompt().set(true);
+                fixture.launchPrompt();
                 fixture.pauses().clear();
                 activity.host.removeView(fixture.gecko());
+            });
+            // DriveLifecycle posts the detach pause after the view traversal.
+            waitForIdleSync();
+            onUi(() -> {
+                check(!fixture.lifecycle().isAvailable(), "Detached Gecko stayed available");
                 check(fixture.pauses().equals(List.of(PauseReason.LEFT)), "Detaching Gecko during a passkey must pause");
                 fixture.lifecycle().onActivityPaused(activity);
+                check(!fixture.lifecycle().isAvailable(), "The paused Activity kept the Kit available");
                 check(fixture.pauses().equals(List.of(PauseReason.LEFT, PauseReason.LEFT)), "Activity pause must still revoke availability");
                 activity.sheet.dismiss();
             });
         } finally {
             onUi(() -> {
                 fixture.dialog().dismiss();
+                fixture.retirePrompt();
                 fixture.lifecycle().close();
             });
         }
@@ -416,7 +462,56 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
 
     private record Presented(CompletableFuture<Outcome<String>> result, FakePasskey passkey) {}
     private record FocusFixture(DriveGeckoView gecko, DriveLifecycle lifecycle, Dialog dialog,
-            AtomicBoolean ownsPrompt, List<PauseReason> pauses) {}
+            AtomicReference<PasskeyPrompt> prompt, List<PauseReason> pauses) {
+        void presentPrompt() {
+            // Origin is a Kotlin value class. javac hides these public JVM constructors, whose
+            // unboxed Origin is a String followed later by the Kotlin constructor marker.
+            var origin = "https://general.fixture.invalid";
+            var defaults = RuleDefaults.Companion.bundled();
+            var details = new ApprovalDetails.Delete(List.of("Fixture draft"));
+            ApprovalSummary summary;
+            RuleRequest request;
+            try {
+                summary = ApprovalSummary.class.getConstructor(String.class, String.class, String.class,
+                        String.class, ElementRef.class, ApprovalDetails.class, ApprovalRequestCommitment.class,
+                        DefaultConstructorMarker.class).newInstance("fixture-session", "fixture-step", "t1",
+                        origin, new ElementRef("123-456-789:1", "e1"), details, null, null);
+                request = RuleRequest.class.getConstructor(String.class, String.class, String.class, String.class,
+                        String.class, ActionClass.class, Preset.class, DefaultConstructorMarker.class)
+                        .newInstance("fixture-owner", "fixture-phone", summary.getSessionId(), defaults.getRevision(),
+                                origin, details.getAction(), Preset.STANDARD, null);
+            } catch (ReflectiveOperationException incompatibleKit) {
+                throw new AssertionError("The Kit approval constructors changed", incompatibleKit);
+            }
+
+            var clock = Clock.systemUTC();
+            var rule = new RuleEngine(defaults, null, clock, true)
+                    .evaluateStep(request, summary.bytes(), null, null, null, List.of(), Set.of(), false);
+            // The Kit owns the native window while its signer is pending. Only the real Site Access
+            // sheet below delivers a fixture signature. No Drive operation receives an approval.
+            var authority = new ApprovalAuthority(frame -> new CompletableFuture<ApprovalSignature>(),
+                    () -> null, P256ApprovalVerifier.INSTANCE, clock, SystemClock::elapsedRealtime);
+            var offered = PasskeyPrompt.Companion.open(summary, rule.getPasskey(), authority,
+                    new AndroidDriveScheduler(), lifecycle::isAvailable);
+            check(offered != null && offered.markPresented(), "The Kit did not present a passkey approval");
+            prompt.set(offered);
+        }
+
+        boolean canLaunch() {
+            return prompt.get().canChoose(PasskeyChoice.APPROVE);
+        }
+
+        void launchPrompt() {
+            var current = prompt.get();
+            check(current.choose(PasskeyChoice.APPROVE) && current.getSigning(),
+                    "The Kit did not enter the native signing window");
+        }
+
+        void retirePrompt() {
+            var current = prompt.getAndSet(null);
+            if (current != null) current.cancel();
+        }
+    }
 
     private static final class PaneFocusGateway implements BrowserSessionHost.Gateway, BrowserSessionHost.Kit {
         private boolean ownsPrompt;

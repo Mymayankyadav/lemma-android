@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.gateway.keys;
 import android.app.Activity;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.os.Build;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
@@ -35,6 +36,9 @@ public final class BrowserFillApprovalPrompt {
     public static CompletableFuture<ApprovalSigner.Result> sign(Activity activity,
             ApprovalKeyGateway.Registration enrollment, Executor worker, byte[] frame, long expiresAtMillis,
             String title, String site, BooleanSupplier current, Consumer<Boolean> promptShowing) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return CompletableFuture.completedFuture(ApprovalSigner.Refusal.DECLINED);
+        }
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("Expected the main thread");
         var main = new Handler(Looper.getMainLooper());
         var reply = new CompletableFuture<ApprovalSigner.Result>();
@@ -91,6 +95,10 @@ public final class BrowserFillApprovalPrompt {
             AndroidApprovalKeys keys, AtomicReference<AndroidApprovalKeys.Operation> prepared,
             ApprovalSigningRequest request, BooleanSupplier eligible, CancellationSignal signal,
             byte[] bytes, String title, String site, Consumer<Boolean> promptShowing) {
+        if (Build.VERSION.SDK_INT < 30) {
+            request.cancel();
+            return;
+        }
         var operation = prepared.get();
         if (operation == null) return;
         if (!request.isPending() || !eligible.getAsBoolean() || !activity.hasWindowFocus()) {

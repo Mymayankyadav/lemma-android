@@ -20,7 +20,6 @@ import org.lemma.browser.agent.DriveMode
 import org.lemma.browser.agent.DriveStep
 import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.GeckoDriveBrowser
-import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.approvals.DriveSetupPreset
 import org.lemma.browser.approvals.DriveSetupRequest
 import org.lemma.browser.approvals.LemmaTokens
@@ -94,12 +93,18 @@ internal object SiteAccessNavigationInstrumentation {
                     press(ui, activity, "Start", "The real guarded seat did not start")
                     fun click(name: String): GeckoDriveBrowser.OwnerOpen? {
                         val ref = link(ui, seat, fixture, name)
-                        val results = ui.run {
+                        val receipt = ui.run {
                             offers.clear()
                             prompt.dismiss()
                             seat.run(fixture.work(), listOf(DriveStep.Click(ref)))
                         }.get(10, TimeUnit.SECONDS)
-                        check(results.single().outcome in setOf(StepOutcome.BLOCKED, StepOutcome.PAUSED)) {
+                        // The seat returns the ACT receipt (AB34): BLOCKED is the row "refused" with code "denied",
+                        // PAUSED is the row "paused". Anything else (an "applied" row) means the click navigated.
+                        val rows = receipt.payload().getJSONArray("results")
+                        val row = rows.getJSONObject(0)
+                        val blocked = row.getString("outcome") == "refused" && row.optString("code") == "denied"
+                        val paused = row.getString("outcome") == "paused"
+                        check(rows.length() == 1 && (blocked || paused)) {
                             "The AI click performed the owner navigation directly"
                         }
                         return ui.run {
