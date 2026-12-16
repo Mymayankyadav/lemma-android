@@ -26,7 +26,10 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Makes the Kit's per-dispatch rule checks observe the gateway's current command lease. */
 internal class CommandRuleFence {
-    private class Bound(val work: Work, val steps: MutableList<DriveStep>)
+    private class Bound(val work: Work, steps: List<DriveStep>) {
+        val originals = steps.toList()
+        val steps = originals.toMutableList()
+    }
     private val bound = AtomicReference<Bound?>()
     val idle: Boolean get() = bound.get() == null
     val active: Boolean get() = bound.get()?.let(::current) == true
@@ -39,13 +42,15 @@ internal class CommandRuleFence {
         val call = checkNotNull(bound.get())
         check(call.work === work && current(call) && work.command().kind() == Kind.ACT &&
             work.permit().mode() == Mode.DRIVE && steps.size == call.steps.size &&
-            steps.indices.all { steps[it] === call.steps[it] })
+            steps.indices.all { steps[it] === call.originals[it] && steps[it] === call.steps[it] })
         return classified(steps) renew@{ original, renewed ->
             // Only the Kit's native ReviewReferences proof issues this callback. An ordinary copy,
             // a different document, a changed action or a stale command must never inherit authority.
             if (!current(call) || !sameAction(original, renewed)) return@renew false
-            val index = call.steps.indexOfFirst { it === original }
-            if (index < 0) return@renew false
+            // A dispatchable replacement cannot itself authorize another renewal.
+            val index = call.originals.indices.singleOrNull { call.originals[it] === original } ?: return@renew false
+            if (call.steps[index] !== original || call.originals.any { it === renewed } ||
+                call.steps.any { it === renewed }) return@renew false
             call.steps[index] = renewed
             current(call)
         }
@@ -116,7 +121,7 @@ internal class CommandRuleFence {
     }
 
     fun <T> run(work: Work, steps: List<DriveStep> = emptyList(), execute: () -> CompletableFuture<T>): CompletableFuture<T> {
-        val call = Bound(work, steps.toMutableList())
+        val call = Bound(work, steps)
         check(work.active().asBoolean && bound.compareAndSet(null, call)) { "The command cannot be bound to the Kit" }
         try {
             val reply = execute()

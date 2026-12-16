@@ -108,16 +108,31 @@ object DriveDispatchTest {
                             policy.evaluate(StepContext(step, "t1", page, target = local)) == StepPermission.Allow
                         check(!allowed(renewed))
                         check(!bind(click.copy(), renewed))
+                        check(!bind(click, click))
                         check(!bind(click, click.copy(target = ElementRef("12345:2", "e3"))))
                         check(!bind(click, click.copy(target = ElementRef("98765:2", ref.ref))))
                         check(!bind(click, DriveStep.Type(renewed.target, "changed")))
                         check(bind(click, renewed))
                         check(allowed(renewed) && !allowed(click) && !allowed(renewed.copy()))
                         check(!bind(click, renewed.copy()))
+                        // The first renewal can be dispatched, never used as authority to renew again.
+                        check(!bind(renewed, renewed.copy(target = ElementRef("12345:3", ref.ref))))
+                        check(allowed(renewed))
                         CompletableFuture.completedFuture(emptyList())
                     }
                 }.join()
                 check(!late(renewed, click))
+                // Two clicks on the same control still have distinct, one-use command identities.
+                val again = click.copy()
+                val repeated = listOf(click, again)
+                fence.run(work, repeated) {
+                    fence.dispatchSteps(work, repeated, runner::run) { _, bind ->
+                        check(!bind(click, again) && bind(click, renewed))
+                        check(!bind(again, click) && !bind(again, renewed))
+                        check(bind(again, renewed.copy()))
+                        CompletableFuture.completedFuture(emptyList())
+                    }
+                }.join()
             }
             val steps = listOf(click, tap, key, drag)
             fence.run(work, steps) {
