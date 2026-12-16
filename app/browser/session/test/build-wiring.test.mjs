@@ -12,6 +12,11 @@ const session = 'app/browser/session';
 const browserKotlin = `${session}/src/main/kotlin/io/github/mymayankyadav/lemma/browser`;
 const read = (path) => readFileSync(join(root, path), 'utf8');
 
+test('the browser host instrumentation APK targets the app SDK', () => {
+    assert.match(read('app/browser/build.gradle'),
+        /^\s*testOptions\s*\{\s*targetSdk\s*=\s*rootProject\.ext\.targetSdkVersion\s*\}\s*$/m);
+});
+
 test('the Android 11/12 picker harness restores the previous platform Autofill service', () => {
     const directory = mkdtempSync(join(tmpdir(), 'a19-picker-'));
     const adb = join(directory, 'adb');
