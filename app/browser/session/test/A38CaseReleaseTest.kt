@@ -91,12 +91,16 @@ object A38CaseReleaseTest {
                 true
             }, { host.refresh() })
         val published = mutableListOf<DriveTaskSnapshot?>()
-        host = AndroidDriveTaskHost(channel, direct, direct, { _, _, _ -> null }, decisions, {}, { published.add(it) })
+        var defer = false
+        val pending = ArrayDeque<Runnable>()
+        val worker = Executor { if (defer) pending.add(it) else it.run() }
+        host = AndroidDriveTaskHost(channel, worker, direct, { _, _, _ -> null }, decisions, {}, { published.add(it) })
         host.createTask(DriveTaskDraft("Study", "Save draft")) { check(it == task) }
         val binding = checkNotNull(host.session(session))
         binding.activate()
         val tab = DriveTabBinding("t1", 1, DriveTabProfile.PRIVATE)
-        host.nativeCurrent = { id, live -> id == session && live.site == site && live.ref == tab.tabRef }
+        var nativeCurrent = true
+        host.nativeCurrent = { id, live -> nativeCurrent && id == session && live.site == site && live.ref == tab.tabRef }
         binding.observe(tab, site, listOf(tab))
         status.put("requests", JSONArray().put(request)).put("security_request", request).put("security", appointment)
         host.refresh()
@@ -139,6 +143,26 @@ object A38CaseReleaseTest {
         check(question.clarification && question.securityNomination == security.appointment!!.ref)
         check(security.participant!!.live(Instant.now()) && security.participant!!.ref == question.from)
         check(cases().isEmpty())
+        val held = request.getJSONObject("binding")
+        for (field in listOf("generation", "tab_version")) {
+            for (invalid in listOf(JSONObject.NULL, 2)) {
+                held.put(field, invalid)
+                host.refresh()
+                check(host.snapshot()?.events?.none { it is DriveTaskEvent.Question } != false)
+                host.send(task, "Yes", emptyList(), question.ref)
+                check(answers == 0)
+            }
+            held.put(field, 1)
+        }
+        host.refresh()
+        check(host.snapshot()!!.events.contains(question))
+        defer = true
+        host.send(task, "Yes", emptyList(), question.ref)
+        defer = false
+        nativeCurrent = false
+        pending.removeFirst().run()
+        check(answers == 0) { "A queued clarification must still match the native document" }
+        nativeCurrent = true
         host.send(task, "Yes", emptyList(), question.ref)
         check(answers == 1)
         val next = handle()

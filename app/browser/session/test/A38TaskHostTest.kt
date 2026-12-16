@@ -164,12 +164,13 @@ object A38TaskHostTest {
         check(closedTabs == 1 && host.snapshot()!!.liveTabs.isEmpty() && host.snapshot()!!.events.isEmpty())
         binding.observe(back, "https://one.example.org", listOf(back))
         check(host.snapshot()!!.events.isEmpty())
-        fun ask(sequence: Int, profile: String = "private"): String {
+        fun ask(sequence: Int, version: Int, profile: String = "private"): String {
             val questionId = UUID.randomUUID().toString()
             val body = JSONObject().put("kind", "question").put("id", questionId).put("question", "Which option?")
                 .put("choices", JSONArray().put(JSONObject().put("label", "First"))).put("allow_text", false)
             conversation += JSONObject(ephemeral.toString()).put("sequence", sequence).put("from", participant.value)
                 .put("transient", profile == "private").put("profile", profile).put("body", body)
+                .put("generation", 1).put("tab_version", version)
             host.refresh()
             check(host.snapshot()!!.events.filterIsInstance<DriveTaskEvent.Question>().single().ref == questionId)
             return questionId
@@ -179,18 +180,18 @@ object A38TaskHostTest {
             host.send(task, "First", listOf(participant), ref)
             check("say" !in operations)
         }
-        val answered = ask(3)
+        val answered = ask(3, 10)
         conversation += JSONObject(ephemeral.toString()).put("sequence", 4).put("body",
             JSONObject().put("kind", "answer").put("answer_to", answered).put("text", "First"))
         host.refresh()
         retired(answered)
-        val moved = ask(5)
+        val moved = ask(5, 10)
         val navigated = back.copy(tabVersion = 11)
         binding.observe(navigated, "https://one.example.org", listOf(navigated))
         retired(moved)
         val personal = other.copy(tabVersion = 12)
         binding.observe(personal, "https://one.example.org", listOf(personal))
-        val closed = ask(6, "personal")
+        val closed = ask(6, 12, "personal")
         binding.unavailable()
         binding.observe(personal, "https://one.example.org", listOf(personal))
         retired(closed)
@@ -200,6 +201,109 @@ object A38TaskHostTest {
         host.stop(task)
         check(operations.last() == "stop" && host.snapshot() == null)
         host.close()
+        questionBindings()
         println("A38_TASK_HOST_PASS")
+    }
+
+    /** Core returns the original pair only on Owner question rows, outside the Companion payload. */
+    private fun questionBindings() {
+        val task = DriveTaskRef("study_01234")
+        val author = ParticipantRef("worker_01234")
+        val session = UUID.randomUUID()
+        val expires = Instant.now().plusSeconds(120).toString()
+        val status = JSONObject().put("task", task.value).put("generation", 0).put("state", "planning")
+            .put("requests", JSONArray()).put("participants", JSONArray().put(JSONObject()
+                .put("ref", author.value).put("role", "worker").put("display_name", "Worker")
+                .put("state", "active").put("expires_at", expires)))
+        val feed = mutableListOf<JSONObject>()
+        val sent = mutableListOf<JSONObject>()
+        val channel = DriveTaskChannel { op, _, args ->
+            when (op) {
+                "create" -> JSONObject().put("ref", task.value)
+                "status" -> status
+                "events" -> JSONArray(feed.filter { it.getLong("sequence") > args.getLong("after") })
+                "tab" -> true
+                "say" -> sent.add(args)
+                "session_end" -> JSONObject().put("state", "paused").put("generation", 2)
+                else -> error("Unexpected operation $op")
+            }
+        }
+        val queued = ArrayDeque<Runnable>()
+        var defer = false
+        val host = AndroidDriveTaskHost(channel, Executor { if (defer) queued.add(it) else it.run() },
+            Executor(Runnable::run), { _, _, _ -> null }, OwnerOperation { _, _, _, _, _ -> error("Approval") }, {}, {})
+        host.createTask(DriveTaskDraft("Study", "Compare proposals")) { check(it == task) }
+        val privateTab = DriveTabBinding("t1", 7, DriveTabProfile.PRIVATE)
+        val selected = DriveTabBinding("t2", 11, DriveTabProfile.PERSONAL)
+        var seatCurrent = true
+        var reportedVersion = 11
+        host.nativeCurrent = { id, tab -> id == session && tab.ref == "t2" && tab.version == reportedVersion && seatCurrent }
+        fun ask(tab: DriveTabBinding?, generation: Any?, version: Any?): String {
+            val id = UUID.randomUUID().toString()
+            val body = JSONObject().put("kind", "question").put("id", id).put("question", "Which day?")
+                .put("choices", JSONArray().put(JSONObject().put("label", "Monday"))).put("allow_text", false)
+            feed += JSONObject().put("task", task.value).put("from", author.value).put("sequence", feed.size + 1)
+                .put("body", body).put("expires", expires).put("transient", tab == privateTab)
+                .put("profile", tab?.profile?.wireName).put("tab_ref", tab?.tabRef)
+                .put("generation", generation).put("tab_version", version)
+            host.refresh()
+            return id
+        }
+        val failures = mutableListOf<String>()
+        fun expect(name: String, id: String, visible: Boolean, send: Boolean, tab: DriveTabBinding? = null,
+                   whileQueued: () -> Unit = {}) {
+            val questions = checkNotNull(host.snapshot()).events.filterIsInstance<DriveTaskEvent.Question>()
+            if (questions.any { it.ref == id } != visible) failures += "$name card"
+            val before = sent.size
+            defer = true
+            host.send(task, "Monday", listOf(author), id)
+            defer = false
+            whileQueued()
+            while (queued.isNotEmpty()) queued.removeFirst().run()
+            if (sent.size != before + (if (send) 1 else 0)) failures += "$name dispatch"
+            else if (send) {
+                val args = sent.last()
+                check(args.getString("answer_to") == id && args.getString("text") == "Monday")
+                check(args.getJSONArray("to").let { it.length() == 1 && it.getString(0) == author.value })
+                if (tab == null) check(args.length() == 3)
+                else check(args.length() == 6 && args.getString("tab_ref") == tab.tabRef &&
+                    args.getString("profile") == tab.profile.wireName && args.getInt("generation") == 1)
+            }
+        }
+        expect("legacy planning", ask(null, null, null), true, true)
+        expect("planning", ask(null, JSONObject.NULL, JSONObject.NULL), true, true)
+        val pending = ask(null, JSONObject.NULL, JSONObject.NULL)
+        fun link() {
+            status.put("state", "active").put("generation", 1).put("browser_session_ref", session.toString())
+            host.refresh()
+        }
+        expect("link during queue", pending, true, false, whileQueued = ::link)
+        expect("linked before adoption", pending, false, false)
+        val binding = checkNotNull(host.session(session))
+        binding.observe(selected, "https://one.example.org", listOf(privateTab, selected))
+        expect("cached planning", pending, false, false)
+        expect("active tabless", ask(null, JSONObject.NULL, JSONObject.NULL), false, false)
+        for ((gen, version) in listOf(null to null, null to 11, 1 to null, JSONObject.NULL to 11,
+            1 to JSONObject.NULL, 2 to 11, 1 to 10, 1 to "11", 1 to 11.5, 1 to 4294967307L)) {
+            val stale = ask(selected, gen, version)
+            host.refresh()
+            expect("binding $gen/$version", stale, false, false)
+        }
+        expect("background stale", ask(privateTab, 1, 11), false, false)
+        expect("background current", ask(privateTab, 1, 7), true, true, privateTab)
+        expect("personal current", ask(selected, 1, 11), true, true, selected)
+        expect("native change", ask(privateTab, 1, 7), true, false) { seatCurrent = false }
+        seatCurrent = true
+        expect("document change", ask(selected, 1, 11), true, false) {
+            reportedVersion = 12
+            val moved = selected.copy(tabVersion = 12)
+            binding.observe(moved, "https://one.example.org", listOf(privateTab, moved))
+        }
+        expect("generation change", ask(selected, 1, 12), true, false) {
+            status.put("generation", 2)
+            host.refresh()
+        }
+        host.close()
+        check(failures.isEmpty()) { failures.joinToString() }
     }
 }
