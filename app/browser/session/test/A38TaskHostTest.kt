@@ -23,6 +23,7 @@ object A38TaskHostTest {
             .put("profile", "private").put("tab_ref", "t1").put("transient", true)
             .put("expires", expires.toString()).put("body", JSONObject().put("kind", "message").put("text", "Private"))
         var privateRows = false
+        val conversation = mutableListOf<JSONObject>()
         var closedTabs = 0
         val status = JSONObject().put("task", task.value).put("state", "planning").put("generation", 0)
             .put("requests", JSONArray()).put("participants", JSONArray().put(JSONObject()
@@ -43,7 +44,10 @@ object A38TaskHostTest {
                     JSONObject().put("invitation", "join_one").put("expires_at", expires.toString())
                 }
                 "status" -> status
-                "events" -> if (privateRows && body.getLong("after") < ephemeral.getLong("sequence")) JSONArray().put(ephemeral) else JSONArray()
+                "events" -> JSONArray().also { rows ->
+                    if (privateRows && body.getLong("after") < ephemeral.getLong("sequence")) rows.put(ephemeral)
+                    conversation.filter { it.getLong("sequence") > body.getLong("after") }.forEach { rows.put(it) }
+                }
                 "session_start", "session_end" -> {
                     check(body.getString("browser_session_ref") == session.toString())
                     val start = op == "session_start"
@@ -160,6 +164,36 @@ object A38TaskHostTest {
         check(closedTabs == 1 && host.snapshot()!!.liveTabs.isEmpty() && host.snapshot()!!.events.isEmpty())
         binding.observe(back, "https://one.example.org", listOf(back))
         check(host.snapshot()!!.events.isEmpty())
+        fun ask(sequence: Int, profile: String = "private"): String {
+            val questionId = UUID.randomUUID().toString()
+            val body = JSONObject().put("kind", "question").put("id", questionId).put("question", "Which option?")
+                .put("choices", JSONArray().put(JSONObject().put("label", "First"))).put("allow_text", false)
+            conversation += JSONObject(ephemeral.toString()).put("sequence", sequence).put("from", participant.value)
+                .put("transient", profile == "private").put("profile", profile).put("body", body)
+            host.refresh()
+            check(host.snapshot()!!.events.filterIsInstance<DriveTaskEvent.Question>().single().ref == questionId)
+            return questionId
+        }
+        fun retired(ref: String) {
+            check(host.snapshot()!!.events.none { it is DriveTaskEvent.Question })
+            host.send(task, "First", listOf(participant), ref)
+            check("say" !in operations)
+        }
+        val answered = ask(3)
+        conversation += JSONObject(ephemeral.toString()).put("sequence", 4).put("body",
+            JSONObject().put("kind", "answer").put("answer_to", answered).put("text", "First"))
+        host.refresh()
+        retired(answered)
+        val moved = ask(5)
+        val navigated = back.copy(tabVersion = 11)
+        binding.observe(navigated, "https://one.example.org", listOf(navigated))
+        retired(moved)
+        val personal = other.copy(tabVersion = 12)
+        binding.observe(personal, "https://one.example.org", listOf(personal))
+        val closed = ask(6, "personal")
+        binding.unavailable()
+        binding.observe(personal, "https://one.example.org", listOf(personal))
+        retired(closed)
         binding.retire()
         check(!binding.current() && host.snapshot()?.liveTabs?.isEmpty() == true)
         check(operations.count { it == "session_end" } == 1)

@@ -102,7 +102,9 @@ internal class AndroidDriveTaskHost(
         }
         val clarification = question?.clarification == true
         if (clarification && text !in listOf("Yes", "No")) return
+        if (question != null && !question.allowText && text !in question.choices) return
         val recipients = if (clarification) emptyList() else to.distinct()
+        if (question != null && !clarification && recipients != listOf(question.from)) return
         if (recipients.any { target -> view.participants.none {
             it.ref == target && it.role != ParticipantRole.SECURITY && it.live(Instant.now())
         } }) return
@@ -114,6 +116,9 @@ internal class AndroidDriveTaskHost(
         }
         worker.execute {
             if (!live(task) || view.sessionRef != active?.toString()) return@execute
+            if (question != null && (question.endsAt <= Instant.now() ||
+                snapshot()?.events?.filterIsInstance<DriveTaskEvent.Question>()?.singleOrNull { it.ref == question.ref } != question))
+                return@execute
             runCatching { channel.invoke("say", task.value, args) }
             refresh()
         }
@@ -330,6 +335,29 @@ internal class AndroidDriveTaskHost(
         row.opt("profile") == TabProfileKind.PRIVATE.wire &&
         tabs.any { it.ref == row.opt("tab_ref") && it.profile == TabProfileKind.PRIVATE }
 
+    // The channel is incremental. An answer withdraws its question even when
+    // the two records arrive on different polls or the thread is remounted.
+    private fun unresolved(rows: List<JSONObject>): List<JSONObject> {
+        val answered = rows.mapNotNull { row ->
+            val body = row.getJSONObject("body")
+            if (row.opt("from") == "owner" && body.opt("kind") == "answer") body.opt("answer_to") as? String else null
+        }.toSet()
+        return rows.filterNot { row ->
+            val body = row.getJSONObject("body")
+            body.opt("kind") == "question" && body.optString("id") in answered
+        }
+    }
+
+    // Questions and replies on a tab belong to its exact document version.
+    // Ordinary history has the longer lifetime of the tab itself.
+    private fun withdrawCarriers(stale: Set<String>): Set<Long> {
+        val removed = feed.filter { row ->
+            row.optString("tab_ref") in stale && row.getJSONObject("body").optString("kind") in setOf("question", "answer")
+        }.map { it.getLong("sequence") }.toSet()
+        feed = feed.filter { retain(it) && it.getLong("sequence") !in removed }
+        return removed
+    }
+
     fun refresh() {
         val task = selected ?: return
         if (!live(task) || !refreshing.compareAndSet(false, true)) return
@@ -347,10 +375,10 @@ internal class AndroidDriveTaskHost(
                     observeStatus(task, status)
                 }
                 val rows = channel.invoke("events", task.value, JSONObject().put("after", after)) as JSONArray
-                val records = (feed + rows.objects()).filter { row ->
+                val records = unresolved((feed + rows.objects()).filter { row ->
                     row.getString("task") == task.value && Instant.parse(row.getString("expires")) > Instant.now() &&
                         retain(row)
-                }.takeLast(500)
+                }).takeLast(500)
                 synchronized(this) {
                     if (!live(task) || session != active || epoch != observationEpoch) return@execute
                     val result = observeStatus(task, status).project(records)
@@ -431,9 +459,11 @@ internal class AndroidDriveTaskHost(
         observationEpoch++
         classified = null
         tabs = emptyList()
-        feed = feed.filterNot { it.getBoolean("transient") }
+        val withdrawn = withdrawCarriers(prior.map { it.ref }.toSet())
         state = state?.let { old ->
-            val snapshot = old.snapshot.copy(liveTabs = emptyList(), events = old.snapshot.events.filterNot { it.transient })
+            val snapshot = old.snapshot.copy(liveTabs = emptyList(), events = old.snapshot.events.filterNot {
+                it.transient || it.scope.sequence in withdrawn
+            })
             old.copy(snapshot = snapshot, cards = emptyList(), securityParticipant = null)
         }
         main.execute { changed(snapshot()) }
@@ -464,11 +494,16 @@ internal class AndroidDriveTaskHost(
         if (previous != tabs) {
             observationEpoch++
             classified = null
-            feed = feed.filter(::retain)
+            val staleDocuments = previous.filterNot { before ->
+                tabs.any { it.ref == before.ref && it.profile == before.profile &&
+                    it.version == before.version && it.site == before.site }
+            }.map { it.ref }.toSet()
+            val withdrawn = withdrawCarriers(staleDocuments)
             // Invalidate the published cards synchronously, before a poll can complete on the worker.
             state = state?.let { old ->
                 val snapshot = old.snapshot.copy(liveTabs = currentTabs(), events = old.snapshot.events.filter { event ->
-                    !event.transient || tabs.any { it.ref == event.scope.tabRef && it.profile == event.scope.profile }
+                    event.scope.sequence !in withdrawn &&
+                        (!event.transient || tabs.any { it.ref == event.scope.tabRef && it.profile == event.scope.profile })
                 })
                 old.copy(snapshot = snapshot, cards = emptyList())
             }
