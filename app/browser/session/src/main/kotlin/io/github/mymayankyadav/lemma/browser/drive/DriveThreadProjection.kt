@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.drive
 
 import java.time.Instant
 import java.util.Locale
+import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.shell.companion.DriveTaskHeaderState
@@ -21,6 +22,7 @@ internal class DriveThreadProjection(
     private val status: JSONObject,
     private val now: Instant,
     private val classified: DriveFileTarget? = null,
+    private val previous: CaseProgress? = null,
 ) {
     private val task = base.task
     private val generation = status.getInt("generation")
@@ -37,7 +39,53 @@ internal class DriveThreadProjection(
     }
 
     data class State(val snapshot: DriveTaskSnapshot, val generation: Int, val cards: List<OwnerOperationCard>,
-                     val securityParticipant: Pair<ParticipantRef, NominationRef>?)
+                     val securityParticipant: Pair<ParticipantRef, NominationRef>?, val progress: CaseProgress?)
+
+    /** Only one appointment is live. Keep its high-water mark even while a refresh fails.
+     * Core advances to revision 2 for the question. Its answer creates the first
+     * actionable preview of revision 2, with a digest distinct from the question. */
+    data class CaseProgress(
+        val task: DriveTaskRef, val generation: Int, val epoch: Int, val appointment: String,
+        val ref: String, val revision: Int, val digest: String, val phase: Phase, val handle: CaseRef?,
+    ) {
+        enum class Phase { QUESTION, PREVIEW, RELEASED, RETIRED }
+    }
+
+    private fun progress(): CaseProgress? {
+        val old = previous
+        val row = status.optJSONObject("security")
+        val detail = row?.optJSONObject("case")
+        if (old != null) {
+            check(old.task == task && old.generation == generation)
+            if (row != null) {
+                check(row.getInt("revision") >= old.epoch)
+                if (row.getInt("revision") == old.epoch) check(row.getString("ref") == old.appointment)
+            }
+        }
+        if (row == null || detail == null) return old?.copy(phase = CaseProgress.Phase.RETIRED, handle = null)
+        check(row.getString("state") == "confirmed" && session != null)
+        val epoch = row.getInt("revision")
+        val ref = detail.getString("ref")
+        val revision = detail.getInt("revision")
+        val digest = detail.getString("digest")
+        check(epoch > 0 && revision in 1..2 && digest.matches(Regex("[0-9a-f]{64}")))
+        val phase = when (detail.getString("state")) {
+            "clarification" -> CaseProgress.Phase.QUESTION.also { check(revision == 2) }
+            "preview" -> CaseProgress.Phase.PREVIEW
+            "released" -> CaseProgress.Phase.RELEASED
+            else -> CaseProgress.Phase.RETIRED
+        }
+        if (old != null && old.epoch == epoch) {
+            check(old.ref == ref && revision >= old.revision && old.phase != CaseProgress.Phase.RETIRED)
+            if (revision == old.revision) {
+                check(phase >= old.phase)
+                if (phase == old.phase || old.phase != CaseProgress.Phase.QUESTION) check(digest == old.digest)
+                if (phase == old.phase) return old
+            }
+        }
+        val handle = if (phase == CaseProgress.Phase.PREVIEW) CaseRef(UUID.randomUUID().toString()) else null
+        return CaseProgress(task, generation, epoch, row.getString("ref"), ref, revision, digest, phase, handle)
+    }
 
     private fun card(row: JSONObject, domain: String, parent: String? = null): OwnerOperationCard =
         OwnerOperationCard(task.value, domain, row.getString("ref"), row.getInt("revision"),
@@ -134,12 +182,14 @@ internal class DriveThreadProjection(
         if (row.text("digest") != null) cards += card(row, "drive-participant-v1")
     }
 
-    private fun security(row: JSONObject, id: Long) {
+    private fun security(row: JSONObject, id: Long, progress: CaseProgress?) {
         val authority = status.optJSONObject("security_request") ?: return
-        val held = status.getJSONArray("requests").objects().singleOrNull { request ->
-            request.opt("state") == "waiting" && request.opt("review") == "held" &&
-                listOf("ref", "revision", "digest").all { request.get(it) == authority.get(it) }
-        } ?: return
+        val rows = status.getJSONArray("requests").objects().filter { it.opt("ref") == authority.opt("ref") }
+        val latest = rows.maxOfOrNull { it.getInt("revision") } ?: return
+        val held = rows.singleOrNull { it.getInt("revision") == latest } ?: return
+        if (held.opt("task") != task.value || held.opt("state") != "waiting" || held.opt("review") != "held" ||
+            held.ends() <= now || row.ends() <= now || held.has("receipt") ||
+            listOf("revision", "digest").any { held.get(it) != authority.get(it) }) return
         val binding = held.getJSONObject("binding")
         val current = live.lastOrNull()?.takeIf { tab ->
             tab.ref == binding.getString("tab_ref") && tab.version == binding.getInt("tab_version") &&
@@ -153,24 +203,27 @@ internal class DriveThreadProjection(
         val appointment = card(row, APPOINTMENT)
         val nomination = NominationRef(appointment.ref)
         securityParticipant = candidate to nomination
-        val candidateName = participants.singleOrNull { it.ref == candidate }?.name ?: candidate.value
-        events += DriveTaskEvent.SecurityStatus(scope, appointment = SecurityAppointment(nomination,
+        val member = participants.singleOrNull { it.ref == candidate && it.role == ParticipantRole.SECURITY }
+        val candidateName = member?.name ?: candidate.value
+        events += DriveTaskEvent.SecurityStatus(scope, participant = member, appointment = SecurityAppointment(nomination,
             row.getString("provider"), candidateName, row.getString("purpose"), listOf("This task"),
             row.optJSONArray("evidence_classes").strings(), row.ends(), row.getString("state") == "reserved"))
         cards += appointment
         val detail = row.optJSONObject("case") ?: return
-        val case = card(detail, CASE_RELEASE, appointment.ref)
+        if (member?.live(now) != true || detail.ends() <= now || progress == null) return
+        val case = card(detail, CASE_RELEASE, appointment.ref).copy(caseHandle = progress.handle)
         val preview = detail.optJSONObject("preview") ?: return
         if (detail.getString("state") == "clarification") {
             events += DriveTaskEvent.Question(scope.copy(sequence = id + 1), detail.getString("answer_to"),
-                candidate, detail.getString("question"), listOf("Yes", "No"), false, true, case.expiresAt)
+                candidate, detail.getString("question"), listOf("Yes", "No"), false, true, case.expiresAt,
+                securityNomination = nomination)
             return
         }
         if (detail.getString("state") != "preview") return
         val observations = preview.getJSONArray("observations").strings().map {
             if (it == "owner_request") SecurityObservation.SCOPE_UNCLEAR else it.wire<SecurityObservation>()
         }
-        events += DriveTaskEvent.SecurityCase(scope.copy(sequence = id + 1), SecurityCasePreview(CaseRef(case.ref),
+        events += DriveTaskEvent.SecurityCase(scope.copy(sequence = id + 1), SecurityCasePreview(checkNotNull(case.caseHandle),
             preview.getString("goal").wire(), preview.getString("operation").wire(), observations,
             preview.getString("target_relation").wire(), case.expiresAt, true))
         cards += case
@@ -184,7 +237,8 @@ internal class DriveThreadProjection(
         status.getJSONArray("requests").objects().forEachIndexed { index, row ->
             decision(row, 2_000_000_000_000L + index * 2)
         }
-        status.optJSONObject("security")?.let { security(it, 3_000_000_000_000L) }
+        val progress = progress()
+        status.optJSONObject("security")?.let { security(it, 3_000_000_000_000L, progress) }
         val decisions = cards.count { it.domain == "drive-decision-v1" }
         val header = when {
             decisions > 0 -> DriveTaskHeaderState.PausedDecisions(decisions)
@@ -193,6 +247,6 @@ internal class DriveThreadProjection(
         }
         val result = base.copy(state = header, participants = participants, events = events,
             reports = events.filterIsInstance<DriveTaskEvent.Report>().filterNot { it.transient }.map { it.report })
-        return State(result, generation, cards, securityParticipant)
+        return State(result, generation, cards, securityParticipant, progress)
     }
 }

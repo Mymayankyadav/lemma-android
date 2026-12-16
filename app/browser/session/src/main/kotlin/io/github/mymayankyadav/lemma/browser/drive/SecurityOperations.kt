@@ -37,7 +37,11 @@ internal data class OwnerOperationCard(
     val expiresAt: Instant,
     val appointmentRef: String? = null,
     val scope: String? = null,
-)
+    // Never serialized. Only the canonical ref above belongs in an approval frame.
+    val caseHandle: CaseRef? = null,
+) {
+    val displayedRef: String get() = caseHandle?.value ?: ref
+}
 
 /** Session memory only. All entry points can run on either side of a
  * screen-lock callback. A revoked appointment also invalidates its case. */

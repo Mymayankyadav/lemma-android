@@ -32,6 +32,7 @@ internal class AndroidDriveTaskHost(
     private val refreshing = AtomicBoolean()
     @Volatile private var closed = false
     @Volatile private var state: DriveThreadProjection.State? = null
+    private var caseProgress: DriveThreadProjection.CaseProgress? = null
     @Volatile private var selected: DriveTaskRef? = null
     @Volatile private var active: UUID? = null
     @Volatile private var tabs: List<DriveLiveTab> = emptyList()
@@ -194,7 +195,7 @@ internal class AndroidDriveTaskHost(
         val current = state ?: return null
         val view = snapshot() ?: return null
         if (view !== current.snapshot) return null
-        val card = current.cards.singleOrNull { it.domain == domain && it.ref == ref } ?: return null
+        val card = current.cards.singleOrNull { it.domain == domain && it.displayedRef == ref } ?: return null
         if (card.expiresAt <= Instant.now()) return null
         if (domain == "drive-decision-v1") {
             val request = view.events.filterIsInstance<DriveTaskEvent.Decision>().singleOrNull {
@@ -213,7 +214,7 @@ internal class AndroidDriveTaskHost(
         val base = card.copy(scope = null)
         fun native() = active?.let { session -> currentTabs().lastOrNull()?.let { nativeCurrent(session, it) } == true }
             ?: (card.domain == "drive-participant-v1" && card.scope == null)
-        if (!native() || base != presented(card.domain, card.ref) || !scopeLive(card)) return false
+        if (!native() || base != presented(card.domain, card.displayedRef) || !scopeLive(card)) return false
         val status = channel.invoke("status", task.value, JSONObject()) as JSONObject
         val fresh = project(task, status, emptyList())
         if (card.domain == "drive-decision-v1" || card.domain == APPOINTMENT || card.domain == CASE_RELEASE) {
@@ -222,7 +223,7 @@ internal class AndroidDriveTaskHost(
             if (target != null && filePort?.read(target)?.facts?.isEmpty() != true) return false
         }
         return fresh.cards.singleOrNull { it.ref == card.ref && it.domain == card.domain } == base &&
-            base == presented(card.domain, card.ref) && scopeLive(card) && native()
+            base == presented(card.domain, card.displayedRef) && scopeLive(card) && native()
     }
 
     private fun currentTabs(): List<DriveLiveTab> {
@@ -230,11 +231,12 @@ internal class AndroidDriveTaskHost(
         return tabs.map { it.copy(fileVersions = versions) }
     }
 
-    private fun project(task: DriveTaskRef, status: JSONObject, records: List<JSONObject>): DriveThreadProjection.State {
+    @Synchronized private fun project(task: DriveTaskRef, status: JSONObject, records: List<JSONObject>): DriveThreadProjection.State {
         check(live(task))
         val base = DriveTaskSnapshot(task, title, DriveTaskHeaderState.Planning, files,
             sessionRef = active?.toString(), liveTabs = currentTabs())
-        return DriveThreadProjection(base, status, Instant.now(), classified).project(records)
+        if (active != null) check(activeGeneration == status.getInt("generation"))
+        return DriveThreadProjection(base, status, Instant.now(), classified, caseProgress).project(records)
     }
 
     private fun target(task: DriveTaskRef, session: UUID, status: JSONObject, row: JSONObject): DriveFileTarget? {
@@ -320,9 +322,9 @@ internal class AndroidDriveTaskHost(
                     row.getString("task") == task.value && Instant.parse(row.getString("expires")) > Instant.now() &&
                         retain(row)
                 }.takeLast(500)
-                val result = project(task, status, records)
                 synchronized(this) {
                     if (!live(task) || session != active || epoch != observationEpoch) return@execute
+                    val result = project(task, status, records)
                     after = rows.objects().maxOfOrNull { it.getLong("sequence") }?.coerceAtLeast(after) ?: after
                     workerRequests = status.optJSONArray("pending_workers")?.objects().orEmpty().map {
                         val inputs = it.getJSONArray("inputs")
@@ -330,6 +332,9 @@ internal class AndroidDriveTaskHost(
                             it.getString("output"), ParticipantRef(it.getString("reports_to")))
                     }
                     feed = records
+                    // The volatile state publishes only this preview and its matching operation card.
+                    // Old snapshots, including historical feed rows, cannot resolve the retired handle.
+                    caseProgress = result.progress
                     state = result
                 }
             } catch (_: Exception) {
@@ -468,6 +473,7 @@ internal class AndroidDriveTaskHost(
         active = null
         linked = null
         activeGeneration = null
+        caseProgress = null
         filePort = null
         classified = null
         tabs = emptyList()

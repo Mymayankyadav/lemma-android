@@ -94,16 +94,17 @@ class GeckoKitSeat(
                 }
             }
         } else policy
-        val installedPolicy = fence.dispatchPolicy(legacyPolicy, guarded)
+        val commandPolicy = fence.dispatchPolicy(legacyPolicy, guarded)
+        val installedPolicy = org.lemma.browser.agent.DrivePolicy { context ->
+            val files = approvedFiles
+            when {
+                files == null || !files.busy -> commandPolicy.evaluate(context)
+                !fence.idle -> org.lemma.browser.agent.StepPermission.Block
+                else -> files.permission(context, engine, inputs)
+            }
+        }
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
-            policy = org.lemma.browser.agent.DrivePolicy { context ->
-                val files = approvedFiles
-                when {
-                    files == null || !files.busy -> installedPolicy.evaluate(context)
-                    !fence.idle -> org.lemma.browser.agent.StepPermission.Block
-                    else -> files.permission(context, engine, inputs)
-                }
-            }, taskTabsEnabled = driveTask != null,
+            policy = installedPolicy, taskTabsEnabled = driveTask != null,
             guard = guard, audit = DriveAudit { event ->
                 val performedAt = System.currentTimeMillis()
                 audit.record(event)

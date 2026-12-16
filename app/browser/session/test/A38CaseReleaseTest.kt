@@ -1,0 +1,170 @@
+package io.github.mymayankyadav.lemma.browser.drive
+
+import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.Executor
+import org.json.JSONArray
+import org.json.JSONObject
+import org.lemma.browser.agent.tabs.DriveTabBinding
+import org.lemma.browser.agent.tabs.DriveTabProfile
+import org.lemma.browser.shell.companion.drive.*
+
+/** The two per-use prompts are exercised on the registered device runner. Here we control
+ * callback timing, including a status transition while a prompt is still outstanding. */
+object A38CaseReleaseTest {
+    @JvmStatic fun main(args: Array<String>) {
+        val task = DriveTaskRef("study_01234")
+        val session = UUID.randomUUID()
+        val site = "https://admissions.example.org"
+        val canonical = "case_123456"
+        val expires = Instant.now().plusSeconds(300)
+        val firstDigest = "1".repeat(64)
+        val secondDigest = "2".repeat(64)
+        val candidate = "security_123"
+        val answerTo = UUID.randomUUID().toString()
+        fun row(ref: String, digest: String) = JSONObject().put("ref", ref).put("revision", 1)
+            .put("digest", digest).put("expires_at", expires.toString())
+        val request = row("request_123", "b".repeat(64)).put("state", "waiting").put("review", "held")
+            .put("task", task.value).put("transient", true).put("effect", "save").put("tier", "screen_lock")
+            .put("consequence", "Save draft").put("binding", JSONObject().put("generation", 1)
+                .put("tab_ref","t1").put("profile", "private").put("tab_version", 1)
+                .put("site", site).put("field", "page").put("frame", "top").put("recipient", site))
+        val preview = JSONObject().put("goal", "application").put("operation", "save")
+            .put("observations", JSONArray().put("private_transfer")).put("target_relation", "unknown")
+        val detail = row(canonical, firstDigest).put("preview", preview).put("state", "preview")
+        val appointment = row("nomination_123", "c".repeat(64)).put("provider", "Synthetic")
+            .put("state", "confirmed").put("candidate", candidate).put("purpose", "Review").put("case", detail)
+        val status = JSONObject().put("task", task.value).put("generation", 0)
+            .put("participants", JSONArray().put(row(candidate, "d".repeat(64))
+                .put("role", "security").put("state", "active").put("display_name", "Security")))
+            .put("requests", JSONArray())
+        val historical = JSONObject().put("task", task.value).put("sequence", 1).put("from", candidate)
+            .put("transient", true).put("profile", "private").put("tab_ref", "t1").put("expires", expires.toString())
+            .put("body", JSONObject().put("kind", "assessment").put("assessment", "concern")
+                .put("case_ref", canonical).put("revision", 1))
+        var answers = 0
+        val channel = DriveTaskChannel { op, _, args ->
+            when (op) {
+                "create" -> JSONObject().put("ref", task.value)
+                "events" -> if (args.getLong("after") == 0L && status.has("security")) JSONArray().put(historical) else JSONArray()
+                "status" -> status
+                "session_start" -> status.put("generation", 1).put("state", "active")
+                    .put("browser_session_ref", session.toString())
+                "session_end" -> status.put("generation", 2).put("state", "paused")
+                    .put("browser_session_ref", JSONObject.NULL).put("security", JSONObject.NULL)
+                "tab" -> true
+                "say" -> {
+                    check(args.getString("answer_to") == answerTo && args.getString("text") == "Yes")
+                    check(args.getJSONArray("to").length() == 0)
+                    answers++
+                    detail.put("state", "preview").put("digest", secondDigest)
+                    preview.put("target_relation", "expected_site")
+                    true
+                }
+                else -> error("Unexpected operation")
+            }
+        }
+        val direct = Executor(Runnable::run)
+        lateinit var host: AndroidDriveTaskHost
+        lateinit var finish: () -> Unit
+        val sent = mutableListOf<Int>()
+        var prompts = 0
+        val decisions = DriveDecisions(direct, direct, { true }, { domain, ref -> host.presented(domain, ref) },
+            { host.recheck(it) }, { card, action, valid, done ->
+                check(action == "release" && valid() && card.ref == canonical)
+                val exact = DriveOwnerApproval.statement(card, action, UUID.randomUUID(), UUID.randomUUID(),
+                    "synthetic", UUID.randomUUID(), expires.toEpochMilli())
+                check(!exact.contains(card.displayedRef) && card.displayedRef != canonical)
+                prompts++
+                finish = { done(JSONObject(exact)) }
+            }, { exact, valid ->
+                check(valid() && exact.getString("domain") == CASE_RELEASE && exact.getString("ref") == canonical)
+                check(exact.getString("digest") == detail.getString("digest"))
+                sent.add(exact.getInt("revision"))
+                true
+            }, { host.refresh() })
+        host = AndroidDriveTaskHost(channel, direct, direct, { _, _, _ -> null }, decisions, {}, {})
+        host.createTask(DriveTaskDraft("Study", "Save draft")) { check(it == task) }
+        val binding = checkNotNull(host.session(session))
+        binding.activate()
+        val tab = DriveTabBinding("t1", 1, DriveTabProfile.PRIVATE)
+        host.nativeCurrent = { id, live -> id == session && live.site == site && live.ref == tab.tabRef }
+        binding.observe(tab, site, listOf(tab))
+        status.put("requests", JSONArray().put(request)).put("security_request", request).put("security", appointment)
+        host.refresh()
+        fun cases() = host.snapshot()?.events?.filterIsInstance<DriveTaskEvent.SecurityCase>().orEmpty()
+        fun handle() = cases().single().preview.ref
+        val replies = mutableListOf<DecisionOutcome>()
+        fun release(ref: CaseRef) = host.releaseCase(ref, replies::add)
+        val old = handle()
+        check(old.value != canonical)
+        host.refresh()
+        check(handle() == old)
+        release(CaseRef(canonical))
+        check(replies.last() == DecisionOutcome.CHANGED && prompts == 0)
+        release(old)
+        release(old)
+        check(prompts == 1 && replies.last() == DecisionOutcome.REFUSED)
+        finish()
+        val late = finish
+        check(sent == listOf(1) && replies.last() == DecisionOutcome.ACCEPTED)
+        detail.put("state", "released")
+        host.refresh()
+        check(cases().isEmpty())
+        detail.put("state", "preview")
+        host.refresh()
+        check(cases().isEmpty())
+        detail.put("state", "clarification").put("revision", 2).put("digest", "a".repeat(64))
+            .put("answer_to", answerTo).put("question", "Is this the intended destination?")
+        host.refresh()
+        val events = checkNotNull(host.snapshot()).events
+        val question = events.filterIsInstance<DriveTaskEvent.Question>().single()
+        val security = events.filterIsInstance<DriveTaskEvent.SecurityStatus>().single()
+        check(question.clarification && question.securityNomination == security.appointment!!.ref)
+        check(security.participant!!.live(Instant.now()) && security.participant!!.ref == question.from)
+        check(cases().isEmpty())
+        host.send(task, "Yes", emptyList(), question.ref)
+        check(answers == 1)
+        val next = handle()
+        check(next != old && next.value != canonical)
+        check(host.snapshot()!!.events.filterIsInstance<DriveTaskEvent.Assessment>().none { it.caseRef != null })
+        host.refresh()
+        check(handle() == next)
+        release(old)
+        host.handleCaseMyself(old)
+        late()
+        check(replies.last() == DecisionOutcome.CHANGED && prompts == 1 && sent == listOf(1))
+        for ((revision, digest) in listOf(1 to firstDigest, 2 to "f".repeat(64))) {
+            detail.put("revision", revision).put("digest", digest)
+            host.refresh()
+            check(cases().isEmpty())
+            release(next)
+            check(prompts == 1)
+            detail.put("revision", 2).put("digest", secondDigest)
+            host.refresh()
+            check(handle() == next)
+        }
+        status.put("generation", 0)
+        host.refresh()
+        check(cases().isEmpty())
+        status.put("generation", 1)
+        host.refresh()
+        release(next)
+        finish()
+        finish()
+        release(next)
+        check(sent == listOf(1, 2) && prompts == 2 && replies.last() == DecisionOutcome.REFUSED)
+        status.put("security", JSONObject.NULL)
+        host.refresh()
+        status.put("security", appointment)
+        host.refresh()
+        check(cases().isEmpty())
+        binding.retire()
+        release(next)
+        check(prompts == 2)
+        decisions.close()
+        host.close()
+        println("A38_CASE_RELEASE_PASS")
+    }
+}
