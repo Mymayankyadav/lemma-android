@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 : "${ANDROID_HOME:?Set ANDROID_HOME to the SDK with platform 36}"
-kit=$(cd "${1:?Supply the pinned lemma-browser checkout}/browser-shell" && pwd)
+repository=$(cd "${1:-${LEMMA_BROWSER_KIT_REPOSITORY:?Supply the local lemma-browser repository}}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
+kit=$(LEMMA_BROWSER_KIT_REPOSITORY="$repository" bash "$here/../prepare-kit.sh" "$classes/kit" --offline)/browser-shell
 android="$ANDROID_HOME/platforms/android-36/android.jar"
 profiles="$kit/tabs/src/main/java/org/lemma/browser/shell/profiles"
 kotlinc -jvm-target 17 -cp "$android" -d "$classes" \
