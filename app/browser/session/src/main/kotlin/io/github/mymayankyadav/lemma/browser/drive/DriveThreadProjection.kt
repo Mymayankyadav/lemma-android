@@ -52,7 +52,9 @@ internal class DriveThreadProjection(
         enum class Phase { QUESTION, PREVIEW, RELEASED, RETIRED }
     }
 
-    private fun progress(): CaseProgress? {
+    val progress: CaseProgress? = observeCase()
+
+    private fun observeCase(): CaseProgress? {
         val old = previous
         val row = status.optJSONObject("security")
         val detail = row?.optJSONObject("case")
@@ -243,7 +245,6 @@ internal class DriveThreadProjection(
             participant(row, 1_000_000_000_000L + index)
         }
         status.getJSONArray("requests").objects().forEach(::decision)
-        val progress = progress()
         status.optJSONObject("security")?.let { security(it, 3_000_000_000_000L, progress) }
         val decisions = cards.count { it.domain == "drive-decision-v1" }
         val header = when {

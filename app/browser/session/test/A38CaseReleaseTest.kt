@@ -44,10 +44,14 @@ object A38CaseReleaseTest {
             .put("body", JSONObject().put("kind", "assessment").put("assessment", "concern")
                 .put("case_ref", canonical).put("revision", 1))
         var answers = 0
+        var failEvents = false
         val channel = DriveTaskChannel { op, _, args ->
             when (op) {
                 "create" -> JSONObject().put("ref", task.value)
-                "events" -> if (args.getLong("after") == 0L && status.has("security")) JSONArray().put(historical) else JSONArray()
+                "events" -> {
+                    if (failEvents) throw java.io.IOException("Synthetic feed failure")
+                    if (args.getLong("after") == 0L && status.has("security")) JSONArray().put(historical) else JSONArray()
+                }
                 "status" -> status
                 "session_start" -> status.put("generation", 1).put("state", "active")
                     .put("browser_session_ref", session.toString())
@@ -163,6 +167,18 @@ object A38CaseReleaseTest {
         finish()
         release(next)
         check(sent == listOf(1, 2) && prompts == 2 && replies.last() == DecisionOutcome.REFUSED)
+        // A terminal status is authoritative even when events on the same poll fail.
+        // A delayed preview after that failure must not resurrect its old handle.
+        status.put("security", JSONObject.NULL)
+        failEvents = true
+        host.refresh()
+        check(host.snapshot() == null)
+        failEvents = false
+        status.put("security", appointment)
+        host.refresh()
+        check(cases().isEmpty() && host.presented(CASE_RELEASE, next.value) == null)
+        release(next)
+        check(prompts == 2 && replies.last() == DecisionOutcome.CHANGED)
         status.put("security", JSONObject.NULL)
         host.refresh()
         request.put("review", "satisfied")

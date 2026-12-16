@@ -219,20 +219,14 @@ internal class AndroidDriveTaskHost(
         val displayed = state ?: return false
         val status = channel.invoke("status", task.value, JSONObject()) as JSONObject
         val fresh = synchronized(this) {
-            if (state !== displayed) return false
-            val checked = try { project(task, status, emptyList()) } catch (_: Exception) {
+            try {
+                val projection = observeStatus(task, status)
+                if (state !== displayed) return false
+                projection.project(emptyList())
+            } catch (_: Exception) {
                 state = null
                 return false
             }
-            // An authenticated pre-signing read can observe a revision before the
-            // next poll. Retire the old handle now. Only a full refresh may render
-            // the new preview with its corresponding feed and tabs.
-            if (checked.progress != caseProgress) {
-                caseProgress = checked.progress
-                state = null
-                return false
-            }
-            checked
         }
         if (card.domain == "drive-decision-v1" || card.domain == APPOINTMENT || card.domain == CASE_RELEASE) {
             val target = classified
@@ -248,12 +242,27 @@ internal class AndroidDriveTaskHost(
         return tabs.map { it.copy(fileVersions = versions) }
     }
 
-    @Synchronized private fun project(task: DriveTaskRef, status: JSONObject, records: List<JSONObject>): DriveThreadProjection.State {
+    /** Consume a verified status before any later RPC or projection can fail.
+     * Keep the live task and tab identities, but retire stale actions now. Only
+     * a full refresh publishes the new preview alongside its matching feed. */
+    @Synchronized private fun observeStatus(task: DriveTaskRef, status: JSONObject): DriveThreadProjection {
         check(live(task))
         val base = DriveTaskSnapshot(task, title, DriveTaskHeaderState.Planning, files,
             sessionRef = active?.toString(), liveTabs = currentTabs())
         if (active != null) check(activeGeneration == status.getInt("generation"))
-        return DriveThreadProjection(base, status, Instant.now(), classified, caseProgress, decisionSequences).project(records)
+        val projection = DriveThreadProjection(base, status, Instant.now(), classified, caseProgress, decisionSequences)
+        if (projection.progress != caseProgress) {
+            caseProgress = projection.progress
+            state = state?.let { old ->
+                val events = old.snapshot.events.filterNot {
+                    it is DriveTaskEvent.SecurityCase || it is DriveTaskEvent.SecurityStatus ||
+                        it is DriveTaskEvent.Question && it.clarification
+                }
+                old.copy(snapshot = old.snapshot.copy(events = events), cards = emptyList(),
+                    securityParticipant = null, progress = caseProgress)
+            }
+        }
+        return projection
     }
 
     private fun target(task: DriveTaskRef, session: UUID, status: JSONObject, row: JSONObject): DriveFileTarget? {
@@ -329,11 +338,14 @@ internal class AndroidDriveTaskHost(
                 val epoch = observationEpoch
                 var status = channel.invoke("status", task.value, JSONObject()) as JSONObject
                 val session = active
+                observeStatus(task, status)
                 val linkedId = (status.opt("browser_session_ref") as? String)?.let(UUID::fromString)
                 if (session != null && linkedId != session) { state = null; return@execute }
                 linked = linkedId
-                if (session != null && processFiles(task, session, status))
+                if (session != null && processFiles(task, session, status)) {
                     status = channel.invoke("status", task.value, JSONObject()) as JSONObject
+                    observeStatus(task, status)
+                }
                 val rows = channel.invoke("events", task.value, JSONObject().put("after", after)) as JSONArray
                 val records = (feed + rows.objects()).filter { row ->
                     row.getString("task") == task.value && Instant.parse(row.getString("expires")) > Instant.now() &&
@@ -341,7 +353,7 @@ internal class AndroidDriveTaskHost(
                 }.takeLast(500)
                 synchronized(this) {
                     if (!live(task) || session != active || epoch != observationEpoch) return@execute
-                    val result = project(task, status, records)
+                    val result = observeStatus(task, status).project(records)
                     after = rows.objects().maxOfOrNull { it.getLong("sequence") }?.coerceAtLeast(after) ?: after
                     workerRequests = status.optJSONArray("pending_workers")?.objects().orEmpty().map {
                         val inputs = it.getJSONArray("inputs")
@@ -351,7 +363,6 @@ internal class AndroidDriveTaskHost(
                     feed = records
                     // The volatile state publishes only this preview and its matching operation card.
                     // Old snapshots, including historical feed rows, cannot resolve the retired handle.
-                    caseProgress = result.progress
                     state = result
                 }
             } catch (_: Exception) {
