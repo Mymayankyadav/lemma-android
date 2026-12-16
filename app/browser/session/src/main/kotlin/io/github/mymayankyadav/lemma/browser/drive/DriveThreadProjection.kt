@@ -30,6 +30,7 @@ internal class DriveThreadProjection(
     private val cards = mutableListOf<OwnerOperationCard>()
     private val events = mutableListOf<DriveTaskEvent>()
     private val participants = mutableListOf<DriveParticipant>()
+    private val documents = mutableMapOf<Long, QuestionDocument>()
     private val live = base.liveTabs
     private val session = base.sessionRef
     private var securityParticipant: Pair<ParticipantRef, NominationRef>? = null
@@ -40,7 +41,23 @@ internal class DriveThreadProjection(
     }
 
     data class State(val snapshot: DriveTaskSnapshot, val generation: Int, val cards: List<OwnerOperationCard>,
-                     val securityParticipant: Pair<ParticipantRef, NominationRef>?, val progress: CaseProgress?)
+                     val securityParticipant: Pair<ParticipantRef, NominationRef>?, val progress: CaseProgress?,
+                     val documents: Map<Long, QuestionDocument>)
+
+    /** The signed Owner read supplies both numbers. A live tab can confirm them, never supply them. */
+    data class QuestionDocument(val generation: Int, val tabVersion: Int)
+
+    private fun original(row: JSONObject, tab: DriveLiveTab): QuestionDocument? {
+        fun number(key: String): Int? = when (val n = row.opt(key)) {
+            is Int -> n.takeIf { it > 0 }
+            is Long -> n.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+            else -> null
+        }
+        val source = number("generation") ?: return null
+        val version = number("tab_version") ?: return null
+        if (session == null || source != generation || version != tab.version) return null
+        return QuestionDocument(source, version)
+    }
 
     /** Only one appointment is live. Keep its high-water mark even while a refresh fails.
      * Core advances to revision 2 for the question. Its answer creates the first
@@ -127,9 +144,19 @@ internal class DriveThreadProjection(
         val from = if (sender == "owner") null else ParticipantRef(sender)
         when (body.getString("kind")) {
             "message", "answer" -> events += DriveTaskEvent.Message(scope, from, body.getString("text"))
-            "question" -> events += DriveTaskEvent.Question(scope, body.getString("id"), from ?: return,
-                body.getString("question"), body.getJSONArray("choices").objects().map { it.getString("label") },
-                body.getBoolean("allow_text"), false, ends)
+            "question" -> {
+                if (tab == null) {
+                    // A signed link can precede local adoption. Neither kind of active session is planning.
+                    if (session != null || status.opt("state") == "active" || !status.isNull("browser_session_ref") ||
+                        !row.isNull("generation") || !row.isNull("tab_version")) return
+                } else {
+                    val target = live.singleOrNull { it.ref == tab } ?: return
+                    documents[scope.sequence] = original(row, target) ?: return
+                }
+                events += DriveTaskEvent.Question(scope, body.getString("id"), from ?: return,
+                    body.getString("question"), body.getJSONArray("choices").objects().map { it.getString("label") },
+                    body.getBoolean("allow_text"), false, ends)
+            }
             "report" -> events += DriveTaskEvent.Report(scope, ResearchReport(body.getString("provider"),
                 body.getString("claim") + "\n" + body.getString("source"), 1, 1))
             "handover" -> events += DriveTaskEvent.HandOver(scope, body.optJSONArray("checklist").strings(),
@@ -216,12 +243,11 @@ internal class DriveThreadProjection(
             listOf("revision", "digest").any { held.get(it) != authority.get(it) }) return
         val binding = held.getJSONObject("binding")
         val current = live.lastOrNull()?.takeIf { tab ->
-            tab.ref == binding.getString("tab_ref") && tab.version == binding.getInt("tab_version") &&
-                tab.profile.wire == binding.getString("profile") && tab.site == binding.getString("site") &&
-                tab.field == binding.getString("field") && binding.getInt("generation") == generation &&
-                mapped(held) &&
+            tab.ref == binding.getString("tab_ref") && tab.profile.wire == binding.getString("profile") &&
+                tab.site == binding.getString("site") && tab.field == binding.getString("field") && mapped(held) &&
                 (!binding.has("file_ref") || tab.fileVersions[binding.getString("file_ref")] == binding.getInt("file_version"))
         } ?: return
+        val document = original(binding, current) ?: return
         val scope = scope(id, current.ref, current.profile, row.ends())
         val candidate = row.text("candidate")?.let(::ParticipantRef) ?: return
         val appointment = card(row, APPOINTMENT)
@@ -238,6 +264,7 @@ internal class DriveThreadProjection(
         val case = card(detail, CASE_RELEASE, appointment.ref).copy(caseHandle = progress.handle)
         val preview = detail.optJSONObject("preview") ?: return
         if (detail.getString("state") == "clarification") {
+            documents[id + 1] = document
             events += DriveTaskEvent.Question(scope.copy(sequence = id + 1), detail.getString("answer_to"),
                 candidate, detail.getString("question"), listOf("Yes", "No"), false, true, case.expiresAt,
                 securityNomination = nomination)
@@ -268,6 +295,6 @@ internal class DriveThreadProjection(
         }
         val result = base.copy(state = header, participants = participants, events = events,
             reports = events.filterIsInstance<DriveTaskEvent.Report>().filterNot { it.transient }.map { it.report })
-        return State(result, generation, cards, securityParticipant, progress)
+        return State(result, generation, cards, securityParticipant, progress, documents)
     }
 }

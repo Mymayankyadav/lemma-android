@@ -94,12 +94,15 @@ internal class AndroidDriveTaskHost(
     }
 
     override fun send(task: DriveTaskRef, text: String, to: List<ParticipantRef>, answerTo: String?) {
-        val view = snapshot()?.takeIf { it.task == task } ?: return
+        val displayed = state ?: return
+        val view = snapshot()?.takeIf { it === displayed.snapshot && it.task == task } ?: return
         val question = answerTo?.let { ref ->
             view.events.filterIsInstance<DriveTaskEvent.Question>().singleOrNull {
                 it.ref == ref && it.state == QuestionState.WAITING && Instant.now() < it.endsAt
             } ?: return
         }
+        val document = question?.let { displayed.documents[it.scope.sequence] }
+        if (question != null && !currentQuestion(question, document)) return
         val clarification = question?.clarification == true
         if (clarification && text !in listOf("Yes", "No")) return
         if (question != null && !question.allowText && text !in question.choices) return
@@ -112,16 +115,35 @@ internal class AndroidDriveTaskHost(
         if (answerTo != null) args.put("answer_to", answerTo)
         if (!clarification && question?.scope?.tabRef != null) {
             args.put("tab_ref", question.scope.tabRef).put("profile", question.scope.profile?.wire)
-                .put("generation", state?.generation)
+                .put("generation", document?.generation ?: return)
         }
         worker.execute {
             if (!live(task) || view.sessionRef != active?.toString()) return@execute
-            if (question != null && (question.endsAt <= Instant.now() ||
-                snapshot()?.events?.filterIsInstance<DriveTaskEvent.Question>()?.singleOrNull { it.ref == question.ref } != question))
-                return@execute
+            if (question != null) {
+                if (document != null) {
+                    // The selected seat vouches for its entire reported set, including background tabs.
+                    val session = active ?: return@execute
+                    val selectedTab = currentTabs().lastOrNull() ?: return@execute
+                    if (!nativeCurrent(session, selectedTab)) return@execute
+                }
+                if (!currentQuestion(question, document)) return@execute
+            }
             runCatching { channel.invoke("say", task.value, args) }
             refresh()
         }
+    }
+
+    private fun currentQuestion(question: DriveTaskEvent.Question, document: DriveThreadProjection.QuestionDocument?): Boolean {
+        val current = state ?: return false
+        val view = snapshot() ?: return false
+        val scope = question.scope
+        if (view !== current.snapshot || view.sessionRef != scope.sessionRef || question.endsAt <= Instant.now() ||
+            view.events.filterIsInstance<DriveTaskEvent.Question>().singleOrNull { it.ref == question.ref } != question ||
+            current.documents[scope.sequence] != document) return false
+        if (scope.tabRef == null) return document == null && active == null && linked == null
+        if (document == null || document.generation != activeGeneration || document.generation != current.generation) return false
+        val tab = tabs.singleOrNull { it.ref == scope.tabRef } ?: return false
+        return tab.profile == scope.profile && tab.version == document.tabVersion
     }
 
     fun invite(role: String, inputs: List<String>, output: String, reportsTo: ParticipantRef, done: (String?) -> Unit) {
