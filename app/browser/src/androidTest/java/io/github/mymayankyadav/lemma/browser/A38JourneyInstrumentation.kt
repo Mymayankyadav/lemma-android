@@ -52,8 +52,8 @@ import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.WebRequestError
 import org.mozilla.geckoview.GeckoSession
 
-/** Invoked independently on phone and tablet. An operator or the external emulator
- * supplies each fingerprint. No prompt acceptance or credential is simulated here. */
+/** Invoked independently on phone and tablet. The external runner supplies authentication.
+ * The app checks setup only. It never enters a credential or simulates approval. */
 class A38JourneyInstrumentation : Instrumentation() {
     class JourneyActivity : Activity()
     private val owner = UUID.randomUUID()
@@ -71,6 +71,7 @@ class A38JourneyInstrumentation : Instrumentation() {
     private lateinit var commands: GeckoKitCommands
     private lateinit var thread: NativeDriveThread
     private lateinit var options: Bundle
+    private var screenLockArgument = false
     private val sessions = mutableMapOf<String, GeckoSession>()
     private val loaded = mutableMapOf<String, GeckoSession>()
     private var returned: GeckoSession? = null
@@ -83,6 +84,8 @@ class A38JourneyInstrumentation : Instrumentation() {
     private var stage = "start"
 
     override fun onCreate(arguments: Bundle?) {
+        screenLockArgument = arguments?.getString("lemmaScreenLockPin")?.matches(Regex("[0-9]+")) == true
+        arguments?.remove("lemmaScreenLockPin")
         super.onCreate(arguments)
         options = arguments ?: Bundle()
         start()
@@ -92,7 +95,7 @@ class A38JourneyInstrumentation : Instrumentation() {
         val result = Bundle()
         val code = try {
             check(targetContext.packageName == "io.github.mymayankyadav.lemma.browser.test")
-            check(Build.VERSION.SDK_INT >= 30 &&
+            check(screenLockArgument && Build.VERSION.SDK_INT >= 30 &&
                 targetContext.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true) {
                 "screen lock not enrolled"
             }

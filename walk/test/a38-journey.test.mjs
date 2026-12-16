@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import {component, runner, verifiedRestart, verifiedUnlinked, verifiedWalk} from '../a38-journey.mjs';
+import {component, phaseArguments, runner, verifiedRestart, verifiedUnlinked, verifiedWalk} from '../a38-journey.mjs';
 
 const load = file => readFileSync(new URL(file, import.meta.url), 'utf8');
 const raw = id => 'INSTRUMENTATION_STATUS: stream=A38_' + id + '\r\nINSTRUMENTATION_STATUS_CODE: 0\r\n';
@@ -42,10 +42,23 @@ test('A38 requires a separate successful unlinked Private open without a task or
     assert.throws(() => verifiedUnlinked(invalid));
 });
 
+test('A38 refuses missing screen lock setup before each additional device phase', () => {
+  const synthetic = '8'.repeat(6);
+  for (const phase of ['unlinked', 'interrupt', 'inspect']) {
+    for (const invalid of [undefined, null, '', ' ', 'value', synthetic + ' ']) {
+      assert.throws(() => phaseArguments(phase, 'marker', invalid), {message: 'screen lock not enrolled'});
+    }
+    const args = phaseArguments(phase, 'marker', synthetic);
+    assert.deepEqual(args.slice(0, 8), ['-e', 'phase', phase, '-e', 'token', 'marker', '-e', 'lemmaScreenLockPin']);
+    assert.equal(args[8], synthetic);
+    assert.equal(args[9], component);
+  }
+});
+
 test('A38 phone and tablet catalogue requires the lock runner and the complete native record', () => {
   const registrations = JSON.parse(load('../device-runners.json')).filter(entry => entry.id === runner);
   assert.deepEqual(registrations, [{id: runner, tasks: ['A38'], component, verifier: 'walk/a38-journey.mjs',
-    needs: 'screen-lock'}]);
+    needs: ['screen-lock']}]);
   const markers = [...verifiedWalk(walk), verifiedUnlinked(success('UNLINKED')), verifiedRestart(crashed, fresh)];
   for (const key of ['checks', 'screens']) {
     const rows = JSON.parse(load('../' + key + '.json'))[key].filter(row => row.id === runner);

@@ -55,12 +55,19 @@ function verifyCatalogue(markers) {
   const read = file => JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
   const registration = read('./device-runners.json').filter(entry => entry.id === runner);
   assert.deepEqual(registration, [{id: runner, tasks: ['A38'], component, verifier: 'walk/a38-journey.mjs',
-    needs: 'screen-lock'}]);
+    needs: ['screen-lock']}]);
   const checks = read('./checks.json').checks.filter(entry => entry.id === runner);
   const screens = read('./screens.json').screens.filter(entry => entry.id === runner);
   assert.equal(checks.length, 1);
   assert.equal(screens.length, 1);
   for (const entry of [checks[0].check, screens[0]]) assert.deepEqual(entry.nativeEvidence, {runner, markers});
+}
+
+/** Each additional invocation must get the same throwaway emulator setup as the main walk. */
+export function phaseArguments(name, token, testPin) {
+  if (typeof testPin !== 'string' || !/^[0-9]+$/.test(testPin)) throw new Error('screen lock not enrolled');
+  assert(['unlinked', 'interrupt', 'inspect'].includes(name));
+  return ['-e', 'phase', name, '-e', 'token', token, '-e', 'lemmaScreenLockPin', testPin, component];
 }
 
 export function run(directory, adb = 'adb') {
@@ -70,7 +77,7 @@ export function run(directory, adb = 'adb') {
   const token = randomUUID();
   function phase(name) {
     const call = spawnSync(adb, ['-s', serial, 'shell', 'am', 'instrument', '-w', '-r',
-      '-e', 'phase', name, '-e', 'token', token, component], {timeout: 120_000, encoding: 'utf8'});
+      ...phaseArguments(name, token, process.env.LEMMA_TEST_PIN)], {timeout: 120_000, encoding: 'utf8'});
     assert(!call.error && call.status === 0, 'A38 could not launch ' + name);
     assert(!call.stdout.includes(token) && !call.stderr.includes(token), 'Transient fixture leaked');
     return call.stdout;
