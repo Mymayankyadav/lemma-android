@@ -1,0 +1,135 @@
+package io.github.mymayankyadav.lemma.browser;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/** A40: the shard choice of BrowserEntryInstrumentation, on the JVM (app/browser/test/check.sh). */
+public final class BrowserEntryShardsTest {
+    public static void main(String[] args) {
+        everyStepRunsInExactlyOneShardInSuiteOrder();
+        oneShardIsTheWholeSuite();
+        unshardedRunsHaveNoPlan();
+        argumentsAreRead();
+        badArgumentsAreRefused();
+        badSuitesAreRefused();
+        digestAndPlanLineAreStable();
+        System.out.println("BrowserEntryShardsTest passed");
+    }
+
+    private static List<String> suite(int size) {
+        List<String> names = new ArrayList<>();
+        for (int index = 0; index < size; index++) names.add("Step" + index);
+        return names;
+    }
+
+    private static void everyStepRunsInExactlyOneShardInSuiteOrder() {
+        for (int size : new int[] {1, 2, 5, 15, 16, 40}) {
+            List<String> names = suite(size);
+            for (int count = 1; count <= Math.min(size, 5); count++) {
+                for (int offset = 0; offset <= 4; offset++) {
+                    Map<String, Integer> seen = new HashMap<>();
+                    int smallest = Integer.MAX_VALUE;
+                    int largest = 0;
+                    for (int index = 0; index < count; index++) {
+                        List<String> selected = BrowserEntryShards.select(names, count, index, offset);
+                        check(!selected.isEmpty(), "A shard selected nothing");
+                        smallest = Math.min(smallest, selected.size());
+                        largest = Math.max(largest, selected.size());
+                        int previous = -1;
+                        for (String name : selected) {
+                            check(seen.put(name, index) == null, name + " ran in two shards");
+                            int position = names.indexOf(name);
+                            check(position > previous, "A shard changed the suite order");
+                            previous = position;
+                        }
+                    }
+                    assertEquals(size, seen.size());
+                    check(largest - smallest <= 1, "Shard sizes differ by more than one");
+                }
+            }
+        }
+        // The offset regroups the steps: the same step lands in another shard.
+        List<String> names = suite(15);
+        check(!BrowserEntryShards.select(names, 3, 0, 0).equals(BrowserEntryShards.select(names, 3, 0, 1)),
+                "shardOffset did not regroup the suite");
+        assertEquals(List.of("Step0", "Step3", "Step6", "Step9", "Step12"), BrowserEntryShards.select(names, 3, 0, 0));
+        assertEquals(List.of("Step2", "Step5", "Step8", "Step11", "Step14"), BrowserEntryShards.select(names, 3, 0, 1));
+    }
+
+    private static void oneShardIsTheWholeSuite() {
+        List<String> names = suite(15);
+        assertEquals(names, BrowserEntryShards.select(names, 1, 0, 0));
+        assertEquals(names, BrowserEntryShards.select(names, 1, 0, 3));
+        assertEquals(List.of(), BrowserEntryShards.select(List.of(), 1, 0, 0));
+    }
+
+    private static void unshardedRunsHaveNoPlan() {
+        check(BrowserEntryShards.parse(null, null, null) == null, "No arguments must mean the unsharded run");
+    }
+
+    private static void argumentsAreRead() {
+        BrowserEntryShards.Plan plan = BrowserEntryShards.parse("3", "2", null);
+        assertEquals(3, plan.count);
+        assertEquals(2, plan.index);
+        assertEquals(0, plan.offset);
+        assertEquals(1, BrowserEntryShards.parse("3", "0", "1").offset);
+    }
+
+    private static void badArgumentsAreRefused() {
+        String[][] bad = {
+            {"3", null, null}, {null, "0", null}, {null, null, "1"}, {null, "0", "1"}, {"3", null, "1"},
+            {"0", "0", null}, {"17", "0", null}, {"3", "3", null}, {"3", "-1", null}, {"3", "0", "-1"},
+            {"three", "0", null}, {"3", "", null}, {"3", "1 ", null}, {"+3", "0", null}, {"3", "0", "x"},
+        };
+        for (String[] arguments : bad) {
+            refused(() -> BrowserEntryShards.parse(arguments[0], arguments[1], arguments[2]),
+                    String.join("/", String.valueOf(arguments[0]), String.valueOf(arguments[1]),
+                            String.valueOf(arguments[2])));
+        }
+        refused(() -> BrowserEntryShards.select(suite(15), 0, 0, 0), "zero shards");
+        refused(() -> BrowserEntryShards.select(suite(15), 3, 3, 0), "index past the end");
+        refused(() -> BrowserEntryShards.select(suite(15), 3, 0, -1), "negative offset");
+        refused(() -> BrowserEntryShards.select(suite(2), 3, 0, 0), "more shards than steps");
+    }
+
+    private static void badSuitesAreRefused() {
+        refused(() -> BrowserEntryShards.select(List.of("A", "B", "A"), 1, 0, 0), "repeated step");
+        refused(() -> BrowserEntryShards.select(List.of("A", "B,C"), 1, 0, 0), "comma in a step name");
+        refused(() -> BrowserEntryShards.select(List.of("A", "B C"), 1, 0, 0), "space in a step name");
+        refused(() -> BrowserEntryShards.select(List.of("A", ""), 1, 0, 0), "empty step name");
+    }
+
+    private static void digestAndPlanLineAreStable() {
+        // sha256sum of "A\nB" (no trailing newline).
+        assertEquals("23519a43c66b4c342f25b32e09797ec5f3fc0be388cd8243fb3449afbdce4013",
+                BrowserEntryShards.digest(List.of("A", "B")));
+        check(!BrowserEntryShards.digest(List.of("A", "B")).equals(BrowserEntryShards.digest(List.of("B", "A"))),
+                "The digest ignored the suite order");
+        List<String> names = List.of("A", "B", "C");
+        BrowserEntryShards.Plan plan = BrowserEntryShards.parse("2", "1", "0");
+        assertEquals("plan index=1 of=2 offset=0 selected=1 total=3 digest=" + BrowserEntryShards.digest(names)
+                        + " steps=B suite=A,B,C",
+                BrowserEntryShards.planLine(plan, names, BrowserEntryShards.select(names, 2, 1, 0)));
+    }
+
+    private static void refused(Runnable action, String what) {
+        try {
+            action.run();
+        } catch (IllegalArgumentException expected) {
+            check(expected.getMessage() != null && !expected.getMessage().isEmpty(), "Refusal without a reason: " + what);
+            return;
+        }
+        throw new AssertionError("Not refused: " + what);
+    }
+
+    private static void check(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+
+    private static void assertEquals(Object expected, Object actual) {
+        if (!Objects.equals(expected, actual)) throw new AssertionError("Expected " + expected + " but was " + actual);
+    }
+}
