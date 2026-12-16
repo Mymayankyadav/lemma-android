@@ -104,14 +104,20 @@ internal class A38JourneyPeer(
         status.remove("pending_classifications")
         status.put("requests", JSONArray().put(proposal.put("state", "waiting").put("review", "held")))
             .put("security_request", exact)
-            .put("security", row(nomination).put("candidate", security).put("provider", "Synthetic")
+            .put("security", row(nomination).put("kind", "appointment_status").put("epoch", 1)
+                .put("candidate", security).put("provider", "Synthetic")
                 .put("purpose", "Check disclosure").put("state", "reserved"))
     }
 
     private fun preview(revision: Int): JSONObject {
-        val description = JSONObject().put("goal", "application").put("operation", "upload")
-            .put("observations", JSONArray().put("private_transfer"))
-            .put("target_relation", if (revision == 1) "unknown" else "expected_site")
+        val events = examples.getJSONArray("events")
+        val example = List(events.length()) { events.getJSONObject(it) }.single { it.getString("kind") == "security_case" }
+        val description = JSONObject()
+        for (key in listOf("goal", "operation", "sources", "target_relation", "data_class",
+                "scope_match", "observations", "unknowns")) description.put(key, example.get(key))
+        check(description.getJSONArray("unknowns").getString(0) == "scope")
+        if (revision == 2) description.put("scope_match", "matches_scope")
+            .put("observations", JSONArray().put("matches_scope")).put("unknowns", JSONArray().put("destination"))
         return row(caseRef, revision).put("state", "preview").put("preview", description)
             .put("digest", sha(description.toString().toByteArray()))
     }
@@ -162,7 +168,7 @@ internal class A38JourneyPeer(
                 check(card.getString("state") == "preview" && card.getInt("revision") == releases + 1)
                 if (releases == 0) {
                     card.put("state", "clarification").put("answer_to", question).put("revision", 2)
-                        .put("question", "Is this the intended destination?").put("digest", sha(question.toByteArray()))
+                        .put("question", "Is this within the scope of your task?").put("digest", sha(question.toByteArray()))
                 } else {
                     status.remove("security")
                     status.remove("security_request")

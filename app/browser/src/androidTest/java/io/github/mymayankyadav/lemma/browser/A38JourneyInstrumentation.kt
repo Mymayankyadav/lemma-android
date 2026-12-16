@@ -72,6 +72,7 @@ class A38JourneyInstrumentation : Instrumentation() {
     private lateinit var thread: NativeDriveThread
     private lateinit var options: Bundle
     private val sessions = mutableMapOf<String, GeckoSession>()
+    private val loaded = mutableMapOf<String, GeckoSession>()
     private var returned: GeckoSession? = null
     private var location: URI? = null
     @Volatile private var mode = DriveMode.STOPPED
@@ -244,6 +245,21 @@ class A38JourneyInstrumentation : Instrumentation() {
         sessions[id] = session
         val source = http.source.toASCIIString()
         val pages = setOf(source, "$source?scene=references", "$source?scene=application")
+        // Wait for the replacement document, including a new blank Personal tab.
+        // Observing a still-loading document must invalidate every previous grant.
+        val progress = checkNotNull(session.progressDelegate)
+        session.progressDelegate = object : GeckoSession.ProgressDelegate by progress {
+            private var started: String? = null
+            override fun onPageStart(session: GeckoSession, url: String) {
+                progress.onPageStart(session, url)
+                started = url
+                if (loaded[id] === session) loaded.remove(id)
+            }
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                progress.onPageStop(session, success)
+                if (success && started in pages && sessions[id] === session) loaded[id] = session
+            }
+        }
         val previous = checkNotNull(session.navigationDelegate)
         session.navigationDelegate = object : GeckoSession.NavigationDelegate by previous {
             override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
@@ -365,7 +381,7 @@ class A38JourneyInstrumentation : Instrumentation() {
         await("case one", lock = true) { preview() != null }
         val first = checkNotNull(preview())
         click("Send this case")
-        await("clarification", lock = true) { peer.releases == 1 && textShown("Is this the intended destination?") }
+        await("clarification", lock = true) { peer.releases == 1 && textShown("Is this within the scope of your task?") }
         click("Yes")
         click("Send answer")
         await("case two") { preview()?.let { it != first } == true }
@@ -472,6 +488,8 @@ class A38JourneyInstrumentation : Instrumentation() {
     private fun awaitTab(count: Int, profile: TabProfileKind = TabProfileKind.PRIVATE) {
         await("tab $count") {
             ui {
+                val selected = seat.activeTab() ?: return@ui false
+                if (loaded[selected] !== sessions.getValue(selected)) return@ui false
                 seat.observeTaskTab()
                 val tabs = host.snapshot()?.liveTabs.orEmpty()
                 val tab = tabs.lastOrNull() ?: return@ui false
