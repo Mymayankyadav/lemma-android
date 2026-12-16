@@ -32,6 +32,8 @@ internal class OwnerLinkLoopback(
     private val start = Page(certificate.tls, host, "/source")
     private val catalogue = Page(certificate.tls, host, "/catalogue")
     val source = start.address
+    val encodedLeaf get() = certificate.encodedLeaf
+    val sourceRequests get() = start.requests.get()
     val destination = catalogue.address
     val destinationRequests = catalogue.requests
     val profile = File(cache, "a20-gecko-${UUID.randomUUID()}")
@@ -95,6 +97,7 @@ internal class OwnerLinkLoopback(
         private val alias = "a20-https-${UUID.randomUUID()}"
         private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val fingerprint: String
+        val encodedLeaf: String
         val tls: SSLContext
 
         init {
@@ -105,6 +108,7 @@ internal class OwnerLinkLoopback(
                 .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS).build())
             val key = generator.generateKeyPair().private
             val certificate = store.getCertificate(alias) as X509Certificate
+            encodedLeaf = java.util.Base64.getEncoder().encodeToString(certificate.encoded)
             fingerprint = MessageDigest.getInstance("SHA-256").digest(certificate.encoded).joinToString(":") {
                 (it.toInt() and 255).toString(16).padStart(2, '0').uppercase()
             }
