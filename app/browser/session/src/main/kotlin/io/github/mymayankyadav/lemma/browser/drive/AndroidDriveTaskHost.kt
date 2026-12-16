@@ -244,7 +244,10 @@ internal class AndroidDriveTaskHost(
 
     private fun currentTabs(): List<DriveLiveTab> {
         val versions = files.filter { it.expiresAt > Instant.now() }.associate { it.ref to it.version }
-        return tabs.map { it.copy(fileVersions = versions) }
+        val live = tabs
+        return live.mapIndexed { index, tab ->
+            if (index == live.lastIndex) tab.copy(fileVersions = versions) else tab
+        }
     }
 
     private fun securityAction(event: DriveTaskEvent) =
@@ -484,14 +487,18 @@ internal class AndroidDriveTaskHost(
                         liveTabs: List<DriveTabBinding>) {
         if (!live(task) || active != session) return
         val site = SessionPage.selected(url)?.let(SessionPage::origin)?.value ?: return unavailable(task, session, generation)
-        if (site.length > 128 || binding.tabVersion !in 1..999_999_999L) return unavailable(task, session, generation)
+        if (site.length > 128 || binding !in liveTabs || liveTabs.any { it.tabVersion !in 1..999_999_999L } ||
+            liveTabs.distinctBy { it.tabRef }.size != liveTabs.size) return unavailable(task, session, generation)
         val verified = DriveLiveTab(binding.tabRef, TabProfileKind.entries.single { it.wire == binding.profile.wireName },
             binding.tabVersion.toInt(), site, "page")
         val previous = tabs
-        val retained = previous.filter { tab -> tab.ref != binding.tabRef && liveTabs.any {
-            it.tabRef == tab.ref && it.tabVersion == tab.version.toLong() && it.profile.wireName == tab.profile.wire
-        } }
-        tabs = retained + verified
+        // The Kit advances both versions on selection. It vouches for every live
+        // identity, but only supplies the selected origin. Keep that tab last.
+        val background = liveTabs.filterNot { it == binding }.map { tab ->
+            DriveLiveTab(tab.tabRef, TabProfileKind.entries.single { it.wire == tab.profile.wireName },
+                tab.tabVersion.toInt(), site = "")
+        }
+        tabs = background + verified
         if (previous != tabs) {
             observationEpoch++
             classified = null

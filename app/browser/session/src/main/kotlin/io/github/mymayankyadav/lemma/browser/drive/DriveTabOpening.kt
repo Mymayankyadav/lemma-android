@@ -3,6 +3,8 @@ package io.github.mymayankyadav.lemma.browser.drive
 import io.github.mymayankyadav.lemma.gateway.WireValues
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.StepOutcome
+import org.lemma.browser.agent.StepResult
 import org.lemma.browser.agent.tabs.DriveOpenSource
 import org.lemma.browser.agent.tabs.DriveTabBinding
 import org.lemma.browser.agent.tabs.DriveTabIdentity
@@ -20,8 +22,9 @@ internal object DriveTabOpening {
             require(it.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")))
         }
         val version = if (args.isNull("opener_version")) null else
-            WireValues.integer(args, "opener_version").also { require(it in 1..9007199254740991L) }
-        require(source != DriveOpenSource.STANDALONE || ref == null && version == null)
+            WireValues.integer(args, "opener_version").also { require(it in 1..Int.MAX_VALUE.toLong()) }
+        if (source == DriveOpenSource.STANDALONE) require(ref == null && version == null)
+        else require(ref != null && version != null)
         return Triple(source, ref, version)
     }
 
@@ -32,6 +35,31 @@ internal object DriveTabOpening {
         val (source, ref, version) = parse(opening, false)
         return steps.map { if (it is DriveStep.OpenTab) it.copy(sourceKind = requireNotNull(source),
             openerRef = ref, openerVersion = version) else it }
+    }
+
+    /**
+     * Gecko's prepare reports stale_tab for both a rejected opener and a changed active tab.
+     * Refine only the rejected opening with the same Kit registry on both sides of dispatch.
+     * No command is admitted or repeated here. A changed binding keeps the Kit's refusal.
+     */
+    fun distinguishOpener(
+        steps: List<DriveStep>, results: List<StepResult>, binding: DriveTabBinding?,
+        unchanged: () -> List<DriveTabBinding>?,
+    ): List<StepResult> {
+        val row = results.lastOrNull() ?: return results
+        val open = steps.getOrNull(results.lastIndex) as? DriveStep.OpenTab ?: return results
+        if (row.kind != open.kind || row.outcome != StepOutcome.BLOCKED || row.code != "stale_tab" ||
+            open.sourceKind == DriveOpenSource.STANDALONE || binding == null || results.any { it.page != binding }) return results
+        val live = unchanged() ?: return results
+        if (live.singleOrNull { it.tabRef == binding.tabRef } != binding ||
+            live.distinctBy { it.tabRef }.size != live.size) return results
+        val opener = live.singleOrNull { it.tabRef == open.openerRef }
+        val code = when {
+            opener == null -> "missing_opener"
+            opener.tabVersion != open.openerVersion -> "stale_opener"
+            else -> return results
+        }
+        return results.dropLast(1) + row.copy(code = code)
     }
 
     fun native(args: JSONObject, profile: DriveTabProfile, live: List<DriveTabIdentity>,

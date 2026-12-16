@@ -151,6 +151,7 @@ internal class DriveTaskController private constructor(
     }
 
     private fun enabled() = reported && !closed && channel.enabled()
+    fun tabProfilesAvailable() = !closed && !reporting && channel.tabProfilesAvailable()
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
 

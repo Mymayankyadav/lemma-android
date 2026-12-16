@@ -6,8 +6,10 @@ import java.util.UUID
 import java.util.concurrent.Executor
 import org.json.JSONArray
 import org.json.JSONObject
+import org.lemma.browser.agent.tabs.DriveOpenSource
 import org.lemma.browser.agent.tabs.DriveTabBinding
 import org.lemma.browser.agent.tabs.DriveTabProfile
+import org.lemma.browser.agent.tabs.DriveTabs
 import org.lemma.browser.shell.companion.drive.*
 
 /** The two per-use prompts are exercised on the registered device runner. Here we control
@@ -237,6 +239,50 @@ object A38CaseReleaseTest {
         })
         host.send(task, "Yes", emptyList(), answerTo)
         check(answers == 1)
+
+        // Use the Kit's registry. Selecting the child increments both versions;
+        // its opener stays live but is no longer the document we can act on.
+        val tabs = DriveTabs()
+        checkNotNull(tabs.open("t1", DriveOpenSource.STANDALONE, null, null))
+        check(tabs.select("t1") && tabs.binding() == replacement)
+        val fourth = nomination(4)
+        fourth.getJSONObject("case").put("ref", "case_child_123").put("revision", 1)
+        request.getJSONObject("binding").put("tab_version", replacement.tabVersion)
+        status.put("security", fourth)
+        host.refresh()
+        val beforeChild = handle()
+        check(host.presented(CASE_RELEASE, beforeChild.value) != null)
+        checkNotNull(tabs.open("t2", DriveOpenSource.LINK, replacement.tabRef, replacement.tabVersion))
+        fun observeSelection(ref: String, origin: String) {
+            check(tabs.select(ref))
+            val selected = checkNotNull(tabs.binding())
+            val live = listOf("t1", "t2").map { checkNotNull(tabs.identity(it)).binding }
+            binding.observe(selected, origin, live)
+            val displayed = checkNotNull(host.snapshot()).liveTabs
+            check(displayed.size == 2) { "Selecting a child must retain both live tab identities" }
+            val background = displayed.first()
+            val otherTab = live.single { it != selected }
+            check(background.ref == otherTab.tabRef && background.version.toLong() == otherTab.tabVersion &&
+                background.profile.wire == otherTab.profile.wireName)
+            check(background.site.isEmpty() && background.field == null && background.fileVersions.isEmpty())
+            host.grantSite(ParticipantRef("main_12345"), background) { check(it == DecisionOutcome.CHANGED) }
+            check(displayed.last().let { it.ref == ref && it.version.toLong() == selected.tabVersion &&
+                it.site == origin && it.field == "page" })
+            check(cases().isEmpty() && binding.current())
+            for (stale in listOf(old, next, third, beforeChild)) {
+                check(host.presented(CASE_RELEASE, stale.value) == null)
+                release(stale)
+                check(prompts == 2 && replies.last() == DecisionOutcome.CHANGED)
+            }
+        }
+        observeSelection("t2", "https://courses.example.org")
+        observeSelection("t1", site)
+        tabs.retire("t2")
+        val focused = checkNotNull(tabs.binding())
+        binding.observe(focused, site, listOf(focused))
+        check(host.snapshot()!!.liveTabs.single().ref == "t1" && cases().isEmpty())
+        binding.observe(focused, site, listOf(replacement))
+        check(host.snapshot()!!.liveTabs.isEmpty())
         binding.retire()
         release(next)
         check(prompts == 2)

@@ -41,6 +41,7 @@ internal class DriveDeviceChannel(
         gateway.current(connection) && core.current(identity.first, identity.second) != null
 
     fun enabled(): Boolean = capabilities.allowsTask() && current()
+    fun tabProfilesAvailable(): Boolean = capabilities.allowsTabProfiles() && current()
 
     override fun invoke(op: String, task: String?, args: JSONObject): Any? {
         check(enabled() && (op == "create") == (task == null))

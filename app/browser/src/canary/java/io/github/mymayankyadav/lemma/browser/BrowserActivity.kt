@@ -912,6 +912,9 @@ class BrowserActivity : Activity() {
         val colors = V12DriveColors.forLook(v12Look, night)
         val setup = binding.setup
         val task = driveController?.binding(setup, binding.permit.session())
+        val privateTabs = driveController?.takeIf {
+            task == null && setup.mode() == Mode.DRIVE && it.tabProfilesAvailable()
+        }
         val seat = GeckoKitSeat(this, runtime.runtime, runtime.pageMap, address, colors, policy.engine,
             { site, action -> policies.get()?.inputs(site, action) }, { target -> policies.get()?.classify(target) },
             runtime.driveGuard, policy.audit, { SessionPage.origin(it) == origin }, { false }, { _, _ -> },
@@ -922,7 +925,7 @@ class BrowserActivity : Activity() {
                 }
             }, onOwnerOpen = if (setup.mode() == Mode.DRIVE && policy.siteAccess != null) {
                 { offer -> showOwnerLink(runtime, offer) }
-            } else null, driveTask = task,
+            } else null, driveTask = task, privateProfiles = privateTabs?.let { it::tabProfilesAvailable },
             personalHandoff = if (task != null && personalTabs != null) {
                 { _, session, location -> receivePersonalTab(session, location) }
             } else null,
