@@ -1,5 +1,5 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index 717be2a..777873e 100644
+index 717be2af..777873e0 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
 @@ -42,6 +42,8 @@ import kotlin.math.abs
@@ -193,7 +193,7 @@ index 717be2a..777873e 100644
          stagedRequest = null
          requestTransports.keys.toList().forEach { lease -> runCatching { lease.cancel() } }
 diff --git a/agent/PageMapper.kt b/agent/PageMapper.kt
-index e35f98c..d516a4f 100644
+index e35f98c8..d516a4ff 100644
 --- a/agent/PageMapper.kt
 +++ b/agent/PageMapper.kt
 @@ -296,6 +296,14 @@ class PageMapper(
@@ -212,7 +212,7 @@ index e35f98c..d516a4f 100644
          val active = port ?: return CompletableFuture.completedFuture(null)
          val coordinates = JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom))
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 4eb8208..6cd8140 100644
+index 4eb8208a..6cd81406 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -76,7 +76,7 @@ class GeckoDriveSeat(
@@ -245,7 +245,7 @@ index 4eb8208..6cd8140 100644
      private var started = false
      private var expiry: AutoCloseable? = null
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index 25a4c98..f7738ed 100644
+index 25a4c98d..f7738edb 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 @@ -99,7 +99,8 @@ function decideDrive(details, url, policy) {
@@ -350,7 +350,7 @@ index 25a4c98..f7738ed 100644
  
    function connect() {
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index ac9a20a..1e883c0 100644
+index ac9a20a5..1e883c01 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 @@ -14,6 +14,7 @@ import org.lemma.browser.agent.OwnedWriteFence
@@ -463,7 +463,7 @@ index ac9a20a..1e883c0 100644
                      GeckoResult.fromValue(if (raw.string("method") == "GET" && raw.string("source") == "tab" &&
                          driveScope?.safeRead?.invoke(raw.string("initiator"), raw.string("destination")) == true)
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 3fee166..cdee736 100644
+index 3fee1660..cdee7365 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 @@ -57,6 +57,16 @@ class DrivePolicy(
@@ -484,7 +484,7 @@ index 3fee166..cdee736 100644
          when {
              !siteAccessEnabled() || action == null -> true
 diff --git a/guard-extension/pagemap/lemma-page-map/bridge.js b/guard-extension/pagemap/lemma-page-map/bridge.js
-index 7638e60..be762f5 100644
+index 7638e601..be762f57 100644
 --- a/guard-extension/pagemap/lemma-page-map/bridge.js
 +++ b/guard-extension/pagemap/lemma-page-map/bridge.js
 @@ -187,6 +187,7 @@ function connectLemmaPage() {
@@ -496,7 +496,7 @@ index 7638e60..be762f5 100644
        else if (operation === 'capture-begin') data = options.requestCrop === true ? await beginRequestCrop(options.crop) :
          await lemmaPageCapture.begin(options.crop, options.readSnapshot);
 diff --git a/guard-extension/pagemap/lemma-page-map/owned-request.js b/guard-extension/pagemap/lemma-page-map/owned-request.js
-index 8b10d8c..2717332 100644
+index 8b10d8ca..27173329 100644
 --- a/guard-extension/pagemap/lemma-page-map/owned-request.js
 +++ b/guard-extension/pagemap/lemma-page-map/owned-request.js
 @@ -274,6 +274,9 @@ function installOwnedRequestHold(api) {
