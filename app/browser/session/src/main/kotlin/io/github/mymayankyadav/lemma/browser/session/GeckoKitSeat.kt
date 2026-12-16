@@ -62,6 +62,8 @@ class GeckoKitSeat(
     expectedScriptWrite: (StepContext) -> RequestEndpoint? = { null },
     onOwnerOpen: ((GeckoDriveBrowser.OwnerOpen) -> Unit)? = null,
     override val driveTask: DriveTaskBinding? = null,
+    personalHandoff: ((String, GeckoSession, URI?) -> Unit)? = null,
+    verifyPersonalScreenLock: ((String, () -> Unit) -> Unit)? = null,
 ) : AutoCloseable, GeckoKitCommands.Seat {
     private val fence = CommandRuleFence()
     private val actReceipt = AtomicReference<BrowserActReceipt?>()
@@ -105,6 +107,16 @@ class GeckoKitSeat(
         }
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
             policy = installedPolicy, taskTabsEnabled = driveTask != null,
+            personalHandoff = personalHandoff.takeIf { driveTask != null },
+            verifyPersonalScreenLock = driveTask?.let { task ->
+                verifyPersonalScreenLock?.let { verify ->
+                    { site, grant ->
+                        if (!closed && task.current()) verify(site) {
+                            if (!closed && task.current()) grant()
+                        }
+                    }
+                }
+            },
             guard = guard, audit = DriveAudit { event ->
                 val performedAt = System.currentTimeMillis()
                 audit.record(event)
@@ -184,6 +196,9 @@ class GeckoKitSeat(
     }
 
     val view get() = seat.view
+
+    internal fun showModeSwitch() = seat.showModeSwitch()
+    internal fun showTaskGroup() = seat.showTaskGroup()
 
     fun showSetup(request: DriveSetupRequest, configure: (DriveSetupSelection) -> Boolean) =
         seat.showSetup(request, configure)

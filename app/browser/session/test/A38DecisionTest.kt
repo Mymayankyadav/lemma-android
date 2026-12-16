@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.drive
 
 import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
+import io.github.mymayankyadav.lemma.browser.securefill.PersonalReadCompletion
 import io.github.mymayankyadav.lemma.gateway.keys.DriveDeviceSigner
 import java.time.Instant
 import java.util.UUID
@@ -72,6 +73,40 @@ object A38DecisionTest {
         check(runCatching {
             DriveOwnerApproval.statement(grant, "confirm", device, enrollment, "key", id, card.expiresAt.toEpochMilli())
         }.isFailure)
+        personalReadRequiresForeground()
         println("A38_DECISION_PASS")
+    }
+
+    private fun personalReadRequiresForeground() {
+        var visible = false
+        var taskCurrent = true
+        var grants = 0
+        val completion = PersonalReadCompletion { visible }
+        fun verified() = completion.verified({ taskCurrent }) {
+            grants++
+            completion.onFocus() // Re-entering the foreground callback cannot repeat a grant.
+        }
+        verified()
+        check(grants == 0)
+        taskCurrent = false
+        visible = true
+        completion.onFocus()
+        check(grants == 0)
+        taskCurrent = true
+        completion.onFocus()
+        check(grants == 0)
+        visible = false
+        verified()
+        completion.cancel()
+        visible = true
+        completion.onFocus()
+        check(grants == 0)
+        visible = false
+        verified()
+        visible = true
+        repeat(2) { completion.onFocus() }
+        check(grants == 1)
+        verified()
+        check(grants == 2)
     }
 }

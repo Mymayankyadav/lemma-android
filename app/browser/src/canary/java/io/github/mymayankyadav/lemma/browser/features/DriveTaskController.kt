@@ -14,6 +14,7 @@ import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.drive.*
 import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
+import io.github.mymayankyadav.lemma.browser.securefill.PersonalReadCompletion
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
@@ -42,6 +43,7 @@ internal class DriveTaskController private constructor(
     @Volatile private var closed = false
     @Volatile private var present = false
     private var reported = false
+    private val verifiedRead = PersonalReadCompletion(::available)
     private var reporting = false
     private var lastPoll = 0L
     private var chosen: Pair<Setup, DriveTaskRef>? = null
@@ -118,6 +120,7 @@ internal class DriveTaskController private constructor(
     }
 
     fun pause() {
+        verifiedRead.cancel()
         handler.removeCallbacks(poll)
         present = false
         approval.cancel()
@@ -129,12 +132,14 @@ internal class DriveTaskController private constructor(
             present = pane.foregroundForPicker() && (activity.hasWindowFocus() || approval.promptShowing)
             if (reported && !reporting && !channel.enabled()) {
                 reported = false
+                verifiedRead.cancel()
                 approval.cancel()
                 changed(null)
                 if (seat()?.driveTask != null) pane.stopSession()
                 remount()
             }
             if (reported && present && !reporting && channel.enabled() && activity.hasWindowFocus()) {
+                verifiedRead.onFocus()
                 seat()?.observeTaskTab()
                 if (SystemClock.elapsedRealtime() - lastPoll >= 3_000L) {
                     lastPoll = SystemClock.elapsedRealtime()
@@ -183,6 +188,18 @@ internal class DriveTaskController private constructor(
         if (option.first !== selection) return null
         check(available() && snapshot()?.task == option.second)
         return checkNotNull(host.session(session))
+    }
+
+    fun verifyPersonalRead(task: DriveTaskBinding, site: String, grant: () -> Unit) {
+        if (!available() || !task.current()) return
+        verifiedRead.cancel()
+        val deadline = SystemClock.elapsedRealtime() + 60_000
+        fun current() = !closed && channel.enabled() && task.current() && SystemClock.elapsedRealtime() < deadline
+        approval.verifyPersonalRead(site, ::current) {
+            // A credential dialog can finish before focus returns. Leave the Kit's one-shot
+            // tab, version and origin checks in charge of final grant delivery.
+            verifiedRead.verified(::current, grant)
+        }
     }
 
     private fun summary(card: OwnerOperationCard): String? {

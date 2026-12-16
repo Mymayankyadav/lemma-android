@@ -14,6 +14,25 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
 import org.json.JSONObject
 
+/** Keeps a single verified, local permission until the same foreground Owner can receive it. */
+internal class PersonalReadCompletion(private val visible: () -> Boolean) {
+    private var deliver: (() -> Unit)? = null
+
+    fun cancel() { deliver = null }
+
+    fun verified(current: () -> Boolean, grant: () -> Unit) {
+        deliver = { if (current()) grant() }
+        onFocus()
+    }
+
+    fun onFocus() {
+        val ready = deliver ?: return
+        if (!visible()) return
+        cancel()
+        ready()
+    }
+}
+
 /** Same enrolled A18 approval key as AndroidDriveApproval. Never falls back to the device transport key. */
 internal class DriveOwnerApproval(
     private val activity: Activity,
@@ -35,6 +54,47 @@ internal class DriveOwnerApproval(
         pending?.cancel(false)
         pending = null
         promptShowing = false
+    }
+
+    /** A local B52 challenge. This has no Core statement or transport signature. */
+    fun verifyPersonalRead(site: String, allowed: () -> Boolean, verified: () -> Unit) {
+        if (Build.VERSION.SDK_INT < 30 || pending != null || preparing || !allowed() || !activity.hasWindowFocus()) return
+        val start = epoch
+        val expires = System.currentTimeMillis() + 60_000
+        val challenge = ("a38.local-read\u0000" + site + "\u0000" + UUID.randomUUID()).toByteArray()
+        fun current() = start == epoch && allowed() && System.currentTimeMillis() < expires
+        preparing = true
+        worker.execute {
+            val registration = runCatching {
+                check(current())
+                val account = connection()
+                gateway.registerDriveApprovalKey(account, false, ::current).also {
+                    check(it.accountId() == account.phone().owner() && it.deviceId() == account.phone().device())
+                }
+            }.getOrNull()
+            main.execute begin@{
+                if (start != epoch) return@begin
+                preparing = false
+                if (registration == null || !current() || !activity.hasWindowFocus()) return@begin
+                val signed = runCatching {
+                    BrowserFillApprovalPrompt.sign(activity, registration, worker, challenge, expires,
+                        "Unlock to allow read", site, ::current) { visible ->
+                        if (start == epoch && visible) promptShowing = true
+                    }
+                }.getOrNull() ?: return@begin
+                pending = signed
+                signed.whenComplete { result, error ->
+                    main.execute finish@{
+                        if (pending !== signed || start != epoch) return@finish
+                        pending = null
+                        promptShowing = false
+                        if (error == null && result is ApprovalSigner.Signed && current() &&
+                            result.keyId() == registration.keyId() &&
+                            BrowserFillApprovalPrompt.verifies(registration, challenge, result.signatureDer())) verified()
+                    }
+                }
+            }
+        }
     }
 
     fun sign(card: OwnerOperationCard, action: String, allowed: () -> Boolean, done: (JSONObject?) -> Unit) {
