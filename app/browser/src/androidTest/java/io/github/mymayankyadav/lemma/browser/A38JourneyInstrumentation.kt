@@ -138,10 +138,12 @@ class A38JourneyInstrumentation : Instrumentation() {
     private fun asset(file: String) = context.assets.open("a38-journey/$file").bufferedReader().use { it.readText() }
 
     private fun install() {
-        decisions = DriveDecisions(worker, activity.mainExecutor, ::present,
+        val handler = android.os.Handler(Looper.getMainLooper())
+        val main = java.util.concurrent.Executor { handler.post(it) }
+        decisions = DriveDecisions(worker, main, ::present,
             { domain, ref -> host.presented(domain, ref) }, { host.recheck(it) }, ::authenticate,
             { envelope, current -> current() && peer.owner(envelope) }, { host.refresh() })
-        host = AndroidDriveTaskHost(peer, worker, activity.mainExecutor, { task, uri, access ->
+        host = AndroidDriveTaskHost(peer, worker, main, { task, uri, access ->
             check(task == peer.task && uri == picker && access == FileAccess.UPLOAD_ONLY)
             peer.file
         }, decisions, { error("Unexpected Inbox route") }, { snapshot ->
@@ -189,9 +191,9 @@ class A38JourneyInstrumentation : Instrumentation() {
             val bytes = signed?.signatureDer()?.takeIf {
                 signed.keyId() == registration.keyId() && registration.verifies(frame, it) && allowed()
             }
-            activity.window.decorView.post {
+            DriveOwnerApproval.afterPrompt(activity, end, { bytes != null && present() && allowed() }) { focused ->
                 showing = false
-                done(bytes?.takeIf { present() && allowed() })
+                done(bytes?.takeIf { focused && present() && allowed() })
             }
         }
     }

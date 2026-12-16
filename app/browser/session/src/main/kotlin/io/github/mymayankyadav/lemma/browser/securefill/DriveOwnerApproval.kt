@@ -130,7 +130,7 @@ internal class DriveOwnerApproval(
                     else JSONObject().put("statement_json", exact)
                         .put("signature_der_base64", Base64.getEncoder().encodeToString(signed.signatureDer()))
                 }
-                launch to accept
+                Triple(launch, accept, expires)
             }.getOrNull()
             main.execute begin@{
                 if (start != epoch) return@begin done(null)
@@ -141,12 +141,16 @@ internal class DriveOwnerApproval(
                 pending = result
                 result.whenComplete { signed, error ->
                     main.execute {
-                        if (pending === result) pending = null
-                        if (start == epoch) promptShowing = false
-                        done(runCatching {
-                            if (error == null && current() && activity.hasWindowFocus() && summary(card) == context)
-                                parts.second(signed) else null
-                        }.getOrNull())
+                        afterPrompt(activity, parts.third, {
+                            pending === result && error == null && signed is ApprovalSigner.Signed && current()
+                        }) { focused ->
+                            if (pending === result) pending = null
+                            if (start == epoch) promptShowing = false
+                            done(runCatching {
+                                if (focused && current() && activity.hasWindowFocus() && summary(card) == context)
+                                    parts.second(signed) else null
+                            }.getOrNull())
+                        }
                     }
                 }
             }
@@ -154,6 +158,28 @@ internal class DriveOwnerApproval(
     }
 
     companion object {
+        /** The credential callback may arrive before the app has focus again.
+         * Never start another prompt or extend the original signed deadline. */
+        fun afterPrompt(activity: Activity, expires: Long, live: () -> Boolean, deliver: (Boolean) -> Unit) {
+            val handler = android.os.Handler(activity.mainLooper)
+            awaitFocus({ !activity.isDestroyed && !activity.isFinishing &&
+                System.currentTimeMillis() < expires && live() }, activity::hasWindowFocus,
+                { handler.postDelayed(it, 20L) }, deliver)
+        }
+
+        internal fun awaitFocus(live: () -> Boolean, focused: () -> Boolean,
+                                schedule: (Runnable) -> Boolean, deliver: (Boolean) -> Unit) {
+            object : Runnable {
+                override fun run() {
+                    when {
+                        !live() -> deliver(false)
+                        focused() -> deliver(true)
+                        !schedule(this) -> deliver(false)
+                    }
+                }
+            }.run()
+        }
+
         fun statement(card: OwnerOperationCard, action: String, device: UUID, enrollment: UUID, key: String,
                       id: UUID, expires: Long): String {
             require(expires <= card.expiresAt.toEpochMilli() && (action == "grant_scope") == (card.scope != null))

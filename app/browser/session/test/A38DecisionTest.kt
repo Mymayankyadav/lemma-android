@@ -74,7 +74,24 @@ object A38DecisionTest {
             DriveOwnerApproval.statement(grant, "confirm", device, enrollment, "key", id, card.expiresAt.toEpochMilli())
         }.isFailure)
         personalReadRequiresForeground()
+        signatureNeedsFocus()
         println("A38_DECISION_PASS")
+    }
+
+    private fun signatureNeedsFocus() {
+        for (stillLive in listOf(true, false)) {
+            var active = true
+            var focused = false
+            var queued: Runnable? = null
+            val sent = mutableListOf<Boolean>()
+            DriveOwnerApproval.awaitFocus({ active }, { focused }, { queued = it; true }, sent::add)
+            check(sent.isEmpty())
+            active = stillLive
+            focused = true
+            checkNotNull(queued).run()
+            check(sent.single() == stillLive)
+        }
+        DriveOwnerApproval.awaitFocus({ true }, { false }, { false }) { check(!it) }
     }
 
     private fun personalReadRequiresForeground() {
