@@ -69,12 +69,17 @@ class GeckoKitCommands(
                 if (task != null) return completed(Outcome.refused("denied"))
                 original
             }
-            when (work.command().kind()) {
-                Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(work, seat, args)
+            // The gateway lease can outlive a linked generation. Keep the same
+            // command, claim and permit, but check both authorities on each use.
+            val guarded = if (task == null) work else Work(work.command(), work.claim(), work.permit()) {
+                work.active().asBoolean && task.current()
+            }
+            when (guarded.command().kind()) {
+                Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(guarded, seat, args)
                 Kind.TABS -> {
                     require(args.length() == 0)
-                    seat.listTabs(work).thenApply { tabs ->
-                        if (!work.active().asBoolean) Outcome.refused("owner_required")
+                    seat.listTabs(guarded).thenApply { tabs ->
+                        if (!guarded.active().asBoolean) Outcome.refused("owner_required")
                         else list("tabs", "tabs", tabs.map { it.id to it.title })
                     }
                 }
@@ -83,10 +88,10 @@ class GeckoKitCommands(
                     val count = WireValues.integer(args, "limit")
                     require(count in 1L..20)
                     if (!allowHistory()) completed(Outcome.refused("denied"))
-                    else history?.read(work, count.toInt()) ?: completed(Outcome.refused("unsupported"))
+                    else history?.read(guarded, count.toInt()) ?: completed(Outcome.refused("unsupported"))
                 }
-                Kind.SCREENSHOT -> screenshot(work, seat, args)
-                Kind.ACT -> run(work, seat, args)
+                Kind.SCREENSHOT -> screenshot(guarded, seat, args)
+                Kind.ACT -> run(guarded, seat, args)
                 else -> completed(Outcome.refused("unsupported"))
             }
         } catch (_: IllegalArgumentException) {
