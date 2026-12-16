@@ -1,0 +1,3 @@
+## Android main: the browser host's AndroidTest APK targets the app's SDK (AB74's existing fix)
+
+`app/browser/build.gradle` gets `testOptions { targetSdk = rootProject.ext.targetSdkVersion }`, and `app/browser/session/test/build-wiring.test.mjs` its one-case regression, both byte for byte from AB74 commit `6b97e164` (published in AB74-3). Without it the generated CanaryDebugAndroidTest manifest has `targetSdk 26` while `android/variables.gradle` declares 36, so the test APK runs under the old runtime-permission and dialog behaviour. No other AB74 path is included; this is a separate follow-up to the main host repair (#85).
