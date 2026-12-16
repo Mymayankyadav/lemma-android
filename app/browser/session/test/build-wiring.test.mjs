@@ -162,7 +162,7 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         }
         const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
         assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
-        assert.match(seat, /class GeckoDriveSeat\([\s\S]*?^    policy: DrivePolicy,$/m);
+        assert.match(seat, /class GeckoDriveSeat(?: @JvmOverloads constructor)?\([\s\S]*?^    policy: DrivePolicy,$/m);
         const chrome = readFileSync(join(checkout, 'approvals-ui/DriveChrome.kt'), 'utf8');
         assert.match(chrome, /button\("Stop", "Cancel payment handover and stop Drive", danger = true, press = stop\)/);
         assert.match(seat, /else resumeToDrive\(\)\s*\}, ::stopFromOwner, \{ id, choice -> runner\.decide/);
