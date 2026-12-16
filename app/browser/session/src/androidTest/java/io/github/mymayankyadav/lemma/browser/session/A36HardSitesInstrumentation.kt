@@ -83,7 +83,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
             OwnerLinkLoopback(activity.cacheDir, { destination ->
                 asset("index.html").replace("<script src=\"site.js\"></script>",
                     "<meta name=\"booking-origin\" content=\"$destination\"><script>" + asset("site.js") + "</script>")
-            }, asset("booking.html")).use(::walk)
+            }, asset("booking.html"), host = OwnerLinkHost.HARD_SITES).use(::walk)
             log.appendLine("A36_HARD_SITES_PASS")
             Activity.RESULT_OK
         } catch (failure: Throwable) {
@@ -171,6 +171,25 @@ class A36HardSitesInstrumentation : Instrumentation() {
                         log.appendLine("A36-DONE-$scene")
                     }
                     check(http.destinationRequests.get() > 0)
+                    scene = "semantics"
+                    act(step("go").put("url", "${http.source}?scene=$scene"))
+                    await("Gecko semantics page load") { loaded == "${http.source}?scene=$scene" }
+                    val mapped = waitForText("A36-READY-$scene", "page")
+                    mapped.requireText("h1", "Varnholt field trips")
+                    mapped.requireText("caption", "Harbour hours")
+                    mapped.requireText("td", "North pier")
+                    mapped.requireText("td", "Morning")
+                    mapped.requireText("caption", "Route overview")
+                    mapped.requireText("label", "Reservation code")
+                    mapped.requireText("label", "Route number")
+                    mapped.requireText("label", "Return trip")
+                    check(mapped.entries("targets").count { it.getString("kind") == "checkbox" } == 1)
+                    check(!contains(mapped, "FixturePlain721"))
+                    val masked = mapped.entries("targets").single {
+                        it.getString("kind") == "field" && it.optString("label") != "Route number"
+                    }
+                    check(!masked.has("value") && !mapped.toString().contains("FixtureMasked976"))
+                    log.appendLine("A36-SEMANTICS-PASS")
                 } finally {
                     ui { seat.close() }
                 }
@@ -187,7 +206,10 @@ class A36HardSitesInstrumentation : Instrumentation() {
         when (scene) {
             "div" -> click("Garden route")
             "shadow" -> click("Show timetable")
-            "booking" -> click("Choose North dock", child = true)
+            "booking" -> {
+                waitForText("Ferry timetable").requireText("h2", "Ferry timetable")
+                click("Choose North dock", child = true)
+            }
             "cookies" -> click("Reject optional cookies")
             "canvas" -> visual("tap") { step, box ->
                 step.put("x", box.centerX()).put("y", box.centerY()).put("count", 1)
@@ -266,8 +288,14 @@ class A36HardSitesInstrumentation : Instrumentation() {
         check(payload.has("page"))
     }
 
-    private fun snapshot() = execute(Kind.SNAPSHOT, JSONObject().put("scope", "viewport").put("from", 0))
+    private fun snapshot(scope: String = "viewport") = execute(Kind.SNAPSHOT, JSONObject().put("scope", scope).put("from", 0))
         .payload().getJSONObject("document")
+
+    private fun JSONObject.requireText(tag: String, value: String) {
+        check(entries("text").any { it.getString("t") == tag && it.getString("s") == value }) {
+            "Missing guarded <$tag> entry for $value"
+        }
+    }
 
     private fun contains(document: JSONObject, text: String) = document.entries("text").any { it.getString("s").contains(text) }
 
@@ -276,10 +304,10 @@ class A36HardSitesInstrumentation : Instrumentation() {
         return List(array.length()) { array.getJSONObject(it) }
     }
 
-    private fun waitForText(text: String): JSONObject {
+    private fun waitForText(text: String, scope: String = "viewport"): JSONObject {
         lateinit var document: JSONObject
         await(text) {
-            document = snapshot()
+            document = snapshot(scope)
             contains(document, text)
         }
         return document

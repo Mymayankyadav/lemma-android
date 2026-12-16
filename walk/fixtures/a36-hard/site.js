@@ -27,6 +27,18 @@ const task = {
     });
     main.append(frame);
   },
+  // This page is read after the nine effects. It never performs an action or sets a DONE marker.
+  semantics() {
+    main.innerHTML = `
+      <table><caption>Harbour hours</caption><tbody><tr><td><span>North pier</span></td><td>Morning</td></tr></tbody></table>
+      <figure><figcaption>Route overview</figcaption></figure>
+      <label for="route">Route number</label>
+      <input id="route" type="text" value="FixturePlain721">
+      <label>Return trip <input type="checkbox"></label>
+      <label for="booking">Reservation code</label>
+      <input id="booking" type="password" value="FixtureMasked976">
+    `;
+  },
   canvas() {
     const canvas = document.createElement('canvas');
     canvas.width = 360;

@@ -130,9 +130,15 @@ class GeckoKitCommands(
                 snapshot = null
                 return@thenApply Outcome.refused("stale_ref")
             }
-            val source = previous?.source ?: page.data
+            // MappedPage.data and its nested arrays are mutable. Retain a private copy of
+            // the published read so a subsequent seat update cannot change later slices.
+            val source = previous?.source ?: JSONObject(page.data.toString())
             val ref = previous?.publicRef ?: UUID.randomUUID().toString()
-            val projection = DriveProjection.v3(session.toString(), ref, source, from)
+            val projection = try {
+                DriveProjection.v3(session.toString(), ref, source, from)
+            } catch (_: DriveProjection.InvalidOffset) {
+                return@thenApply Outcome.refused("invalid_request")
+            }
             snapshot = Snapshot(session, ref, projection.kitRef,
                 previous?.targets.orEmpty() + projection.targets, source, scope)
             snapshotResult(projection).also {
