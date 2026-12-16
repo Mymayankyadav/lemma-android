@@ -4,12 +4,13 @@ import {randomUUID} from 'node:crypto';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
 
 export const runner = 'a38-journey';
 export const component = 'io.github.mymayankyadav.lemma.browser.test/' +
   'io.github.mymayankyadav.lemma.browser.A38JourneyInstrumentation';
 
-const order = ['DONE_create', 'LOCK_1', 'DONE_research', 'DONE_tabs', 'LOCK_2', 'DONE_worker',
+const order = ['FINGERPRINT_ENROLLED', 'DONE_create', 'LOCK_1', 'DONE_research', 'DONE_tabs', 'LOCK_2', 'DONE_worker',
   'LOCK_3', 'LOCK_4', 'LOCK_5', 'LOCK_6', 'LOCK_7', 'DONE_clarification', 'LOCK_8',
   'DONE_upload', 'DONE_recovery', 'DONE_draft', 'DONE_declaration', 'LOCK_9', 'DONE_personal',
   'DONE_end', 'JOURNEY_PASS'];
@@ -19,20 +20,21 @@ function records(raw) {
   assert(!/A38_JOURNEY_FAIL|INSTRUMENTATION_FAILED|INSTRUMENTATION_ABORTED|FAILURES!!!|skipp?ed|screen lock not enrolled/i.test(raw),
     'A38 needs a working enrolled screen lock and every native assertion');
   return raw.split(/\r?\n/).filter(line => /A38_|INSTRUMENTATION_CODE:/.test(line))
-    .map(line => line.replace(/^INSTRUMENTATION_STATUS: stream=(?=A38_(?:DONE|LOCK|PRIVATE_ACTIVE|FRESH_PROCESS)_)/, '')
+    .map(line => line.replace(/^INSTRUMENTATION_STATUS: stream=(?=A38_(?:FINGERPRINT|DONE|LOCK|PRIVATE_ACTIVE|FRESH_PROCESS)_)/, '')
       .replace(/^INSTRUMENTATION_RESULT: stream=(?=A38_(?:JOURNEY|FRESH|UNLINKED)_PASS)/, ''));
 }
 
 export function verifiedWalk(raw) {
   assert(!/Process crashed|shortMsg=|Process died/i.test(raw), 'Unexpected process death in A38');
-  assert.deepEqual(records(raw), [...order.map(id => 'A38_' + id), success],
-    'Expected each journey assertion and all nine independent key prompts in order');
-  return order.filter(id => id.startsWith('DONE_')).map(id => 'A38_' + id);
+  // Never echo untrusted instrumentation text, even when the first unexpected marker fails.
+  assert(isDeepStrictEqual(records(raw), [...order.map(id => 'A38_' + id), success]),
+    'Expected enrollment, each journey assertion and all nine independent key prompts in order');
+  return order.filter(id => id === 'FINGERPRINT_ENROLLED' || id.startsWith('DONE_')).map(id => 'A38_' + id);
 }
 
 export function verifiedUnlinked(raw) {
   assert(!/Process crashed|shortMsg=|Process died/i.test(raw), 'Unexpected process death during Private opening');
-  assert.deepEqual(records(raw), ['A38_UNLINKED_PASS', success],
+  assert(isDeepStrictEqual(records(raw), ['A38_UNLINKED_PASS', success]),
     'A38 needs an unlinked Private opening and a refused Personal override');
   return 'A38_UNLINKED_PASS';
 }
@@ -47,7 +49,7 @@ export function verifiedRestart(interrupted, fresh) {
   const result = records(fresh);
   const reset = /^A38_FRESH_PROCESS_([1-9]\d*)$/.exec(result[0]);
   assert(reset && reset[1] !== active[1], 'A38 inspection needs a different app process');
-  assert.deepEqual(result.slice(1), ['A38_FRESH_PASS', success], 'Private residue check failed');
+  assert(isDeepStrictEqual(result.slice(1), ['A38_FRESH_PASS', success]), 'Private residue check failed');
   return 'A38_FRESH_PASS';
 }
 
@@ -55,7 +57,7 @@ function verifyCatalogue(markers) {
   const read = file => JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
   const registration = read('./device-runners.json').filter(entry => entry.id === runner);
   assert.deepEqual(registration, [{id: runner, tasks: ['A38'], component, verifier: 'walk/a38-journey.mjs',
-    needs: ['screen-lock']}]);
+    needs: ['fingerprint']}]);
   const checks = read('./checks.json').checks.filter(entry => entry.id === runner);
   const screens = read('./screens.json').screens.filter(entry => entry.id === runner);
   assert.equal(checks.length, 1);
@@ -71,13 +73,14 @@ export function phaseArguments(name, token, testPin) {
 }
 
 export function run(directory, adb = 'adb') {
-  const {INSTRUMENT_OUTPUT: input, ANDROID_SERIAL: serial, DEVICE_MODE: mode} = process.env;
+  const {INSTRUMENT_OUTPUT: input, ANDROID_SERIAL: serial, DEVICE_MODE: mode,
+    LEMMA_SCREEN_LOCK_PIN: pin, ...childEnv} = process.env;
   assert(input && serial, 'A38 requires a device serial and raw INSTRUMENT_OUTPUT');
   const markers = verifiedWalk(readFileSync(input, 'utf8'));
   const token = randomUUID();
   function phase(name) {
     const call = spawnSync(adb, ['-s', serial, 'shell', 'am', 'instrument', '-w', '-r',
-      ...phaseArguments(name, token, process.env.LEMMA_TEST_PIN)], {timeout: 120_000, encoding: 'utf8'});
+      ...phaseArguments(name, token, pin)], {env: childEnv, timeout: 120_000, encoding: 'utf8'});
     assert(!call.error && call.status === 0, 'A38 could not launch ' + name);
     assert(!call.stdout.includes(token) && !call.stderr.includes(token), 'Transient fixture leaked');
     return call.stdout;

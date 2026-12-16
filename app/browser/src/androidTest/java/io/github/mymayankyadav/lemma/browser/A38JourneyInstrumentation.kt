@@ -4,14 +4,22 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.app.KeyguardManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.biometrics.BiometricManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -52,8 +60,7 @@ import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.WebRequestError
 import org.mozilla.geckoview.GeckoSession
 
-/** Invoked independently on phone and tablet. The external runner supplies authentication.
- * The app checks setup only. It never enters a credential or simulates approval. */
+/** Test APK only. Settings enrolls the CI emulator's fingerprint before A18 creates its key. */
 class A38JourneyInstrumentation : Instrumentation() {
     class JourneyActivity : Activity()
     private val owner = UUID.randomUUID()
@@ -62,6 +69,7 @@ class A38JourneyInstrumentation : Instrumentation() {
     private val permit = Permit(Mode.DRIVE, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 1,
         Instant.now().plusSeconds(900))
     private val worker = Executors.newSingleThreadExecutor()
+    private val sensor = Executors.newSingleThreadExecutor()
     private lateinit var activity: JourneyActivity
     private lateinit var page: FrameLayout
     private lateinit var peer: A38JourneyPeer
@@ -71,7 +79,7 @@ class A38JourneyInstrumentation : Instrumentation() {
     private lateinit var commands: GeckoKitCommands
     private lateinit var thread: NativeDriveThread
     private lateinit var options: Bundle
-    private var screenLockArgument = false
+    private var setupPin: CharArray? = null
     private val sessions = mutableMapOf<String, GeckoSession>()
     private val loaded = mutableMapOf<String, GeckoSession>()
     private var returned: GeckoSession? = null
@@ -84,7 +92,7 @@ class A38JourneyInstrumentation : Instrumentation() {
     private var stage = "start"
 
     override fun onCreate(arguments: Bundle?) {
-        screenLockArgument = arguments?.getString("lemmaScreenLockPin")?.matches(Regex("[0-9]+")) == true
+        setupPin = arguments?.getString("lemmaScreenLockPin")?.takeIf { it.matches(Regex("[0-9]+")) }?.toCharArray()
         arguments?.remove("lemmaScreenLockPin")
         super.onCreate(arguments)
         options = arguments ?: Bundle()
@@ -95,15 +103,20 @@ class A38JourneyInstrumentation : Instrumentation() {
         val result = Bundle()
         val code = try {
             check(targetContext.packageName == "io.github.mymayankyadav.lemma.browser.test")
-            check(screenLockArgument && Build.VERSION.SDK_INT >= 30 &&
+            check(setupPin != null && Build.VERSION.SDK_INT >= 30 &&
                 targetContext.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true) {
                 "screen lock not enrolled"
             }
             activity = startActivitySync(Intent(targetContext, JourneyActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as JourneyActivity
             await("window focus") { ui { activity.hasWindowFocus() } }
-            page = ui { FrameLayout(activity).also { activity.setContentView(it) } }
             val phase = options.getString("phase") ?: "walk"
+            try {
+                fingerprintSetup(phase, checkNotNull(setupPin))
+            } finally {
+                clearSetupPin()
+            }
+            page = ui { FrameLayout(activity).also { activity.setContentView(it) } }
             if (phase == "inspect") {
                 inspect(checkNotNull(options.getString("token")))
                 result.putString(REPORT_KEY_STREAMRESULT, "A38_FRESH_PASS\n")
@@ -132,6 +145,8 @@ class A38JourneyInstrumentation : Instrumentation() {
             result.putString(REPORT_KEY_STREAMRESULT, "A38_JOURNEY_FAIL $label\n")
             Activity.RESULT_CANCELED
         } finally {
+            clearSetupPin()
+            sensor.shutdownNow()
             if (::activity.isInitialized) ui {
                 if (::decisions.isInitialized) decisions.close()
                 if (::host.isInitialized) host.close()
@@ -141,6 +156,92 @@ class A38JourneyInstrumentation : Instrumentation() {
             worker.shutdown()
         }
         finish(code, result)
+    }
+
+    private fun clearSetupPin() {
+        setupPin?.fill('\u0000')
+        setupPin = null
+    }
+
+    private fun visibleNodes(root: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
+        if (root.isVisibleToUser) yield(root)
+        for (i in 0 until root.childCount) root.getChild(i)?.let { yieldAll(visibleNodes(it)) }
+    }
+
+    // Never send a credential to the app, the keyguard or a biometric prompt. Only the
+    // emulator's Settings confirmation field may receive the one supplied test value.
+    private fun confirmSetup(window: Int, pin: CharArray) {
+        fun key(code: Int) {
+            val root = checkNotNull(uiAutomation.rootInActiveWindow)
+            check(root.packageName?.toString() == SETTINGS && root.windowId == window &&
+                visibleNodes(root).any { it.isPassword && it.isEditable && it.isFocused })
+            val down = SystemClock.uptimeMillis()
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                val event = KeyEvent(down, SystemClock.uptimeMillis(), action, code, 0, 0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+                check(uiAutomation.injectInputEvent(event, true))
+            }
+        }
+        pin.forEach { key(KeyEvent.KEYCODE_0 + it.digitToInt()) }
+        pin.fill('\u0000')
+        key(KeyEvent.KEYCODE_ENTER)
+    }
+
+    private fun fingerprintSetup(phase: String, pin: CharArray) {
+        stage = "emulator fingerprint"
+        check(Build.HARDWARE in setOf("ranchu", "goldfish") &&
+            targetContext.packageManager.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT))
+        val manager = checkNotNull(targetContext.getSystemService(BiometricManager::class.java))
+        val strong = BiometricManager.Authenticators.BIOMETRIC_STRONG
+        fun enrolled() = manager.canAuthenticate(strong) == BiometricManager.BIOMETRIC_SUCCESS
+        if (phase != "walk") {
+            check(enrolled())
+            return
+        }
+        check(manager.canAuthenticate(strong) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED)
+        ui {
+            activity.startActivity(Intent(Settings.ACTION_BIOMETRIC_ENROLL).setPackage(SETTINGS)
+                .putExtra(Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, strong))
+        }
+        var confirmed = false
+        var touches = 0
+        var next = 0L
+        await("Settings fingerprint enrollment", lock = true) {
+            if (touches > 0 && enrolled() && ui { activity.hasWindowFocus() }) return@await true
+            val now = SystemClock.elapsedRealtime()
+            if (now < next) return@await false
+            val root = uiAutomation.rootInActiveWindow ?: return@await false
+            if (root.packageName?.toString() != SETTINGS) return@await false
+            val nodes = visibleNodes(root).toList()
+            val labels = nodes.filterNot { it.isPassword }.mapNotNull { it.text?.toString()?.lowercase() }
+            val field = nodes.singleOrNull { it.isEditable && it.isPassword }
+            if (field != null) {
+                if (!confirmed && field.isFocused && labels.any { "pin" in it && ("confirm" in it || "enter" in it) }) {
+                    confirmed = true
+                    confirmSetup(root.windowId, pin)
+                }
+                return@await false
+            }
+            if (labels.none { "fingerprint" in it || "sensor" in it }) return@await false
+            val finished = touches > 0 && enrolled()
+            val actions = if (finished) setOf("done", "finish") else setOf("more", "see more", "i agree", "next", "start")
+            val button = nodes.firstOrNull { it.isEnabled && it.isClickable && it.text?.toString()?.lowercase() in actions }
+            if (button != null) {
+                check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            } else if (!finished && labels.any { "sensor" in it || "touch" in it || "lift" in it }) {
+                touch()
+                touches++
+            }
+            next = now + 800
+            false
+        }
+        check(enrolled() && activity.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true)
+        status("A38_FINGERPRINT_ENROLLED")
+    }
+
+    private fun touch() {
+        // The host watcher sends the console command. This signal confers no approval.
+        Log.i("LemmaFingerTouch", "touch 1")
     }
 
     private fun asset(file: String) = context.assets.open("a38-journey/$file").bufferedReader().use { it.readText() }
@@ -192,7 +293,25 @@ class A38JourneyInstrumentation : Instrumentation() {
             { allowed() && present() }, { visible ->
                 if (visible) {
                     showing = true
-                    status("A38_LOCK_" + ++challenge)
+                    val number = ++challenge
+                    sensor.execute {
+                        while (showing && number == challenge && System.currentTimeMillis() < end &&
+                            !Thread.currentThread().isInterrupted) {
+                            val root = uiAutomation.rootInActiveWindow
+                            if (root?.packageName?.toString() == "com.android.systemui" &&
+                                visibleNodes(root).any { it.text?.toString() == label }) {
+                                ui {
+                                    if (showing && number == challenge && present() && allowed() &&
+                                        System.currentTimeMillis() < end) {
+                                        touch()
+                                        status("A38_LOCK_$number")
+                                    }
+                                }
+                                break
+                            }
+                            SystemClock.sleep(150)
+                        }
+                    }
                 }
             }).whenComplete { result, _ ->
             val signed = result as? ApprovalSigner.Signed
@@ -697,6 +816,7 @@ class A38JourneyInstrumentation : Instrumentation() {
     private fun done(scene: String) = status("A38_DONE_$scene")
 
     companion object {
+        private const val SETTINGS = "com.android.settings"
         private const val COUNTS = "Assignments 1 · Submissions 0 · Fees 0"
     }
 }
