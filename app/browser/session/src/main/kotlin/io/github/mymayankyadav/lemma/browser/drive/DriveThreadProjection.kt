@@ -133,7 +133,8 @@ internal class DriveThreadProjection(
             target.frame == binding.opt("frame") && target.recipient == binding.opt("recipient") &&
             target.file.ref == binding.opt("file_ref") && target.file.version == binding.getInt("file_version") &&
             target.file.name == row.opt("file") && target.file.size == row.getLong("size") &&
-            target.tab == live.lastOrNull()
+            target.artifact.sha256 == row.opt("sha256") && target.artifact.mime == row.opt("mime") &&
+            target.expiresAt == row.ends() && target.tab == live.lastOrNull()
     }
 
     private fun decision(row: JSONObject) {

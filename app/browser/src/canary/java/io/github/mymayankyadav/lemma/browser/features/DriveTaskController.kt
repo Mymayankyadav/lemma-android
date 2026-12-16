@@ -245,17 +245,20 @@ internal class DriveTaskController private constructor(
         if (!pane.visibleAndUnlocked()) return
         val link = DriveInboxActivity.take() ?: return
         val request = link.resolve(snapshot(), Instant.now())
-        if (request == null) unavailable() else openCard(request.ref)
+        if (request == null) unavailable() else openCard(request.ref, request)
     }
 
     private fun unavailable() {
         Toast.makeText(activity, "This request is no longer open.", Toast.LENGTH_SHORT).show()
     }
 
-    private fun openCard(ref: DecisionRef) {
+    private fun openCard(ref: DecisionRef) = openCard(ref, null)
+
+    private fun openCard(ref: DecisionRef, linked: DecisionRequest?) {
         val view = snapshot() ?: return unavailable()
         val request = view.events.filterIsInstance<DriveTaskEvent.Decision>().singleOrNull {
-            it.request.ref == ref && host.presented("drive-decision-v1", ref.value)?.digest == it.request.digest
+            it.request.ref == ref && (linked == null || linked == it.request) &&
+                host.presented("drive-decision-v1", ref.value)?.digest == it.request.digest
         }?.request ?: return unavailable()
         val area = surface(view) ?: return
         area.addView(ScrollView(activity).apply {

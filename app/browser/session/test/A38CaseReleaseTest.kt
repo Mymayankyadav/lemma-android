@@ -110,6 +110,13 @@ object A38CaseReleaseTest {
         finish()
         val late = finish
         check(sent == listOf(1) && replies.last() == DecisionOutcome.ACCEPTED)
+        val signedPreview = checkNotNull(host.presented(CASE_RELEASE, old.value))
+        detail.put("state", "released")
+        check(!host.recheck(signedPreview))
+        check(host.presented(CASE_RELEASE, old.value) == null)
+        detail.put("state", "preview")
+        host.refresh()
+        check(cases().isEmpty())
         detail.put("state", "released")
         host.refresh()
         check(cases().isEmpty())

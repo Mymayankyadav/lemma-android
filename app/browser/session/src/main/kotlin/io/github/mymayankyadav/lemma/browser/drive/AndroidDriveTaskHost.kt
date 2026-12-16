@@ -216,8 +216,24 @@ internal class AndroidDriveTaskHost(
         fun native() = active?.let { session -> currentTabs().lastOrNull()?.let { nativeCurrent(session, it) } == true }
             ?: (card.domain == "drive-participant-v1" && card.scope == null)
         if (!native() || base != presented(card.domain, card.displayedRef) || !scopeLive(card)) return false
+        val displayed = state ?: return false
         val status = channel.invoke("status", task.value, JSONObject()) as JSONObject
-        val fresh = project(task, status, emptyList())
+        val fresh = synchronized(this) {
+            if (state !== displayed) return false
+            val checked = try { project(task, status, emptyList()) } catch (_: Exception) {
+                state = null
+                return false
+            }
+            // An authenticated pre-signing read can observe a revision before the
+            // next poll. Retire the old handle now. Only a full refresh may render
+            // the new preview with its corresponding feed and tabs.
+            if (checked.progress != caseProgress) {
+                caseProgress = checked.progress
+                state = null
+                return false
+            }
+            checked
+        }
         if (card.domain == "drive-decision-v1" || card.domain == APPOINTMENT || card.domain == CASE_RELEASE) {
             val target = classified
             if (target != null && !targetLive(target)) return false
