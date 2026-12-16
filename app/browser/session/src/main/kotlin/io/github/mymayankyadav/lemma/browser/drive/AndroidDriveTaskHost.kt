@@ -247,6 +247,10 @@ internal class AndroidDriveTaskHost(
         return tabs.map { it.copy(fileVersions = versions) }
     }
 
+    private fun securityAction(event: DriveTaskEvent) =
+        event is DriveTaskEvent.SecurityCase || event is DriveTaskEvent.SecurityStatus ||
+            event is DriveTaskEvent.Question && event.clarification
+
     /** Consume a verified status before any later RPC or projection can fail.
      * Keep the live task and tab identities, but retire stale actions now. Only
      * a full refresh publishes the new preview alongside its matching feed. */
@@ -259,10 +263,7 @@ internal class AndroidDriveTaskHost(
         if (projection.progress != caseProgress) {
             caseProgress = projection.progress
             state = state?.let { old ->
-                val events = old.snapshot.events.filterNot {
-                    it is DriveTaskEvent.SecurityCase || it is DriveTaskEvent.SecurityStatus ||
-                        it is DriveTaskEvent.Question && it.clarification
-                }
+                val events = old.snapshot.events.filterNot(::securityAction)
                 old.copy(snapshot = old.snapshot.copy(events = events), cards = emptyList(),
                     securityParticipant = null, progress = caseProgress)
             }
@@ -462,7 +463,7 @@ internal class AndroidDriveTaskHost(
         val withdrawn = withdrawCarriers(prior.map { it.ref }.toSet())
         state = state?.let { old ->
             val snapshot = old.snapshot.copy(liveTabs = emptyList(), events = old.snapshot.events.filterNot {
-                it.transient || it.scope.sequence in withdrawn
+                it.transient || it.scope.sequence in withdrawn || securityAction(it) || it is DriveTaskEvent.Decision
             })
             old.copy(snapshot = snapshot, cards = emptyList(), securityParticipant = null)
         }
@@ -502,10 +503,10 @@ internal class AndroidDriveTaskHost(
             // Invalidate the published cards synchronously, before a poll can complete on the worker.
             state = state?.let { old ->
                 val snapshot = old.snapshot.copy(liveTabs = currentTabs(), events = old.snapshot.events.filter { event ->
-                    event.scope.sequence !in withdrawn &&
+                    event.scope.sequence !in withdrawn && !securityAction(event) && event !is DriveTaskEvent.Decision &&
                         (!event.transient || tabs.any { it.ref == event.scope.tabRef && it.profile == event.scope.profile })
                 })
-                old.copy(snapshot = snapshot, cards = emptyList())
+                old.copy(snapshot = snapshot, cards = emptyList(), securityParticipant = null)
             }
             main.execute { changed(snapshot()) }
         }

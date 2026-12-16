@@ -47,47 +47,61 @@ internal class DriveThreadProjection(
      * actionable preview of revision 2, with a digest distinct from the question. */
     data class CaseProgress(
         val task: DriveTaskRef, val generation: Int, val epoch: Int, val appointment: String,
-        val ref: String, val revision: Int, val digest: String, val phase: Phase, val handle: CaseRef?,
+        val ref: String?, val revision: Int, val digest: String?, val phase: Phase, val handle: CaseRef?,
     ) {
-        enum class Phase { QUESTION, PREVIEW, RELEASED, RETIRED }
+        enum class Phase { INVITED, RESERVED, CONFIRMED, QUESTION, PREVIEW, RELEASED, RETIRED }
     }
 
     val progress: CaseProgress? = observeCase()
 
     private fun observeCase(): CaseProgress? {
         val old = previous
-        val row = status.optJSONObject("security")
-        val detail = row?.optJSONObject("case")
-        if (old != null) {
-            check(old.task == task && old.generation == generation)
-            if (row != null) {
-                check(row.getInt("revision") >= old.epoch)
-                if (row.getInt("revision") == old.epoch) check(row.getString("ref") == old.appointment)
-            }
-        }
-        if (row == null || detail == null) return old?.copy(phase = CaseProgress.Phase.RETIRED, handle = null)
-        check(row.getString("state") == "confirmed" && session != null)
+        if (old != null) check(old.task == task && old.generation == generation)
+        val row = status.optJSONObject("security") ?: return old?.copy(phase = CaseProgress.Phase.RETIRED, handle = null)
         val epoch = row.getInt("revision")
+        val appointment = row.getString("ref")
+        check(epoch > 0 && (old == null || epoch >= old.epoch))
+        if (row.has("epoch")) check(row.getInt("epoch") == epoch)
+        val prior = old?.takeIf { it.epoch == epoch }
+        if (prior != null) check(prior.appointment == appointment)
+        val detail = row.optJSONObject("case")
+        if (detail == null) {
+            // The phone can learn of the next nomination before it has a case.
+            // Record that epoch now, without creating any actionable handle.
+            val phase = when (row.getString("state")) {
+                "invited" -> CaseProgress.Phase.INVITED
+                "reserved" -> CaseProgress.Phase.RESERVED
+                "confirmed" -> CaseProgress.Phase.CONFIRMED
+                else -> CaseProgress.Phase.RETIRED
+            }
+            if (prior != null) {
+                if (phase == CaseProgress.Phase.RETIRED || phase == CaseProgress.Phase.CONFIRMED && prior.ref != null)
+                    return prior.copy(phase = CaseProgress.Phase.RETIRED, handle = null)
+                check(phase >= prior.phase)
+            }
+            return CaseProgress(task, generation, epoch, appointment, null, 0, null, phase, null)
+        }
+        check(row.getString("state") == "confirmed" && session != null)
         val ref = detail.getString("ref")
         val revision = detail.getInt("revision")
         val digest = detail.getString("digest")
-        check(epoch > 0 && revision in 1..2 && digest.matches(Regex("[0-9a-f]{64}")))
+        check(revision in 1..2 && digest.matches(Regex("[0-9a-f]{64}")))
         val phase = when (detail.getString("state")) {
             "clarification" -> CaseProgress.Phase.QUESTION.also { check(revision == 2) }
             "preview" -> CaseProgress.Phase.PREVIEW
             "released" -> CaseProgress.Phase.RELEASED
             else -> CaseProgress.Phase.RETIRED
         }
-        if (old != null && old.epoch == epoch) {
-            check(old.ref == ref && revision >= old.revision && old.phase != CaseProgress.Phase.RETIRED)
-            if (revision == old.revision) {
-                check(phase >= old.phase)
-                if (phase == old.phase || old.phase != CaseProgress.Phase.QUESTION) check(digest == old.digest)
-                if (phase == old.phase) return old
+        if (prior != null) {
+            check((prior.ref == null || prior.ref == ref) && revision >= prior.revision && prior.phase != CaseProgress.Phase.RETIRED)
+            if (revision == prior.revision) {
+                check(phase >= prior.phase)
+                if (phase == prior.phase || prior.phase != CaseProgress.Phase.QUESTION) check(digest == prior.digest)
+                if (phase == prior.phase) return prior
             }
         }
         val handle = if (phase == CaseProgress.Phase.PREVIEW) CaseRef(UUID.randomUUID().toString()) else null
-        return CaseProgress(task, generation, epoch, row.getString("ref"), ref, revision, digest, phase, handle)
+        return CaseProgress(task, generation, epoch, appointment, ref, revision, digest, phase, handle)
     }
 
     private fun card(row: JSONObject, domain: String, parent: String? = null): OwnerOperationCard =

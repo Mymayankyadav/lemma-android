@@ -88,7 +88,8 @@ object A38CaseReleaseTest {
                 sent.add(exact.getInt("revision"))
                 true
             }, { host.refresh() })
-        host = AndroidDriveTaskHost(channel, direct, direct, { _, _, _ -> null }, decisions, {}, {})
+        val published = mutableListOf<DriveTaskSnapshot?>()
+        host = AndroidDriveTaskHost(channel, direct, direct, { _, _, _ -> null }, decisions, {}, { published.add(it) })
         host.createTask(DriveTaskDraft("Study", "Save draft")) { check(it == task) }
         val binding = checkNotNull(host.session(session))
         binding.activate()
@@ -193,6 +194,49 @@ object A38CaseReleaseTest {
         status.put("security", appointment)
         host.refresh()
         check(cases().isEmpty())
+        // A new appointment can precede its first case. Even if its feed
+        // fails, a delayed preview from an earlier appointment is stale.
+        fun nomination(epoch: Int) = JSONObject(appointment.toString())
+            .put("ref", "nomination_$epoch").put("epoch", epoch).put("revision", epoch)
+        val reserved = nomination(3).put("state", "reserved").also { it.remove("case") }
+        failEvents = true
+        status.put("security", reserved)
+        host.refresh()
+        check(host.snapshot() == null)
+        failEvents = false
+        status.put("security", nomination(2))
+        host.refresh()
+        check(cases().isEmpty())
+        status.put("security", reserved)
+        host.refresh()
+        check(host.snapshot()!!.events.filterIsInstance<DriveTaskEvent.SecurityStatus>().single().appointment!!.waiting)
+        val current = nomination(3)
+        current.getJSONObject("case").put("ref", "case_new_123").put("revision", 1)
+        status.put("security", current)
+        host.refresh()
+        val third = handle()
+        check(third != old && third != next)
+        status.put("security", reserved)
+        host.refresh()
+        check(cases().isEmpty())
+        status.put("security", current)
+        host.refresh()
+        check(handle() == third)
+        release(next)
+        check(prompts == 2 && replies.last() == DecisionOutcome.CHANGED)
+        current.getJSONObject("case").put("state", "clarification").put("revision", 2)
+            .put("answer_to", answerTo).put("question", "Is this the intended destination?")
+        host.refresh()
+        check(host.snapshot()!!.events.any { it is DriveTaskEvent.Question && it.clarification })
+        val replacement = tab.copy(tabVersion = 2)
+        published.clear()
+        binding.observe(replacement, site, listOf(replacement))
+        check(published.size >= 2 && published.all { snapshot ->
+            snapshot?.events?.none { it is DriveTaskEvent.Question || it is DriveTaskEvent.SecurityStatus ||
+                it is DriveTaskEvent.SecurityCase } == true
+        })
+        host.send(task, "Yes", emptyList(), answerTo)
+        check(answers == 1)
         binding.retire()
         release(next)
         check(prompts == 2)
