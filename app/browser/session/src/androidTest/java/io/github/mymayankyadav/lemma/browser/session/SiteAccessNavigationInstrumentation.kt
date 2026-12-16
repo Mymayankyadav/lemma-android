@@ -47,6 +47,7 @@ internal object SiteAccessNavigationInstrumentation {
             val sourceGrant = ui.run { fixture.request(source.value) }
             press(ui, activity, "Approve with passkey", "The HTTPS source grant did not open a phone approval")
             check(sourceGrant.get(10, TimeUnit.SECONDS).getString("status") == "granted")
+            http.checkSourceHandshake()
             checkNavigation(activity, fixture, http, ui)
         }
     }
