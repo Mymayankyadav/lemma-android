@@ -33,6 +33,16 @@ internal class PersonalReadCompletion(private val visible: () -> Boolean) {
     }
 }
 
+/** The native prompt can outlive the signer callback while focus returns.
+ * This guard carries no signature and never extends the original deadline. */
+internal class SignedTaskPrompt(
+    private val card: OwnerOperationCard, private val expires: Long, private val current: () -> Boolean,
+) {
+    fun live(task: String, generation: Int, now: Long = System.currentTimeMillis()): Boolean =
+        task == card.task && generation == card.generation && now < expires &&
+            now < card.expiresAt.toEpochMilli() && current()
+}
+
 /** Same enrolled A18 approval key as AndroidDriveApproval. Never falls back to the device transport key. */
 internal class DriveOwnerApproval(
     private val activity: Activity,
@@ -45,14 +55,19 @@ internal class DriveOwnerApproval(
     private var pending: CompletableFuture<ApprovalSigner.Result>? = null
     @Volatile var promptShowing = false
         private set
+    private var signedPrompt: SignedTaskPrompt? = null
     @Volatile private var epoch = 0L
     private var preparing = false
+
+    fun authenticating(task: String, generation: Int): Boolean =
+        promptShowing && signedPrompt?.live(task, generation) == true
 
     fun cancel() {
         epoch++
         preparing = false
         pending?.cancel(false)
         pending = null
+        signedPrompt = null
         promptShowing = false
     }
 
@@ -120,7 +135,12 @@ internal class DriveOwnerApproval(
                 val launch = {
                     val title = if (action == "approve") "Unlock to send" else "Unlock to " + action.replace('_', ' ')
                     BrowserFillApprovalPrompt.sign(activity, registration, worker, frame, expires,
-                        title, context, ::current) { visible -> if (start == epoch && visible) promptShowing = true }
+                        title, context, ::current) { visible ->
+                        if (start == epoch && visible) {
+                            signedPrompt = SignedTaskPrompt(card, expires, ::current)
+                            promptShowing = true
+                        }
+                    }
                 }
                 val accept = { result: ApprovalSigner.Result? ->
                     val signed = result as? ApprovalSigner.Signed
@@ -137,7 +157,11 @@ internal class DriveOwnerApproval(
                 preparing = false
                 if (parts == null || !current() || !activity.hasWindowFocus() || context != summary(card))
                     return@begin done(null)
-                val result = runCatching { parts.first() }.getOrNull() ?: return@begin done(null)
+                val result = runCatching { parts.first() }.getOrNull() ?: run {
+                    signedPrompt = null
+                    promptShowing = false
+                    return@begin done(null)
+                }
                 pending = result
                 result.whenComplete { signed, error ->
                     main.execute {
@@ -145,7 +169,10 @@ internal class DriveOwnerApproval(
                             pending === result && error == null && signed is ApprovalSigner.Signed && current()
                         }) { focused ->
                             if (pending === result) pending = null
-                            if (start == epoch) promptShowing = false
+                            if (start == epoch) {
+                                signedPrompt = null
+                                promptShowing = false
+                            }
                             done(runCatching {
                                 if (focused && current() && activity.hasWindowFocus() && summary(card) == context)
                                     parts.second(signed) else null

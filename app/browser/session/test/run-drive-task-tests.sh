@@ -39,3 +39,4 @@ kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38DecisionTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38InboxRouteTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38FileExecutionTest
+bash "$here/run-a38-prompt-tests.sh" "$kit"

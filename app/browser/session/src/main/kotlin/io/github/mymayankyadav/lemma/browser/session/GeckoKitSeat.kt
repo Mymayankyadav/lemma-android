@@ -217,7 +217,8 @@ class GeckoKitSeat(
             driving = !closed && state.mode == DriveMode.DRIVING
             listener(state)
         }, resume, stop) {
-            InstalledRuleEvaluation.siteAccessAuthenticating(engine)
+            InstalledRuleEvaluation.siteAccessAuthenticating(engine) ||
+                (!closed && driveTask?.authenticating() == true)
         }
 
     internal fun pauseRetainingPage() {

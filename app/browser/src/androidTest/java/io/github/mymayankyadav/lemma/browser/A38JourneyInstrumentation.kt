@@ -26,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.drive.*
 import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
+import io.github.mymayankyadav.lemma.browser.securefill.SignedTaskPrompt
 import io.github.mymayankyadav.lemma.browser.session.*
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.*
 import io.github.mymayankyadav.lemma.gateway.keys.A38JourneyKeys
@@ -87,6 +88,7 @@ class A38JourneyInstrumentation : Instrumentation() {
     @Volatile private var mode = DriveMode.STOPPED
     @Volatile private var stopped = false
     @Volatile private var showing = false
+    private var signedPrompt: SignedTaskPrompt? = null
     @Volatile private var challenge = 0
     @Volatile private var personalGranted = false
     private var stage = "start"
@@ -281,18 +283,20 @@ class A38JourneyInstrumentation : Instrumentation() {
         check(card.caseHandle?.let { !exact.contains(it.value) } != false)
         val frame = DriveDeviceSigner.approvalFrame(card.domain, owner, phone, id, exact)
         prompt(frame, if (action == "approve") "Unlock to send" else "Unlock to " + action.replace('_', ' '),
-            end, allowed) { signature ->
+            end, allowed, card) { signature ->
             done(signature?.let { JSONObject().put("statement_json", exact)
                 .put("signature_der_base64", Base64.getEncoder().encodeToString(it)) })
         }
     }
 
-    private fun prompt(frame: ByteArray, label: String, end: Long, allowed: () -> Boolean, done: (ByteArray?) -> Unit) {
+    private fun prompt(frame: ByteArray, label: String, end: Long, allowed: () -> Boolean,
+                       card: OwnerOperationCard? = null, done: (ByteArray?) -> Unit) {
         val registration = peer.keys.approval
         BrowserFillApprovalPrompt.sign(activity, registration, worker, frame, end, label, "North Quay · PhD",
             { allowed() && present() }, { visible ->
                 if (visible) {
                     showing = true
+                    signedPrompt = card?.let { SignedTaskPrompt(it, end, allowed) }
                     val number = ++challenge
                     sensor.execute {
                         while (showing && number == challenge && System.currentTimeMillis() < end &&
@@ -319,6 +323,7 @@ class A38JourneyInstrumentation : Instrumentation() {
                 signed.keyId() == registration.keyId() && registration.verifies(frame, it) && allowed()
             }
             DriveOwnerApproval.afterPrompt(activity, end, { bytes != null && present() && allowed() }) { focused ->
+                signedPrompt = null
                 showing = false
                 done(bytes?.takeIf { focused && present() && allowed() })
             }
@@ -424,6 +429,9 @@ class A38JourneyInstrumentation : Instrumentation() {
         val policy = DrivePolicy(engine, checkNotNull(inputs(site, ActionClass.READ)).request)
         val runtime = ui { InstalledDriveRuntime.personalRuntime(activity) }
         val binding = if (unlinked) null else checkNotNull(host.session(permit.session()))
+        if (binding != null) binding.signedPrompt = {
+            present() && showing && signedPrompt?.live(binding.task, binding.generation) == true
+        }
         try {
             val guarded = ui {
                 InstalledDriveRuntime.openForFixture(activity, runtime, policy, NetworkAudit {}, ::present,

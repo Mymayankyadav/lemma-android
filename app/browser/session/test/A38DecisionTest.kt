@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser.drive
 
 import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
 import io.github.mymayankyadav.lemma.browser.securefill.PersonalReadCompletion
+import io.github.mymayankyadav.lemma.browser.securefill.SignedTaskPrompt
 import io.github.mymayankyadav.lemma.gateway.keys.DriveDeviceSigner
 import java.time.Instant
 import java.util.UUID
@@ -75,7 +76,47 @@ object A38DecisionTest {
         }.isFailure)
         personalReadRequiresForeground()
         signatureNeedsFocus()
+        signedPromptOwnsOnlyItsLiveWindow(card, first)
         println("A38_DECISION_PASS")
+    }
+
+    private fun signedPromptOwnsOnlyItsLiveWindow(card: OwnerOperationCard, start: Instant) {
+        var generationLive = true
+        var presented = card
+        var epoch = 1
+        var now = start.toEpochMilli()
+        val end = now + 10_000
+        val binding = DriveTaskBinding(card.task, card.generation, UUID.randomUUID(),
+            { generationLive }, { _, _, _ -> }, {})
+        check(!binding.authenticating())
+        val prompt = SignedTaskPrompt(card, end) { epoch == 1 && presented == card }
+        binding.signedPrompt = { prompt.live(binding.task, binding.generation, now) }
+        check(binding.authenticating())
+        check(!prompt.live("other_task", binding.generation, now))
+        check(!prompt.live(binding.task, binding.generation + 1, now))
+        check(!prompt.live(binding.task, binding.generation, end))
+        val short = card.copy(expiresAt = start.plusSeconds(1))
+        check(!SignedTaskPrompt(short, end) { true }.live(binding.task, binding.generation, now + 1_000))
+        generationLive = false
+        check(!binding.authenticating())
+        generationLive = true
+        presented = card.copy(digest = "b".repeat(64))
+        check(!binding.authenticating())
+        presented = card
+        var focused = false
+        var queued: Runnable? = null
+        var accepted = false
+        DriveOwnerApproval.awaitFocus(binding::authenticating, { focused }, { queued = it; true }) {
+            binding.signedPrompt = { false }
+            accepted = it
+        }
+        check(binding.authenticating() && !accepted)
+        focused = true
+        now++
+        checkNotNull(queued).run()
+        check(accepted && !binding.authenticating())
+        epoch++
+        check(!prompt.live(binding.task, binding.generation, now))
     }
 
     private fun signatureNeedsFocus() {

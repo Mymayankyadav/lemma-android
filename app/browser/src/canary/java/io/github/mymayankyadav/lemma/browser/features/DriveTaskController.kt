@@ -188,7 +188,12 @@ internal class DriveTaskController private constructor(
         chosen = null
         if (option.first !== selection) return null
         check(available() && snapshot()?.task == option.second)
-        return checkNotNull(host.session(session))
+        return checkNotNull(host.session(session)).also { binding ->
+            binding.signedPrompt = {
+                !closed && pane.foregroundForPicker() && seat()?.driveTask === binding &&
+                    approval.authenticating(binding.task, binding.generation)
+            }
+        }
     }
 
     fun verifyPersonalRead(task: DriveTaskBinding, site: String, grant: () -> Unit) {
