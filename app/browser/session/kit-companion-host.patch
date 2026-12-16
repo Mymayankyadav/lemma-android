@@ -195,10 +195,10 @@ index f64cac0c..4a78f63a 100644
 +    }
 +}
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index 733fefd3..6616deb2 100644
+index fff36762..26b36bea 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-@@ -336,6 +336,7 @@ class ManualTabView private constructor(
+@@ -339,6 +339,7 @@ class ManualTabView private constructor(
      )
  
      /** Register owner-supplied menu capabilities on the main thread. */

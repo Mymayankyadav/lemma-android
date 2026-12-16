@@ -10,6 +10,9 @@ android {
         minSdk 26
         testInstrumentationRunner 'io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation'
     }
+    testOptions {
+        targetSdk = rootProject.ext.targetSdkVersion
+    }
     flavorDimensions 'distribution'
     productFlavors {
         community { dimension 'distribution' }
