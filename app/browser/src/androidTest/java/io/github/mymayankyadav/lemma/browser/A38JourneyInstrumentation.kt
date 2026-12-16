@@ -228,10 +228,13 @@ class A38JourneyInstrumentation : Instrumentation() {
         val invitation = CompletableFuture<WorkerInvitation?>()
         val request = if (role == "main") null else host.workers().single()
         ui { host.requestInvitation(request) { invitation.complete(it) } }
-        peer.join(checkNotNull(invitation.get(20, TimeUnit.SECONDS)), role)
+        val issued = checkNotNull(invitation.get(20, TimeUnit.SECONDS))
+        drainPoll()
+        peer.join(issued, role)
         host.refresh()
         click("Unlock to add")
         await("$role confirmation", lock = true) { host.snapshot()?.participants?.any { it.name == role && it.live(Instant.now()) } == true }
+        drainPoll()
         if (role == "main") {
             peer.research()
             host.refresh()
@@ -476,7 +479,7 @@ class A38JourneyInstrumentation : Instrumentation() {
         ui { start { answer.complete(it) } }
         check(answer.get(60, TimeUnit.SECONDS) == DecisionOutcome.ACCEPTED)
         ui {}
-        worker.submit {}.get(20, TimeUnit.SECONDS)
+        drainPoll()
     }
 
     private fun preview() = host.snapshot()?.events?.filterIsInstance<DriveTaskEvent.SecurityCase>()?.singleOrNull()?.preview?.ref
@@ -499,7 +502,16 @@ class A38JourneyInstrumentation : Instrumentation() {
                     seat.currentTaskTab(permit.session(), tab.ref, profile.wire, tab.version, tab.site)
             }
         }
-        worker.submit {}.get(20, TimeUnit.SECONDS)
+        drainPoll()
+    }
+
+    // An invitation or tab report can enqueue its own refresh. Drain both
+    // before advancing the peer so its next change cannot race a prior poll.
+    private fun drainPoll() {
+        val finished = CompletableFuture<Unit>()
+        worker.execute { worker.execute { finished.complete(Unit) } }
+        finished.get(20, TimeUnit.SECONDS)
+        ui {}
     }
 
     private fun execute(kind: Kind, args: JSONObject): CompletableFuture<Outcome> {
@@ -552,6 +564,11 @@ class A38JourneyInstrumentation : Instrumentation() {
                 it.transient && it.text == token && it.scope.tabRef == tab.ref
             } == true
         }
+        ui {
+            page.addView(thread)
+            thread.render(checkNotNull(host.snapshot()))
+        }
+        await("Private event in the thread") { textShown(token) }
         check(ui { sessions.getValue(tab.ref).let { it.isOpen && it.settings.usePrivateMode } })
         status("A38_PRIVATE_ACTIVE_" + Process.myPid())
         // Test APK only. Deliberately do not give the activity a cleanup callback.
@@ -583,9 +600,13 @@ class A38JourneyInstrumentation : Instrumentation() {
                 }
             }
         }
+        check(targetContext.dataDir.isDirectory)
         for (root in listOf(targetContext.dataDir, targetContext.createDeviceProtectedStorageContext().dataDir)) {
-            if (root.exists()) root.walkTopDown().onFail { _, failure -> throw failure }
-                .filter { it.isFile && it.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()) }.forEach(::scan)
+            if (!root.exists()) continue
+            val base = root.canonicalFile.toPath()
+            base.toFile().walkTopDown().onFail { _, failure -> throw failure }
+                .onEnter { it.canonicalFile.toPath().startsWith(base) && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
+                .filter { it.isFile && it.canonicalFile.toPath().startsWith(base) }.forEach(::scan)
         }
         status("A38_FRESH_PROCESS_" + Process.myPid())
     }
