@@ -13,11 +13,14 @@ import java.security.MessageDigest
 import java.security.Principal
 import java.security.PrivateKey
 import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.security.auth.x500.X500Principal
 
@@ -46,6 +49,23 @@ internal class OwnerLinkLoopback(
         })
         start.serve("Public source", "Cross origin book", destination, fixture?.invoke(destination))
         catalogue.serve("Approved catalogue", "Back to source", source, secondOrigin)
+    }
+
+    /** Prove that this device can serve the same TLS leaf Gecko will see, without issuing an HTTP request. */
+    fun checkSourceHandshake() {
+        val anchors = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null)
+            setCertificateEntry("source", certificate.leaf)
+        }
+        val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(anchors) }
+        val client = SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }
+        val loopback = InetAddress.getByName("127.0.0.1")
+        (client.socketFactory.createSocket(loopback, source.port) as SSLSocket).use { socket ->
+            socket.soTimeout = 3_000
+            socket.startHandshake()
+            check(socket.session.peerCertificates.first() == certificate.leaf)
+        }
+        check(start.requests.get() == 0 && destinationRequests.get() == 0)
     }
 
     override fun close() {
@@ -96,33 +116,35 @@ internal class OwnerLinkLoopback(
     private class Certificate(host: OwnerLinkHost) : AutoCloseable {
         private val alias = "a20-https-${UUID.randomUUID()}"
         private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val leaf: X509Certificate
         val fingerprint: String
         val encodedLeaf: String
         val tls: SSLContext
 
         init {
-            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore")
+            // As in A26MediaLoopback, Conscrypt signs a pre-hashed TLS transcript with the device key.
+            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
             generator.initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
-                .setKeySize(2048).setCertificateSubject(X500Principal("CN=${host.hostname}"))
-                .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
-                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1, KeyProperties.SIGNATURE_PADDING_RSA_PSS).build())
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                .setCertificateSubject(X500Principal("CN=${host.hostname}"))
+                .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256).build())
             val key = generator.generateKeyPair().private
-            val certificate = store.getCertificate(alias) as X509Certificate
-            encodedLeaf = java.util.Base64.getEncoder().encodeToString(certificate.encoded)
-            fingerprint = MessageDigest.getInstance("SHA-256").digest(certificate.encoded).joinToString(":") {
+            leaf = store.getCertificate(alias) as X509Certificate
+            encodedLeaf = java.util.Base64.getEncoder().encodeToString(leaf.encoded)
+            fingerprint = MessageDigest.getInstance("SHA-256").digest(leaf.encoded).joinToString(":") {
                 (it.toInt() and 255).toString(16).padStart(2, '0').uppercase()
             }
             val manager = object : X509ExtendedKeyManager() {
                 override fun getClientAliases(type: String?, issuers: Array<out Principal>?) = null
                 override fun chooseClientAlias(types: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?) = null
                 override fun getServerAliases(type: String?, issuers: Array<out Principal>?) =
-                    if (type == "RSA") arrayOf(alias) else null
+                    if (type == KeyProperties.KEY_ALGORITHM_EC) arrayOf(alias) else null
                 override fun chooseServerAlias(type: String?, issuers: Array<out Principal>?, socket: Socket?) =
-                    alias.takeIf { type == "RSA" }
+                    alias.takeIf { type == KeyProperties.KEY_ALGORITHM_EC }
                 override fun chooseEngineServerAlias(type: String?, issuers: Array<out Principal>?, engine: SSLEngine?) =
-                    alias.takeIf { type == "RSA" }
+                    alias.takeIf { type == KeyProperties.KEY_ALGORITHM_EC }
                 override fun getCertificateChain(requested: String?): Array<X509Certificate>? =
-                    if (requested == alias) arrayOf(certificate) else null
+                    if (requested == alias) arrayOf(leaf) else null
                 override fun getPrivateKey(requested: String?): PrivateKey? = key.takeIf { requested == alias }
             }
             tls = SSLContext.getInstance("TLS").apply { init(arrayOf(manager), null, null) }

@@ -26,10 +26,15 @@ on:
         description: Run the full BrowserEntry suite first
         type: boolean
         default: true
+      journey:
+        description: Instead of the BrowserEntry suite, run a focus journey that has its own Gradle init script
+        type: choice
+        options: [none, siteaccess]
+        default: none
 permissions:
   contents: read
 concurrency:
-  group: browser-device-${{ inputs.sha }}
+  group: browser-device-${{ inputs.sha }}-${{ inputs.journey }}
   cancel-in-progress: true
 env:
   SHA: ${{ inputs.sha }}
@@ -178,6 +183,9 @@ jobs:
           MODE: ${{ matrix.mode }}
           RUNNERS: ${{ inputs.runners }}
           SUITE: ${{ inputs.suite }}
+          JOURNEY: ${{ inputs.journey }}
+          # A fixed PIN for the throwaway CI emulator only, used by runners that need a screen lock; not a secret.
+          LEMMA_TEST_PIN: '3591'
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
           deadline=$((SECONDS + 600))
@@ -196,7 +204,11 @@ jobs:
           cd "$STAGE/android"
           status=0
           if [[ $SUITE == true ]]; then
-            GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true \
+            # A focus journey (Control, 15 Dec 2026, lemma-control #1433 QUESTION7742860420) swaps the instrumentation
+            # runner and test manifest through its own existing init script; the suite run is otherwise the same.
+            init=()
+            if [[ $JOURNEY == siteaccess ]]; then init=(--init-script "$STAGE/app/browser/siteaccess/test/device-fixture.init.gradle"); fi
+            GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true "${init[@]}" \
               :browser-host:connectedCanaryDebugAndroidTest || status=$?
           fi
           # Registered runners (Control, 15 Dec 2026): a task's own instrumentation entry and its Node verifier.
@@ -212,16 +224,40 @@ jobs:
               for (const r of all) {
                 if (!/^[a-z0-9-]+$/.test(r.id) || !/^[\w.]+\/[\w.$]+$/.test(r.component) ||
                     !/^walk\/[\w./-]+\.mjs$/.test(r.verifier)) throw new Error("Invalid runner entry " + JSON.stringify(r));
-                if (!ids || ids.has(r.id)) console.log([r.id, r.component, r.verifier].join("\t"));
+                // Optional "needs" (Control, 16 Dec 2026, A38 Part D): only "screen-lock" exists; any other value fails closed.
+                const needs = r.needs === undefined ? [] : r.needs;
+                if (!Array.isArray(needs) || needs.some(n => n !== "screen-lock"))
+                  throw new Error("Unsupported runner needs " + JSON.stringify(r));
+                if (!ids || ids.has(r.id)) console.log([r.id, r.component, r.verifier, needs.join(",") || "-"].join("\t"));
               }' "$registry" "$RUNNERS" > "$root/build/runners.tsv"
-            while IFS=$'\t' read -r id component verifier; do
+            while IFS=$'\t' read -r id component verifier needs; do
               out="$root/build/runners/$id"
               mkdir -p "$out"
               echo "::group::runner $id"
               runner_status=0
-              timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "$component" > "$out/instrument.txt" 2>&1 ||
-                runner_status=$?
-              tail -n 40 "$out/instrument.txt"
+              # "needs": ["screen-lock"] (Control, 16 Dec 2026, A38 Part D): set the emulator's test PIN before the runner,
+              # check it took, hand it to the runner as the instrumentation argument lemmaScreenLockPin, and clear it after.
+              # If the lock cannot be set or verified the runner fails; it never runs without the lock it asked for.
+              extra=()
+              if [[ ,$needs, == *,screen-lock,* ]]; then
+                if retry "$adb" -s emulator-5554 shell locksettings set-pin "$LEMMA_TEST_PIN" &&
+                    "$adb" -s emulator-5554 shell locksettings verify --old "$LEMMA_TEST_PIN" | grep -q 'verified successfully'; then
+                  extra=(-e lemmaScreenLockPin "$LEMMA_TEST_PIN")
+                  retry "$adb" -s emulator-5554 shell input keyevent KEYCODE_WAKEUP
+                else
+                  echo "::error::runner $id needs screen-lock and the emulator lock could not be set"
+                  runner_status=1
+                fi
+              fi
+              if (( runner_status == 0 )); then
+                timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "${extra[@]}" "$component" > "$out/instrument.txt" 2>&1 ||
+                  runner_status=$?
+                tail -n 40 "$out/instrument.txt"
+              fi
+              if (( ${#extra[@]} )); then
+                retry "$adb" -s emulator-5554 shell locksettings clear --old "$LEMMA_TEST_PIN" ||
+                  { echo "::error::runner $id: could not clear the test screen lock"; status=1; }
+              fi
               if (( runner_status == 0 )) && grep -q 'INSTRUMENTATION_CODE: -1' "$out/instrument.txt" &&
                   ! grep -q 'INSTRUMENTATION_FAILED\|FAILURES!!!' "$out/instrument.txt"; then
                 (cd "$root" && ANDROID_SERIAL=emulator-5554 INSTRUMENT_OUTPUT="$out/instrument.txt" DEVICE_MODE="$MODE" \
@@ -241,7 +277,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ env.SHA }}
+          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ inputs.journey }}-${{ env.SHA }}
           path: |
             build/results/
             build/runners/
