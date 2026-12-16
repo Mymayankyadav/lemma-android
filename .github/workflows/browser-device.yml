@@ -104,7 +104,10 @@ jobs:
       - name: Restore the Gradle dependency cache
         # A40w: keyed on the dependency list and the Kit pin; a changed build restores the nearest earlier cache and
         # fetches only the difference. Build outputs are not cached: the legs build in parallel.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        # Restore and save are separate steps: actions/cache saves only when the whole job passes, and no leg has passed
+        # yet, so neither cache was ever written and every leg downloaded everything (run 49891176280).
+        id: gradle-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.gradle/caches/modules-2
@@ -118,7 +121,8 @@ jobs:
       - name: Restore the emulator and the API 35 system image
         # A40w: sdkmanager below finds them installed and downloads nothing. A new runner image or a new v<N> marker
         # starts a fresh cache. Never the AVD or a snapshot: every run boots clean (-no-snapshot).
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: sdk-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ${{ env.SDK_ROOT }}/system-images/android-35/default/x86_64
@@ -155,6 +159,17 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools' 'emulator' \
             'system-images;android-35;default;x86_64'
+      - name: Save the emulator and the API 35 system image
+        # Saved as soon as sdkmanager has installed them, whatever the tests do later. Twelve legs race for the same key;
+        # the first save wins and the others only warn. 49891176280 phone/day shard 0 lost its leg to a corrupt download
+        # ("Error reading Zip content from a SeekableByteChannel") because twelve legs each fetched the 1.5 GB image.
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.SDK_ROOT }}/system-images/android-35/default/x86_64
+            ${{ env.SDK_ROOT }}/emulator
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
       - name: Start the walk fixture site
         run: |
           mkdir -p build
@@ -378,6 +393,15 @@ jobs:
           mkdir -p "$root/build/results"
           cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
           exit "$status"
+      - name: Save the Gradle dependency cache
+        # After the build, whether or not the tests passed (see the restore step). Only a fresh key is saved.
+        if: ${{ !cancelled() && steps.gradle-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
