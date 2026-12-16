@@ -33,6 +33,7 @@ internal class AndroidDriveTaskHost(
     @Volatile private var closed = false
     @Volatile private var state: DriveThreadProjection.State? = null
     private var caseProgress: DriveThreadProjection.CaseProgress? = null
+    private val decisionSequences = mutableMapOf<Pair<String, Int>, Long>()
     @Volatile private var selected: DriveTaskRef? = null
     @Volatile private var active: UUID? = null
     @Volatile private var tabs: List<DriveLiveTab> = emptyList()
@@ -236,7 +237,7 @@ internal class AndroidDriveTaskHost(
         val base = DriveTaskSnapshot(task, title, DriveTaskHeaderState.Planning, files,
             sessionRef = active?.toString(), liveTabs = currentTabs())
         if (active != null) check(activeGeneration == status.getInt("generation"))
-        return DriveThreadProjection(base, status, Instant.now(), classified, caseProgress).project(records)
+        return DriveThreadProjection(base, status, Instant.now(), classified, caseProgress, decisionSequences).project(records)
     }
 
     private fun target(task: DriveTaskRef, session: UUID, status: JSONObject, row: JSONObject): DriveFileTarget? {
@@ -474,6 +475,7 @@ internal class AndroidDriveTaskHost(
         linked = null
         activeGeneration = null
         caseProgress = null
+        decisionSequences.clear()
         filePort = null
         classified = null
         tabs = emptyList()

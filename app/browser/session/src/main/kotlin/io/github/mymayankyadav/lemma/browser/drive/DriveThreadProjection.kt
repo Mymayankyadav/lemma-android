@@ -23,6 +23,7 @@ internal class DriveThreadProjection(
     private val now: Instant,
     private val classified: DriveFileTarget? = null,
     private val previous: CaseProgress? = null,
+    private val decisionSequences: MutableMap<Pair<String, Int>, Long> = mutableMapOf(),
 ) {
     private val task = base.task
     private val generation = status.getInt("generation")
@@ -135,7 +136,7 @@ internal class DriveThreadProjection(
             target.tab == live.lastOrNull()
     }
 
-    private fun decision(row: JSONObject, id: Long) {
+    private fun decision(row: JSONObject) {
         val binding = row.getJSONObject("binding")
         val profile = binding.getString("profile").profile()
         val tab = binding.getString("tab_ref")
@@ -143,7 +144,13 @@ internal class DriveThreadProjection(
             row.getBoolean("transient") != (profile == TabProfileKind.PRIVATE) || !bound(tab, profile)) return
         val card = card(row, "drive-decision-v1")
         val review = row.getString("review")
-        val state = if (review == "held" || review == "blocked" || row.opt("state") == "waiting" && !mapped(row)) DecisionState.CHANGED else when (val state = row.getString("state")) {
+        // Kit permanently retires the sequence of any non-waiting decision. A held
+        // proposal has no decision yet. Its sole controls belong to the Security card.
+        if (review == "held" && row.opt("state") == "waiting") return
+        val id = decisionSequences.getOrPut(card.ref to card.revision) {
+            2_000_000_000_000L + decisionSequences.size * 2L
+        }
+        val state = if (review == "blocked" || row.opt("state") == "waiting" && !mapped(row)) DecisionState.CHANGED else when (val state = row.getString("state")) {
             "stale" -> DecisionState.CHANGED
             "executed", "confirmed", "failed" -> DecisionState.DONE
             else -> state.wire<DecisionState>()
@@ -234,9 +241,7 @@ internal class DriveThreadProjection(
         status.getJSONArray("participants").objects().forEachIndexed { index, row ->
             participant(row, 1_000_000_000_000L + index)
         }
-        status.getJSONArray("requests").objects().forEachIndexed { index, row ->
-            decision(row, 2_000_000_000_000L + index * 2)
-        }
+        status.getJSONArray("requests").objects().forEach(::decision)
         val progress = progress()
         status.optJSONObject("security")?.let { security(it, 3_000_000_000_000L, progress) }
         val decisions = cards.count { it.domain == "drive-decision-v1" }
