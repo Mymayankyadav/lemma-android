@@ -158,7 +158,11 @@ class GeckoKitCommands(
     }
 
     private fun pageIdentity(data: JSONObject) = JSONObject()
-        .put("url", data.optString("url"))
+        .put("url", WireValues.text(data, "url").also { raw ->
+            require(raw.length in 1..2048 && raw.none { it.isISOControl() })
+            val url = java.net.URI.create(raw)
+            require(url.scheme in setOf("http", "https") && !url.host.isNullOrEmpty() && url.userInfo == null)
+        })
         .put("title", DriveProjection.clean(data.optString("title"), 500))
         .put("tab", WireValues.text(data, "tab").also { require(it.matches(Regex("t[1-5]"))) })
 
@@ -294,23 +298,36 @@ class GeckoKitCommands(
         if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
         return seat.run(work, typed).thenCompose { outcome ->
             val result = outcome.payload()
-            // A paused/parked seat must never be asked for a page. The gateway's existing
-            // allowlists alone decide whether a signed status/proof can drain after a pause.
-            if (!work.active().asBoolean || outcome.status() in setOf("paused", "handed_over") ||
-                result.has("audit") || result.has("payment")) {
+            val protected = result.has("audit") || result.has("payment")
+            fun withoutPage(): Outcome {
                 snapshot = null
-                return@thenCompose completed(outcome)
+                latest = null
+                // A post-read cannot undo input. Preserve every applied row without claiming
+                // a fresh page, even when the owner paused after the last effect.
+                return if (!protected && work.command().protocol() == 3 && outcome.status() == "done")
+                    Outcome("paused", result) else outcome
             }
-            seat.read(work).handle { page, failure ->
+            if (!work.active().asBoolean || outcome.status() in setOf("paused", "handed_over") || protected) {
+                return@thenCompose completed(withoutPage())
+            }
+            val reading = try {
+                seat.read(work)
+            } catch (_: Exception) {
+                return@thenCompose completed(withoutPage())
+            }
+            reading.handle { page, failure ->
                 if (failure != null || !work.active().asBoolean || page?.data?.opt("untrusted") != true) {
-                    snapshot = null
-                    // Never sign a completed v3 batch with invented page information.
-                    return@handle if (work.command().protocol() == 3 && outcome.status() == "done")
-                        Outcome.refused("unavailable") else outcome
+                    return@handle withoutPage()
                 }
-                observeDocument(page.data)
-                if (work.command().protocol() == 3) result.put("page", pageIdentity(page.data))
-                outcome
+                try {
+                    observeDocument(page.data)
+                    if (work.command().protocol() == 3) result.put("page", pageIdentity(page.data))
+                    outcome
+                } catch (_: IllegalArgumentException) {
+                    withoutPage()
+                } catch (_: org.json.JSONException) {
+                    withoutPage()
+                }
             }
         }
     }
