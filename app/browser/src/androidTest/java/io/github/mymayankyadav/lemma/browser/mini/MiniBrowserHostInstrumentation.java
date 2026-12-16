@@ -14,15 +14,20 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import io.github.mymayankyadav.lemma.browser.BrowserActivity;
 import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation;
 import io.github.mymayankyadav.lemma.browser.R;
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet;
+import java.io.ByteArrayInputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -475,6 +480,24 @@ public final class MiniBrowserHostInstrumentation {
 
     private static void require(boolean condition, String message) { if (!condition) throw new AssertionError(message); }
 
+    /**
+     * Answers the workspace address from memory, as Capacitor's local server answers https://localhost/lemma/ in the
+     * app (capacitor.config.json: androidScheme https, appStartPath /lemma/), so the workspace is a real navigation.
+     * A loadDataWithBaseURL document is not the same: WebView.getUrl() keeps returning its history URL after
+     * location.hash changes, so MiniBrowserLayer.canFocusTutor() could never see the Core's Tutor hash routes.
+     */
+    private static final class WorkspaceServer extends WebViewClient {
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            if (!request.isForMainFrame() || !"GET".equals(request.getMethod())
+                    || !WORKSPACE_URL.equals(request.getUrl().toString())) {
+                return null;
+            }
+            return new WebResourceResponse("text/html", "UTF-8",
+                    new ByteArrayInputStream(WORKSPACE.getBytes(StandardCharsets.UTF_8)));
+        }
+    }
+
     public static final class FixtureActivity extends Activity {
         /** Start with the mini membership that the last fixture kept, as a relaunch does (lemma-android #58). */
         static final String RESTORE_MEMBERSHIP = "io.github.mymayankyadav.lemma.browser.test.RESTORE_MEMBERSHIP";
@@ -513,7 +536,8 @@ public final class MiniBrowserHostInstrumentation {
             web.getSettings().setJavaScriptEnabled(true);
             content.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             setContentView(content);
-            web.loadDataWithBaseURL(WORKSPACE_URL, WORKSPACE, "text/html", "UTF-8", WORKSPACE_URL);
+            web.setWebViewClient(new WorkspaceServer());
+            web.loadUrl(WORKSPACE_URL);
             MiniBrowserKitAdapter.prepare(this, ready -> {
                 if (!ready || isFinishing() || isDestroyed()) return;
                 layer = MiniBrowserLayer.install(this, web, true);
