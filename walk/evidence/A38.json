@@ -2,85 +2,203 @@
   "part": "A38-D",
   "repository": "lemma-android",
   "base_sha": "f6679d136f09058b1e61a3583c7ebd8cf259c5e8",
-  "head_sha": "18a0d436e89282153a6a1856b406ae2f714c6898",
-  "head_scope": "Last implementation commit before this evidence record.",
+  "head_sha": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+  "head_scope": "Tested implementation immediately before this evidence-only checkpoint. Pending dependent merges are outside these results.",
   "contract_revision": "Drive Revision 7, OS-L64 v2 and OS-L65 v3",
   "fixture_sha256": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
   "fixture_files": {
     "walk/fixtures/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+    "app/browser/src/androidTest/assets/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
     "app/browser/session/test/resources/drive-v7/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
+    "app/browser/src/androidTest/assets/a38-journey/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
     "app/browser/session/test/resources/drive-v7/tab_open_examples.json": "5a1b15bf2e74c62274ddd95d89dbbad1bd02f03ee28ef028a4d227b2c0366f86"
   },
   "kit_sha": "30d92f6a446ea353a79174aa1e7bf4fd242f7229",
   "tested_inputs": {
     "android_kit_pin_commit": "2e65dc98221569022b2ba622b7fa652899020c51",
-    "os_l65_revision": "94e827d8aa3eb2c26b537caa884b5a14971c2cbd",
+    "merged_android_heads": {
+      "A36": "6edb67e4c18be8b504c8efb43feea8076e6feddc",
+      "A37": "1eeaeb533b26524892c88353e42d7db3480380ef",
+      "AB74": "90d02ff5795db5677319c98d92c4a1d59742b996"
+    },
+    "os_l64_revision": "d1f901e066014006905d1406bc75a157a40a8aea",
+    "os_l65_revision": "f672d0566e3a525bbee29457ef1dc7b864ae7d7a",
     "core_schema_sha256": {
       "browser-opening": "7ce43486042ad29cc164b543407d5502ded4fd33ff8e1c0da0faac290ce78bea",
       "browser-snapshot": "cac341b81b36fe1d7728a36ac412af17929e07685a373296ccfa851d0a177b61",
       "device-capabilities": "05ea28159935077a11040560d05e6c5ca294348f481c81833aef31f29f388de1"
-    }
+    },
+    "common_schema_sha256": "c8da0e22ebed9ea431bdd35f350062787522b273d5a93ca04b749163ff8bc4f3",
+    "workflow_contract": "0b76fef6f2c2c9265baa79260bbad7e07bfd385f"
   },
   "test_results": [
     {
-      "check": "Broader host suites with Drive enabled",
+      "check": "Drive task host, Security, case release, decisions, Inbox and file execution",
       "result": "pass",
-      "count": 18,
-      "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
-    },
-    {
-      "check": "Canary AndroidTest Kotlin and Java compilation",
-      "result": "pass",
-      "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
-    },
-    {
-      "check": "Gradle browser-host testCanaryDebugUnitTest",
-      "result": "NO-SOURCE",
-      "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
-    },
-    {
-      "check": "Manifest tests",
-      "result": "pass",
-      "count": 9
-    },
-    {
-      "check": "Opening, snapshot and capability host output against OS-L65 v3",
-      "result": "pass",
-      "count": 3,
-      "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
-    },
-    {
-      "check": "Owner statement interoperability with software P-256 and a local authority lookup",
-      "result": "pass",
-      "accepted": 7,
-      "altered_rejected": 58,
-      "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
-    },
-    {
-      "check": "Local peer with software keys and a simulated file port",
-      "result": "pass",
-      "count": 2
-    },
-    {
-      "check": "Initial Canary lint",
-      "result": "incomplete",
-      "reason": "The 768 MiB JVM heap was exhausted during browser-shell lint analysis."
-    },
-    {
-      "check": "JVM task host, Security operations, per-preview case release, decisions, Inbox, file execution",
-      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
       "count": 6
     },
     {
-      "check": "Node walk, Android build wiring and Android bridge",
+      "check": "Installed lifecycle and host observer with controlled window events",
       "result": "pass",
-      "count": 67
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "count": 9,
+      "detail": "The prior Site Access prompt control also passed. No Android UI or signing is simulated as a device result."
     },
     {
-      "check": "Registered screen-lock journey and process death",
+      "check": "Broader host suites with Drive enabled",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "count": 18,
+      "detail": "18 pass markers plus OwnerPaymentSignalsTest. These use the recorded Kit before the A36 classified dispatch merge."
+    },
+    {
+      "check": "Personal session handoff host test",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413"
+    },
+    {
+      "check": "Opening, snapshot and capability output against OS-L65 v3",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "count": 3
+    },
+    {
+      "check": "Canonical thread and opening fixture byte comparisons",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "count": 2
+    },
+    {
+      "check": "Browser intent host test",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413"
+    },
+    {
+      "check": "Source manifest tests",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "count": 9
+    },
+    {
+      "check": "Packaged manifest tests",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "count": 11
+    },
+    {
+      "check": "Walk, Android bridge and build wiring Node tests",
+      "result": "pass",
+      "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "count": 70,
+      "skipped": 0,
+      "detail": "Includes a synthetic process endpoint for the three verifier invocations. No installed device was used."
+    },
+    {
+      "check": "A36 rework, updated dependent Android heads and integrated B52 Kit pin",
       "result": "unverified",
-      "reason": "No API 35 emulator or connected device. Requires actual enrolled screen lock on both phone and tablet."
+      "reason": "These updates are absent from the recorded implementation and require a fresh integrated gate."
+    },
+    {
+      "check": "Full AndroidTest compilation, Gradle unit tests, lint, APK assembly and community checks",
+      "result": "unverified",
+      "reason": "Full gates for this implementation have not completed at this evidence checkpoint."
+    },
+    {
+      "check": "API 35 phone and tablet, day and night, real screen lock and fingerprint",
+      "result": "unverified",
+      "reason": "No local emulator or connected device. Control must verify Settings enrollment, nine native prompts, upload reconciliation, unlinked opening, Personal handoff and interruption with a fresh process."
     }
   ],
-  "state": "done, unverified"
+  "state": "done, unverified",
+  "previous_checkpoint": {
+    "recorded_at": "e4061697341e22d1ab505cbb58a4a06d8cea704d",
+    "description": "Original evidence preserved with its own head and per-result overrides. These are historical results only.",
+    "evidence": {
+      "part": "A38-D",
+      "repository": "lemma-android",
+      "base_sha": "f6679d136f09058b1e61a3583c7ebd8cf259c5e8",
+      "head_sha": "18a0d436e89282153a6a1856b406ae2f714c6898",
+      "head_scope": "Last implementation commit before this evidence record.",
+      "contract_revision": "Drive Revision 7, OS-L64 v2 and OS-L65 v3",
+      "fixture_sha256": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+      "fixture_files": {
+        "walk/fixtures/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+        "app/browser/session/test/resources/drive-v7/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
+        "app/browser/session/test/resources/drive-v7/tab_open_examples.json": "5a1b15bf2e74c62274ddd95d89dbbad1bd02f03ee28ef028a4d227b2c0366f86"
+      },
+      "kit_sha": "30d92f6a446ea353a79174aa1e7bf4fd242f7229",
+      "tested_inputs": {
+        "android_kit_pin_commit": "2e65dc98221569022b2ba622b7fa652899020c51",
+        "os_l65_revision": "94e827d8aa3eb2c26b537caa884b5a14971c2cbd",
+        "core_schema_sha256": {
+          "browser-opening": "7ce43486042ad29cc164b543407d5502ded4fd33ff8e1c0da0faac290ce78bea",
+          "browser-snapshot": "cac341b81b36fe1d7728a36ac412af17929e07685a373296ccfa851d0a177b61",
+          "device-capabilities": "05ea28159935077a11040560d05e6c5ca294348f481c81833aef31f29f388de1"
+        }
+      },
+      "test_results": [
+        {
+          "check": "Broader host suites with Drive enabled",
+          "result": "pass",
+          "count": 18,
+          "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+        },
+        {
+          "check": "Canary AndroidTest Kotlin and Java compilation",
+          "result": "pass",
+          "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+        },
+        {
+          "check": "Gradle browser-host testCanaryDebugUnitTest",
+          "result": "NO-SOURCE",
+          "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+        },
+        {
+          "check": "Manifest tests",
+          "result": "pass",
+          "count": 9
+        },
+        {
+          "check": "Opening, snapshot and capability host output against OS-L65 v3",
+          "result": "pass",
+          "count": 3,
+          "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+        },
+        {
+          "check": "Owner statement interoperability with software P-256 and a local authority lookup",
+          "result": "pass",
+          "accepted": 7,
+          "altered_rejected": 58,
+          "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+        },
+        {
+          "check": "Local peer with software keys and a simulated file port",
+          "result": "pass",
+          "count": 2
+        },
+        {
+          "check": "Initial Canary lint",
+          "result": "incomplete",
+          "reason": "The 768 MiB JVM heap was exhausted during browser-shell lint analysis."
+        },
+        {
+          "check": "JVM task host, Security operations, per-preview case release, decisions, Inbox, file execution",
+          "result": "pass",
+          "count": 6
+        },
+        {
+          "check": "Node walk, Android build wiring and Android bridge",
+          "result": "pass",
+          "count": 67
+        },
+        {
+          "check": "Registered screen-lock journey and process death",
+          "result": "unverified",
+          "reason": "No API 35 emulator or connected device. Requires actual enrolled screen lock on both phone and tablet."
+        }
+      ],
+      "state": "done, unverified"
+    }
+  }
 }
