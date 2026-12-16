@@ -1,5 +1,5 @@
 diff --git a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
-index e39ea5f..9ee4d86 100644
+index 03fe0d89..7140fd00 100644
 --- a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
 +++ b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
 @@ -7,6 +7,7 @@ import android.content.Context
@@ -34,7 +34,7 @@ index e39ea5f..9ee4d86 100644
 @@ -136,10 +144,41 @@ class BrowserPage private constructor(
          }
      }
-
+ 
 +    /** Opaque, in-memory Gecko history/form state. Never serialize this checkpoint. */
 +    fun captureState(): CompletableFuture<GeckoSession.SessionState> {
 +        BrowserRuntime.requireUiThread()
