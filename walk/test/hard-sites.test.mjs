@@ -3,7 +3,7 @@ import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {hardSiteRunner, scenes, reportHardSites, runHardSites, verifyCatalogue, verifyHardSites} from '../drive/hard-sites.mjs';
+import {driveHardSites, hardSiteRunner, scenes, reportHardSites, runHardSites, verifyCatalogue, verifyHardSites} from '../drive/hard-sites.mjs';
 
 const checks = JSON.parse(readFileSync(new URL('../checks.json', import.meta.url), 'utf8')).checks
   .filter(entry => entry.tasks.includes('A36'));
@@ -86,4 +86,49 @@ test('A36 advertises both guarded pages on the named loopback with per-port cert
   assert.ok(server.includes('host.address(server.localPort, path)'));
   assert.ok(server.includes('File(profile, "cert_override.txt").writeText(listOf(source, destination)'));
   assert.ok(server.includes('${it.host}:${it.port}\\tOID.2.16.840.1.101.3.4.2.1\\t${certificate.fingerprint}\\tMU\\t'));
+});
+
+test('A36 infers protocol 3 for each public ACT batch and checks both mixed-batch receipts', async () => {
+  const labels = ['Garden route', 'Show timetable', 'Choose North dock', 'Reject optional cookies', 'Show last stop'];
+  const targets = labels.map((label, index) => ({label, kind: 'button', target_ref: 'e' + (index + 1)}));
+  targets.push({kind: 'field', target_ref: 'e6'});
+  // OS-L62 keeps a batch containing only legacy steps on v1. These are the v3-only
+  // inputs used in this walk. Do not pass a protocol hint to the public tool.
+  const inferred = steps => steps.some(step =>
+    ['go', 'tap', 'drag', 'key', 'scroll_at', 'wait'].some(key => Object.hasOwn(step, key))) ? 3 : 1;
+  assert.equal(inferred([{click: 'e1'}]), 1);
+  assert.equal(inferred([{scroll: 'down'}]), 1);
+  async function simulate(refuseWait) {
+    let scene, done = false, mixed = 0;
+    await driveHardSites({
+      origin: 'https://fixture.invalid', session: 'fixture',
+      async read({op}) {
+        if (op === 'screenshot') return {screenshot: 's1'};
+        return {targets, text: [{s: 'A36-READY-' + scene}, ...(done ? [{s: 'A36-DONE-' + scene}] : [])]};
+      },
+      async locate() {
+        if (scene === 'slider') return {from: {x: 10, y: 12}, to: {x: 90, y: 12}};
+        if (scene === 'nested') return {x: 8, y: 8, dx: 0, dy: 400};
+        return {x: 10, y: 12, count: 1};
+      },
+      async act(request) {
+        const {steps} = request;
+        assert.equal(Object.hasOwn(request, 'protocol_version'), false);
+        assert.equal(inferred(steps), 3);
+        const first = steps[0];
+        if (first.go) {
+          scene = new URL(first.go).searchParams.get('scene');
+          done = false;
+        } else if (!first.scroll_at) done = true;
+        if (first.click || first.scroll) {
+          mixed++;
+          assert.deepEqual(steps, [first, {wait: 100}]);
+        }
+        return {results: steps.map(step => ({outcome: refuseWait && step.wait ? 'refused' : 'applied'}))};
+      },
+    });
+    assert.equal(mixed, 6);
+  }
+  await simulate(false);
+  await assert.rejects(simulate(true), /refused or interrupted/);
 });

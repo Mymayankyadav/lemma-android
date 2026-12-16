@@ -246,7 +246,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
             }
             "infinite" -> {
                 for (i in 1..12) {
-                    act(step("scroll").put("direction", "down").put("viewport_steps", 2))
+                    act(step("scroll").put("direction", "down").put("viewport_steps", 1), v3Wait())
                     if (contains(snapshot(), "A36-DONE-infinite")) break
                 }
             }
@@ -268,6 +268,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
                 }
                 steps.put(step("click").put("target_ref", target.getString("target_ref")))
             }
+            steps.put(v3Wait())
             val result = dispatch(Kind.ACT, JSONObject().put("snapshot_ref", document.getString("snapshot_ref"))
                 .put("steps", steps))
             check(mode == DriveMode.YOUR_TURN && result.status() == "paused" && !result.payload().has("page"))
@@ -303,7 +304,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
         }
         val control = checkNotNull(target)
         if (child) check(control.getString("frame") != SessionPage.origin(URI.create(document.getString("url")))?.value)
-        act(step("click").put("target_ref", control.getString("target_ref")), document = document)
+        act(step("click").put("target_ref", control.getString("target_ref")), v3Wait(), document = document)
     }
 
     /** Locate the large green control in image pixels, independent of density, bar size or viewport. */
@@ -328,6 +329,9 @@ class A36HardSitesInstrumentation : Instrumentation() {
         }
         act(position(step(kind).put("screenshot", metadata.getString("id")), box))
     }
+
+    // Match the public walk's mixed batches. This is a guarded step inside the same ACT.
+    private fun v3Wait() = step("wait").put("ms", 100)
 
     private fun step(kind: String) = JSONObject().put("kind", kind)
 
