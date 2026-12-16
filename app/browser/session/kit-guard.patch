@@ -158,7 +158,7 @@ index 94578a28..6298b68f 100644
    "manifest_version": 2,
    "name": "Lemma network guard",
 -  "version": "1.0.1",
-+  "version": "1.1",
++  "version": "1.1.1",
    "browser_specific_settings": {"gecko": {"id": "network-guard@lemma.invalid"}},
    "background": {"page": "background.html", "persistent": true},
    "content_scripts": [{
