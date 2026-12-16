@@ -1,5 +1,5 @@
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index 16a60826..fff36762 100644
+index 4f2ce2a5..691ee3e5 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 @@ -166,6 +166,8 @@ class ManualTabView private constructor(
@@ -128,7 +128,7 @@ index 16a60826..fff36762 100644
          registerMenuAction(MenuIds.Forward) { page, _ ->
              page.move(back = false)
          }
-@@ -2582,6 +2619,20 @@ class ManualTabView private constructor(
+@@ -2585,6 +2622,20 @@ class ManualTabView private constructor(
          suspending = true
          hideFind()
          leaveFullscreen()
@@ -149,7 +149,7 @@ index 16a60826..fff36762 100644
          val live = pages.values.mapNotNull { page -> page.browser?.let { page to it } }
          val captures = live.map { (_, browser) -> browser.captureState() }
          return CompletableFuture.allOf(*captures.toTypedArray()).handle { _, failure ->
-@@ -2603,6 +2654,7 @@ class ManualTabView private constructor(
+@@ -2608,6 +2659,7 @@ class ManualTabView private constructor(
      fun resumeAfterSession() {
          check(!closed && suspended)
          suspended = false
@@ -157,7 +157,7 @@ index 16a60826..fff36762 100644
          attached?.let(::renderPage)
      }
  
-@@ -2612,6 +2664,7 @@ class ManualTabView private constructor(
+@@ -2617,6 +2669,7 @@ class ManualTabView private constructor(
      override fun close() {
          if (closed) return
          closed = true
@@ -165,7 +165,7 @@ index 16a60826..fff36762 100644
          pageTools.close()
          navigationRules.close()
          privateMenuImages.forEach(::deleteMenuImage)
-@@ -2649,7 +2702,7 @@ class ManualTabView private constructor(
+@@ -2654,7 +2707,7 @@ class ManualTabView private constructor(
              runCatching { tabs.ungroup(id) }
          }
          citedGroups.clear()
@@ -174,7 +174,7 @@ index 16a60826..fff36762 100644
      }
  
      private inner class Page(
-@@ -2679,8 +2732,10 @@ class ManualTabView private constructor(
+@@ -2684,8 +2737,10 @@ class ManualTabView private constructor(
          var browser: BrowserPage? = null
              private set
          private var restoration: GeckoSession.SessionState? = null
@@ -187,7 +187,7 @@ index 16a60826..fff36762 100644
          var tools: PageTools.Document? = null
              private set
          private var gecko: GeckoChromeSession? = null
-@@ -2690,7 +2745,7 @@ class ManualTabView private constructor(
+@@ -2695,7 +2750,7 @@ class ManualTabView private constructor(
          private var loadAfterBind = false
          private var documentGeneration = 0L
          private var pdfOfferedGeneration = -1L
@@ -196,7 +196,7 @@ index 16a60826..fff36762 100644
              HistoryVisits(store) { if (!closed) showNotice(R.string.history_unavailable) }
          }
          var title: String = initialTitle.ifBlank { resources.getString(R.string.tab_loading) }
-@@ -3438,6 +3493,15 @@ class ManualTabView private constructor(
+@@ -3443,6 +3498,15 @@ class ManualTabView private constructor(
              val checkpoint = restoration
              loadAfterBind = false
              return try {
@@ -212,7 +212,7 @@ index 16a60826..fff36762 100644
                  val page = if (privateMode) profiles.openPrivate(activity, address, this)
                      else profiles.openPersonal(activity, if (checkpoint == null) address else BLANK, this)
                  bind(page, address)
-@@ -3521,7 +3585,7 @@ class ManualTabView private constructor(
+@@ -3526,7 +3590,7 @@ class ManualTabView private constructor(
          }
  
          fun navigate(address: String, checkInitialAttachment: Boolean) {
@@ -221,7 +221,7 @@ index 16a60826..fff36762 100644
              this.checkInitialAttachment = checkInitialAttachment
              val wasHome = navigation.atNativeHome
              val hadFailure = failure != null
-@@ -3539,7 +3603,10 @@ class ManualTabView private constructor(
+@@ -3544,7 +3608,10 @@ class ManualTabView private constructor(
              pendingAddress = address
              // A first load can be denied by the host. Only a committed location replaces the snapshot.
              val live = browser
@@ -233,7 +233,7 @@ index 16a60826..fff36762 100644
              if (attached !== this) return
              if (wasHome || hadFailure || browser == null) renderPage(this)
              else updateToolbar()
-@@ -3644,6 +3711,13 @@ class ManualTabView private constructor(
+@@ -3649,6 +3716,13 @@ class ManualTabView private constructor(
              removeCallbacks(slowNotice)
          }
  
@@ -244,10 +244,10 @@ index 16a60826..fff36762 100644
 +            }
 +        }
 +
-         fun suspendBrowser(checkpoint: GeckoSession.SessionState) {
+         /** Completes once the page's session has closed, which B44's port drain may defer past closeBrowser(). */
+         fun suspendBrowser(checkpoint: GeckoSession.SessionState): CompletableFuture<Unit> {
              restoration = checkpoint
-             cancelOwnerInteraction()
-@@ -3675,9 +3749,11 @@ class ManualTabView private constructor(
+@@ -3683,9 +3757,14 @@ class ManualTabView private constructor(
              gecko?.close()
              gecko = null
              // B44 (#86): the peers were asked to disconnect above; the session closes once they have.
@@ -255,12 +255,15 @@ index 16a60826..fff36762 100644
 +            sharedPage = null
              val closing = browser
              browser = null
--            if (closing != null) portDrain.closeThen({}) { closing.close() }
-+            if (shared != null) shared.detach(this) else if (closing != null) portDrain.closeThen({}) { closing.close() }
-         }
- 
-         override fun onTitle(title: String) {
-@@ -3700,7 +3776,7 @@ class ManualTabView private constructor(
+-            if (closing == null) {
++            if (shared != null) {
++                shared.detach(this)
++                onClosed()
++            } else if (closing == null) {
+                 onClosed()
+             } else {
+                 portDrain.closeThen({}) {
+@@ -3718,7 +3797,7 @@ class ManualTabView private constructor(
          }
  
          override fun onLocation(location: String) {
@@ -269,7 +272,7 @@ index 16a60826..fff36762 100644
              if (location == GeckoChromeSession.ERROR_DOCUMENT || failure != null) return
              val address = geckoWebAddress(location)?.toASCIIString()
                  ?: location.takeIf { it.startsWith("file:") }
-@@ -4046,7 +4122,10 @@ class ManualTabView private constructor(
+@@ -4064,7 +4143,10 @@ class ManualTabView private constructor(
                  host = hostname,
                  preview = page?.preview.takeIf { canRenderThumbnails() },
                  favicon = page?.icon ?: address?.let { faviconCache.get(it) },
@@ -281,7 +284,7 @@ index 16a60826..fff36762 100644
              )
          }
  
-@@ -4064,7 +4143,10 @@ class ManualTabView private constructor(
+@@ -4082,7 +4164,10 @@ class ManualTabView private constructor(
          // A query or fragment must stay in memory until its background tab is first selected.
          private val pendingTabAddresses = java.util.concurrent.ConcurrentHashMap<String, String>()
  
@@ -293,7 +296,7 @@ index 16a60826..fff36762 100644
              address?.takeUnless { it == NATIVE_NEW_TAB_ADDRESS || it == BLANK_TAB_ADDRESS }
  
          fun storeBackgroundPersonalTab(context: Context, address: String): Boolean = try {
-@@ -4084,7 +4166,7 @@ class ManualTabView private constructor(
+@@ -4102,7 +4187,7 @@ class ManualTabView private constructor(
                  }
              }
  
@@ -302,7 +305,7 @@ index 16a60826..fff36762 100644
              val saved = store.addressFor(target)
              val id = tabs.open(saved, background)
              if (id != null && saved == null) pendingTabAddresses[id] = target
-@@ -4110,6 +4192,18 @@ class ManualTabView private constructor(
+@@ -4128,6 +4213,18 @@ class ManualTabView private constructor(
              openPrivate, extraControls,
          )
  
