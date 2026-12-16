@@ -20,7 +20,7 @@ function records(raw) {
     'A38 needs a working enrolled screen lock and every native assertion');
   return raw.split(/\r?\n/).filter(line => /A38_|INSTRUMENTATION_CODE:/.test(line))
     .map(line => line.replace(/^INSTRUMENTATION_STATUS: stream=(?=A38_(?:DONE|LOCK|PRIVATE_ACTIVE|FRESH_PROCESS)_)/, '')
-      .replace(/^INSTRUMENTATION_RESULT: stream=(?=A38_(?:JOURNEY|FRESH)_PASS)/, ''));
+      .replace(/^INSTRUMENTATION_RESULT: stream=(?=A38_(?:JOURNEY|FRESH|UNLINKED)_PASS)/, ''));
 }
 
 export function verifiedWalk(raw) {
@@ -28,6 +28,13 @@ export function verifiedWalk(raw) {
   assert.deepEqual(records(raw), [...order.map(id => 'A38_' + id), success],
     'Expected each journey assertion and all nine independent key prompts in order');
   return order.filter(id => id.startsWith('DONE_')).map(id => 'A38_' + id);
+}
+
+export function verifiedUnlinked(raw) {
+  assert(!/Process crashed|shortMsg=|Process died/i.test(raw), 'Unexpected process death during Private opening');
+  assert.deepEqual(records(raw), ['A38_UNLINKED_PASS', success],
+    'A38 needs an unlinked Private opening and a refused Personal override');
+  return 'A38_UNLINKED_PASS';
 }
 
 export function verifiedRestart(interrupted, fresh) {
@@ -68,6 +75,7 @@ export function run(directory, adb = 'adb') {
     assert(!call.stdout.includes(token) && !call.stderr.includes(token), 'Transient fixture leaked');
     return call.stdout;
   }
+  markers.push(verifiedUnlinked(phase('unlinked')));
   markers.push(verifiedRestart(phase('interrupt'), phase('inspect')));
   verifyCatalogue(markers);
   const report = {runner, component, mode, checks: [{id: runner, status: 'passed', markers}]};

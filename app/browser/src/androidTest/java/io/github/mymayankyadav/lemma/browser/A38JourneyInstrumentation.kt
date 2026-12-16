@@ -104,6 +104,11 @@ class A38JourneyInstrumentation : Instrumentation() {
             if (phase == "inspect") {
                 inspect(checkNotNull(options.getString("token")))
                 result.putString(REPORT_KEY_STREAMRESULT, "A38_FRESH_PASS\n")
+            } else if (phase == "unlinked") {
+                OwnerLinkLoopback(activity.cacheDir, { asset("index.html") }, host = OwnerLinkHost.HARD_SITES).use {
+                    runDrive(it, interrupt = false, unlinked = true)
+                }
+                result.putString(REPORT_KEY_STREAMRESULT, "A38_UNLINKED_PASS\n")
             } else {
                 check(phase == "walk" || phase == "interrupt")
                 val keys = A38JourneyKeys(targetContext, owner, phone)
@@ -281,7 +286,7 @@ class A38JourneyInstrumentation : Instrumentation() {
         }
     }
 
-    private fun runDrive(http: OwnerLinkLoopback, interrupt: Boolean) {
+    private fun runDrive(http: OwnerLinkLoopback, interrupt: Boolean, unlinked: Boolean = false) {
         val site = checkNotNull(SessionPage.origin(http.source))
         val defaults = checkNotNull(RuleDefaults::class.java.getResourceAsStream("/site-rules.defaults.yaml"))
             .bufferedReader().use { RuleDefaults.parse(it.readText().replace(
@@ -296,7 +301,7 @@ class A38JourneyInstrumentation : Instrumentation() {
         InstalledRuleEvaluation.bindOriginInputs(engine, ::inputs)
         val policy = DrivePolicy(engine, checkNotNull(inputs(site, ActionClass.READ)).request)
         val runtime = ui { InstalledDriveRuntime.personalRuntime(activity) }
-        val binding = checkNotNull(host.session(permit.session()))
+        val binding = if (unlinked) null else checkNotNull(host.session(permit.session()))
         try {
             val guarded = ui {
                 InstalledDriveRuntime.openForFixture(activity, runtime, policy, NetworkAudit {}, ::present,
@@ -308,8 +313,9 @@ class A38JourneyInstrumentation : Instrumentation() {
                     seat = GeckoKitSeat(activity, runtime, guarded.pageMap, http.source, LemmaTokens.warmPaper, engine,
                         ::inputs, ::classifyBrowserTarget, guarded.driveGuard, {}, { SessionPage.origin(it) == site },
                         { false }, { id, session -> bindFixture(http, id, session) }, { stopped = true }, driveTask = binding,
-                        personalHandoff = { _, session, uri -> returned = session; location = uri },
-                        verifyPersonalScreenLock = { origin, allow ->
+                        privateProfiles = if (unlinked) ::present else null,
+                        personalHandoff = if (unlinked) null else { _, session, uri -> returned = session; location = uri },
+                        verifyPersonalScreenLock = if (binding == null) null else { origin, allow ->
                             check(origin == site.value)
                             val challengeBytes = ("a38.local-read\u0000" + origin + UUID.randomUUID()).toByteArray()
                             prompt(challengeBytes, "Unlock to allow read", System.currentTimeMillis() + 60_000,
@@ -325,13 +331,18 @@ class A38JourneyInstrumentation : Instrumentation() {
                 try {
                     click("Start")
                     await("Owner started") { mode == DriveMode.DRIVING }
+                    if (binding == null) {
+                        check(unlinked && !interrupt)
+                        unlinkedOpening(http.source)
+                        return
+                    }
                     binding.activate()
                     await("signed session") { binding.current() }
                     awaitTab(1)
                     if (interrupt) interruptDrive(checkNotNull(options.getString("token")))
                     journey(http.source)
                 } finally { ui { seat.close() } }
-                await("signed session end") { peer.ended && !binding.current() }
+                await("signed session end") { peer.ended && !checkNotNull(binding).current() }
                 check(ui { sessions.values.none { it.settings.usePrivateMode && it.isOpen } && returned?.isOpen == true })
             } finally { ui { guarded.close() } }
             val requests = http.sourceRequests
@@ -357,7 +368,41 @@ class A38JourneyInstrumentation : Instrumentation() {
         }
     }
 
+    private fun unlinkedOpening(source: URI) {
+        await("Private page ready") {
+            ui {
+                val tab = seat.activeTab()
+                tab != null && loaded[tab] === sessions.getValue(tab) && seat.privateTabProfiles
+            }
+        }
+        check(seat.driveTask == null)
+        fun standalone() = JSONObject("""{"source_kind":"standalone","opener_ref":null,"opener_version":null}""")
+        fun request(opening: JSONObject) = JSONObject().put("opening", opening).put("steps", JSONArray().put(
+            JSONObject().put("kind", "tab_open").put("url", "$source?scene=references")))
+        stage = "Unlinked Personal refused"
+        val denied = execute(Kind.ACT, request(standalone().put("profile", "personal"))).get(20, TimeUnit.SECONDS)
+        check(denied.status() == "refused" && ui { sessions.size == 1 })
+        stage = "Unlinked Private opening"
+        act(request(standalone()))
+        check(ui { sessions.size == 2 && sessions.values.all { it.isOpen && it.settings.usePrivateMode } })
+        check(returned == null && !personalGranted && challenge == 0)
+    }
+
     private fun journey(source: URI) {
+        val initial = checkNotNull(host.snapshot()).liveTabs.single()
+        // Run through the real Gecko seat. Both invalid openers must be refused before creating a tab.
+        for ((ref, version, code) in listOf(
+            Triple("missing", 1, "missing_opener"),
+            Triple(initial.ref, initial.version + 1, "stale_opener"),
+        )) {
+            stage = code
+            val opening = JSONObject().put("source_kind", "link").put("opener_ref", ref).put("opener_version", version)
+            val step = JSONObject().put("kind", "tab_open").put("url", "$source?scene=references")
+            val result = execute(Kind.ACT, JSONObject().put("steps", JSONArray().put(step)).put("opening", opening))
+                .get(20, TimeUnit.SECONDS)
+            check(result.status() == "refused" && result.payload().objectsFor("results").single().getString("code") == code)
+            check(ui { sessions.size == 1 && seat.activeTab() == initial.ref })
+        }
         for ((index, scene) in listOf("references", "application").withIndex()) {
             stage = "Open $scene"
             val opening = JSONObject().put("source_kind", "standalone")
@@ -368,6 +413,8 @@ class A38JourneyInstrumentation : Instrumentation() {
         }
         val privateTabs = checkNotNull(host.snapshot()).liveTabs
         check(privateTabs.size == 3 && privateTabs.map { it.ref }.distinct().size == 3)
+        check(privateTabs.dropLast(1).all { it.site.isEmpty() && it.field == null && it.fileVersions.isEmpty() })
+        check(privateTabs.last().fileVersions[peer.file.ref] == peer.file.version)
         val originals = ui { privateTabs.map { sessions.getValue(it.ref) } }
         check(ui { originals.distinct().size == 3 && originals.all { it.isOpen && it.settings.usePrivateMode } })
         val application = privateTabs.last()
@@ -519,8 +566,9 @@ class A38JourneyInstrumentation : Instrumentation() {
         val nonce = UUID.randomUUID().toString()
         val queued = Queued(UUID.randomUUID(), owner, phone, key, permit.session(), permit.grant(),
             1, 1, 3, kind, issued, permit.ends(), nonce)
-        val claim = Claimed(queued.id(), phone, permit.session(), 3, kind, issued, permit.ends(), nonce,
-            args.put("task_ref", peer.task.value).put("generation", 1))
+        val payload = if (options.getString("phase") == "unlinked") args else
+            args.put("task_ref", peer.task.value).put("generation", 1)
+        val claim = Claimed(queued.id(), phone, permit.session(), 3, kind, issued, permit.ends(), nonce, payload)
         val work = Work(queued, claim, permit) {
             !stopped && (mode == DriveMode.DRIVING || mode == DriveMode.WAITING_FOR_YOU) &&
                 Instant.now() < permit.ends()
