@@ -15,6 +15,7 @@ import org.lemma.browser.agent.tabs.DriveTabProfile
 import org.lemma.browser.approvals.DriveEndFile
 import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveGuard
+import org.lemma.browser.agent.DriveMode
 import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.DriveRulePolicy
 import org.lemma.browser.agent.DriveState
@@ -69,6 +70,7 @@ class GeckoKitSeat(
     private val privateProfiles: (() -> Boolean)? = null,
 ) : AutoCloseable, GeckoKitCommands.Seat {
     private val fence = CommandRuleFence()
+    @Volatile private var driving = false
     private val actReceipt = AtomicReference<BrowserActReceipt?>()
     private val tabs = mutableMapOf<String, GeckoSession>()
     private var closed = false
@@ -150,8 +152,8 @@ class GeckoKitSeat(
     }
     init {
         driveTask?.let { task ->
-            approvedFiles = GeckoApprovedFiles(task, seat) { target ->
-                fence.idle && currentTaskTab(target.session, target.tab.ref, target.tab.profile.wire, target.tab.version, target.tab.site)
+            approvedFiles = GeckoApprovedFiles(task, seat, { driving && fence.idle }) { target ->
+                currentTaskTab(target.session, target.tab.ref, target.tab.profile.wire, target.tab.version, target.tab.site)
             }
             seat.configureTaskGroup({ task.files().map { (name, expiry) -> DriveEndFile(name, expiry) } }, task.showThread)
         }
@@ -211,7 +213,10 @@ class GeckoKitSeat(
     fun onPictureInPictureModeChanged(active: Boolean) = seat.onPictureInPictureModeChanged(active)
 
     internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit, stop: () -> Unit) =
-        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume, stop) {
+        InstalledDriveRuntime.bindOwnerLifecycle(seat, { state ->
+            driving = !closed && state.mode == DriveMode.DRIVING
+            listener(state)
+        }, resume, stop) {
             InstalledRuleEvaluation.siteAccessAuthenticating(engine)
         }
 
@@ -352,6 +357,7 @@ class GeckoKitSeat(
     override fun close() {
         if (closed) return
         closed = true
+        driving = false
         paymentWatch?.close()
         closePorts()
         paymentStop?.close()

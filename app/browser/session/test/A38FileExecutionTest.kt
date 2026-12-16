@@ -71,8 +71,13 @@ object A38FileExecutionTest {
                     else -> error("Unexpected operation")
                 }
             }
+            var driving = true
+            var commandIdle = true
+            var reads = 0
             val port = object : DriveFilePort {
+                override val ready get() = driving && commandIdle
                 override fun read(target: DriveFileTarget): DriveFileRead? {
+                    reads++
                     if (scenario == "changed_field") return null
                     if (scenario == "forbidden") return DriveFileRead(listOf("payment"))
                     return DriveFileRead(emptyList())
@@ -105,12 +110,31 @@ object A38FileExecutionTest {
                 continue
             }
             check(!runner.execute(target, JSONObject(approval.toString()).put("revision", 5)))
+            if (scenario == "confirmed") {
+                val observed = operations.toList()
+                val priorReads = reads
+                for ((active, idle) in listOf(false to true, true to false)) {
+                    driving = active
+                    commandIdle = idle
+                    check(!runner.execute(target, approval) && operations == observed) {
+                        "A paused or busy seat must not consume an approved claim"
+                    }
+                    check(!runner.classify(target) && reads == priorReads && operations == observed)
+                    check(released == null && assigned == 0)
+                }
+                driving = true
+                commandIdle = true
+                val expired = target.copy(expiresAt = Instant.now().minusSeconds(1))
+                check(!runner.execute(expired, JSONObject(approval.toString())
+                    .put("expires_at", expired.expiresAt.toString())) && operations == observed)
+            }
             check(runner.execute(target, approval))
             check(released?.all { it == 0.toByte() } != false)
             val uncertain = scenario in listOf("timeout", "unverified", "different_size")
             check(disposition == if (uncertain) "uncertain" else if (scenario == "confirmed") "confirmed" else "failed")
             check((evidence != null) == (scenario == "confirmed"))
             if (scenario == "confirmed") {
+                check(operations.count { it == "claim" } == 1 && operations.count { it == "read_by_claim" } == 1)
                 val text = JSONObject(evidence!!.toString()).getString("acknowledgement")
                 check(text == "A" + "😀".repeat(249) && text.length == 499)
                 System.getenv("A38_WIRE_OUT")?.let { java.io.File(it, "evidence.json").writeText(evidence.toString()) }
