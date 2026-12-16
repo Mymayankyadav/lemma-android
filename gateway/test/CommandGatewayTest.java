@@ -232,6 +232,24 @@ public final class CommandGatewayTest {
         changed.put("title", false);
         last.put("code", "private");
         check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "v3 pause disclosed a free-text code");
+
+        // Both actions completed before the guarded post-read became unavailable.
+        var applied = json("step_index", 1).put("outcome", "applied").put("changed", changed).put("settled", false);
+        rows.put(1, applied);
+        check(ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "lost full applied v3 pause");
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, Outcome.done(payload), NOW)),
+                "post-pause drain accepted done");
+        payload.put("page", json("title", "Private"));
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "complete pause disclosed page");
+        payload.remove("page");
+        applied.put("code", "owner_required");
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "applied step carried a code");
+        applied.remove("code");
+        applied.put("step_index", 0);
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "duplicate step index");
+        applied.put("step_index", 1);
+        args.getJSONArray("steps").getJSONObject(1).put("kind", "secure_fill");
+        check(!ResultWire.stepReceipt(claim, ResultWire.encode(queued, outcome, NOW)), "secure fill marked applied");
     }
 
     static void rejectionsBeforeClaim() throws Exception {
