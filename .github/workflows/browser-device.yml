@@ -224,46 +224,74 @@ jobs:
               for (const r of all) {
                 if (!/^[a-z0-9-]+$/.test(r.id) || !/^[\w.]+\/[\w.$]+$/.test(r.component) ||
                     !/^walk\/[\w./-]+\.mjs$/.test(r.verifier)) throw new Error("Invalid runner entry " + JSON.stringify(r));
-                // Optional "needs" (Control, 16 Dec 2026, A38 Part D): only "screen-lock" exists; any other value fails closed.
+                // Optional "needs" (Control, 16 Dec 2026, A38 Part D): "screen-lock" and "fingerprint"; any other value fails closed.
+                // "fingerprint" implies "screen-lock".
                 const needs = r.needs === undefined ? [] : r.needs;
-                if (!Array.isArray(needs) || needs.some(n => n !== "screen-lock"))
+                if (!Array.isArray(needs) || needs.some(n => n !== "screen-lock" && n !== "fingerprint"))
                   throw new Error("Unsupported runner needs " + JSON.stringify(r));
+                if (needs.includes("fingerprint") && !needs.includes("screen-lock")) needs.push("screen-lock");
                 if (!ids || ids.has(r.id)) console.log([r.id, r.component, r.verifier, needs.join(",") || "-"].join("\t"));
               }' "$registry" "$RUNNERS" > "$root/build/runners.tsv"
+            # Host side of "needs": ["fingerprint"] (Control, 16 Dec 2026, A38 Part D): each logcat line of tag LemmaFingerTouch
+            # reading "touch <n>" (n = 1 to 10) sends the emulator console command "finger touch <n>".
+            watch_script='
+              adb=$1; out=$2; since=$3
+              echo $$ > "$out/.watcher-group"
+              "$adb" -s emulator-5554 logcat -v brief -T "$since" -s LemmaFingerTouch:I </dev/null | while read -r line; do
+                if [[ $line =~ \):[[:space:]]touch[[:space:]]([0-9]+)[[:space:]]*$ ]] && (( BASH_REMATCH[1] >= 1 && BASH_REMATCH[1] <= 10 )); then
+                  if "$adb" -s emulator-5554 emu finger touch "${BASH_REMATCH[1]}" </dev/null >/dev/null 2>&1; then
+                    echo "touch ${BASH_REMATCH[1]} sent" >> "$out/fingerprint.txt"
+                  else
+                    echo "touch ${BASH_REMATCH[1]} FAILED" >> "$out/fingerprint.txt"
+                  fi
+                fi
+              done'
             while IFS=$'\t' read -r id component verifier needs; do
               out="$root/build/runners/$id"
               mkdir -p "$out"
               echo "::group::runner $id"
               runner_status=0
-              # "needs": ["screen-lock"] (Control, 16 Dec 2026, A38 Part D): set the emulator's test PIN before the runner,
-              # check it took, hand it to the runner as the instrumentation argument lemmaScreenLockPin, and clear it after.
-              # If the lock cannot be set or verified the runner fails; it never runs without the lock it asked for.
-              extra=()
+              # "needs" (Control, 16 Dec 2026, A38 Part D). "screen-lock": set the emulator's test PIN before the runner, check it
+              # took, hand it to the runner as the instrumentation argument lemmaScreenLockPin and to its verifier as
+              # LEMMA_SCREEN_LOCK_PIN, and clear it after the verifier. "fingerprint" also runs the touch watcher above for the
+              # runner and its verifier. If the lock cannot be set the runner fails; it never runs without what it asked for.
+              # adb reads stdin, so every adb call in this loop takes </dev/null and leaves the runner list alone.
+              extra=(); verifier_env=(); watcher=
               if [[ ,$needs, == *,screen-lock,* ]]; then
-                if retry "$adb" -s emulator-5554 shell locksettings set-pin "$LEMMA_TEST_PIN" &&
-                    "$adb" -s emulator-5554 shell locksettings verify --old "$LEMMA_TEST_PIN" | grep -q 'verified successfully'; then
-                  extra=(-e lemmaScreenLockPin "$LEMMA_TEST_PIN")
-                  retry "$adb" -s emulator-5554 shell input keyevent KEYCODE_WAKEUP
+                if "$adb" -s emulator-5554 shell locksettings set-pin "$LEMMA_TEST_PIN" </dev/null &&
+                    "$adb" -s emulator-5554 shell locksettings verify --old "$LEMMA_TEST_PIN" </dev/null | grep -q 'verified successfully'; then
+                  extra=(-e lemmaScreenLockPin "$LEMMA_TEST_PIN"); verifier_env=("LEMMA_SCREEN_LOCK_PIN=$LEMMA_TEST_PIN")
+                  "$adb" -s emulator-5554 shell input keyevent KEYCODE_WAKEUP </dev/null || true
                 else
                   echo "::error::runner $id needs screen-lock and the emulator lock could not be set"
                   runner_status=1
                 fi
               fi
+              if (( runner_status == 0 )) && [[ ,$needs, == *,fingerprint,* ]]; then
+                since=$("$adb" -s emulator-5554 shell date +'%m-%d %H:%M:%S.000' </dev/null | tr -d '\r')
+                # Its own process group (setsid -f), so stopping it also stops its logcat.
+                rm -f "$out/.watcher-group"
+                setsid -f bash -c "$watch_script" _ "$adb" "$out" "$since"
+                for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s $out/.watcher-group ]] && break; sleep 0.5; done
+                watcher=$(cat "$out/.watcher-group" 2>/dev/null || true)
+                if [[ -z $watcher ]]; then echo "::error::runner $id: the fingerprint watcher did not start"; runner_status=1; fi
+              fi
               if (( runner_status == 0 )); then
-                timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "${extra[@]}" "$component" > "$out/instrument.txt" 2>&1 ||
+                timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "${extra[@]}" "$component" </dev/null > "$out/instrument.txt" 2>&1 ||
                   runner_status=$?
                 tail -n 40 "$out/instrument.txt"
               fi
-              if (( ${#extra[@]} )); then
-                retry "$adb" -s emulator-5554 shell locksettings clear --old "$LEMMA_TEST_PIN" ||
-                  { echo "::error::runner $id: could not clear the test screen lock"; status=1; }
-              fi
               if (( runner_status == 0 )) && grep -q 'INSTRUMENTATION_CODE: -1' "$out/instrument.txt" &&
                   ! grep -q 'INSTRUMENTATION_FAILED\|FAILURES!!!' "$out/instrument.txt"; then
-                (cd "$root" && ANDROID_SERIAL=emulator-5554 INSTRUMENT_OUTPUT="$out/instrument.txt" DEVICE_MODE="$MODE" \
-                  node "$verifier" "$out") || runner_status=$?
+                (cd "$root" && env "${verifier_env[@]}" ANDROID_SERIAL=emulator-5554 INSTRUMENT_OUTPUT="$out/instrument.txt" \
+                  DEVICE_MODE="$MODE" node "$verifier" "$out" </dev/null) || runner_status=$?
               else
                 runner_status=1
+              fi
+              if [[ -n $watcher ]]; then kill -TERM -- "-$watcher" 2>/dev/null || true; rm -f "$out/.watcher-group"; fi
+              if (( ${#extra[@]} )); then
+                retry "$adb" -s emulator-5554 shell locksettings clear --old "$LEMMA_TEST_PIN" </dev/null ||
+                  { echo "::error::runner $id: could not clear the test screen lock"; status=1; }
               fi
               echo "::endgroup::"
               if (( runner_status == 0 )); then echo "runner $id passed"; else echo "::error::runner $id failed"; status=1; fi
