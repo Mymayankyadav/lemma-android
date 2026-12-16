@@ -71,6 +71,54 @@ object DriveDispatchTest {
                 if (protocol == 3) StepOutcome.APPLIED else StepOutcome.BLOCKED)
             check(invoked == if (protocol == 3) batch else emptyList<DriveStep>())
             check(audit == listOf(reply.join().single().outcome))
+            // Both visible controls are ordinary. Only the separate page review can see the order heading.
+            for (before in listOf(true, false)) {
+                invoked.clear()
+                audit.clear()
+                val second = DriveStep.Click(ElementRef("12345:1", "e2"))
+                val pair = listOf(click, second)
+                var reviews = 0
+                val classified = classifiedDispatchFixture(browser, policy,
+                    DriveGuard { CompletableFuture.completedFuture(admitted) }, DriveAudit { audit += it.outcome },
+                    scheduler, page) { reviews++; before || invoked.isNotEmpty() }
+                check(classified.giveBack())
+                val results = fence.run(work, pair) {
+                    fence.dispatchSteps(work, pair, runner::run) { actions, _ -> classified.run(actions) }
+                }.join()
+                if (protocol == 3) {
+                    check(classified.state.mode == DriveMode.YOUR_TURN && classified.state.handOff?.prompt == "Place the order yourself")
+                    if (before) {
+                        check(reviews == 1 && invoked.isEmpty() && results.single().outcome == StepOutcome.YOUR_TURN)
+                        check(audit == listOf(StepOutcome.YOUR_TURN))
+                    } else {
+                        check(reviews == 2 && invoked.single() === click && results.single().outcome == StepOutcome.APPLIED)
+                        check(audit == listOf(StepOutcome.APPLIED, StepOutcome.YOUR_TURN))
+                    }
+                } else {
+                    check(reviews == 0 && invoked.isEmpty() && results.single().outcome == StepOutcome.BLOCKED)
+                }
+            }
+            if (protocol == 3) {
+                val renewed = click.copy(target = ElementRef("12345:2", ref.ref))
+                lateinit var late: (DriveStep, DriveStep) -> Boolean
+                fence.run(work, batch) {
+                    fence.dispatchSteps(work, batch, runner::run) { _, bind ->
+                        late = bind
+                        fun allowed(step: DriveStep) =
+                            policy.evaluate(StepContext(step, "t1", page, target = local)) == StepPermission.Allow
+                        check(!allowed(renewed))
+                        check(!bind(click.copy(), renewed))
+                        check(!bind(click, click.copy(target = ElementRef("12345:2", "e3"))))
+                        check(!bind(click, click.copy(target = ElementRef("98765:2", ref.ref))))
+                        check(!bind(click, DriveStep.Type(renewed.target, "changed")))
+                        check(bind(click, renewed))
+                        check(allowed(renewed) && !allowed(click) && !allowed(renewed.copy()))
+                        check(!bind(click, renewed.copy()))
+                        CompletableFuture.completedFuture(emptyList())
+                    }
+                }.join()
+                check(!late(renewed, click))
+            }
             val steps = listOf(click, tap, key, drag)
             fence.run(work, steps) {
                 fun evaluate(step: DriveStep, target: StepTarget = local, url: URI = page) =

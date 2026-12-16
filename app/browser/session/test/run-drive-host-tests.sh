@@ -29,7 +29,7 @@ cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
 # Match Gradle's browser-core boundary. App code cannot use internal kit declarations.
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
-    "$kit/agent/classify/"{ClassifiedDrivePolicy,DriveClassifier,ProviderOrigins}.kt \
+    "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins}.kt "$here/ClassifiedDispatchFixture.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
     "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt

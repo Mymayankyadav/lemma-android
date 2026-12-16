@@ -227,7 +227,7 @@ class GeckoKitSeat(
             capture.close()
         }
         try {
-            val running = seat.run(steps)
+            val running = fence.dispatchSteps(work, steps, seat::run, seat::runClassified)
             val reply = running.thenApply { results -> capture.outcome(results, InstalledDriveRuntime.paymentOrigin(seat)) }
             reply.whenComplete { _, _ ->
                 release()

@@ -11,6 +11,7 @@ import org.lemma.browser.agent.RequestEndpoint
 import org.lemma.browser.agent.StepContext
 import org.lemma.browser.agent.StepKind
 import org.lemma.browser.agent.StepPermission
+import org.lemma.browser.agent.StepResult
 import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.agent.classify.ClassifiedDrivePolicy
 import org.lemma.browser.agent.classify.DriveClassifier
@@ -25,10 +26,47 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Makes the Kit's per-dispatch rule checks observe the gateway's current command lease. */
 internal class CommandRuleFence {
-    private class Bound(val work: Work, val steps: List<DriveStep>)
+    private class Bound(val work: Work, val steps: MutableList<DriveStep>)
     private val bound = AtomicReference<Bound?>()
     val idle: Boolean get() = bound.get() == null
     val active: Boolean get() = bound.get()?.let(::current) == true
+
+    fun dispatchSteps(
+        work: Work, steps: List<DriveStep>, legacy: (List<DriveStep>) -> CompletableFuture<List<StepResult>>,
+        classified: (List<DriveStep>, (DriveStep, DriveStep) -> Boolean) -> CompletableFuture<List<StepResult>>,
+    ): CompletableFuture<List<StepResult>> {
+        if (work.command().protocol() != 3) return legacy(steps)
+        val call = checkNotNull(bound.get())
+        check(call.work === work && current(call) && work.command().kind() == Kind.ACT &&
+            work.permit().mode() == Mode.DRIVE && steps.size == call.steps.size &&
+            steps.indices.all { steps[it] === call.steps[it] })
+        return classified(steps) renew@{ original, renewed ->
+            // Only the Kit's native ReviewReferences proof issues this callback. An ordinary copy,
+            // a different document, a changed action or a stale command must never inherit authority.
+            if (!current(call) || !sameAction(original, renewed)) return@renew false
+            val index = call.steps.indexOfFirst { it === original }
+            if (index < 0) return@renew false
+            call.steps[index] = renewed
+            current(call)
+        }
+    }
+
+    private fun sameAction(original: DriveStep, renewed: DriveStep): Boolean {
+        fun sameRef(before: ElementRef, after: ElementRef) = before.ref == after.ref &&
+            before.snapshotId.substringBefore(':') == after.snapshotId.substringBefore(':')
+        return when (original) {
+            is DriveStep.Click -> renewed is DriveStep.Click && sameRef(original.target, renewed.target)
+            is DriveStep.Type -> renewed is DriveStep.Type && original.text == renewed.text &&
+                sameRef(original.target, renewed.target)
+            is DriveStep.Select -> renewed is DriveStep.Select && sameRef(original.target, renewed.target) &&
+                sameRef(original.option, renewed.option) && original.target.snapshotId == original.option.snapshotId &&
+                renewed.target.snapshotId == renewed.option.snapshotId
+            is DriveStep.Check -> renewed is DriveStep.Check && original.checked == renewed.checked &&
+                sameRef(original.target, renewed.target)
+            is DriveStep.Download -> renewed is DriveStep.Download && sameRef(original.target, renewed.target)
+            else -> false
+        }
+    }
 
     /** Only the exact live v3 ACT family moves to B48's classifier. Snapshot, payment, secure-fill
      * and earlier command paths retain their installed policy and proof handling. */
@@ -78,7 +116,7 @@ internal class CommandRuleFence {
     }
 
     fun <T> run(work: Work, steps: List<DriveStep> = emptyList(), execute: () -> CompletableFuture<T>): CompletableFuture<T> {
-        val call = Bound(work, steps.toList())
+        val call = Bound(work, steps.toMutableList())
         check(work.active().asBoolean && bound.compareAndSet(null, call)) { "The command cannot be bound to the Kit" }
         try {
             val reply = execute()
