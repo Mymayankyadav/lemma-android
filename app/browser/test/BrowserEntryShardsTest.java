@@ -16,6 +16,8 @@ public final class BrowserEntryShardsTest {
         badArgumentsAreRefused();
         badSuitesAreRefused();
         digestAndPlanLineAreStable();
+        testsSelectNamedStepsInSuiteOrder();
+        badTestsAreRefused();
         System.out.println("BrowserEntryShardsTest passed");
     }
 
@@ -123,6 +125,35 @@ public final class BrowserEntryShardsTest {
             return;
         }
         throw new AssertionError("Not refused: " + what);
+    }
+
+    private static void testsSelectNamedStepsInSuiteOrder() {
+        check(BrowserEntryShards.parseTests(null) == null, "No tests argument must mean no focus");
+        List<String> names = suite(6);
+        // Suite order, not the order of the list; the three ways of writing a step name; spaces ignored.
+        List<String> tests = BrowserEntryShards.parseTests(
+                " Step4, io.github.mymayankyadav.lemma.browser.Step1 ,BrowserEntryInstrumentation#Step3,");
+        assertEquals(List.of("Step4", "Step1", "Step3"), tests);
+        assertEquals(List.of("Step1", "Step3", "Step4"), BrowserEntryShards.focus(names, tests));
+        assertEquals(List.of("Step0"), BrowserEntryShards.focus(names, BrowserEntryShards.parseTests(
+                "io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation#Step0")));
+        assertEquals(names, BrowserEntryShards.focus(names, names));
+        assertEquals("focus selected=2 total=6 digest=" + BrowserEntryShards.digest(names) + " steps=Step1,Step3",
+                BrowserEntryShards.focusLine(names, List.of("Step1", "Step3")));
+    }
+
+    private static void badTestsAreRefused() {
+        refused(() -> BrowserEntryShards.parseTests(""), "empty tests");
+        refused(() -> BrowserEntryShards.parseTests(" , ,"), "only commas");
+        refused(() -> BrowserEntryShards.parseTests("Step1,BrowserEntryInstrumentation#Step1"), "repeated step");
+        refused(() -> BrowserEntryShards.parseTests("Step2#run"), "method of another class");
+        refused(() -> BrowserEntryShards.parseTests("BrowserEntryInstrumentation#Step1#x"), "two hashes");
+        refused(() -> BrowserEntryShards.parseTests("Step1;rm"), "bad character");
+        refused(() -> BrowserEntryShards.parseTests("Step1."), "trailing dot");
+        List<String> many = suite(BrowserEntryShards.MAX_TESTS + 1);
+        refused(() -> BrowserEntryShards.parseTests(String.join(",", many)), "too many");
+        refused(() -> BrowserEntryShards.focus(suite(3), List.of("Step1", "Step9")), "unknown step");
+        refused(() -> BrowserEntryShards.focus(List.of("Step0", "Step0"), List.of("Step0")), "repeating suite");
     }
 
     private static void check(boolean condition, String message) {
