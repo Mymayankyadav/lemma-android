@@ -7,8 +7,11 @@ classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
 sources="$here/../src/main/kotlin/io/github/mymayankyadav/lemma/browser/securefill"
 mapfile -d '' -t rules < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
+# B50 and later compile DriveStep and DriveRulePolicy with the Kit tab types.
+tab_sources=()
+if [[ -d "$kit/agent/tabs" ]]; then tab_sources=("$kit/agent/tabs/"*.kt); fi
 kotlinc -jvm-target 17 -cp "$LEMMA_JSON_JAR" -d "$classes" \
-    "${rules[@]}" "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease}.kt \
+    "${rules[@]}" "${tab_sources[@]}" "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease}.kt \
     "$kit/agent/media/MediaSource.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$kit/agent/approval/"*.kt "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \
