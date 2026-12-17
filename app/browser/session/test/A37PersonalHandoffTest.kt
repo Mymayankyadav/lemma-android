@@ -1,11 +1,26 @@
 package io.github.mymayankyadav.lemma.browser
 
+import android.content.Intent
 import org.lemma.browser.shell.profiles.OneUsePersonalUrl
 import org.lemma.browser.shell.profiles.TabTransferOrigin
 
 object A37PersonalHandoffTest {
     @JvmStatic
     fun main(args: Array<String>) {
+        // Exercise both production boundaries before the one-use URL is read.
+        val sourceKey = "org.lemma.browser.personalHandoff"
+        val ticketKey = "io.github.mymayankyadav.lemma.browser.PERSONAL_TICKET"
+        check(PersonalHandoffPayload.SOURCE.accepts(setOf(sourceKey)))
+        check(PersonalHandoffPayload.TICKET.accepts(setOf(ticketKey)))
+        check(!PersonalHandoffPayload.SOURCE.accepts(setOf(ticketKey)))
+        check(!PersonalHandoffPayload.TICKET.accepts(setOf(sourceKey)))
+        for (payload in PersonalHandoffPayload.entries) {
+            check(!payload.accepts(emptySet()))
+            check(!payload.accepts(setOf(sourceKey, ticketKey)))
+            for (extra in listOf(Intent.EXTRA_REFERRER, Intent.EXTRA_REFERRER_NAME, Intent.EXTRA_TITLE)) {
+                check(!payload.accepts(setOf(payload.key, extra)))
+            }
+        }
         val location = "https://example.org/page?q=trip#itinerary"
         val binderValue = OneUsePersonalUrl(location, 10_000L)
         check(binderValue.take(9_999L) == location && binderValue.take(9_999L) == null)

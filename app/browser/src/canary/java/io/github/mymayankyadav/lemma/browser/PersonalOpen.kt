@@ -1,5 +1,13 @@
 package io.github.mymayankyadav.lemma.browser
 
+/** Neither hand-off can carry a referrer or other extras alongside its Binder. */
+internal enum class PersonalHandoffPayload(val key: String) {
+    SOURCE("org.lemma.browser.personalHandoff"),
+    TICKET("io.github.mymayankyadav.lemma.browser.PERSONAL_TICKET");
+
+    fun accepts(keys: Set<String>): Boolean = keys == setOf(key)
+}
+
 /** The local ticket can shorten the source lifetime. Only the source can release a live request. */
 internal class PersonalOpen<T : Any>(
     private val created: Long,
