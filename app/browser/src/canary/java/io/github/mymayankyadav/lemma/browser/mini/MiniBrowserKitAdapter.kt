@@ -163,15 +163,19 @@ internal class MiniBrowserKitAdapter private constructor(
 
     override fun closeBrowser() {
         drive.cancelPending()
+        // A handoff can still advertise Full after the last local member has moved.
+        val closingFull = bridgeMode() == Mode.FULL
         fullId = null
         membershipBeforeFull = null
-        if (mode() == Mode.FULL) {
+        if (closingFull) {
             // B39's CLOSE only applies to a local window. Reset its Full state without
             // reacquiring the session that is already displayed in the ordinary browser.
             val ids = parked?.ids ?: members()
             val active = (parked?.active ?: currentMiniId())?.takeIf { it in ids } ?: ids.lastOrNull()
             parked = ids.takeIf { it.isNotEmpty() }?.let { Parked(it, active, closed = true) }
             controller.returnTabsToFull()
+            // An already-reset controller need not notify observers again.
+            selectedSnapshot = controller.snapshot
         } else {
             parked = parked?.copy(closed = true)
             controller.perform(MiniAction.CLOSE)
@@ -356,6 +360,7 @@ internal class MiniBrowserKitAdapter private constructor(
     private fun members() = controller.miniTabs.map { it.id }
     private fun currentMiniId() = selectedSnapshot?.selectedTabId
     private fun mode() = selectedSnapshot?.state?.let { Mode.valueOf(it.name) } ?: Mode.BUBBLE
+    private fun bridgeMode() = if (fullId != null) Mode.FULL else mode()
 
     private fun selectedAddress(): String? = currentMiniId()?.let { tabs.knownPage(it)?.address }
 
@@ -397,7 +402,7 @@ internal class MiniBrowserKitAdapter private constructor(
         val info = if (id != null && id == selectedPageId) page else null
         val known = id?.let(tabs::knownPage)
         val tabIds = if (fullId != null) membershipBeforeFull ?: parked?.ids ?: members() else parked?.ids ?: members()
-        host.onSnapshot(Snapshot(fullId?.let { Mode.FULL } ?: mode(),
+        host.onSnapshot(Snapshot(bridgeMode(),
             fullId == null && (parked?.closed ?: state.closed), id,
             info?.title ?: known?.title.orEmpty(),
             info?.address ?: known?.address.orEmpty(),
