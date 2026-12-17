@@ -451,12 +451,16 @@ jobs:
           fi
           tail -n 300 "$root/build/emulator-full.log" > "$root/build/emulator.log" || true
           # A40w: this leg's evidence for the `browser device` job: its shard, the suite's exit status and the suite's
-          # LemmaShard lines (A40: one plan line, then a pass line per step, or a fail line).
+          # LemmaShard lines (A40: one plan line, then a pass line per step, or a fail and a why line per failed step;
+          # with keep-going a shard can have several, and a stop line if a failed step left the device unclean).
           mkdir -p "$root/build/shard"
           printf 'shard=%s\ncount=%s\noffset=%s\nsharded=%s\nsuite=%s\nsuite_status=%s\nexit=%s\ntests=%s\n' \
             "$SHARD_INDEX" "$SHARD_COUNT" "$SHARD_OFFSET" "$sharded" "$SUITE" "$suite_status" "$status" "${TESTS// /}" \
             > "$root/build/shard/leg.txt"
           grep -a ' LemmaShard: ' "$root/build/logcat.txt" > "$root/build/shard/lines.txt" || true
+          # Every failed step, with its reason, in this leg's own log as well as in the `browser device` job.
+          grep -aE ' LemmaShard: (fail|why|stop) ' "$root/build/shard/lines.txt" |
+            sed -E "s/^.* LemmaShard: /::error::shard $SHARD_INDEX: /" || true
           mkdir -p "$root/build/results"
           cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
           exit "$status"
@@ -523,6 +527,9 @@ jobs:
                                r'digest=([0-9a-f]{64}) steps=([A-Za-z0-9_,]*) suite=([A-Za-z0-9_,]*)\s*$')
           pass_re = re.compile(r' LemmaShard: pass index=(\d+) step=([A-Za-z0-9_]+) ms=(\d+)\s*$')
           fail_re = re.compile(r' LemmaShard: fail index=(\d+) step=([A-Za-z0-9_-]+)\s*$')
+          # Keep-going: the reason after each fail line, and the stop line when cleanup after a failure did not finish.
+          why_re = re.compile(r' LemmaShard: why index=(\d+) step=([A-Za-z0-9_]+) (.+?)\s*$')
+          stop_re = re.compile(r' LemmaShard: stop index=(\d+) after=([A-Za-z0-9_]+) (.+?)\s*$')
           focus_re = re.compile(r' LemmaShard: focus selected=(\d+) total=(\d+) digest=([0-9a-f]{64}) steps=([A-Za-z0-9_,]*)\s*$')
           errors, rows = [], []
 
@@ -576,12 +583,18 @@ jobs:
                           suites.add((p[6], tuple(suite)))
                           passed = {m[2]: int(m[3]) for m in map(pass_re.search, leg['lines']) if m and int(m[1]) == index}
                           failed = [m[2] for m in map(fail_re.search, leg['lines']) if m and int(m[1]) == index]
+                          why = {m[2]: m[3] for m in map(why_re.search, leg['lines']) if m and int(m[1]) == index}
+                          stops = [m for m in map(stop_re.search, leg['lines']) if m and int(m[1]) == index]
                           for name in steps:
                               ran[name] = ran.get(name, []) + [index]
                               if name in passed:
                                   continue
                               if name in failed:
-                                  errors.append(f'{group}: step {name} failed in shard {index}')
+                                  reason = f': {why[name]}' if name in why else ''
+                                  errors.append(f'{group}: step {name} failed in shard {index}{reason}')
+                              elif stops:
+                                  errors.append(f'{group}: step {name} did not run in shard {index} (stopped after '
+                                                f'{stops[0][2]}: {stops[0][3]})')
                               elif failed:
                                   errors.append(f'{group}: step {name} did not run in shard {index} (after the failure)')
                               else:

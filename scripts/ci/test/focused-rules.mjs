@@ -92,3 +92,18 @@ test('an unknown browser-device-focused description is left to Control', () => {
   assert.equal(evaluateFocused(ctx({ focused: st('pending', 'something else') })).action, 'none');
   assert.equal(evaluateFocused(ctx({ focused: st('success', '2 of 3 passed') })).action, 'none');
 });
+
+test('integration/* PRs get the three focused runs but never the full run (rules/integration-branches)', () => {
+  const ic = (over = {}) => ctx({ pr: { ...ctx().pr, baseRef: 'integration/lemma-browser' }, ...over });
+  assert.equal(evaluateFocused(ic({})).action, 'focused');
+  assert.equal(evaluateFocused(ic({ focused: st('pending', '1 of 3 passed (attempt 1)') })).action, 'focused');
+  const last = evaluateFocused(ic({ focused: st('success', '3 of 3 passed (attempt 1)') }));
+  assert.equal(last.action, 'none');
+  assert.match(last.reasons[0], /gets no full run/);
+  assert.equal(evaluateFocused(ic({ focused: st('failure', 'run 2 of 3 failed: x (attempt 1)') })).action, 'none');
+  assert.equal(evaluateFocused(ic({ pr: { ...ctx().pr, baseRef: 'dev' } })).action, 'none');
+  assert.equal(evaluateFocused(ic({ pr: { ...ctx().pr, baseRef: 'integrations/x' } })).action, 'none');
+});
+test('main still starts the full run after three passes', () => {
+  assert.equal(evaluateFocused(ctx({ focused: st('success', '3 of 3 passed (attempt 1)') })).action, 'full');
+});
