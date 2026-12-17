@@ -19,15 +19,21 @@ public interface MiniBrowserKit extends AutoCloseable {
     record Snapshot(Mode mode, boolean closed, String tabId, String title, String url,
                     boolean loading, boolean watchAttached, List<String> tabIds, Layout layout) {}
 
+    record HostRow(CharSequence label, boolean enabled, Runnable run) {}
+
     interface Host {
         void onSnapshot(Snapshot snapshot);
         void focusWorkspace();
         void onPictureInPictureChanged(boolean enabled);
         default boolean canFocusTutor() { return false; }
         default void focusTutor() { focusWorkspace(); }
+        default List<HostRow> menuRows(String tabId) { return List.of(); }
+        default void onMenuShown(boolean shown) {}
     }
 
     View view();
+    // The actual v12 palette lives in the Canary-only session source set.
+    default int v12PageColor(boolean night) { return android.graphics.Color.TRANSPARENT; }
     String open(String address, Mode mode);
     boolean show(Mode mode, Size size);
     void closeBrowser();

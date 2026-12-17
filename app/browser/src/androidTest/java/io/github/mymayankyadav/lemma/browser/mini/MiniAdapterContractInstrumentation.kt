@@ -74,11 +74,20 @@ internal object MiniAdapterContractInstrumentation {
             ui(instrumentation) {
                 check((B39.call(controller, "getMiniTabs") as List<*>).isEmpty())
                 check(state.get().optString("mode") == "full")
+                check(state.get().getString("tabId") == id) { "Full advertised a different Personal tab" }
                 val reply = AtomicReference<JSONObject>()
                 layer.closeBrowser(reply::set)
                 check(reply.get().optBoolean("ok"))
                 val closed = state.get()
-                check(closed.isNull("mode") && closed.isNull("tabId")) { "browserPeekClose left the bridge in Full" }
+                val snapshot = checkNotNull(B39.call(controller, "getSnapshot"))
+                val kitClosed = B39.call(snapshot, "getClosed") == true
+                val hasSelection = B39.call(snapshot, "getSelectedTabId") != null
+                check(closed.isNull("mode") && closed.isNull("tabId")) {
+                    "browserPeekClose left the bridge in Full (kitClosed=$kitClosed, selected=$hasSelection, " +
+                        "destroyed=${activity.isDestroyed})"
+                }
+                check(closed.has("mode") && closed.has("tabId")) { "Close omitted the explicit null fields" }
+                check(kitClosed && !hasSelection) { "The mini controller retained the transferred tab" }
                 check(layer.workspaceLayout() == "none") { "Closing Full left the workspace dock reservation" }
                 check(registry.knownPage(id)?.fullView?.session === session && session.isOpen) {
                     "Closing the mini browser disturbed the ordinary full-browser session"
