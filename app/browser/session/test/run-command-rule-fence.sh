@@ -47,6 +47,7 @@ mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt'
 "$JAVA_HOME/bin/java" -cp "$classes/java:$LEMMA_JSON_JAR:$android" io.github.mymayankyadav.lemma.gateway.DriveApprovalRefreshTest
 kotlinc -jvm-target 17 -cp "$classes/java:$LEMMA_JSON_JAR" -d "$classes/kotlin" "${rule_sources[@]}" \
     "$kit/agent/DriveStep.kt" "$kit/agent/DriveRulePolicy.kt" "$kit/agent/StepRunner.kt" "$kit/agent/RequestApprovalLease.kt" \
+    "$kit/agent/tabs/"*.kt \
     "$kit/agent/approval/"*.kt "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \
     "$kit/agent/payment/PaymentHandover.kt" "$classes/PaymentBandStop.kt" "$classes/DriveGeckoView.kt" "$here/OwnerAutofillTest.kt" \
     "$kit/agent/classify/"{ClassifiedDrivePolicy,DriveClassifier,ProviderOrigins}.kt \
