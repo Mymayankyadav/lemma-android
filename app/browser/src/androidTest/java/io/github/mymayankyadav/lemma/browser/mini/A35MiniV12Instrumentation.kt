@@ -165,7 +165,13 @@ object A35MiniV12Instrumentation {
             true.takeIf { samePage() && activity.hasWindowFocus() && (field(layer, "safety") as WorkspaceBrowserSafety).ready() }
         }
         ui(instrumentation) { prefs.edit().putBoolean(MiniLook.KEY, true).apply() }
-        assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE)
+        // The preference listener can hide Options before the switched mini has a visible page.
+        assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE) {
+            val menu = field(kit, "menu") as View
+            samePage() && activity.hasWindowFocus() && adapter.watchPageVisible() &&
+                (field(layer, "safety") as WorkspaceBrowserSafety).ready() &&
+                menu.isLaidOut && !menu.isLayoutRequested && menu.getGlobalVisibleRect(Rect())
+        }
 
         // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.
         val sends = mutableListOf<Pair<String, Boolean>>()
@@ -178,9 +184,13 @@ object A35MiniV12Instrumentation {
             check(menu.isShown && menu.isEnabled && menu.performClick())
             field(checkNotNull(field(kit, "menus")), "sheet") as Dialog
         }
-        val scroll = await(instrumentation, "The kit did not open the v12 menu") {
+        var state = ""
+        val scroll = await(instrumentation, "The kit did not open the v12 menu", { state }) {
             val root = sheet.window?.decorView
-            if (sheet.isShowing && root != null && root.hasWindowFocus()) findScroll(root) else null
+            val content = root?.let(::findScroll)
+            state = "showing=${sheet.isShowing} focused=${root?.hasWindowFocus() == true} scroll=${content != null} " +
+                "hostOpen=${field(layer, "kitMenuOpen") == true} ownerFocus=${activity.hasWindowFocus()}"
+            content?.takeIf { sheet.isShowing && root?.hasWindowFocus() == true && it.isShown && it.height > 0 }
         }
         ui(instrumentation) {
             check(field(layer, "kitMenuOpen") == true && sends.isEmpty())
@@ -230,11 +240,12 @@ object A35MiniV12Instrumentation {
     }
 
     private fun assertMode(instrumentation: Instrumentation, layer: MiniBrowserLayer,
-                           workspace: MiniBrowserWorkspace, mode: Mode, visibility: Int) {
+                           workspace: MiniBrowserWorkspace, mode: Mode, visibility: Int,
+                           ready: () -> Boolean = { true }) {
         await(instrumentation, "Options did not become visibility $visibility in $mode") {
             val snapshot = field(layer, "snapshot") as? MiniBrowserKit.Snapshot
             true.takeIf { snapshot?.mode() == mode && snapshot.layout()?.browser() != null &&
-                workspace.options().visibility == visibility && !workspace.isLayoutRequested }
+                workspace.options().visibility == visibility && !workspace.isLayoutRequested && ready() }
         }
     }
 
@@ -243,13 +254,14 @@ object A35MiniV12Instrumentation {
         it.get(target)
     }
 
-    private fun <T : Any> await(instrumentation: Instrumentation, failure: String, resolve: () -> T?): T {
+    private fun <T : Any> await(instrumentation: Instrumentation, failure: String,
+                                detail: (() -> String)? = null, resolve: () -> T?): T {
         val deadline = SystemClock.elapsedRealtime() + 12_000
         while (SystemClock.elapsedRealtime() < deadline) {
             ui(instrumentation, resolve)?.let { return it }
             SystemClock.sleep(50)
         }
-        error(failure)
+        error(if (detail == null) failure else "$failure (${detail()})")
     }
 
     private fun <T> ui(instrumentation: Instrumentation, action: () -> T): T {
