@@ -2,6 +2,8 @@ package io.github.mymayankyadav.lemma.browser
 
 import android.content.Intent
 import org.lemma.browser.shell.profiles.OneUsePersonalUrl
+import org.lemma.browser.shell.profiles.SwitchDestination
+import org.lemma.browser.shell.profiles.SwitchVote
 import org.lemma.browser.shell.profiles.TabTransferOrigin
 
 object A37PersonalHandoffTest {
@@ -75,6 +77,31 @@ object A37PersonalHandoffTest {
         check(!broken.select(202L) { error("malformed source was replayed") })
         broken.cancel()
         check(failures == 1 && readsWhileBroken == 1 && !replayOpened)
+        pendingSwitch(9_999L, true)
+        pendingSwitch(10_000L, false)
         println("A37_PERSONAL_HANDOFF_PASS")
+    }
+
+    /** The host can reserve a blank while the source still has to confirm retirement. */
+    private fun pendingSwitch(replyAt: Long, expected: Boolean) {
+        var now = 9_998L
+        var vote: SwitchVote? = null
+        val destination = SwitchDestination(10_000L, { now }) { reply -> vote = reply; true }
+        val published = mutableListOf<Boolean>()
+        val ticket = PersonalOpen(9_950L, { destination }) { _, admitted -> check(admitted) }
+        check(ticket.select(now) { request ->
+            request.admit stage@{ deadline ->
+                check(deadline == 10_000L)
+                return@stage { commit -> published.add(commit?.invoke() == true) }
+            }
+        })
+        check(published.isEmpty())
+        check(!ticket.select(now) { error("reservation replayed") })
+        now = replyAt
+        val votes = mutableListOf<Boolean>()
+        val reply = checkNotNull(vote)
+        reply { ready -> votes.add(ready); ready }
+        reply { error("second source vote") }
+        check(votes == listOf(expected) && published == listOf(expected))
     }
 }
