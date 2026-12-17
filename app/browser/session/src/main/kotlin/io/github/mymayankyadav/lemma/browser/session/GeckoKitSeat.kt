@@ -9,7 +9,6 @@ import io.github.mymayankyadav.lemma.browser.securefill.BrowserPorts
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import io.github.mymayankyadav.lemma.browser.drive.DriveTaskBinding
 import io.github.mymayankyadav.lemma.browser.drive.DriveTabOpening
-import org.lemma.browser.agent.BoundDriveStep
 import org.lemma.browser.agent.tabs.DriveTabBinding
 import org.lemma.browser.agent.tabs.DriveTabProfile
 import org.lemma.browser.approvals.DriveEndFile
@@ -318,12 +317,14 @@ class GeckoKitSeat(
         try {
             val task = driveTask
             val before = if (hasRegistry) checkNotNull(deviceTab()) else null
-            val running = if (before == null) seat.run(steps) else {
+            val running = if (before == null) {
+                fence.dispatchSteps(work, steps, seat::run, seat::runClassified)
+            } else {
                 val binding = before.current
                 check(binding.tabRef == activeTab() && work.active().asBoolean &&
                     (task == null || task.current() && work.command().session() == task.session))
                 if (task == null && work.claim().args().has("opening")) check(privateTabProfiles)
-                seat.runBound(steps.map { BoundDriveStep(it, binding) })
+                fence.dispatchBoundSteps(work, steps, binding, seat::runBound, seat::runBoundClassified)
             }
             val reply = running.thenApply { results ->
                 val rows = DriveTabOpening.distinguishOpener(steps, results, before?.current) {
