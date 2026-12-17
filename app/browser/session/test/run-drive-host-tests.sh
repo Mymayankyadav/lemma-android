@@ -21,13 +21,16 @@ session="$sources/kotlin/$browser/session"
 bridge="$root/bridge/native/src/main/java/io/github/mymayankyadav/lemma"
 mapfile -d '' -t java_sources < <(find "$root/gateway/keys/src/main/java" "$root/gateway/src/main/java" -name '*.java' -print0 | sort -z)
 mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
+# B50 and later compile DriveStep and DriveRulePolicy with the Kit tab types.
+tab_sources=()
+if [[ -d "$kit/agent/tabs" ]]; then tab_sources=("$kit/agent/tabs/"*.kt); fi
 "$JAVA_HOME/bin/javac" --release 17 -cp "$android:$LEMMA_JSON_JAR" -sourcepath "$sources/java" -d "$classes/java" \
     "${java_sources[@]}" "$sources/java/$browser/session/BrowserSessionHost.java" \
     "$sources/java/$browser/securefill/MaskedFillTarget.java" \
     "$bridge/bridge/PolicyEditStatement.java" "$bridge/gateway/keys/PolicyEditVerifier.java"
 cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
 # Match Gradle's browser-core boundary. App code cannot use internal kit declarations.
-kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" \
+kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_sources[@]}" \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
     "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins}.kt "$here/ClassifiedDispatchFixture.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
