@@ -1,5 +1,5 @@
 diff --git a/agent/DriveGeckoView.kt b/agent/DriveGeckoView.kt
-index dd0ffd4..64fdfab 100644
+index dd0ffd41..64fdfabe 100644
 --- a/agent/DriveGeckoView.kt
 +++ b/agent/DriveGeckoView.kt
 @@ -306,6 +306,7 @@ class DriveLifecycle(
@@ -24,7 +24,7 @@ index dd0ffd4..64fdfab 100644
      private fun lifecycleReason(reason: PauseReason): PauseReason {
          val actual = if (activity.isFinishing || activity.isDestroyed) PauseReason.LEFT else exitReason(reason)
 diff --git a/agent/DriveRulePolicy.kt b/agent/DriveRulePolicy.kt
-index 1313eeb..1f6e2ea 100644
+index f1e926bc..fdc68a84 100644
 --- a/agent/DriveRulePolicy.kt
 +++ b/agent/DriveRulePolicy.kt
 @@ -1,6 +1,7 @@
@@ -33,9 +33,9 @@ index 1313eeb..1f6e2ea 100644
  
 +import org.lemma.browser.core.InstalledRuleEvaluation
  import org.lemma.browser.agent.approval.ApprovalDetails
- import org.lemma.browser.agent.approval.ApprovalSummary
- import org.lemma.browser.agent.media.MediaSource
-@@ -223,7 +224,8 @@ class DriveRulePolicy private constructor(
+ import org.lemma.browser.agent.tabs.DriveTabBinding
+ import org.lemma.browser.agent.tabs.PersonalReadGate
+@@ -270,7 +271,8 @@ class DriveRulePolicy private constructor(
  
      private fun evaluateOrigin(origin: Origin, action: ActionClass): StepPermission {
          val rules = rulesFor(origin, action) ?: return StepPermission.Block
@@ -46,7 +46,7 @@ index 1313eeb..1f6e2ea 100644
              Decision.ASK_EVERY_TIME -> StepPermission.Ask()
              Decision.SESSION_ONLY -> if (rules.approvedInSetup) StepPermission.Allow
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 9d6fcbe..04a1124 100644
+index 9d6fcbec..04a11243 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
 @@ -113,6 +113,7 @@ class GeckoDriveSeat(
@@ -70,7 +70,7 @@ index 9d6fcbe..04a1124 100644
      private var paymentWatch: AutoCloseable? = null
      private val paymentAudit = PaymentStepAudit()
 diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
-index 33562f3..48a3771 100644
+index 33562f3e..48a3771a 100644
 --- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 +++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
 @@ -2,6 +2,7 @@

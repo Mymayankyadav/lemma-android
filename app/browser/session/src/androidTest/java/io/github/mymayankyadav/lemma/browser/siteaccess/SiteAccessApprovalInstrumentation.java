@@ -62,6 +62,8 @@ import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet.
 import io.github.mymayankyadav.lemma.browser.siteaccess.SiteAccessApprovalSheet.Selection;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway.AccessRequest;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
+import io.github.mymayankyadav.lemma.gateway.keys.ApprovalSigner;
+import io.github.mymayankyadav.lemma.gateway.keys.BrowserFillApprovalPrompt;
 
 /** Runs the real sheet in the disposable browser test APK with a controllable passkey result. */
 public final class SiteAccessApprovalInstrumentation extends Instrumentation {
@@ -87,6 +89,7 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
         try {
             activity = (FixtureActivity) startActivitySync(new Intent(getTargetContext(), FixtureActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            if (Build.VERSION.SDK_INT < 30) unsupportedFillRefusesBeforeKeyPreparation(activity);
             verifyTheme(activity, false);
             verifyTheme(activity, true);
             passkeyWindowFocusKeepsTheKitSession(activity);
@@ -108,6 +111,18 @@ public final class SiteAccessApprovalInstrumentation extends Instrumentation {
             if (activity != null) runOnMainSync(activity::finish);
             finish(exit, result);
         }
+    }
+
+    private void unsupportedFillRefusesBeforeKeyPreparation(FixtureActivity activity) {
+        onUi(() -> {
+            // There is no enrollment on this device. Refusal must precede any attempt to use one.
+            var result = BrowserFillApprovalPrompt.sign(activity, null,
+                    work -> { throw new AssertionError("Scheduled key preparation below API 30"); },
+                    new byte[] { 1 }, System.currentTimeMillis() + 30_000, "Approve", ORIGIN,
+                    () -> true, showing -> { throw new AssertionError("Opened a prompt below API 30"); });
+            check(result.getNow(null) == ApprovalSigner.Refusal.DECLINED,
+                    "Unsupported Android version did not decline fill immediately");
+        });
     }
 
     private void verifyTheme(FixtureActivity activity, boolean dark) throws Exception {
