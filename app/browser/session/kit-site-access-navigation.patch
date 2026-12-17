@@ -1,8 +1,8 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index befb5671..8cdabde0 100644
+index b1e0d3db..717be2af 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
-@@ -67,6 +67,8 @@ class GeckoDriveBrowser(
+@@ -53,6 +53,8 @@ class GeckoDriveBrowser(
      private val allowOwnedPopups: Boolean,
      private val onTabSession: (String, GeckoSession) -> Unit = { _, _ -> },
  ) : DriveBrowser, AutoCloseable {
@@ -11,7 +11,7 @@ index befb5671..8cdabde0 100644
      constructor(
          view: DriveGeckoView,
          runtime: GeckoRuntime,
-@@ -714,7 +716,7 @@ class GeckoDriveBrowser(
+@@ -492,7 +494,7 @@ class GeckoDriveBrowser(
              DriveStep.Forward -> source.historyTarget(1) ?: return done(null)
              else -> null
          }
@@ -20,7 +20,7 @@ index befb5671..8cdabde0 100644
          val target = when (step) {
              is DriveStep.Click -> step.target
              is DriveStep.Type -> step.target
-@@ -730,6 +732,10 @@ class GeckoDriveBrowser(
+@@ -508,6 +510,10 @@ class GeckoDriveBrowser(
              return source.mapper.input("origins", origins).handle { reply, _ ->
                  if (source.navigation != revision || source.uri != page || initial.id != activeId) return@handle null
                  val proof = reply?.optJSONObject("data")
@@ -31,9 +31,9 @@ index befb5671..8cdabde0 100644
                  val context = StepContext(step, tabId, page, destination,
                      displaySourceOrigin = page.screenedDriveOrigin(proof?.optBoolean("source") == true),
                      displayDestinationOrigin = destination?.screenedDriveOrigin(proof?.optBoolean("destination") == true))
-@@ -745,9 +751,12 @@ class GeckoDriveBrowser(
+@@ -522,9 +528,12 @@ class GeckoDriveBrowser(
+         return source.mapper.input("prepare", options).thenCompose { answer ->
              val data = answer.optJSONObject("data") ?: return@thenCompose done(null)
-             if (data.optString("code") == "stale_ref") return@thenCompose refused("stale_ref")
              val metadata = parseTarget(target, data) ?: return@thenCompose done(null)
 -            if (source.navigation != revision || initial.id != activeId ||
 -                metadata.destination?.let { !allowsUri(it) } == true
@@ -48,10 +48,10 @@ index befb5671..8cdabde0 100644
              val evidence = if (step is DriveStep.Download && uri != null && MediaSource.isDirectPath(uri)) {
                  source.mapper.mediaDownloadProof(uri)
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 1c25243e..a42ed236 100644
+index 04a11243..4eb8208a 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -91,6 +91,7 @@ class GeckoDriveSeat(
+@@ -87,6 +87,7 @@ class GeckoDriveSeat(
      paymentHandover: PaymentHandover?,
      private val deferOwnerPage: Boolean = false,
      private val supervisedAutofill: Boolean = false,
@@ -59,7 +59,7 @@ index 1c25243e..a42ed236 100644
  ) : AutoCloseable {
      constructor(
          activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
-@@ -150,7 +151,7 @@ class GeckoDriveSeat(
+@@ -146,7 +147,7 @@ class GeckoDriveSeat(
          { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
          onTabSession(id, session)
          payment?.bind(session)

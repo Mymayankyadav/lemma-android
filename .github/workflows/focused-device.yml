@@ -1,0 +1,40 @@
+name: focused-device
+# Focused device runs before the whole device run (Mayank, 17 Dec 2026), scripts/ci/focused.mjs. For a PR whose body
+# has a line `Focused tests: BrowserStateInstrumentation, BrowserEntryInstrumentation#linksPreservePersonalTabs`, once
+# `gate` is green on the head it runs browser-device.yml with just those steps three times, one after another (commit
+# status `browser-device-focused` on the head), and starts the whole browser-device run (`browser-device`) only if all
+# three pass. Nothing is cancelled: every leg runs to the end. No such line: nothing happens here.
+# Woken by gate.yml when `gate` passes, and by browser-device.yml after each chain run. Each wake reads the PR's current
+# head and the statuses on it, so an old head's run finishing changes nothing on the new head.
+# browser-device is not a merge check, so this changes nothing about merging. Runs from the default branch only and
+# never checks out or runs PR code.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to evaluate
+        required: true
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: write
+  actions: write
+concurrency:
+  # One evaluation at a time per PR; a queued one is replaced by a newer one, which reads the same state.
+  group: focused-device-${{ inputs.pr }}
+  cancel-in-progress: false
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Start the next focused run, or the whole run after three passes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+        run: node scripts/ci/focused.mjs

@@ -56,33 +56,105 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     private static final String FIXTURE_PACKAGE = "io.github.mymayankyadav.lemma.browser.test";
     private static final int MAX_TABS = 24;
 
+    private BrowserEntryShards.Plan shard;
+    private String shardProblem;
+    /** browser-device's tests input: only these steps, in suite order; null runs the suite or the shard as before. */
+    private List<String> tests;
+    private String testsProblem;
+    private boolean miniHostRan;
+    private boolean blankPanelRan;
+
+    /** A40: one named step of the suite. browser-device can run the steps as shards. */
+    private interface Body {
+        void run() throws Exception;
+    }
+
+    private record Step(String name, Body body) {}
+
     @Override
     public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        try {
+            shard = BrowserEntryShards.parse(argument(arguments, "numShards"), argument(arguments, "shardIndex"),
+                    argument(arguments, "shardOffset"));
+        } catch (IllegalArgumentException invalid) {
+            shardProblem = invalid.getMessage();
+        }
+        try {
+            tests = BrowserEntryShards.parseTests(argument(arguments, "tests"));
+        } catch (IllegalArgumentException invalid) {
+            testsProblem = invalid.getMessage();
+        }
         start();
+    }
+
+    private static String argument(Bundle arguments, String name) {
+        return arguments == null ? null : arguments.getString(name);
+    }
+
+    /** The whole suite, in the order it has always run. A new fixture adds one step here. */
+    private List<Step> suite() {
+        return List.of(
+                new Step("filtersResolveToTheBrowser", this::filtersResolveToTheBrowser),
+                new Step("internationalLinksPreserveTheirOrigin",
+                        BrowserEntryInstrumentation::internationalLinksPreserveTheirOrigin),
+                new Step("missingLifeContractKeepsTheMountedBrowserManual",
+                        this::missingLifeContractKeepsTheMountedBrowserManual),
+                new Step("linksPreservePersonalTabs", this::linksPreservePersonalTabs),
+                new Step("BrowserStateInstrumentation", () -> BrowserStateInstrumentation.run(this)),
+                new Step("A26MediaInstrumentation", () -> A26MediaInstrumentation.run(this)),
+                new Step("A26MenuHooksInstrumentation", () -> A26MenuHooksInstrumentation.run(this)),
+                new Step("CompanionHostInstrumentation", () -> CompanionHostInstrumentation.run(this)),
+                new Step("A23SearchInstrumentation", () -> A23SearchInstrumentation.run(this)),
+                new Step("unavailableNativeGatewayCompletesWithoutMounting",
+                        this::unavailableNativeGatewayCompletesWithoutMounting),
+                new Step("A32PaneLookInstrumentation", () -> A32PaneLookInstrumentation.run(this)),
+                new Step("A32BrowserLookInstrumentation", () -> A32BrowserLookInstrumentation.run(this)),
+                new Step("MiniBrowserHostInstrumentation", () -> miniHostRan = MiniBrowserHostInstrumentation.run(this)),
+                new Step("MiniKitInstrumentation", () -> MiniKitInstrumentation.run(this)),
+                // Last, so that a kit regression here cannot hide the results above.
+                new Step("MiniBlankPanelInstrumentation",
+                        () -> blankPanelRan = MiniBlankPanelInstrumentation.run(this)));
     }
 
     @Override
     public void onStart() {
         Bundle result = new Bundle();
+        String current = null;
         try {
             require(FIXTURE_PACKAGE.equals(getTargetContext().getPackageName()), "Expected the dedicated test package");
-            filtersResolveToTheBrowser();
-            internationalLinksPreserveTheirOrigin();
-            missingLifeContractKeepsTheMountedBrowserManual();
-            linksPreservePersonalTabs();
-            BrowserStateInstrumentation.run(this);
-            A26MediaInstrumentation.run(this);
-            A26MenuHooksInstrumentation.run(this);
-            CompanionHostInstrumentation.run(this);
-            A23SearchInstrumentation.run(this);
-            unavailableNativeGatewayCompletesWithoutMounting();
-            A32PaneLookInstrumentation.run(this);
-            A32BrowserLookInstrumentation.run(this);
-            boolean miniHostRan = MiniBrowserHostInstrumentation.run(this);
-            MiniKitInstrumentation.run(this);
-            // Last, so that a kit regression here cannot hide the results above.
-            boolean blankPanelRan = MiniBlankPanelInstrumentation.run(this);
+            if (shardProblem != null) throw new IllegalArgumentException("Invalid shard arguments: " + shardProblem);
+            if (testsProblem != null) throw new IllegalArgumentException("Invalid tests argument: " + testsProblem);
+            if (tests != null && shard != null) throw new IllegalArgumentException("tests cannot be sharded");
+            List<Step> steps = suite();
+            List<String> names = new ArrayList<>();
+            for (Step step : steps) names.add(step.name());
+            List<String> selected = tests != null ? BrowserEntryShards.focus(names, tests)
+                    : shard == null ? names : BrowserEntryShards.select(names, shard.count, shard.index, shard.offset);
+            if (shard != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.planLine(shard, names, selected));
+            if (tests != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.focusLine(names, selected));
+            for (Step step : steps) {
+                if (!selected.contains(step.name())) continue;
+                current = step.name();
+                long started = SystemClock.uptimeMillis();
+                step.body().run();
+                if (logsSteps()) {
+                    Log.w(BrowserEntryShards.TAG, "pass index=" + logIndex() + " step=" + current + " ms="
+                            + (SystemClock.uptimeMillis() - started));
+                }
+            }
+            current = null;
+            if (tests != null) {
+                result.putString(REPORT_KEY_STREAMRESULT, "A40_TESTS_PASS " + String.join(", ", selected));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
+            if (shard != null) {
+                result.putString(REPORT_KEY_STREAMRESULT, "A40_SHARD_PASS shard " + shard.index + " of " + shard.count
+                        + " (offset " + shard.offset + "): " + String.join(", ", selected));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
                     + "A26_FEATURES_PASS Personal media, menu hooks and Companion host\n"
@@ -94,9 +166,23 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     : "A24_HOST_B39_ABSENT the pinned build has no MiniBrowserView"));
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
-            result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
+            if (logsSteps()) {
+                Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + (current == null ? "-" : current));
+            }
+            String step = logsSteps() && current != null ? "step=" + current + " " : "";
+            result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + step + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    /** A shard and a tests run write LemmaShard pass and fail lines for browser-device; a plain run writes none. */
+    private boolean logsSteps() {
+        return shard != null || tests != null || testsProblem != null;
+    }
+
+    /** A tests run is one leg, so its lines carry index 0. */
+    private int logIndex() {
+        return shard != null ? shard.index : 0;
     }
 
     /** Run this fixture on API 26/30 as well as current Android: failedFuture is only API 31+. */

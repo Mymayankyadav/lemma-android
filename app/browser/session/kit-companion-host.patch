@@ -1,10 +1,10 @@
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt
-index 012535ff..5f92cf04 100644
+index 50b79a96..eed067c2 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/ask/AskControls.kt
-@@ -13,7 +13,10 @@ import org.lemma.browser.shell.R
- import org.lemma.browser.shell.PrivateTabsActivity
+@@ -14,7 +14,10 @@ import org.lemma.browser.shell.PrivateTabsActivity
  import org.lemma.browser.shell.companion.CompanionBrowser
+ import org.lemma.browser.shell.omnibox.BrowserChromePreferences
  
 -internal data class CompanionEntry(val canSend: Boolean, val open: (String) -> Unit, val canOpenDraft: () -> Boolean)
 +internal data class CompanionEntry(
@@ -15,23 +15,23 @@ index 012535ff..5f92cf04 100644
  internal var View.companionEntry: CompanionEntry?
      get() = getTag(R.id.companion_entry) as? CompanionEntry
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt
-index f1bde893..9dba3f6a 100644
+index a5b2d32c..b71016ce 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/chrome/BrowserToolbar.kt
-@@ -184,7 +184,7 @@ internal class BrowserToolbar(
-     }
-     private val bookmark = iconButton(R.id.browser_bookmark) { actions.bookmark() }
-     private val ask = iconButton(R.id.browser_ask) { button ->
--        val entry = button.companionEntry?.takeIf { !privateMode && it.canSend }
-+        val entry = button.companionEntry?.takeIf { !privateMode && it.opensFromToolbar }
-         if (entry == null) actions.ask() else entry.open("")
+@@ -188,7 +188,7 @@ internal class BrowserToolbar(
+         if (v12) {
+             if (!privateMode) button.companionEntry?.open?.invoke("")
+         } else {
+-            val entry = button.companionEntry?.takeIf { !privateMode && it.canSend }
++            val entry = button.companionEntry?.takeIf { !privateMode && it.opensFromToolbar }
+             if (entry != null) entry.open("") else actions.ask()
+         }
      }.also { button ->
-         if (!privateMode && context is Activity) CompanionBrowser.mountDefaultOnAttach(button, context)
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
-index c6c21240..4384105d 100644
+index f64cac0c..4a78f63a 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
-@@ -44,6 +44,7 @@ import org.lemma.browser.shell.MenuIds
+@@ -46,6 +46,7 @@ import org.lemma.browser.shell.MenuIds
  import org.lemma.browser.shell.MenuQuote
  import org.lemma.browser.shell.MenuTarget
  import org.lemma.browser.shell.PersonalTabStore
@@ -39,7 +39,7 @@ index c6c21240..4384105d 100644
  import org.lemma.browser.shell.R
  import org.lemma.browser.shell.ask.AskProvider
  import org.lemma.browser.shell.ask.AskSayAnswer
-@@ -73,6 +74,7 @@ class CompanionBrowser private constructor(
+@@ -76,6 +77,7 @@ class CompanionBrowser private constructor(
      val browser: ManualTabView,
      private val host: CompanionHost,
      private val ownsBrowser: Boolean,
@@ -47,7 +47,7 @@ index c6c21240..4384105d 100644
  ) : FrameLayout(activity), AutoCloseable {
      private data class Session(val bridge: CompanionGecko, var tab: CompanionTab? = null)
      private data class AlternateRead(val origin: CompanionTab, val target: String)
-@@ -95,6 +97,7 @@ class CompanionBrowser private constructor(
+@@ -103,6 +105,7 @@ class CompanionBrowser private constructor(
      private var gecko: GeckoView? = null
      private var pageMarks: CompanionPageMarks? = null
      private var drawingFromPanel = false
@@ -55,16 +55,16 @@ index c6c21240..4384105d 100644
      private val marksRail = browser.findViewById<LinearLayout>(R.id.b35_marks_rail) ?: LinearLayout(activity)
      private var selection: Pair<CompanionTab, CaptureDraft>? = null
      private var overlay: View? = null
-@@ -123,7 +126,7 @@ class CompanionBrowser private constructor(
+@@ -132,7 +135,7 @@ class CompanionBrowser private constructor(
          ?.getTag(R.id.companion_omnibox) as? OmniboxOverlay
      private val groupStore = if (omnibox != null && host.groupForTab == null) PersonalTabStore.personal(activity, "") else null
      private val toolbarAsk = browser.findViewById<View>(R.id.browser_ask)
 -    private val askEntry = CompanionEntry(host.transport != null, ::open) {
 +    private val askEntry = CompanionEntry(host.transport != null, ::open, opensFromToolbar = releaseShell != null || host.transport != null) {
          syncPage()
-         access.refusal(tab) != CaptureRefusal.NEVER_ASK
-     }
-@@ -224,6 +227,7 @@ class CompanionBrowser private constructor(
+         if (v12Look) ownerCanListen() && access.refusal(tab) == null
+         else access.refusal(tab) != CaptureRefusal.NEVER_ASK
+@@ -258,6 +261,7 @@ class CompanionBrowser private constructor(
          } else (address?.parent as? LinearLayout)?.let { toolbar ->
              toolbar.addView(entry, toolbar.indexOfChild(address) + 1)
              toolbar.addView(marksRail)
@@ -72,7 +72,7 @@ index c6c21240..4384105d 100644
          }
          if (omnibox != null) omnibox.setCompanion(askEntry)
          else browser.findViewById<View>(R.id.ask_actions)?.companionEntry = askEntry
-@@ -1359,6 +1363,7 @@ class CompanionBrowser private constructor(
+@@ -1683,6 +1687,7 @@ class CompanionBrowser private constructor(
      }
  
      private fun layoutPanel() {
@@ -80,7 +80,7 @@ index c6c21240..4384105d 100644
          if (!expanded || drawingFromPanel) {
              panel.visibility = GONE
              browser.setEndMargin(0)
-@@ -1482,6 +1487,19 @@ class CompanionBrowser private constructor(
+@@ -1849,6 +1854,19 @@ class CompanionBrowser private constructor(
  
      override fun close() {
          if (closed) return
@@ -100,7 +100,7 @@ index c6c21240..4384105d 100644
          hide()
          closed = true
          handler.removeCallbacks(poll)
-@@ -1504,6 +1522,66 @@ class CompanionBrowser private constructor(
+@@ -1871,6 +1889,66 @@ class CompanionBrowser private constructor(
      }
  
      companion object {
@@ -167,7 +167,7 @@ index c6c21240..4384105d 100644
          /** A bare personal shell gets the default Companion unless its host already handles Ask. */
          internal fun mountDefaultOnAttach(anchor: View, activity: Activity) {
              anchor.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-@@ -1511,10 +1589,10 @@ class CompanionBrowser private constructor(
+@@ -1878,10 +1956,10 @@ class CompanionBrowser private constructor(
                  override fun onViewAttachedToWindow(view: View) {
                      val browser = generateSequence(view.parent) { it.parent }.filterIsInstance<ManualTabView>().firstOrNull() ?: return
                      val content = activity.findViewById<ViewGroup>(android.R.id.content)
@@ -180,7 +180,7 @@ index c6c21240..4384105d 100644
                          ) return@post
                          val position = content.indexOfChild(browser)
                          val layout = browser.layoutParams
-@@ -1536,3 +1614,13 @@ class CompanionBrowser private constructor(
+@@ -1903,3 +1981,13 @@ class CompanionBrowser private constructor(
          )
      }
  }
@@ -195,10 +195,10 @@ index c6c21240..4384105d 100644
 +    }
 +}
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index c619a781..43df96df 100644
+index fff36762..26b36bea 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-@@ -331,6 +331,7 @@ class ManualTabView private constructor(
+@@ -339,6 +339,7 @@ class ManualTabView private constructor(
      )
  
      /** Register owner-supplied menu capabilities on the main thread. */
