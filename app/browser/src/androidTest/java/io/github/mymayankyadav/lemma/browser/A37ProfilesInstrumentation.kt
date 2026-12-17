@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.browser
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.Instrumentation
+import android.content.ClipData
 import android.content.ContentUris
 import android.content.Intent
 import android.graphics.Bitmap
@@ -46,9 +47,15 @@ object A37ProfilesInstrumentation {
         fun request(name: String = "org.lemma.browser.personalHandoff") =
             Intent(PersonalHandoff.ACTION).putExtras(Bundle().apply { putBinder(name, Binder()) })
         check(PersonalHandoffReceiver.isSourceRequest(request()))
+        check(!PersonalHandoffReceiver.isSourceRequest(Intent(PersonalHandoff.ACTION)))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().setAction(Intent.ACTION_VIEW)))
         check(!PersonalHandoffReceiver.isSourceRequest(request("foreign")))
         check(!PersonalHandoffReceiver.isSourceRequest(request().setType("text/plain")))
         check(!PersonalHandoffReceiver.isSourceRequest(request().setData(Uri.parse("https://example.invalid/"))))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().apply { selector = Intent(Intent.ACTION_MAIN) }))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().apply {
+            clipData = ClipData.newPlainText("Title", "Private notebook")
+        }))
         check(!PersonalHandoffReceiver.isSourceRequest(request().putExtra(Intent.EXTRA_REFERRER,
             Uri.parse("https://example.invalid/private"))))
         check(!PersonalHandoffReceiver.isSourceRequest(request().putExtra(Intent.EXTRA_REFERRER_NAME,
@@ -230,11 +237,23 @@ object A37ProfilesInstrumentation {
             visible("A37 note edited")
         }
 
+        private fun selectedPersonalId(address: String): String = await("selected Personal notebook") {
+            var id: String? = null
+            test.runOnMainSync {
+                val selected = BrowserActivity.personalShell()?.selectedPersonalTab()
+                if (activity.hasWindowFocus() && selected?.address == address) id = selected.id
+            }
+            id
+        }
+
         @android.annotation.TargetApi(29)
         fun profiles(url: String, outside: Intent) {
+            val initial = selectedPersonalId(url + "?read")
             test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?seed") == true) }
             visible(PERSONAL)
             visible("A37 signed in")
+            val seeded = selectedPersonalId(url + "?seed")
+            check(seeded != initial)
             besideStar(PERSONAL)
             picture("a37-switch-personal")
             press("Open field map")
@@ -260,6 +279,10 @@ object A37ProfilesInstrumentation {
             visible("Open in new tab in group, Private")
             press("Open in Personal tab, Personal")
             visible(PERSONAL)
+            // The seed already says signed in with no referrer. Returning to it, or
+            // reusing the first read tab, must not count as a successful transfer.
+            val transferred = selectedPersonalId(url + "?read")
+            check(transferred != seeded && transferred != initial) { "The hand-off reused a Personal tab" }
             visible("A37 signed in")
             visible("A37 no referrer")
             done("transfer")
@@ -355,7 +378,7 @@ object A37ProfilesInstrumentation {
                 }
                 check(published() == null)
                 try {
-                    test.runOnMainSync { PrivateTabsActivity.open(activity, url + "?read") }
+                    test.runOnMainSync { PersonalHandoffReceiver.openPrivate(activity, url + "?read") }
                     visible(PRIVATE)
                     visible("A37 signed out")
                     val pinned = CompletableFuture<Boolean>()
