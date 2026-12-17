@@ -7,6 +7,9 @@ name: browser-device
 # registered runners are dealt across the same legs. The `browser device` job then checks that every suite step and
 # every runner ran in exactly one leg and passed, and gives one result for the run. A focus journey runs one leg.
 # Gradle dependencies and the API 35 system image and emulator are cached, so a leg downloads only what changed.
+# Tests (Mayank, 17 Dec 2026: focused runs pass before a full run): with `tests` set, each device and mode runs only the
+# named BrowserEntry steps (A40's tests argument), in one unsharded leg, and the `browser device` job checks that each
+# named step passed. Every leg runs to the end, as a full run does. Without `tests` nothing changes.
 on:
   workflow_dispatch:
     inputs:
@@ -40,10 +43,15 @@ on:
         description: Regroup the shards (0 to 15; A40w's order-dependence trial uses 0 and 1)
         required: false
         default: '0'
+      tests:
+        description: Only these BrowserEntry steps (comma separated, e.g. BrowserStateInstrumentation,BrowserEntryInstrumentation#filtersResolveToTheBrowser); empty runs the whole suite
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: browser-device-${{ inputs.sha }}-${{ inputs.journey }}
+  # A tests run has its own group, so it never cancels a whole-suite run of the same commit, or the other way round.
+  group: browser-device-${{ inputs.sha }}-${{ inputs.journey }}${{ inputs.tests != '' && '-tests' || '' }}
   cancel-in-progress: true
 env:
   SHA: ${{ inputs.sha }}
@@ -68,8 +76,15 @@ jobs:
           MODES: ${{ inputs.modes }}
           JOURNEY: ${{ inputs.journey }}
           SHARD_OFFSET: ${{ inputs.shard_offset }}
+          SUITE: ${{ inputs.suite }}
+          TESTS: ${{ inputs.tests }}
         run: |
           [[ $SHARD_OFFSET =~ ^([0-9]|1[0-5])$ ]] || { echo "::error::shard_offset must be 0 to 15"; exit 1; }
+          if [[ -n $TESTS ]]; then
+            [[ $TESTS =~ ^[A-Za-z0-9_.#,]{1,500}$ ]] || { echo "::error::tests may hold only step names, dots, # and commas"; exit 1; }
+            [[ $JOURNEY == none ]] || { echo "::error::tests names BrowserEntry steps; a focus journey has its own runner"; exit 1; }
+            [[ $SUITE == true ]] || { echo "::error::tests needs suite on: the named steps are BrowserEntry suite steps"; exit 1; }
+          fi
           [[ $SHARDS =~ ^([1-9]|1[0-6])$ ]] || { echo "::error::SHARDS must be 1 to 16"; exit 1; }
           devices='["phone","tablet"]'; modes='["day","night"]'
           [[ $DEVICES == both ]] || devices="[\"$DEVICES\"]"
@@ -77,6 +92,8 @@ jobs:
           # A40w: a focus journey swaps in its own instrumentation, which has no shard arguments: one leg.
           count=$SHARDS
           [[ $JOURNEY == none ]] || count=1
+          # A tests run is a few steps: one leg per device and mode, with no shard arguments.
+          [[ -z $TESTS ]] || count=1
           shards=$(seq 0 $((count - 1)) | paste -sd, -)
           echo "matrix={\"device\":$devices,\"mode\":$modes,\"shard\":[$shards]}" >> "$GITHUB_OUTPUT"
           { echo "devices=$devices"; echo "modes=$modes"; echo "count=$count"; } >> "$GITHUB_OUTPUT"
@@ -94,6 +111,14 @@ jobs:
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
+      - name: Check that this commit understands tests
+        # A commit from before A40's tests argument would ignore it and run the whole unsharded suite for an hour.
+        if: inputs.tests != ''
+        run: |
+          if ! grep -q 'parseTests' app/browser/src/androidTest/java/io/github/mymayankyadav/lemma/browser/BrowserEntryShards.java; then
+            echo "::error::this commit predates the tests input (A40 tests argument); merge main into the branch first"
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -244,6 +269,7 @@ jobs:
           RUNNERS: ${{ inputs.runners }}
           SUITE: ${{ inputs.suite }}
           JOURNEY: ${{ inputs.journey }}
+          TESTS: ${{ inputs.tests }}
           # A40w: this leg's shard. A journey runs one leg with no shard arguments.
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_COUNT: ${{ needs.plan.outputs.count }}
@@ -270,7 +296,10 @@ jobs:
           suite_status=-
           sharded=false
           shard_args=()
-          if [[ $JOURNEY == none ]]; then
+          if [[ -n $TESTS ]]; then
+            # Only the named steps, in one leg; A40's runner checks every name and writes a focus line.
+            shard_args=(-Pandroid.testInstrumentationRunnerArguments.tests="${TESTS// /}")
+          elif [[ $JOURNEY == none ]]; then
             sharded=true
             shard_args=(-Pandroid.testInstrumentationRunnerArguments.numShards="$SHARD_COUNT"
               -Pandroid.testInstrumentationRunnerArguments.shardIndex="$SHARD_INDEX"
@@ -387,8 +416,9 @@ jobs:
           # A40w: this leg's evidence for the `browser device` job: its shard, the suite's exit status and the suite's
           # LemmaShard lines (A40: one plan line, then a pass line per step, or a fail line).
           mkdir -p "$root/build/shard"
-          printf 'shard=%s\ncount=%s\noffset=%s\nsharded=%s\nsuite=%s\nsuite_status=%s\nexit=%s\n' \
-            "$SHARD_INDEX" "$SHARD_COUNT" "$SHARD_OFFSET" "$sharded" "$SUITE" "$suite_status" "$status" > "$root/build/shard/leg.txt"
+          printf 'shard=%s\ncount=%s\noffset=%s\nsharded=%s\nsuite=%s\nsuite_status=%s\nexit=%s\ntests=%s\n' \
+            "$SHARD_INDEX" "$SHARD_COUNT" "$SHARD_OFFSET" "$sharded" "$SUITE" "$suite_status" "$status" "${TESTS// /}" \
+            > "$root/build/shard/leg.txt"
           grep -a ' LemmaShard: ' "$root/build/logcat.txt" > "$root/build/shard/lines.txt" || true
           mkdir -p "$root/build/results"
           cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
@@ -439,6 +469,7 @@ jobs:
           OFFSET: ${{ inputs.shard_offset }}
           JOURNEY: ${{ inputs.journey }}
           SUITE: ${{ inputs.suite }}
+          TESTS: ${{ inputs.tests }}
           LEGS: ${{ needs.device.result }}
         run: |
           python3 - <<'PY'
@@ -449,11 +480,13 @@ jobs:
           devices, modes = json.loads(os.environ['DEVICES']), json.loads(os.environ['MODES'])
           count, offset = int(os.environ['COUNT']), int(os.environ['OFFSET'])
           journey, sha, suite_on = os.environ['JOURNEY'], os.environ['SHA'], os.environ['SUITE'] == 'true'
-          sharded = journey == 'none'
+          tests_run = bool(os.environ['TESTS'].strip())
+          sharded = journey == 'none' and not tests_run
           plan_re = re.compile(r' LemmaShard: plan index=(\d+) of=(\d+) offset=(\d+) selected=(\d+) total=(\d+) '
                                r'digest=([0-9a-f]{64}) steps=([A-Za-z0-9_,]*) suite=([A-Za-z0-9_,]*)\s*$')
           pass_re = re.compile(r' LemmaShard: pass index=(\d+) step=([A-Za-z0-9_]+) ms=(\d+)\s*$')
           fail_re = re.compile(r' LemmaShard: fail index=(\d+) step=([A-Za-z0-9_-]+)\s*$')
+          focus_re = re.compile(r' LemmaShard: focus selected=(\d+) total=(\d+) digest=([0-9a-f]{64}) steps=([A-Za-z0-9_,]*)\s*$')
           errors, rows = [], []
 
           def split(text):
@@ -535,6 +568,34 @@ jobs:
                               errors.append(f'{group}: steps that ran in no shard: {missing}')
                           if twice:
                               errors.append(f'{group}: steps that ran in more than one shard: {twice}')
+
+                  # A tests run: one leg per device and mode, which wrote one focus line, and every step it chose passed.
+                  if tests_run and suite_on:
+                      for index, leg in legs.items():
+                          focuses = [m for m in map(focus_re.search, leg['lines']) if m]
+                          failed = [m[2] for m in map(fail_re.search, leg['lines']) if m and int(m[1]) == 0]
+                          if len(focuses) != 1:
+                              reason = f'; it failed at {failed[0]}' if failed else ''
+                              errors.append(f'{group}: wrote {len(focuses)} focus lines, not 1 '
+                                            f'(suite exit {leg.get("suite_status")}{reason})')
+                              continue
+                          steps = split(focuses[0][4])
+                          if int(focuses[0][1]) != len(steps) or not steps:
+                              errors.append(f'{group}: the focus line counted {focuses[0][1]} steps but listed {len(steps)}')
+                          passed = {m[2]: int(m[3]) for m in map(pass_re.search, leg['lines']) if m and int(m[1]) == 0}
+                          for name in steps:
+                              if name in passed:
+                                  continue
+                              if name in failed:
+                                  errors.append(f'{group}: step {name} failed')
+                              elif failed:
+                                  errors.append(f'{group}: step {name} did not run (after the failure)')
+                              else:
+                                  errors.append(f'{group}: step {name} has no result')
+                          if steps and set(steps) <= set(passed) and leg.get('suite_status') != '0':
+                              errors.append(f'{group}: every named step passed but the suite exited {leg.get("suite_status")}')
+                          rows.append(f'| {group} | tests | {len(steps)} | {len(set(steps) & set(passed))} | '
+                                      f'{max(passed.items(), key=lambda item: item[1], default=("-", 0))[0]} |')
 
                   # The registered runners, dealt across the same legs.
                   lists = {index: (leg['folder'] / 'shard' / 'runners-all.txt') for index, leg in legs.items()}

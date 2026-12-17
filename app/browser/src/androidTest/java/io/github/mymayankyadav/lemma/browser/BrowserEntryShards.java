@@ -71,6 +71,76 @@ public final class BrowserEntryShards {
         return selected;
     }
 
+    /** Most names one {@code tests} argument may list; browser-device's input is capped at 500 characters anyway. */
+    public static final int MAX_TESTS = 40;
+
+    /**
+     * Reads the instrumentation argument {@code tests}: a comma-separated list of steps to run, for browser-device's
+     * {@code tests} input. Returns {@code null} when it is absent (every other run, exactly as before). Each entry is a
+     * step name ({@code BrowserStateInstrumentation}, {@code filtersResolveToTheBrowser}), optionally with its package
+     * ({@code io.github.mymayankyadav.lemma.browser.A26MediaInstrumentation}) or as a method of the entry point
+     * ({@code BrowserEntryInstrumentation#filtersResolveToTheBrowser}), the way a JUnit class filter is written.
+     * Whitespace around an entry is ignored. An empty list, a repeated step or a malformed entry is refused.
+     */
+    public static List<String> parseTests(String tests) {
+        if (tests == null) return null;
+        List<String> names = new ArrayList<>();
+        for (String raw : tests.split(",", -1)) {
+            String entry = raw.trim();
+            if (entry.isEmpty()) continue;
+            if (!entry.matches("[A-Za-z0-9_.$#]+")) throw new IllegalArgumentException("Bad test name: " + entry);
+            String name = entry;
+            int hash = entry.indexOf('#');
+            if (hash >= 0) {
+                String owner = entry.substring(0, hash);
+                String simple = owner.substring(owner.lastIndexOf('.') + 1);
+                if (!simple.equals("BrowserEntryInstrumentation") || entry.indexOf('#', hash + 1) >= 0) {
+                    throw new IllegalArgumentException(
+                            "Only BrowserEntryInstrumentation#<step> is a method name: " + entry);
+                }
+                name = entry.substring(hash + 1);
+            } else {
+                name = entry.substring(entry.lastIndexOf('.') + 1);
+            }
+            if (!name.matches("[A-Za-z0-9_]+")) throw new IllegalArgumentException("Bad test name: " + entry);
+            if (names.contains(name)) throw new IllegalArgumentException("Test named twice: " + name);
+            names.add(name);
+        }
+        if (names.isEmpty()) throw new IllegalArgumentException("tests is given but names no step");
+        if (names.size() > MAX_TESTS) {
+            throw new IllegalArgumentException("tests names " + names.size() + " steps, more than " + MAX_TESTS);
+        }
+        return names;
+    }
+
+    /**
+     * The steps of {@code suite} that {@code tests} names, in suite order (not the order of the list), so a step that
+     * relies on an earlier one still runs after it. A name that is not a step of this suite is refused with the suite's
+     * step names, so a typing mistake never runs nothing or the whole suite.
+     */
+    public static List<String> focus(List<String> suite, List<String> tests) {
+        if (new HashSet<>(suite).size() != suite.size()) throw new IllegalArgumentException("Step names repeat");
+        List<String> unknown = new ArrayList<>();
+        for (String name : tests) {
+            if (!suite.contains(name)) unknown.add(name);
+        }
+        if (!unknown.isEmpty()) {
+            throw new IllegalArgumentException("Not a step of this suite: " + String.join(",", unknown) + " (steps: "
+                    + String.join(",", suite) + ")");
+        }
+        List<String> selected = new ArrayList<>();
+        for (String name : suite) {
+            if (tests.contains(name)) selected.add(name);
+        }
+        return selected;
+    }
+
+    /** The one line a run with {@code tests} writes before its first step (its pass and fail lines use index 0). */
+    public static String focusLine(List<String> suite, List<String> selected) {
+        return "focus selected=" + selected.size() + " total=" + suite.size() + " digest=" + digest(suite) + " steps="
+                + String.join(",", selected);
+    }
+
     /** SHA-256, in lower-case hex, of the step names joined by newlines. */
     public static String digest(List<String> suite) {
         try {
