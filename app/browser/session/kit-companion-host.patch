@@ -28,7 +28,7 @@ index ac9cc300..3431cfd8 100644
          }
      }.also { button ->
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
-index 49f61210..9a4e914f 100644
+index 305c8375..9a197659 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
 @@ -46,6 +46,7 @@ import org.lemma.browser.shell.MenuIds
@@ -72,7 +72,7 @@ index 49f61210..9a4e914f 100644
          }
          if (omnibox != null) omnibox.setCompanion(askEntry)
          else browser.findViewById<View>(R.id.ask_actions)?.companionEntry = askEntry
-@@ -1823,6 +1827,7 @@ class CompanionBrowser private constructor(
+@@ -1811,6 +1815,7 @@ class CompanionBrowser private constructor(
      }
  
      private fun layoutPanel() {
@@ -80,7 +80,7 @@ index 49f61210..9a4e914f 100644
          if (!expanded || drawingFromPanel) {
              panel.visibility = GONE
              browser.setEndMargin(0)
-@@ -1990,6 +1995,19 @@ class CompanionBrowser private constructor(
+@@ -1978,6 +1983,19 @@ class CompanionBrowser private constructor(
  
      override fun close() {
          if (closed) return
@@ -100,7 +100,7 @@ index 49f61210..9a4e914f 100644
          hide()
          drivePane?.clear()
          closed = true
-@@ -2013,6 +2031,66 @@ class CompanionBrowser private constructor(
+@@ -2001,6 +2019,66 @@ class CompanionBrowser private constructor(
      }
  
      companion object {
@@ -167,7 +167,7 @@ index 49f61210..9a4e914f 100644
          /** A bare personal shell gets the default Companion unless its host already handles Ask. */
          internal fun mountDefaultOnAttach(anchor: View, activity: Activity) {
              anchor.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-@@ -2020,10 +2098,10 @@ class CompanionBrowser private constructor(
+@@ -2008,10 +2086,10 @@ class CompanionBrowser private constructor(
                  override fun onViewAttachedToWindow(view: View) {
                      val browser = generateSequence(view.parent) { it.parent }.filterIsInstance<ManualTabView>().firstOrNull() ?: return
                      val content = activity.findViewById<ViewGroup>(android.R.id.content)
@@ -180,7 +180,7 @@ index 49f61210..9a4e914f 100644
                          ) return@post
                          val position = content.indexOfChild(browser)
                          val layout = browser.layoutParams
-@@ -2045,3 +2123,13 @@ class CompanionBrowser private constructor(
+@@ -2033,3 +2111,13 @@ class CompanionBrowser private constructor(
          )
      }
  }
@@ -195,10 +195,10 @@ index 49f61210..9a4e914f 100644
 +    }
 +}
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index b959cf71..709ff932 100644
+index 2eb61159..b8e9d6ef 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-@@ -386,6 +386,7 @@ class ManualTabView private constructor(
+@@ -398,6 +398,7 @@ class ManualTabView private constructor(
      )
  
      /** Register owner-supplied menu capabilities on the main thread. */

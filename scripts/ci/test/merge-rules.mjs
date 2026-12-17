@@ -118,3 +118,37 @@ test('verdict and Ready formats', () => {
   assert.deepEqual(orderApprovals({ verdicts: s.verdicts, head: H, orders: new Set(['R-1']), trailers: new Set() }).ok.map((v) => v.order), ['R-1']);
   assert.deepEqual([...commitTrailers([{ commit: { message: 'x\n\nAgent: chat-2#k7q3' } }])], ['chat-2#k7q3']);
 });
+
+test('integration/*: merges on Ready, green checks and three passing focused runs, with no approval and no full run', () => {
+  const intg = (over = {}) => ctx({
+    ...withPr({ baseRef: 'integration/lemma-browser', body: 'Task: T1 · Agent: chat-2#k7q3\nFocused tests: B32FixtureTest' }),
+    e2e: null, comments: [ready()], focused: { state: 'success', description: '3 of 3 passed (attempt 1)', updated_at: at(25) }, ...over });
+  const ok = evaluateMerge(intg());
+  assert.equal(ok.merge, true, ok.reasons.join('; '));
+  assert.equal(ok.dispatchE2e, false);
+  assert.match(mergeMessage(ok, intg().pr.body), /Approved by: no review \(integration branch/);
+  assert.equal(evaluateMerge(intg({ focused: { state: 'pending', description: '2 of 3 passed (attempt 1)', updated_at: at(25) } })).merge, false);
+  assert.equal(evaluateMerge(intg({ focused: { state: 'pending', description: 'run 3 of 3 running (attempt 1)', updated_at: at(25) } })).merge, false);
+  assert.equal(evaluateMerge(intg({ focused: null })).merge, false);
+  assert.equal(evaluateMerge(intg({ focused: { state: 'failure', description: 'run 2 of 3 failed: x (attempt 1)', updated_at: at(25) } })).merge, false);
+  const noLine = evaluateMerge(intg({ ...withPr({ baseRef: 'integration/lemma-browser', body: 'Task: T1 · Agent: chat-2#k7q3' }) }));
+  assert.equal(noLine.merge, false);
+  assert.match(noLine.reasons.join(' '), /needs a valid "Focused tests:" line/);
+  assert.equal(evaluateMerge(intg({ comments: [] })).merge, false, 'no Ready on the head');
+  assert.equal(evaluateMerge(intg({ checks: { ...green, gate: 'failure' } })).merge, false);
+  assert.equal(evaluateMerge(intg({ checks: { ...green, 'pr-gate': 'skipped' } })).merge, false);
+  const rework = cm(4, `Rework\nOrder: R-T1-eeeeeee-2 · Head: ${H} · Agent: codex-R-T1-eeeeeee-2\n1. wrong layer`, 8);
+  assert.match(evaluateMerge(intg({ comments: [ready(), rework] })).reasons.join(' '), /rework on this head/);
+  assert.equal(evaluateMerge(intg({ comments: [ready(), rework] })).merge, false);
+  assert.equal(evaluateMerge(intg({ ...withPr({ baseRef: 'integration/lemma-browser', labels: ['ready', 'hold'], body: 'Task: T1 · Agent: chat-2#k7q3\nFocused tests: B32FixtureTest' }) })).merge, false);
+});
+test('main is unchanged by the integration rule: still needs an approval and never merges into other bases', () => {
+  assert.equal(evaluateMerge(ctx({ comments: [ready()] })).merge, false);
+  assert.match(evaluateMerge(ctx({ comments: [ready()] })).reasons.join(' '), /0 of 1 order-signed approval/);
+  assert.equal(evaluateMerge(ctx(withPr({ baseRef: 'dev' }))).merge, false);
+  assert.match(evaluateMerge(ctx(withPr({ baseRef: 'dev' }))).reasons.join(' '), /the base branch is dev, not main/);
+  const devRuns = { focused: { state: 'success', description: '3 of 3 passed (attempt 1)', updated_at: at(25) }, e2e: null, comments: [ready()] };
+  assert.equal(evaluateMerge(ctx({ ...devRuns, ...withPr({ baseRef: 'dev', body: 'Task: T1 · Agent: chat-2#k7q3\nFocused tests: B32FixtureTest' }) })).merge, false);
+  assert.equal(evaluateMerge(ctx({ ...devRuns, ...withPr({ baseRef: 'integrations/x', body: 'Task: T1 · Agent: chat-2#k7q3\nFocused tests: B32FixtureTest' }) })).merge, false, 'only the integration/ prefix counts');
+  assert.equal(evaluateMerge(ctx({ ...devRuns, ...withPr({ baseRef: 'main', body: 'Task: T1 · Agent: chat-2#k7q3\nFocused tests: B32FixtureTest' }) })).merge, false, 'main still needs the approval');
+});
