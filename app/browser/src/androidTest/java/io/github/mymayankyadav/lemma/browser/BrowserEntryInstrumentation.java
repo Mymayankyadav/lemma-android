@@ -54,6 +54,9 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
 
     private BrowserEntryShards.Plan shard;
     private String shardProblem;
+    /** browser-device's tests input: only these steps, in suite order; null runs the suite or the shard as before. */
+    private List<String> tests;
+    private String testsProblem;
     private boolean miniHostRan;
     private boolean blankPanelRan;
 
@@ -72,6 +75,11 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     argument(arguments, "shardOffset"));
         } catch (IllegalArgumentException invalid) {
             shardProblem = invalid.getMessage();
+        }
+        try {
+            tests = BrowserEntryShards.parseTests(argument(arguments, "tests"));
+        } catch (IllegalArgumentException invalid) {
+            testsProblem = invalid.getMessage();
         }
         start();
     }
@@ -112,23 +120,31 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         try {
             require(FIXTURE_PACKAGE.equals(getTargetContext().getPackageName()), "Expected the dedicated test package");
             if (shardProblem != null) throw new IllegalArgumentException("Invalid shard arguments: " + shardProblem);
+            if (testsProblem != null) throw new IllegalArgumentException("Invalid tests argument: " + testsProblem);
+            if (tests != null && shard != null) throw new IllegalArgumentException("tests cannot be sharded");
             List<Step> steps = suite();
             List<String> names = new ArrayList<>();
             for (Step step : steps) names.add(step.name());
-            List<String> selected = shard == null ? names
-                    : BrowserEntryShards.select(names, shard.count, shard.index, shard.offset);
+            List<String> selected = tests != null ? BrowserEntryShards.focus(names, tests)
+                    : shard == null ? names : BrowserEntryShards.select(names, shard.count, shard.index, shard.offset);
             if (shard != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.planLine(shard, names, selected));
+            if (tests != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.focusLine(names, selected));
             for (Step step : steps) {
                 if (!selected.contains(step.name())) continue;
                 current = step.name();
                 long started = SystemClock.uptimeMillis();
                 step.body().run();
-                if (shard != null) {
-                    Log.w(BrowserEntryShards.TAG, "pass index=" + shard.index + " step=" + current + " ms="
+                if (logsSteps()) {
+                    Log.w(BrowserEntryShards.TAG, "pass index=" + logIndex() + " step=" + current + " ms="
                             + (SystemClock.uptimeMillis() - started));
                 }
             }
             current = null;
+            if (tests != null) {
+                result.putString(REPORT_KEY_STREAMRESULT, "A40_TESTS_PASS " + String.join(", ", selected));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (shard != null) {
                 result.putString(REPORT_KEY_STREAMRESULT, "A40_SHARD_PASS shard " + shard.index + " of " + shard.count
                         + " (offset " + shard.offset + "): " + String.join(", ", selected));
@@ -146,13 +162,23 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     : "A24_HOST_B39_ABSENT the pinned build has no MiniBrowserView"));
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
-            if (shard != null) {
-                Log.e(BrowserEntryShards.TAG, "fail index=" + shard.index + " step=" + (current == null ? "-" : current));
+            if (logsSteps()) {
+                Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + (current == null ? "-" : current));
             }
-            String step = shard != null && current != null ? "step=" + current + " " : "";
+            String step = logsSteps() && current != null ? "step=" + current + " " : "";
             result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + step + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    /** A shard and a tests run write LemmaShard pass and fail lines for browser-device; a plain run writes none. */
+    private boolean logsSteps() {
+        return shard != null || tests != null || testsProblem != null;
+    }
+
+    /** A tests run is one leg, so its lines carry index 0. */
+    private int logIndex() {
+        return shard != null ? shard.index : 0;
     }
 
     /** Run this fixture on API 26/30 as well as current Android: failedFuture is only API 31+. */
