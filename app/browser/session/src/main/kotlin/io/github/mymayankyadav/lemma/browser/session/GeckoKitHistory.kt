@@ -21,7 +21,7 @@ class GeckoKitHistory(
     engine: RuleEngine,
     inputs: (Origin, ActionClass) -> DriveRuleInputs?,
     audit: DriveAudit,
-) {
+) : GeckoKitCommands.History {
     private val reader = GuardedHistory({ count ->
         val reply = CompletableFuture<List<GuardedHistory.Entry>>()
         history.recent(0, count) { result ->
@@ -48,5 +48,5 @@ class GeckoKitHistory(
             if (allowed) StepOutcome.APPLIED else StepOutcome.BLOCKED))
     })
 
-    fun read(work: Work, count: Int): CompletableFuture<Outcome> = reader.read(work, count)
+    override fun read(work: Work, count: Int): CompletableFuture<Outcome> = reader.read(work, count)
 }

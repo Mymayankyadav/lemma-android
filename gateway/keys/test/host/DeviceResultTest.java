@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 public final class DeviceResultTest {
@@ -33,12 +34,39 @@ public final class DeviceResultTest {
         for (var vector : vectors) {
             signedCoreVector(vector);
         }
+        driveResultLimits();
         var first = vectors.get(0);
         compressedRegistrationRefusals(first.deviceKey());
         signatureRefusals(first);
         registrationScope(first);
         System.out.println("A5 host checks passed for app_devices encoding, registration scope and "
             + vectors.size() + " OpenSSL Core-result vectors");
+    }
+
+    private static void driveResultLimits() {
+        var v1 = Set.of("protocol_version", "command_id", "completed_at", "outcome", "payload");
+        var v2 = Set.of("protocol_version", "command_id", "completed_at", "result");
+        var shot = Set.of("protocol_version", "command_id", "completed_at", "outcome", "payload", "image_base64");
+        int legacy = 1024 * 1024;
+        for (int version : List.of(1, 2, 3)) {
+            var fields = version == 2 ? v2 : v1;
+            check(SignedDeviceResult.permittedFields(version, true, fields, legacy), "valid envelope rejected");
+            check(!SignedDeviceResult.permittedFields(version, true, fields, legacy + 1), "legacy limit changed");
+            check(SignedDeviceResult.permittedFields(version, true, shot, 1_500_000) == (version == 3),
+                "wrong image envelope version");
+        }
+        check(!SignedDeviceResult.permittedFields(3, true, shot, 1_500_001)
+            && !SignedDeviceResult.permittedFields(3, false, shot, legacy), "invalid screenshot authority or bound");
+        var jpeg = new byte[1_000_000];
+        jpeg[0] = jpeg[jpeg.length - 2] = (byte) 0xff;
+        jpeg[1] = (byte) 0xd8;
+        jpeg[jpeg.length - 1] = (byte) 0xd9;
+        String data = Base64.getEncoder().encodeToString(jpeg);
+        check(SignedDeviceResult.validImage(data, jpeg.length), "maximum JPEG rejected");
+        check(!SignedDeviceResult.validImage(data, jpeg.length - 1)
+            && !SignedDeviceResult.validImage(data, jpeg.length + 1)
+            && !SignedDeviceResult.validImage("!baddata", 4)
+            && !SignedDeviceResult.validImage("iVBORw==", 4), "malformed screenshot accepted");
     }
 
     private static void compressedRegistrationRefusals(String registeredKey) throws Exception {

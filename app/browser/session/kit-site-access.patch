@@ -24,7 +24,7 @@ index dd0ffd41..64fdfabe 100644
      private fun lifecycleReason(reason: PauseReason): PauseReason {
          val actual = if (activity.isFinishing || activity.isDestroyed) PauseReason.LEFT else exitReason(reason)
 diff --git a/agent/DriveRulePolicy.kt b/agent/DriveRulePolicy.kt
-index 1313eebd..1f6e2ead 100644
+index f1e926bc..fdc68a84 100644
 --- a/agent/DriveRulePolicy.kt
 +++ b/agent/DriveRulePolicy.kt
 @@ -1,6 +1,7 @@
@@ -33,9 +33,9 @@ index 1313eebd..1f6e2ead 100644
  
 +import org.lemma.browser.core.InstalledRuleEvaluation
  import org.lemma.browser.agent.approval.ApprovalDetails
- import org.lemma.browser.agent.approval.ApprovalSummary
- import org.lemma.browser.agent.media.MediaSource
-@@ -223,7 +224,8 @@ class DriveRulePolicy private constructor(
+ import org.lemma.browser.agent.tabs.DriveTabBinding
+ import org.lemma.browser.agent.tabs.PersonalReadGate
+@@ -270,7 +271,8 @@ class DriveRulePolicy private constructor(
  
      private fun evaluateOrigin(origin: Origin, action: ActionClass): StepPermission {
          val rules = rulesFor(origin, action) ?: return StepPermission.Block
