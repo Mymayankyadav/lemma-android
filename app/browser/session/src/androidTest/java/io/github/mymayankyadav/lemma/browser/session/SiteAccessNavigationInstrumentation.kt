@@ -29,6 +29,7 @@ import org.lemma.browser.guard.NetworkAudit
 import org.lemma.browser.guard.NetworkAuditPhase
 import org.lemma.browser.guard.NetworkDecision
 import org.lemma.browser.rules.ActionClass
+import org.lemma.browser.rules.Origin
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import java.util.concurrent.CompletableFuture
@@ -40,13 +41,26 @@ internal object SiteAccessNavigationInstrumentation {
     fun run(instrumentation: Instrumentation, activity: Activity, fixture: Fixture) {
         val ui = Ui(instrumentation)
         await("The owner fixture never gained window focus") { ui.run { activity.hasWindowFocus() } }
-        OwnerLinkLoopback(activity.cacheDir).use { http ->
+        OwnerLinkLoopback(activity.cacheDir, host = OwnerLinkHost.SITE_ACCESS).use { http ->
+            checkFixtureOrigins(http)
             val source = checkNotNull(SessionPage.origin(http.source))
             val sourceGrant = ui.run { fixture.request(source.value) }
             press(ui, activity, "Approve with passkey", "The HTTPS source grant did not open a phone approval")
             check(sourceGrant.get(10, TimeUnit.SECONDS).getString("status") == "granted")
+            http.checkSourceHandshake()
             checkNavigation(activity, fixture, http, ui)
         }
+    }
+
+    // The Kit rejects the old numeric host. Both real socket ports must survive canonicalization.
+    private fun checkFixtureOrigins(http: OwnerLinkLoopback) {
+        for (address in listOf(http.source, http.destination)) {
+            val port = address.port
+            val expected = checkNotNull(Origin.parse("https://site-access.localhost:$port"))
+            check(SessionPage.origin(address) == expected)
+            check(Origin.parse("https://127.0.0.1:$port") == null)
+        }
+        check(http.source.port != http.destination.port)
     }
 
     private fun checkNavigation(activity: Activity, fixture: Fixture, http: OwnerLinkLoopback, ui: Ui) {

@@ -18,6 +18,10 @@ import { api, appendSummary, repoPath, REPO } from './lib.mjs';
 export const FOCUSED = 'browser-device-focused';
 export const E2E = 'browser-device';
 export const REPEATS = 3;
+/** Pure. A PR into integration/<name> (rules/integration-branches) gets the same three focused runs and no full run. */
+export function isIntegrationBase(baseRef) {
+  return /^integration\//.test(String(baseRef ?? ''));
+}
 // A run still queued or running after 3 hours lost its runner or was dropped from the queue: one restart (marked
 // "again"), so a chain run is started at most twice.
 const STALE_MS = 3 * 3600e3;
@@ -60,7 +64,8 @@ export function evaluateFocused(ctx) {
   if (pr.state !== 'open') return none('the PR is not open');
   if (pr.draft) return none('the PR is a draft');
   if (pr.headRepo && pr.headRepo !== ctx.repo) return none('the head branch is in another repository');
-  if (pr.baseRef !== ctx.defaultBranch) return none(`the base branch is ${pr.baseRef}, not ${ctx.defaultBranch}`);
+  const integration = isIntegrationBase(pr.baseRef);
+  if (pr.baseRef !== ctx.defaultBranch && !integration) return none(`the base branch is ${pr.baseRef}, not ${ctx.defaultBranch}`);
   if ((pr.labels || []).includes('hold')) return none('the hold label is on');
   const list = parseFocused(pr.body);
   if (!list) return none('no "Focused tests:" line in the PR body: nothing runs automatically');
@@ -78,7 +83,10 @@ export function evaluateFocused(ctx) {
     return none(`focused run ${c.run} of ${REPEATS} failed on this head: no whole run on it (a new head starts again)`);
   }
   if (f.state === 'success') {
-    if (c.phase === 'passed' && c.run >= REPEATS) return go('full', 0, false, `all ${REPEATS} focused runs passed: starting ${E2E}`);
+    if (c.phase === 'passed' && c.run >= REPEATS) {
+      if (integration) return none(`all ${REPEATS} focused runs passed: a PR into ${pr.baseRef} gets no full run`);
+      return go('full', 0, false, `all ${REPEATS} focused runs passed: starting ${E2E}`);
+    }
     return none(`${FOCUSED} is success with an unexpected description (${f.description}); Control decides`);
   }
   // pending
