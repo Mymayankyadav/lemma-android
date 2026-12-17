@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser.session
 
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import java.net.URI
 import java.util.concurrent.CompletableFuture
 import org.json.JSONObject
@@ -36,7 +37,7 @@ object DriveDispatchTest {
             }, classifyTarget = ::classifyBrowserTarget)
             val legacy = DriveRulePolicy(engine, rules.rules, rules.expectedScriptWrite, rules.classifyTarget)
             val policy = fence.dispatchPolicy(legacy, rules)
-            dispatchRoutes(fixture, fence, policy, protocol, click, local, page)
+            dispatchRoutes(fixture, fence, policy, work, click, local, page)
             val invoked = mutableListOf<DriveStep>()
             val browser = object : DriveBrowser {
                 override fun isAvailable() = true
@@ -100,10 +101,10 @@ object DriveDispatchTest {
 
     /** Use the installed routing and Work fence. Only the terminal Kit methods are recording ports. */
     private fun dispatchRoutes(
-        fixture: DriveCommandFixture, fence: CommandRuleFence, policy: DrivePolicy, protocol: Int,
+        fixture: DriveCommandFixture, fence: CommandRuleFence, policy: DrivePolicy, work: Work,
         click: DriveStep.Click, target: StepTarget, page: URI,
     ) {
-        val work = fixture.work(Kind.ACT, JSONObject(), protocol)
+        val protocol = work.command().protocol()
         val binding = DriveTabBinding("t1", 7L, DriveTabProfile.PERSONAL)
         val original = listOf(click, DriveStep.Key(DriveKey.ESCAPE, 1))
         val replacement = click.copy(target = ElementRef("12345:2", click.target.ref))
@@ -196,8 +197,10 @@ object DriveDispatchTest {
             }
         }.join()
         check(!retired(click, replacement))
-        fence.run(other, single) {
-            fence.dispatchBoundSteps(other, single, binding, { error("Plain fallback") }) { _, callback ->
+        // Even rebinding the same Work must not revive the retired callback.
+        fence.run(work, single) {
+            fence.dispatchBoundSteps(work, single, binding, { error("Plain fallback") }) { _, callback ->
+                check(allowed(click))
                 check(!retired(click, replacement))
                 fixture.active = false
                 try {
