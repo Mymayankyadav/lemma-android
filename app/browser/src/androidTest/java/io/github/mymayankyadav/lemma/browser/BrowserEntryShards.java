@@ -161,7 +161,41 @@ public final class BrowserEntryShards {
                 + String.join(",", selected) + " suite=" + String.join(",", suite);
     }
 
-    private static void check(int count, int index, int offset) {
+      /** A step that failed, with its stack trace. */
+    public record Failure(String step, String stack) {}
+
+    /** Longest reason that a {@code why} line carries; the full stack is in the result stream. */
+    public static final int MAX_REASON = 300;
+
+    /**
+     * The error-level line written after a step's {@code fail} line: {@code why index=<i> step=<name> <reason>}, where
+     * the reason is the exception's class and message on one line. browser-device's merge job prints it with the
+     * failure. Older merge jobs match only {@code fail} lines and skip it.
+     */
+    public static String reasonLine(int index, String step, Throwable failure) {
+        String message = failure.getMessage();
+        String reason = failure.getClass().getName() + (message == null ? "" : ": " + message);
+        reason = reason.replaceAll("\\s+", " ").trim();
+        if (reason.length() > MAX_REASON) reason = reason.substring(0, MAX_REASON - 3) + "...";
+        return "why index=" + index + " step=" + step + " " + reason;
+    }
+
+    /**
+     * The result stream of a run with failed steps. One failure keeps the line from before keep-going,
+     * {@code A7_FAIL step=<name> <stack>}. More than one starts with {@code A7_FAIL <k> steps failed: <names>}, then
+     * one {@code step=<name> <stack>} block per failure, in the order the steps ran.
+     */
+    public static String failureReport(List<Failure> failures) {
+        if (failures.isEmpty()) throw new IllegalArgumentException("No failures to report");
+        if (failures.size() == 1) return "A7_FAIL step=" + failures.get(0).step() + " " + failures.get(0).stack();
+        List<String> names = new ArrayList<>();
+        for (Failure failure : failures) names.add(failure.step());
+        StringBuilder report = new StringBuilder("A7_FAIL " + failures.size() + " steps failed: " + String.join(", ", names));
+        for (Failure failure : failures) report.append("\n\nstep=").append(failure.step()).append(' ').append(failure.stack());
+        return report.toString();
+    }
+
+  private static void check(int count, int index, int offset) {
         if (count < 1 || count > MAX_SHARDS) {
             throw new IllegalArgumentException("numShards must be 1 to " + MAX_SHARDS + ", not " + count);
         }
