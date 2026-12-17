@@ -19,6 +19,7 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.PopupWindow
 import android.widget.TextView
+import io.github.mymayankyadav.lemma.browser.A26MediaLoopback
 import io.github.mymayankyadav.lemma.browser.BrowserSearch
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
@@ -44,6 +45,7 @@ import org.lemma.browser.shell.tabs.TabDatabase
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import java.net.URI
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -228,6 +230,68 @@ object MiniKitInstrumentation {
 
     private fun letClaudeDriveHandsOff(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any) {
+        // Keep the default-port and query regression independent of the loopback's ephemeral port.
+        check(MiniDriveAddress.forGuardedEntry("https://example.invalid:443/a24-drive?source=mini#reference") ==
+            "https://example.invalid/a24-drive?source=mini")
+        val video = instrumentation.context.assets.open("a26/lecture.mp4").use { it.readBytes() }
+        A26MediaLoopback(video).use { fixture ->
+            val wasSecure = ui(instrumentation) { activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0 }
+            ui(instrumentation) { activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+            try {
+                checkDriveTransfer(instrumentation, activity, adapter, controller, fixture)
+            } finally {
+                if (!wasSecure) ui(instrumentation) { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+            }
+        }
+    }
+
+    /** Load the local HTTPS fixture in a detached probe as in BrowserEntryInstrumentation.
+     * Only adapter.open selects the Personal tab. Gecko reports its actual location and title. */
+    private fun openDrivePage(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+        adapter: MiniBrowserKit, controller: Any, fixture: A26MediaLoopback, target: String): Pair<String, GeckoSession> {
+        val probe = ui(instrumentation) { GeckoSession(GeckoSessionSettings.Builder().contextId("personal").build()) }
+        val ready = AtomicBoolean()
+        var restoration: AutoCloseable? = null
+        try {
+            ui(instrumentation) {
+                probe.navigationDelegate = object : GeckoSession.NavigationDelegate {}
+                probe.contentDelegate = object : GeckoSession.ContentDelegate {
+                    override fun onTitleChange(session: GeckoSession, title: String?) {
+                        if (session === probe && title == "A26 media ready") ready.set(true)
+                    }
+                }
+                probe.open(InstalledDriveRuntime.personalRuntime(activity))
+                probe.setActive(true)
+                restoration = fixture.load(probe)
+            }
+            var opened: Pair<String, GeckoSession>? = null
+            var state = "probeReady=false"
+            return await(instrumentation, "The mini page was unavailable for Watch", { state }) {
+                if (!ready.get()) return@await null
+                val selected = opened ?: run {
+                    val tab = checkNotNull(adapter.open(target, Mode.FLOAT))
+                    tab to checkNotNull((B39.call(adapter.view(), "getGeckoView") as GeckoView).session)
+                }.also { opened = it }
+                val page = PersonalBrowserSession.registry(activity).knownPage(selected.first)
+                val owner = B39.call(controller, "getSelectedTab")
+                val sameSession = owner != null && B39.call(owner, "getId") == selected.first &&
+                    B39.call(owner, "getSession") === selected.second &&
+                    (B39.call(adapter.view(), "getGeckoView") as GeckoView).session === selected.second
+                val exact = page?.address == target
+                val loaded = page?.title == "A26 media ready"
+                state = "probeReady=true sameSession=$sameSession exact=$exact loaded=$loaded"
+                selected.takeIf { sameSession && exact && loaded && adapter.watchPageVisible() }
+            }
+        } finally {
+            ui(instrumentation) {
+                try { restoration?.close() } finally { if (probe.isOpen) probe.close() }
+            }
+        }
+    }
+
+    private fun checkDriveTransfer(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
+        fixture: A26MediaLoopback) {
         val component = ComponentName(activity, GuardedDriveActivity::class.java)
         val declaration = activity.packageManager.getActivityInfo(component, 0)
         check(!declaration.exported && declaration.processName == "${activity.packageName}:lemma_drive")
@@ -236,11 +300,10 @@ object MiniKitInstrumentation {
         val originalAuthorizer = ui(instrumentation) { authorizer.get(handoff) }
         val authorized = AtomicBoolean(true)
         val requests = AtomicInteger()
-        val wasSecure = ui(instrumentation) { activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0 }
-        ui(instrumentation) { activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
-        val target = "https://example.invalid:443/a24-drive?source=mini#reference"
-        val tab = ui(instrumentation) { checkNotNull(adapter.open(target, Mode.FLOAT)) }
-        val originalSession = ui(instrumentation) { checkNotNull((B39.call(adapter.view(), "getGeckoView") as GeckoView).session) }
+        val target = "${fixture.address}?source=mini#reference"
+        val guardedPage = checkNotNull(MiniDriveAddress.forGuardedEntry(target))
+        check(guardedPage == "${fixture.address}?source=mini")
+        val (tab, originalSession) = openDrivePage(instrumentation, activity, adapter, controller, fixture, target)
         val siteAccess = ui(instrumentation) { SiteAccessBindingInstrumentation.Fixture(activity) }
         val watchGateway = SiteAccessWatchGateway(siteAccess)
         val watch = ui(instrumentation) {
@@ -251,9 +314,6 @@ object MiniKitInstrumentation {
         val watchField = adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }
         val previousWatch = ui(instrumentation) { watchField.get(adapter) }
         try {
-            await(instrumentation, "The mini page was unavailable for Watch") {
-                true.takeIf { adapter.watchPageVisible() }
-            }
             ui(instrumentation) {
                 siteAccess.account.attach()
                 watchField.set(adapter, watch)
@@ -264,7 +324,7 @@ object MiniKitInstrumentation {
             }
             ui(instrumentation) {
                 val defaults = RuleDefaults.bundled()
-                val origin = checkNotNull(Origin.parse("https://example.invalid"))
+                val origin = checkNotNull(Origin.parse("https://${URI(guardedPage).rawAuthority}"))
                 val rule = RuleRequest("fixture-owner", "fixture-phone", "fixture-task", defaults.revision, origin,
                     ActionClass.READ, Preset.READ_ONLY)
                 val policy = DrivePolicy(RuleEngine(defaults), rule)
@@ -277,6 +337,7 @@ object MiniKitInstrumentation {
                         "Watch kept the account Site Access window when the owner confirmed Drive"
                     }
                     val selected = checkNotNull(PersonalBrowserSession.registry(activity).knownPage(tab)?.address)
+                    check(selected == target) { "Drive authorization changed the selected Personal page" }
                     check(selected.endsWith("#reference")) { "The Drive regression lost its selected page fragment" }
                     CompletableFuture.completedFuture(MiniDriveHandoff.Approved(selected, Instant.now().plusSeconds(60),
                         policy, AuditDestination("fixture-mini-drive", NetworkAudit {}), authorized::get,
@@ -284,7 +345,6 @@ object MiniKitInstrumentation {
                         { authorized.set(false) }))
                 })
             }
-            val guardedPage = checkNotNull(MiniDriveAddress.forGuardedEntry(target))
             val obscuredPrompt = openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
             drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
             val dialog = openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
@@ -330,7 +390,6 @@ object MiniKitInstrumentation {
                 watch.close()
                 watchField.set(adapter, previousWatch)
                 siteAccess.close()
-                if (!wasSecure) activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
         }
     }
@@ -380,9 +439,12 @@ object MiniKitInstrumentation {
             val page = checkNotNull(B39.call(controller, "getSnapshot"))
             val selected = B39.call(page, "getSelectedTabId") == tab
             val address = PersonalBrowserSession.registry(activity).knownPage(tab)?.address
-            val eligible = address?.endsWith("#reference") == true && MiniDriveAddress.forGuardedEntry(address) == guardedPage
+            val fragment = address?.endsWith("#reference") == true
+            val network = MiniDriveAddress.forGuardedEntry(address) == guardedPage
+            val eligible = fragment && network
             val menu = declared(adapter.view(), "menu") as View
-            state = "selected=$selected eligible=$eligible ownerFocus=${activity.hasWindowFocus()} shown=${menu.isShown}"
+            state = "selected=$selected eligible=$eligible fragment=$fragment network=$network " +
+                "ownerFocus=${activity.hasWindowFocus()} shown=${menu.isShown}"
             menu.takeIf { selected && eligible && activity.hasWindowFocus() && B39.call(page, "getPageVisible") == true &&
                 adapter.watchPageVisible() && menu.isShown && menu.isEnabled && menu.isLaidOut &&
                 !menu.isLayoutRequested && menu.getLocalVisibleRect(Rect()) }
