@@ -1,0 +1,437 @@
+package io.github.mymayankyadav.lemma.browser
+
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.ClipData
+import android.content.ContentUris
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.net.Uri
+import android.os.Binder
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.text.format.Formatter
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import org.lemma.browser.shell.PrivateTabsActivity
+import org.lemma.browser.shell.R as KitR
+import org.lemma.browser.shell.features.DownloadController
+import org.lemma.browser.shell.omnibox.BrowserChromePreferences
+import org.lemma.browser.shell.profiles.PersonalHandoff
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/** The browser fixture runs on narrow phones and tablets, once in each system theme. */
+object A37ProfilesInstrumentation {
+    private const val PERSONAL = "Personal, switch to Private"
+    private const val PRIVATE = "Private, switch to Personal"
+
+    private fun handoffEnvelope() {
+        fun request(name: String = "org.lemma.browser.personalHandoff") =
+            Intent(PersonalHandoff.ACTION).putExtras(Bundle().apply { putBinder(name, Binder()) })
+        check(PersonalHandoffReceiver.isSourceRequest(request()))
+        check(!PersonalHandoffReceiver.isSourceRequest(Intent(PersonalHandoff.ACTION)))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().setAction(Intent.ACTION_VIEW)))
+        check(!PersonalHandoffReceiver.isSourceRequest(request("foreign")))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().setType("text/plain")))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().setData(Uri.parse("https://example.invalid/"))))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().apply { selector = Intent(Intent.ACTION_MAIN) }))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().apply {
+            clipData = ClipData.newPlainText("Title", "Private notebook")
+        }))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().putExtra(Intent.EXTRA_REFERRER,
+            Uri.parse("https://example.invalid/private"))))
+        check(!PersonalHandoffReceiver.isSourceRequest(request().putExtra(Intent.EXTRA_REFERRER_NAME,
+            "https://example.invalid/private")))
+    }
+
+    @JvmStatic fun run(test: Instrumentation) {
+        handoffEnvelope()
+        val context = test.targetContext
+        val prefs = BrowserChromePreferences(context)
+        val previous = prefs.privateByDefault
+        val previousLook = prefs.v12Look
+        val automation = test.uiAutomation
+        val flags = automation.serviceInfo.flags
+        BrowserEntryInstrumentation.resetFixturePersonalTabs(context)
+        val html = test.context.assets.open("a37-profiles/index.html").bufferedReader().use { it.readText() }
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+            val worker = thread(name = "A37 profiles", isDaemon = true) {
+                BrowserEntryInstrumentation.serveFixture(server, html)
+            }
+            val url = "http://127.0.0.1:${server.localPort}/"
+            val view = Intent(context, BrowserActivity::class.java).setAction(Intent.ACTION_VIEW)
+                .setData(Uri.parse(url + "?read")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            var activity: BrowserActivity? = null
+            try {
+                prefs.privateByDefault = false
+                prefs.v12Look = true
+                val evidence = File(context.filesDir, "a37-walk")
+                check(!evidence.exists() || evidence.deleteRecursively())
+                check(evidence.mkdirs())
+                automation.serviceInfo = automation.serviceInfo.apply {
+                    this.flags = flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                        AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                }
+                val opened = test.startActivitySync(view) as BrowserActivity
+                activity = opened
+                val screen = Screen(test, opened)
+                screen.visible("A37 signed out")
+                check(!PersonalHandoffReceiver.enabled(opened))
+                prefs.privateByDefault = true
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    check(!PersonalHandoffReceiver.enabled(opened))
+                    test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?seed") == true) }
+                    screen.visible("A37 signed in")
+                } else {
+                    check(PersonalHandoffReceiver.enabled(opened))
+                    screen.profiles(url, view)
+                }
+            } finally {
+                test.runOnMainSync {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) PrivateTabsActivity.stop(context)
+                    activity?.finish()
+                    prefs.privateByDefault = previous
+                    prefs.v12Look = previousLook
+                }
+                automation.serviceInfo = automation.serviceInfo.apply { this.flags = flags }
+                test.waitForIdleSync()
+                server.close()
+                worker.join(3_000L)
+                check(!worker.isAlive)
+                BrowserEntryInstrumentation.resetFixturePersonalTabs(context)
+            }
+        }
+    }
+
+    private class Screen(val test: Instrumentation, val activity: BrowserActivity) {
+        private fun <T> await(label: String, read: () -> T?): T {
+            val deadline = SystemClock.elapsedRealtime() + 20_000
+            do {
+                read()?.let { return it }
+                SystemClock.sleep(75)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            error("A37 did not reach $label")
+        }
+
+        private fun find(label: String, matches: (AccessibilityNodeInfo) -> Boolean) = await(label) { lookup(matches) }
+
+        private fun lookup(matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+            val automation = test.uiAutomation
+            if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
+            fun search(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                if (node.isVisibleToUser && matches(node)) return node
+                for (i in 0 until node.childCount) {
+                    val child = node.getChild(i) ?: continue
+                    search(child)?.let { return it }
+                }
+                return null
+            }
+            // The keyboard can own the active window while a Private editor is visible.
+            return automation.windows.asSequence().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.layer }
+                .mapNotNull { it.root }.filter { it.packageName?.toString() == activity.packageName }
+                .firstNotNullOfOrNull(::search)
+        }
+
+        fun visible(label: String) = find(label) {
+            it.text?.toString() == label || it.contentDescription?.toString() == label
+        }
+
+        private fun press(label: String, long: Boolean = false) {
+            val bounds = Rect().also(visible(label)::getBoundsInScreen)
+            check(!bounds.isEmpty)
+            val down = SystemClock.uptimeMillis()
+            fun touch(action: Int) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                    bounds.exactCenterX(), bounds.exactCenterY(), 0)
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                try { check(test.uiAutomation.injectInputEvent(event, true)) } finally { event.recycle() }
+            }
+            touch(MotionEvent.ACTION_DOWN)
+            try {
+                if (long) SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 300L)
+            } finally { touch(MotionEvent.ACTION_UP) }
+        }
+
+        private fun write(node: AccessibilityNodeInfo, text: String) {
+            check(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }))
+        }
+
+        private fun byId(id: Int, label: String) = find(label) {
+            it.viewIdResourceName == activity.resources.getResourceName(id)
+        }
+
+        private fun navigate(address: String) {
+            if (lookup { it.viewIdResourceName == activity.resources.getResourceName(KitR.id.browser_address) } == null)
+                pressById(KitR.id.browser_omnibox, "address field")
+            val editor = byId(KitR.id.browser_address, "address editor")
+            write(editor, address)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+                !editor.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                test.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
+            }
+            test.waitForIdleSync()
+        }
+
+        private fun pressById(id: Int, label: String) {
+            check(byId(id, label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        }
+
+        private fun besideStar(profile: String) {
+            visible(profile)
+            val mode = byId(KitR.id.b49_profile_switch, "profile switch")
+            val star = byId(KitR.id.browser_ask, "star")
+            check(mode.contentDescription?.toString() == profile)
+            val modeBounds = Rect().also(mode::getBoundsInScreen)
+            val starBounds = Rect().also(star::getBoundsInScreen)
+            val minimum = (48f * activity.resources.displayMetrics.density).toInt()
+            for (bounds in listOf(modeBounds, starBounds)) {
+                check(bounds.width() >= minimum && bounds.height() >= minimum) { "A37 chrome target is below 48dp" }
+            }
+            val tolerance = (8f * activity.resources.displayMetrics.density).toInt()
+            check(modeBounds.right <= starBounds.left + 1 && starBounds.left - modeBounds.right <= tolerance &&
+                kotlin.math.abs(modeBounds.centerY() - starBounds.centerY()) <= 1) {
+                "The profile switch is not immediately beside the star: $modeBounds / $starBounds"
+            }
+        }
+
+        private fun picture(name: String) {
+            val bitmap = checkNotNull(test.uiAutomation.takeScreenshot()) { "No A37 device screenshot" }
+            try {
+                File(activity.filesDir, "a37-walk/$name.png").outputStream().use {
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+            } finally { bitmap.recycle() }
+        }
+
+        private fun done(scene: String) {
+            picture("a37-$scene")
+            test.sendStatus(0, Bundle().apply {
+                putString(Instrumentation.REPORT_KEY_STREAMRESULT, "A37-DONE-$scene\n")
+            })
+        }
+
+        private fun editedNote(value: String) {
+            val notes = find("Field notes") { it.isEditable && it.viewIdResourceName == null }
+            write(notes, value)
+            visible("A37 note edited")
+        }
+
+        private fun selectedPersonalId(address: String): String = await("selected Personal notebook") {
+            var id: String? = null
+            test.runOnMainSync {
+                val selected = BrowserActivity.personalShell()?.selectedPersonalTab()
+                if (activity.hasWindowFocus() && selected?.address == address) id = selected.id
+            }
+            id
+        }
+
+        private fun blankPersonalId(label: String): String {
+            // The host can regain focus before the Private source confirms the reserved blank.
+            visible(PERSONAL)
+            byId(KitR.id.new_tab_search, label)
+            var id: String? = null
+            test.runOnMainSync {
+                val shell = checkNotNull(BrowserActivity.personalShell())
+                check(shell.selectedPersonalTab() == null)
+                id = shell.selectedOrdinaryTabId()
+            }
+            return checkNotNull(id)
+        }
+
+        @android.annotation.TargetApi(29)
+        fun profiles(url: String, outside: Intent) {
+            val initial = selectedPersonalId(url + "?read")
+            test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?seed") == true) }
+            visible(PERSONAL)
+            visible("A37 signed in")
+            val seeded = selectedPersonalId(url + "?seed")
+            check(seeded != initial)
+            besideStar(PERSONAL)
+            picture("a37-switch-personal")
+            press("Open field map")
+            visible("Field map")
+            visible("A37 signed in")
+            visible("A37 popup opener")
+            done("popup")
+            test.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            visible("Field notebook")
+            visible(PERSONAL)
+            test.runOnMainSync { checkNotNull(BrowserActivity.personalShell()).openTabSwitcher() }
+            test.runOnMainSync { check(activity.findViewById<View>(KitR.id.tab_switcher_add).performClick()) }
+            visible(PRIVATE)
+            byId(KitR.id.new_tab_search, "blank Private tab from Personal plus")
+            navigate(url + "?read")
+            visible(PRIVATE)
+            visible("A37 signed out")
+            besideStar(PRIVATE)
+            picture("a37-switch-private")
+            done("plus")
+            press("Read my notebook", long = true)
+            visible("Open in new tab, Private")
+            visible("Open in new tab in group, Private")
+            press("Open in Personal tab, Personal")
+            visible(PERSONAL)
+            // The seed already says signed in with no referrer. Returning to it, or
+            // reusing the first read tab, must not count as a successful transfer.
+            val transferred = selectedPersonalId(url + "?read")
+            check(transferred != seeded && transferred != initial) { "The hand-off reused a Personal tab" }
+            visible("A37 signed in")
+            visible("A37 no referrer")
+            done("transfer")
+            // Retain the original isolated writer regression in addition to the real Private network journey below.
+            writerRegression()
+            press("Read my notebook", long = true)
+            visible("Open in new tab, Personal")
+            visible("Open in new tab in group, Personal")
+            done("badges")
+            press("Open in private tab, Private")
+            visible(PRIVATE)
+            visible("A37 signed out")
+            press("Sign in for this test")
+            visible("A37 signed in")
+            // A fresh public VIEW gets a new private context even with a signed-in Private child.
+            activity.startActivity(outside)
+            visible(PRIVATE)
+            visible("A37 signed out")
+            editedNote("Keep my note")
+            press(PRIVATE)
+            press("Stay")
+            find("preserved edit") { it.isEditable && it.text?.toString() == "Keep my note" }
+            press(PRIVATE)
+            press("Switch to Personal")
+            val replacement = blankPersonalId("blank Personal replacement")
+            check(replacement !in setOf(initial, seeded, transferred))
+
+            test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?read") == true) }
+            visible("A37 signed in")
+            editedNote("Keep my Personal note")
+            press(PERSONAL)
+            press("Stay")
+            find("preserved Personal edit") { it.isEditable && it.text?.toString() == "Keep my Personal note" }
+            press(PERSONAL)
+            press("Switch to Private")
+            visible(PRIVATE)
+            byId(KitR.id.new_tab_search, "blank Private replacement")
+            besideStar(PRIVATE)
+            press(PRIVATE)
+            val fresh = blankPersonalId("fresh Personal after replacement")
+            check(fresh !in setOf(initial, seeded, transferred, replacement))
+            done("switch")
+            savePrivateImage(url)
+        }
+
+        @android.annotation.TargetApi(29)
+        private fun writerRegression() {
+            val resolver = activity.contentResolver
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val name = "notebook-${UUID.randomUUID()}.png"
+            val image = Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            val history = File(activity.noBackupFilesDir, "lemma-downloads")
+            val before = history.takeIf(File::isFile)?.readBytes()
+            test.runOnMainSync { A37PrivateDownload.offer(activity, name, image) }
+            visible("Save to this device?")
+            find("Downloads destination") { it.text?.contains("Destination: Downloads") == true }
+            press("Save image")
+            val published = await("saved PNG") {
+                resolver.query(collection, arrayOf(MediaStore.Downloads._ID),
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.IS_PENDING} = 0", arrayOf(name), null)?.use { rows ->
+                    if (!rows.moveToFirst()) null else {
+                        check(rows.count == 1)
+                        ContentUris.withAppendedId(collection, rows.getLong(0))
+                    }
+                }
+            }
+            try {
+                check(resolver.openInputStream(published)?.use { it.readBytes().contentEquals(image) } == true)
+                check(before.contentEquals(history.takeIf(File::isFile)?.readBytes()))
+            } finally {
+                check(resolver.delete(published, null, null) == 1)
+            }
+        }
+
+        @android.annotation.TargetApi(29)
+        private fun savePrivateImage(url: String) {
+            A37ImageLoopback().use { image ->
+                val resolver = activity.contentResolver
+                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                val history = File(activity.noBackupFilesDir, "lemma-downloads")
+                val before = history.takeIf(File::isFile)?.readBytes()
+                val downloads = DownloadController.forContext(activity)
+                fun published(): Uri? = resolver.query(collection,
+                    arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.MIME_TYPE),
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.IS_PENDING} = 0",
+                    arrayOf(image.name), null)?.use { rows ->
+                    if (!rows.moveToFirst()) null else {
+                        check(rows.count == 1 && rows.getString(1) == "image/png")
+                        ContentUris.withAppendedId(collection, rows.getLong(0))
+                    }
+                }
+                check(published() == null)
+                try {
+                    test.runOnMainSync { PersonalHandoffReceiver.openPrivate(activity, url + "?read") }
+                    visible(PRIVATE)
+                    visible("A37 signed out")
+                    val pinned = CompletableFuture<Boolean>()
+                    val receipt = A37PrivatePinReceipt(Handler(Looper.getMainLooper())) {
+                        pinned.complete(it == Activity.RESULT_OK)
+                    }
+                    activity.sendBroadcast(Intent("io.github.mymayankyadav.lemma.browser.test.A37_PIN_PRIVATE_FIXTURE")
+                        .setClassName(activity.packageName, A37PrivateFixtureReceiver::class.java.name)
+                        .putExtra("page", image.address).putExtra("certificate", image.certificateEncoding())
+                        .putExtra("receipt", receipt))
+                    check(pinned.get(10, TimeUnit.SECONDS)) { "The real Private session did not accept its exact fixture leaf" }
+                    navigate(image.address)
+                    visible("A37 HTTPS image loaded")
+                    check(image.imageRequests.get() > 0) { "The Private page did not fetch its HTTPS image" }
+                    press("A37 notebook image", long = true)
+                    visible("Image options")
+                    visible("Open image in new tab, Private")
+                    press("Download image")
+                    visible("Save to this device?")
+                    visible(activity.getString(KitR.string.b49_save_details, image.name,
+                        Formatter.formatFileSize(activity, image.image.size.toLong())))
+                    picture("a37-save-prompt")
+                    press("Save image")
+                    val saved = await("actual Private HTTPS image in Downloads", ::published)
+                    check(resolver.openInputStream(saved)?.use { it.readBytes().contentEquals(image.image) } == true)
+                    test.runOnMainSync { PrivateTabsActivity.stop(activity) }
+                    await("closed Private window") {
+                        var focused = false
+                        test.runOnMainSync { focused = activity.hasWindowFocus() }
+                        true.takeIf { focused }
+                    }
+                    check(published() == saved) { "Closing Private removed the saved image" }
+                    check(resolver.openInputStream(saved)?.use { it.readBytes().contentEquals(image.image) } == true)
+                    check(downloads.records().none { it.name == image.name }) { "Private save entered Personal Downloads" }
+                    check(before.contentEquals(history.takeIf(File::isFile)?.readBytes()))
+                    done("save")
+                } finally {
+                    test.runOnMainSync { PrivateTabsActivity.stop(activity) }
+                    published()?.let { check(resolver.delete(it, null, null) == 1) }
+                }
+            }
+        }
+    }
+}
