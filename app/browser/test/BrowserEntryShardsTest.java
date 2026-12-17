@@ -18,6 +18,7 @@ public final class BrowserEntryShardsTest {
         digestAndPlanLineAreStable();
         testsSelectNamedStepsInSuiteOrder();
         badTestsAreRefused();
+        failuresAreReportedTogether();
         System.out.println("BrowserEntryShardsTest passed");
     }
 
@@ -154,6 +155,31 @@ public final class BrowserEntryShardsTest {
         refused(() -> BrowserEntryShards.parseTests(String.join(",", many)), "too many");
         refused(() -> BrowserEntryShards.focus(suite(3), List.of("Step1", "Step9")), "unknown step");
         refused(() -> BrowserEntryShards.focus(List.of("Step0", "Step0"), List.of("Step0")), "repeating suite");
+    }
+
+    /** Keep-going: every failed step is reported, and its reason line stays one line the merge job can ignore. */
+    private static void failuresAreReportedTogether() {
+        String why = BrowserEntryShards.reasonLine(2, "Step4", new AssertionError("first line\nsecond line"));
+        assertEquals("why index=2 step=Step4 java.lang.AssertionError: first line second line", why);
+        check(!why.matches("fail index=\\d+ step=[A-Za-z0-9_-]+\\s*"), "A reason line looks like a fail line");
+        String noMessage = BrowserEntryShards.reasonLine(0, "Step1", new IllegalStateException());
+        assertEquals("why index=0 step=Step1 java.lang.IllegalStateException", noMessage);
+        String longReason = BrowserEntryShards.reasonLine(0, "Step1", new RuntimeException("x".repeat(1000)));
+        check(longReason.length() <= "why index=0 step=Step1 ".length() + BrowserEntryShards.MAX_REASON,
+                "A reason line is too long");
+
+        List<BrowserEntryShards.Failure> one = List.of(new BrowserEntryShards.Failure("Step4", "stack4"));
+        assertEquals("A7_FAIL step=Step4 stack4", BrowserEntryShards.failureReport(one));
+        List<BrowserEntryShards.Failure> two = List.of(new BrowserEntryShards.Failure("Step4", "stack4"),
+                new BrowserEntryShards.Failure("Step7", "stack7"));
+        assertEquals("A7_FAIL 2 steps failed: Step4, Step7\n\nstep=Step4 stack4\n\nstep=Step7 stack7",
+                BrowserEntryShards.failureReport(two));
+        try {
+            BrowserEntryShards.failureReport(List.of());
+            throw new AssertionError("An empty failure report was accepted");
+        } catch (IllegalArgumentException expected) {
+            // Nothing failed, so there is nothing to report.
+        }
     }
 
     private static void check(boolean condition, String message) {

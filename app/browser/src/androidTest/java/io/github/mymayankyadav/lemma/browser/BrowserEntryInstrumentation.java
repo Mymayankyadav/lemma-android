@@ -120,7 +120,6 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     @Override
     public void onStart() {
         Bundle result = new Bundle();
-        String current = null;
         try {
             require(FIXTURE_PACKAGE.equals(getTargetContext().getPackageName()), "Expected the dedicated test package");
             if (shardProblem != null) throw new IllegalArgumentException("Invalid shard arguments: " + shardProblem);
@@ -133,17 +132,41 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     : shard == null ? names : BrowserEntryShards.select(names, shard.count, shard.index, shard.offset);
             if (shard != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.planLine(shard, names, selected));
             if (tests != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.focusLine(names, selected));
+            // Keep going (Mayank, 16 Dec 2026): a failed step no longer hides the steps after it. Every selected step runs,
+            // each failure is recorded with its reason, and the run fails at the end with all of them. Whatever a failed
+            // step left open is closed before the next step, so a later failure is that step's own.
+            List<BrowserEntryShards.Failure> failures = new ArrayList<>();
             for (Step step : steps) {
                 if (!selected.contains(step.name())) continue;
-                current = step.name();
                 long started = SystemClock.uptimeMillis();
-                step.body().run();
-                if (logsSteps()) {
-                    Log.w(BrowserEntryShards.TAG, "pass index=" + logIndex() + " step=" + current + " ms="
-                            + (SystemClock.uptimeMillis() - started));
+                try {
+                    step.body().run();
+                    if (logsSteps()) {
+                        Log.w(BrowserEntryShards.TAG, "pass index=" + logIndex() + " step=" + step.name() + " ms="
+                                + (SystemClock.uptimeMillis() - started));
+                    }
+                } catch (Exception | AssertionError failure) {
+                    failures.add(new BrowserEntryShards.Failure(step.name(), Log.getStackTraceString(failure)));
+                    if (logsSteps()) {
+                        Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + step.name());
+                        Log.e(BrowserEntryShards.TAG, BrowserEntryShards.reasonLine(logIndex(), step.name(), failure));
+                    }
+                    String leftOpen = closeLeftoverActivities();
+                    if (leftOpen != null) {
+                        // The device is in an unknown state: running more steps would only report this step again.
+                        failures.add(new BrowserEntryShards.Failure("cleanup-after-" + step.name(), leftOpen));
+                        if (logsSteps()) {
+                            Log.e(BrowserEntryShards.TAG, "stop index=" + logIndex() + " after=" + step.name() + " " + leftOpen);
+                        }
+                        break;
+                    }
                 }
             }
-            current = null;
+            if (!failures.isEmpty()) {
+                result.putString(REPORT_KEY_STREAMRESULT, BrowserEntryShards.failureReport(failures));
+                finish(Activity.RESULT_CANCELED, result);
+                return;
+            }
             if (tests != null) {
                 result.putString(REPORT_KEY_STREAMRESULT, "A40_TESTS_PASS " + String.join(", ", selected));
                 finish(Activity.RESULT_OK, result);
@@ -166,11 +189,11 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     : "A24_HOST_B39_ABSENT the pinned build has no MiniBrowserView"));
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
+            // Setup failures only: a failed step is recorded above, with the others.
             if (logsSteps()) {
-                Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + (current == null ? "-" : current));
+                Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=-");
             }
-            String step = logsSteps() && current != null ? "step=" + current + " " : "";
-            result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + step + Log.getStackTraceString(failure));
+            result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
         }
     }
@@ -183,6 +206,47 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     /** A tests run is one leg, so its lines carry index 0. */
     private int logIndex() {
         return shard != null ? shard.index : 0;
+    }
+
+    /** Activities of the test package that are created and not yet destroyed, in creation order. */
+    private final List<Activity> liveActivities = new ArrayList<>();
+
+    @Override
+    public void callActivityOnCreate(Activity activity, Bundle icicle) {
+        synchronized (liveActivities) { liveActivities.add(activity); }
+        super.callActivityOnCreate(activity, icicle);
+    }
+
+    @Override
+    public void callActivityOnCreate(Activity activity, Bundle icicle, android.os.PersistableBundle persistentState) {
+        synchronized (liveActivities) { liveActivities.add(activity); }
+        super.callActivityOnCreate(activity, icicle, persistentState);
+    }
+
+    @Override
+    public void callActivityOnDestroy(Activity activity) {
+        super.callActivityOnDestroy(activity);
+        synchronized (liveActivities) { liveActivities.remove(activity); }
+    }
+
+    /**
+     * After a failed step: finish every activity it left open and wait until Android has destroyed them, within the
+     * same 20 seconds that the suite's UI waits use. Returns null when nothing is left, or what is still open.
+     */
+    private String closeLeftoverActivities() {
+        List<Activity> open;
+        synchronized (liveActivities) { open = new ArrayList<>(liveActivities); }
+        if (open.isEmpty()) return null;
+        runOnMainSync(() -> { for (Activity activity : open) if (!activity.isFinishing()) activity.finish(); });
+        long deadline = SystemClock.uptimeMillis() + 20_000;
+        while (SystemClock.uptimeMillis() < deadline) {
+            waitForIdleSync();
+            synchronized (liveActivities) { if (liveActivities.isEmpty()) return null; }
+            SystemClock.sleep(100);
+        }
+        List<String> left = new ArrayList<>();
+        synchronized (liveActivities) { for (Activity activity : liveActivities) left.add(activity.getClass().getName()); }
+        return "activities still open after the failed step: " + String.join(", ", left);
     }
 
     /** Run this fixture on API 26/30 as well as current Android: failedFuture is only API 31+. */
