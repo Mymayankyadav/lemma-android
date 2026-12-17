@@ -1,7 +1,7 @@
 // Run: node --test scripts/ci/test/gate-rules.mjs scripts/ci/test/merge-rules.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateGate } from '../gate.mjs';
+import { evaluateGate, integrationGate, isIntegrationPR } from '../gate.mjs';
 import { CONFIG, matches, parseLine1, validAgentName, boardTaskFor, scopeFindings, dependencyChanges, loadBoard, BOARD_URL } from '../lib.mjs';
 
 const R = CONFIG.repo;
@@ -108,4 +108,51 @@ test('the board is read from lemma-control, with CI_BOT_TOKEN as the fallback', 
   assert.deepEqual(await loadBoard(async (u, o) => { seen.push(o.headers.authorization); return u === BOARD_URL ? { ok: false, status: 404 } : ok({ B: 2 }); }, 'tok'), { B: 2 });
   assert.deepEqual(seen, [undefined, 'Bearer tok']);
   await assert.rejects(loadBoard(async () => ({ ok: false, status: 404 }), ''), /HTTP 404/);
+});
+
+const integration = { number: 120, commits: 1, base: { ref: 'main', repo: { id: 1 } },
+  head: { ref: 'integration/' + CONFIG.repo, repo: { id: 1 }, sha: 'a'.repeat(40) } };
+
+test('integration requires exact branch, same repository and main', () => {
+  assert.ok(isIntegrationPR(integration));
+  for (const head of [{ ref: 'integration/other' }, { ref: integration.head.ref + '-test' }, { repo: { id: 2 } }]) {
+    assert.equal(isIntegrationPR({ ...integration, head: { ...integration.head, ...head } }), false);
+  }
+  assert.equal(isIntegrationPR({ ...integration, base: { ...integration.base, ref: 'dev' } }), false);
+});
+
+test('integration lists only included tasks and checks every original head and scope', async () => {
+  const head = 'b'.repeat(40);
+  const ready = { author_association: 'OWNER', body: 'Ready · Head: ' + head + '\nAgent: chat-405693#y7zy' };
+  const task = { number: 31, title: 'T1 Engine', body: 'Task: T1 · Agent: chat-405693#y7zy',
+    base: { ref: integration.head.ref }, head: { sha: head }, merged_at: '2026-12-17', merge_commit_sha: integration.head.sha };
+  const closed = [task, { ...task, number: 30, merge_commit_sha: 'old' }];
+  const commits = [{ sha: integration.head.sha }];
+  const ctx = { board: { T1: { repo: CONFIG.repo, done: true, scope: ['engine/**'] } } };
+  let comments = [ready], filename = 'engine/test.js';
+  const run = () => integrationGate(integration, ctx, async path => {
+    if (path.endsWith('/commits')) return commits;
+    if (path.includes('/pulls?state=closed&base=integration%2F')) return closed;
+    if (path.endsWith('/files')) return [{ filename }];
+    if (path.endsWith('/comments')) return comments;
+    assert.fail(path);
+  });
+  const ok = await run();
+  assert.deepEqual(ok.failures, []);
+  assert.deepEqual(ok.tasks, ['#31 — T1 at ' + head]);
+  for (const invalid of [[], [{ ...ready, body: ready.body.replace(head, integration.head.sha) }],
+    [{ ...ready, author_association: 'NONE' }], [{ ...ready, body: ready.body + '\nrelay' }]]) {
+    comments = invalid;
+    assert.equal((await run()).failures[0].rule, 'INTEGRATION-READY');
+  }
+  comments = [ready];
+  filename = 'outside.js';
+  assert.ok((await run()).failures.some(f => f.rule === 'TASK-SCOPE'));
+  filename = 'engine/test.js';
+  commits.unshift({ sha: 'first' });
+  assert.equal((await run()).failures[0].rule, 'INTEGRATION-HISTORY');
+  integration.commits = 2;
+  assert.equal((await run()).failures[0].rule, 'INTEGRATION-PR');
+  closed.push({ ...task, number: 32, title: 'Unknown task', merge_commit_sha: 'first', head: { sha: 'c'.repeat(40) } });
+  assert.deepEqual((await run()).failures.map(f => f.rule), ['TASK-ID', 'INTEGRATION-READY']);
 });
