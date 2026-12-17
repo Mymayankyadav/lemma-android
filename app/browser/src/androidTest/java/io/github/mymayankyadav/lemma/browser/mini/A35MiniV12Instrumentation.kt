@@ -1,10 +1,16 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
+import android.app.Dialog
 import android.app.Instrumentation
 import android.content.Context
 import android.content.Intent
+import android.graphics.Rect
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
+import android.widget.PopupMenu
+import android.widget.ScrollView
+import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
@@ -17,11 +23,16 @@ import java.util.concurrent.atomic.AtomicReference
 /** Exercises the app host against the real Personal mini kit and a local workspace document. */
 object A35MiniV12Instrumentation {
     @JvmStatic fun run(instrumentation: Instrumentation) {
+        exercise(instrumentation, startV12 = true)
+        exercise(instrumentation, startV12 = false)
+    }
+
+    private fun exercise(instrumentation: Instrumentation, startV12: Boolean) {
         val prefs = instrumentation.targetContext.getSharedPreferences(MiniLook.PREFERENCES, Context.MODE_PRIVATE)
         val hadLook = prefs.contains(MiniLook.KEY)
         val oldLook = prefs.getBoolean(MiniLook.KEY, false)
         try {
-            ui(instrumentation) { prefs.edit().putBoolean(MiniLook.KEY, true).apply() }
+            ui(instrumentation) { prefs.edit().putBoolean(MiniLook.KEY, startV12).apply() }
             ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
                 Thread({
                     BrowserEntryInstrumentation.serveFixture(server, "<!doctype html><title>A35 page</title><p>Reference page</p>")
@@ -36,9 +47,10 @@ object A35MiniV12Instrumentation {
                     }
                     val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
                     val adapter = ui(instrumentation) { field(layer, "kit") as MiniBrowserKit }
+                    val url = "http://127.0.0.1:${server.localPort}/a35"
                     val tab = ui(instrumentation) {
                         var reply: JSONObject? = null
-                        layer.peek(JSONObject().put("url", "http://127.0.0.1:${server.localPort}/a35")
+                        layer.peek(JSONObject().put("url", url)
                             .put("mode", "float"), { reply = it })
                         check(checkNotNull(reply).optBoolean("shown"))
                         checkNotNull(reply).getString("tabId")
@@ -46,6 +58,10 @@ object A35MiniV12Instrumentation {
                     val labels = listOf(R.string.mini_host_send_tutor, R.string.mini_host_send_notes,
                         R.string.mini_host_open_adjacent, R.string.mini_host_start_watch)
                         .map(activity::getString)
+                    if (!startV12) {
+                        liveSwitch(instrumentation, activity, layer, workspace, adapter, tab, url, labels)
+                        return@use
+                    }
                     await(instrumentation, "The fixture did not become shareable") {
                         val snapshot = field(layer, "snapshot") as? MiniBrowserKit.Snapshot
                         true.takeIf { snapshot?.title() == "A35 page" && !snapshot.loading() &&
@@ -130,6 +146,87 @@ object A35MiniV12Instrumentation {
                 edit.apply()
             }
         }
+    }
+
+    /** A kit view built in legacy must serve the actual menu for this tab after the live switch. */
+    private fun liveSwitch(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                           layer: MiniBrowserLayer, workspace: MiniBrowserWorkspace, adapter: MiniBrowserKit,
+                           tab: String, url: String, labels: List<String>) {
+        val prefs = activity.getSharedPreferences(MiniLook.PREFERENCES, Context.MODE_PRIVATE)
+        val kit = ui(instrumentation) { adapter.view() }
+        fun samePage(): Boolean {
+            val snapshot = field(layer, "snapshot") as? MiniBrowserKit.Snapshot
+            return adapter.view() === kit && snapshot?.tabId() == tab && snapshot.url() == url &&
+                snapshot.title() == "A35 page" && !snapshot.loading()
+        }
+
+        assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.VISIBLE)
+        await(instrumentation, "Legacy fixture has no shareable page") {
+            true.takeIf { samePage() && activity.hasWindowFocus() && (field(layer, "safety") as WorkspaceBrowserSafety).ready() }
+        }
+        ui(instrumentation) { prefs.edit().putBoolean(MiniLook.KEY, true).apply() }
+        assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE)
+
+        // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.
+        val sends = mutableListOf<Pair<String, Boolean>>()
+        val sheet = ui(instrumentation) {
+            check(samePage())
+            layer.setContextReadyListener { destination ->
+                sends.add(destination to (activity.hasWindowFocus() && field(layer, "kitMenuOpen") == false))
+            }
+            val menu = field(kit, "menu") as View
+            check(menu.isShown && menu.isEnabled && menu.performClick())
+            field(checkNotNull(field(kit, "menus")), "sheet") as Dialog
+        }
+        val scroll = await(instrumentation, "The kit did not open the v12 menu") {
+            val root = sheet.window?.decorView
+            if (sheet.isShowing && root != null && root.hasWindowFocus()) findScroll(root) else null
+        }
+        ui(instrumentation) {
+            check(field(layer, "kitMenuOpen") == true && sends.isEmpty())
+            val content = scroll.getChildAt(0) as ViewGroup
+            scroll.scrollTo(0, content.height)
+            val start = content.childCount - labels.size
+            val rows = labels.indices.map { content.getChildAt(start + it) }
+            check(rows.map { (it as? TextView)?.text?.toString() } == labels) {
+                "The live v12 menu did not end with the app actions in order"
+            }
+            check(start >= 2 && content.getChildAt(start - 1).importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_NO)
+            check(rows.all { it.isEnabled && it.isClickable && it.isShown })
+            check(rows.first().getGlobalVisibleRect(Rect()) && rows.first().performClick())
+        }
+        await(instrumentation, "Send to Tutor did not run after the real menu closed") {
+            true.takeIf { !sheet.isShowing && activity.hasWindowFocus() && sends.isNotEmpty() }
+        }
+        instrumentation.waitForIdleSync()
+        ui(instrumentation) {
+            check(samePage() && sends == listOf("tutor" to true))
+            var reply: JSONObject? = null
+            layer.context { reply = it }
+            val sent = checkNotNull(reply)
+            check(sent.getBoolean("ok") && sent.getString("url") == url && sent.getString("title") == "A35 page")
+            layer.context { reply = it }
+            check(checkNotNull(reply).optString("error") == "consent_required")
+            prefs.edit().putBoolean(MiniLook.KEY, false).apply()
+        }
+
+        assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.VISIBLE)
+        ui(instrumentation) {
+            check(samePage() && workspace.options().performClick())
+            val popup = field(layer, "options") as PopupMenu
+            try {
+                val items = (0 until popup.menu.size()).map(popup.menu::getItem)
+                check(items.map { it.title.toString() } == labels && items.all { it.isEnabled })
+            } finally {
+                popup.dismiss()
+            }
+        }
+    }
+
+    private fun findScroll(view: View): ScrollView? = when (view) {
+        is ScrollView -> view
+        is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findScroll(view.getChildAt(it)) }
+        else -> null
     }
 
     private fun assertMode(instrumentation: Instrumentation, layer: MiniBrowserLayer,
