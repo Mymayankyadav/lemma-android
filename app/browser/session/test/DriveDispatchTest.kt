@@ -5,6 +5,8 @@ import java.net.URI
 import java.util.concurrent.CompletableFuture
 import org.json.JSONObject
 import org.lemma.browser.agent.*
+import org.lemma.browser.agent.tabs.DriveTabBinding
+import org.lemma.browser.agent.tabs.DriveTabProfile
 import org.lemma.browser.rules.Preset
 import org.lemma.browser.rules.RuleDefaults
 import org.lemma.browser.rules.RuleEngine
@@ -34,6 +36,7 @@ object DriveDispatchTest {
             }, classifyTarget = ::classifyBrowserTarget)
             val legacy = DriveRulePolicy(engine, rules.rules, rules.expectedScriptWrite, rules.classifyTarget)
             val policy = fence.dispatchPolicy(legacy, rules)
+            dispatchRoutes(fixture, fence, policy, protocol, click, local, page)
             val invoked = mutableListOf<DriveStep>()
             val browser = object : DriveBrowser {
                 override fun isAvailable() = true
@@ -93,5 +96,118 @@ object DriveDispatchTest {
             }.join()
         }
         println("A36_GUARDED_DISPATCH_PASS")
+    }
+
+    /** Use the installed routing and Work fence. Only the terminal Kit methods are recording ports. */
+    private fun dispatchRoutes(
+        fixture: DriveCommandFixture, fence: CommandRuleFence, policy: DrivePolicy, protocol: Int,
+        click: DriveStep.Click, target: StepTarget, page: URI,
+    ) {
+        val work = fixture.work(Kind.ACT, JSONObject(), protocol)
+        val binding = DriveTabBinding("t1", 7L, DriveTabProfile.PERSONAL)
+        val original = listOf(click, DriveStep.Key(DriveKey.ESCAPE, 1))
+        val replacement = click.copy(target = ElementRef("12345:2", click.target.ref))
+        fun allowed(step: DriveStep.Click) = policy.evaluate(
+            StepContext(step, binding.tabRef, page, target = target.copy(ref = step.target))
+        ) == StepPermission.Allow
+        for (bound in listOf(false, true)) {
+            var plain = 0
+            var classified = 0
+            val terminal = CompletableFuture<List<StepResult>>()
+            var renew: ((DriveStep, DriveStep) -> Boolean)? = null
+            fun record(steps: List<DriveStep>, callback: ((DriveStep, DriveStep) -> Boolean)? = null):
+                CompletableFuture<List<StepResult>> {
+                check(steps.size == original.size && steps.indices.all { steps[it] === original[it] })
+                if (callback == null) plain++ else classified++
+                renew = callback
+                return terminal
+            }
+            fun unwrap(batch: List<BoundDriveStep>): List<DriveStep> {
+                check(batch.all { it.binding === binding })
+                return batch.map { it.step }
+            }
+            val reply = fence.run(work, original) {
+                if (bound) fence.dispatchBoundSteps(work, original, binding,
+                    { record(unwrap(it)) }, { batch, callback -> record(unwrap(batch), callback) })
+                else fence.dispatchSteps(work, original, { record(it) }, { batch, callback -> record(batch, callback) })
+            }
+            check(!reply.isDone && fence.active)
+            if (protocol == 3) {
+                check(plain == 0 && classified == 1)
+                val bind = checkNotNull(renew)
+                check(allowed(click) && !allowed(replacement))
+                check(!bind(click.copy(), replacement))
+                check(!bind(click, click.copy(target = ElementRef("98765:2", click.target.ref))))
+                check(!bind(click, DriveStep.Type(replacement.target, "changed")))
+                check(bind(click, replacement))
+                check(allowed(replacement) && !allowed(click) && !allowed(replacement.copy()))
+                check(!bind(click, replacement.copy()) && !bind(replacement, click))
+            } else check(plain == 1 && classified == 0 && renew == null)
+            val refusal = IllegalStateException("Kit refused this batch")
+            terminal.completeExceptionally(refusal)
+            check(reply.isCompletedExceptionally && runCatching { reply.join() }.exceptionOrNull()?.cause === refusal)
+            check(fence.idle && plain + classified == 1)
+        }
+        if (protocol != 3) return
+
+        val other = fixture.work(Kind.ACT, JSONObject(), 3)
+        val single = listOf(click)
+        val stale = StepResult(click.kind, StepOutcome.BLOCKED, code = "stale_tab", page = binding)
+        val refused = fence.run(work, single) {
+            fence.dispatchBoundSteps(work, single, binding, { error("Plain fallback") }) { _, _ ->
+                CompletableFuture.completedFuture(listOf(stale))
+            }
+        }
+        check(refused.join().single() === stale && fence.idle)
+
+        lateinit var retired: (DriveStep, DriveStep) -> Boolean
+        val pending = CompletableFuture<List<StepResult>>()
+        val cancelled = fence.run(work, single) {
+            fence.dispatchBoundSteps(work, single, binding, { error("Plain fallback") }) { _, callback ->
+                retired = callback
+                pending
+            }
+        }
+        check(cancelled.cancel(false) && pending.isCancelled && fence.idle)
+        check(!retired(click, replacement))
+        val duplicates = listOf(click, click)
+        fence.run(work, duplicates) {
+            fence.dispatchBoundSteps(work, duplicates, binding, { error("Plain fallback") }) { _, callback ->
+                check(!callback(click, replacement))
+                CompletableFuture.completedFuture(emptyList())
+            }
+        }.join()
+        fence.run(work, single) {
+            var routes = 0
+            fun unexpected(): CompletableFuture<List<StepResult>> {
+                routes++
+                return CompletableFuture.completedFuture(emptyList())
+            }
+            check(runCatching {
+                fence.dispatchBoundSteps(other, single, binding, { unexpected() }, { _, _ -> unexpected() })
+            }.isFailure)
+            check(runCatching {
+                fence.dispatchBoundSteps(work, listOf(click.copy()), binding, { unexpected() }, { _, _ -> unexpected() })
+            }.isFailure)
+            check(routes == 0)
+            fence.dispatchBoundSteps(work, single, binding, { error("Plain fallback") }) { _, callback ->
+                retired = callback
+                CompletableFuture.completedFuture(emptyList())
+            }
+        }.join()
+        check(!retired(click, replacement))
+        fence.run(other, single) {
+            fence.dispatchBoundSteps(other, single, binding, { error("Plain fallback") }) { _, callback ->
+                check(!retired(click, replacement))
+                fixture.active = false
+                try {
+                    check(!callback(click, replacement) && !allowed(click) && !allowed(replacement))
+                } finally {
+                    fixture.active = true
+                }
+                CompletableFuture.completedFuture(emptyList())
+            }
+        }.join()
+        check(fence.idle)
     }
 }
