@@ -447,7 +447,8 @@ class BrowserActivity : Activity() {
             incomingPersonal?.let { transfer ->
                 incomingPersonal = null
                 val opened = transfer.select(SystemClock.elapsedRealtime()) { request ->
-                    PersonalHandoffReceiver.enabled(this) && shell.openPersonalAddress(request.url, request.origin)
+                    // The Kit checks the original deadline and coordinates both trays for a switch.
+                    PersonalHandoffReceiver.enabled(this) && request.openIn(shell)
                 }
                 if (!opened) PersonalHandoffReceiver.rejected()
             }

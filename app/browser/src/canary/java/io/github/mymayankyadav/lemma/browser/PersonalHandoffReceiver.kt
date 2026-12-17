@@ -11,6 +11,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import io.github.mymayankyadav.lemma.browser.PersonalHandoffPayload.SOURCE
+import io.github.mymayankyadav.lemma.browser.PersonalHandoffPayload.TICKET
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
@@ -50,7 +52,7 @@ class PersonalHandoffReceiver : Activity() {
             try {
                 startActivity(Intent(this, BrowserActivity::class.java).setAction(PersonalHandoff.ACTION)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    .putExtras(Bundle().apply { putBinder(TICKET, key) }))
+                    .putExtras(Bundle().apply { putBinder(TICKET.key, key) }))
             } catch (_: RuntimeException) {
                 pending.remove(key)
                 transfer.cancel()
@@ -62,10 +64,6 @@ class PersonalHandoffReceiver : Activity() {
     }
 
     companion object {
-        // PersonalHandoff.receiveRequest checks this same wire key again at READ.
-        // Reject foreign extras before starting the Personal task or taking owner control.
-        private const val SOURCE = "org.lemma.browser.personalHandoff"
-        private const val TICKET = "io.github.mymayankyadav.lemma.browser.PERSONAL_TICKET"
         private val pending = mutableMapOf<Binder, PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>>()
 
         internal fun component(activity: Activity) = ComponentName(activity, PersonalHandoffReceiver::class.java)
@@ -77,12 +75,12 @@ class PersonalHandoffReceiver : Activity() {
             PrivateTabsActivity.open(activity, url, personalHost = component(activity))
         }
 
-        private fun onlyBinder(intent: Intent, name: String): IBinder? = runCatching {
+        private fun onlyBinder(intent: Intent, payload: PersonalHandoffPayload): IBinder? = runCatching {
             if (intent.action != PersonalHandoff.ACTION || intent.data != null || intent.type != null ||
                 intent.clipData != null || intent.selector != null) return@runCatching null
             val extras = intent.extras ?: return@runCatching null
-            if (extras.keySet() != setOf(name)) return@runCatching null
-            extras.getBinder(name)
+            if (!payload.accepts(extras.keySet())) return@runCatching null
+            extras.getBinder(payload.key)
         }.getOrNull()
 
         internal fun isSourceRequest(intent: Intent): Boolean = onlyBinder(intent, SOURCE) != null

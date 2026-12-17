@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
-import {scenes, verifiedScenes, verifyCatalogue} from '../a37-profiles.mjs';
+import {component, runner, scenes, verifiedScenes, verifyCatalogue} from '../a37-profiles.mjs';
 
 // This sequence follows one live session. The catalogue is grouped by feature.
 const nativeOrder = ['popup', 'plus', 'transfer', 'badges', 'switch', 'save'];
@@ -33,6 +33,24 @@ test('Android and walk use the same notebook and a load never claims native comp
   assert.equal(page, readFileSync(new URL('../../app/browser/src/androidTest/assets/a37-profiles/index.html', import.meta.url), 'utf8'));
   assert(!page.includes('A37-DONE-'));
   assert(page.includes('event.isTrusted'));
+});
+
+test('A37 has one registered test APK runner and also runs once in the browser suite', () => {
+  const registry = JSON.parse(readFileSync(new URL('../device-runners.json', import.meta.url), 'utf8'));
+  assert.deepEqual(registry.filter(row => row.id === runner || row.component === component),
+    [{id: 'a37-profiles', tasks: ['A37'], component, verifier: 'walk/a37-profiles.mjs'}]);
+  const android = new URL('../../app/browser/src/androidTest/', import.meta.url);
+  const manifest = readFileSync(new URL('AndroidManifest.xml', android), 'utf8');
+  const [target, name] = component.split('/');
+  const registrations = [...manifest.matchAll(/<instrumentation\b[^>]*>/g)]
+    .map(match => match[0]).filter(tag => tag.includes(`android:name="${name}"`));
+  assert.equal(registrations.length, 1);
+  assert(registrations[0].includes(`android:targetPackage="${target}"`));
+  const sources = new URL('java/io/github/mymayankyadav/lemma/browser/', android);
+  for (const file of ['A37ProfilesRunner.kt', 'BrowserEntryInstrumentation.java']) {
+    const source = readFileSync(new URL(file, sources), 'utf8');
+    assert.equal(source.match(/\bA37ProfilesInstrumentation\.run\(this\)/g)?.length, 1, file);
+  }
 });
 
 test('native events use the profile journey order and preserve the catalogue report order', () => {
