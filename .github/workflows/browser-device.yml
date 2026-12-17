@@ -10,6 +10,11 @@ name: browser-device
 # Tests (Mayank, 17 Dec 2026: focused runs pass before a full run): with `tests` set, each device and mode runs only the
 # named BrowserEntry steps (A40's tests argument), in one unsharded leg, and the `browser device` job checks that each
 # named step passed. Every leg runs to the end, as a full run does. Without `tests` nothing changes.
+# Focused chain (Mayank, 17 Dec 2026, scripts/ci/focused.mjs): for a PR body's `Focused tests:` line, focused-device.yml
+# dispatches this with `pr`, `tests` and `chain` 1, 2 or 3, then the whole run with `pr` alone. With `pr` set, the run
+# posts a commit status on `sha` (`browser-device-focused` for a chain run, `browser-device-check` for another tests run,
+# `browser-device` for the whole suite) and a chain run wakes focused-device.yml. Without `pr` nothing is posted, as before.
+# A tests run is never cancelled by a newer one: it queues, and every run finishes.
 on:
   workflow_dispatch:
     inputs:
@@ -47,14 +52,25 @@ on:
         description: Only these BrowserEntry steps (comma separated, e.g. BrowserStateInstrumentation,BrowserEntryInstrumentation#filtersResolveToTheBrowser); empty runs the whole suite
         required: false
         default: ''
+      pr:
+        description: PR number whose head is sha; posts the result as a commit status on sha (set by focused-device.yml)
+        required: false
+        default: ''
+      chain:
+        description: Set by focused-device.yml only. Which of the three focused runs this is (1, 2 or 3, maybe followed by "again")
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
   # A tests run has its own group, so it never cancels a whole-suite run of the same commit, or the other way round.
   group: browser-device-${{ inputs.sha }}-${{ inputs.journey }}${{ inputs.tests != '' && '-tests' || '' }}
-  cancel-in-progress: true
+  # A whole-suite run of the same commit replaces the older one, as before. A tests run is never cancelled: it waits.
+  cancel-in-progress: ${{ inputs.tests == '' }}
 env:
   SHA: ${{ inputs.sha }}
+  # The commit status this run posts when `pr` is set (see the header).
+  STATUS_CONTEXT: ${{ inputs.tests != '' && (inputs.chain != '' && 'browser-device-focused' || 'browser-device-check') || 'browser-device' }}
   # A40w: emulator legs per device and mode for the BrowserEntry suite. One setting; a journey always runs one leg.
   SHARDS: 3
 
@@ -62,6 +78,9 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       devices: ${{ steps.plan.outputs.devices }}
@@ -70,6 +89,24 @@ jobs:
     steps:
       - name: Check the requested commit
         run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Mark the run as started on the PR's head
+        if: inputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          CHAIN: ${{ inputs.chain }}
+          TESTS: ${{ inputs.tests }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ $PR =~ ^[1-9][0-9]{0,6}$ ]] || { echo "::error::pr must be a PR number"; exit 1; }
+          if [[ -n $CHAIN ]] && [[ ! $CHAIN =~ ^[123]( again)?$ || -z $TESTS ]]; then
+            echo "::error::chain must be 1, 2 or 3 (maybe followed by again), and only with tests"
+            exit 1
+          fi
+          description=running
+          [[ -z $CHAIN ]] || description="run ${CHAIN%% *} of 3 running${CHAIN#[123]}"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="$description" -f target_url="$URL"
       - id: plan
         env:
           DEVICES: ${{ inputs.devices }}
@@ -638,3 +675,42 @@ jobs:
               print(f'::error::{error}')
           sys.exit(1 if errors else 0)
           PY
+
+  report:
+    name: report
+    needs: [plan, device, browser-device]
+    if: ${{ always() && inputs.pr != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      statuses: write
+      actions: write
+    steps:
+      - name: Post the result on the PR's head and, for a chain run, wake focused-device
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          CHAIN: ${{ inputs.chain }}
+          PLAN: ${{ needs.plan.result }}
+          RESULT: ${{ needs.browser-device.result }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && $PR =~ ^[1-9][0-9]{0,6}$ ]]
+          status() { gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$1" -f context="$STATUS_CONTEXT" -f description="${2:0:140}" -f target_url="$URL"; }
+          run=${CHAIN%% *}
+          if [[ -n $CHAIN ]]; then
+            [[ $run =~ ^[123]$ ]] || exit 1
+            if [[ $RESULT == success && $run == 3 ]]; then
+              status success "3 of 3 passed"
+            elif [[ $RESULT == success ]]; then
+              status pending "$run of 3 passed"
+            else
+              status failure "run $run of 3 failed: browser device $RESULT, plan $PLAN"
+            fi
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/focused-device.yml/dispatches" \
+              -f ref="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)" -f "inputs[pr]=$PR"
+          elif [[ $RESULT == success ]]; then
+            status success "every step and runner passed"
+          else
+            status failure "browser device $RESULT, plan $PLAN"
+          fi
