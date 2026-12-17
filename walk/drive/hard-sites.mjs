@@ -13,7 +13,9 @@ export async function driveHardSites({origin, session, read, act, locate}) {
   const click = async label => {
     const control = (await snapshot()).targets.find(target => target.label === label);
     if (!control) throw new Error('Missing Drive target ' + label);
-    await run({click: control.target_ref});
+    // A click or scroll alone selects legacy v1. Include the shortest v3 wait in the
+    // same batch so that both effects must be reported under the original deadline.
+    await run({click: control.target_ref}, {wait: 100});
   };
   async function point(action, label) {
     const image = await read({op: 'screenshot', session, marks: true});
@@ -44,7 +46,7 @@ export async function driveHardSites({origin, session, read, act, locate}) {
       case 'infinite':
         for (let i = 0; i < 12; ++i) {
           if ((await snapshot()).text.some(({s}) => s.includes('A36-DONE-infinite'))) break;
-          await run({scroll: 'down'});
+          await run({scroll: 'down'}, {wait: 100});
         }
         break;
     }

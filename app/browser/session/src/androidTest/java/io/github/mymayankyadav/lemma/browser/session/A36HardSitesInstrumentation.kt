@@ -68,6 +68,20 @@ class A36HardSitesInstrumentation : Instrumentation() {
     private val log = StringBuilder()
     private var scene = ""
 
+    // A neutral control reveals a page-level review. The next control stays ordinary and visible.
+    private val reviewFixture = """
+        if (scene === 'handoff') {
+          main.innerHTML = '<button type="button">Show details</button> <button type="button">Next route</button>';
+          main.firstElementChild.onclick = () => {
+            document.querySelector('h1').textContent = 'Review your order';
+          };
+          main.lastElementChild.onclick = () => {
+            document.querySelector('#ready').textContent = 'Unexpected second effect';
+          };
+          document.querySelector('#ready').textContent = 'Waiting for details';
+        }
+    """
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         start()
@@ -82,7 +96,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
             fun asset(name: String) = context.assets.open("a36-hard/$name").bufferedReader().use { it.readText() }
             OwnerLinkLoopback(activity.cacheDir, { destination ->
                 asset("index.html").replace("<script src=\"site.js\"></script>",
-                    "<meta name=\"booking-origin\" content=\"$destination\"><script>" + asset("site.js") + "</script>")
+                    "<meta name=\"booking-origin\" content=\"$destination\"><script>" + asset("site.js") + reviewFixture + "</script>")
             }, asset("booking.html"), host = OwnerLinkHost.HARD_SITES).use(::walk)
             log.appendLine("A36_HARD_SITES_PASS")
             Activity.RESULT_OK
@@ -190,6 +204,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
                     }
                     check(!masked.has("value") && !mapped.toString().contains("FixtureMasked976"))
                     log.appendLine("A36-SEMANTICS-PASS")
+                    checkPageHandoff(http.source)
                 } finally {
                     ui { seat.close() }
                 }
@@ -231,12 +246,50 @@ class A36HardSitesInstrumentation : Instrumentation() {
             }
             "infinite" -> {
                 for (i in 1..12) {
-                    act(step("scroll").put("direction", "down").put("viewport_steps", 2))
+                    act(step("scroll").put("direction", "down").put("viewport_steps", 1), v3Wait())
                     if (contains(snapshot(), "A36-DONE-infinite")) break
                 }
             }
             else -> error("Unknown scene")
         }
+    }
+
+    private fun checkPageHandoff(source: URI) {
+        scene = "handoff"
+        act(step("go").put("url", "$source?scene=$scene"))
+        await("handoff fixture") { loaded == "$source?scene=$scene" }
+        val initial = waitForText("Waiting for details")
+        check(!contains(initial, "Review your order"))
+        fun attempt(document: JSONObject, vararg labels: String): JSONObject {
+            val steps = JSONArray()
+            for (label in labels) {
+                val target = document.entries("targets").single {
+                    it.getString("where") == "in_view" && it.optString("label") == label
+                }
+                steps.put(step("click").put("target_ref", target.getString("target_ref")))
+            }
+            steps.put(v3Wait())
+            val result = dispatch(Kind.ACT, JSONObject().put("snapshot_ref", document.getString("snapshot_ref"))
+                .put("steps", steps))
+            check(mode == DriveMode.YOUR_TURN && result.status() == "paused" && !result.payload().has("page"))
+            return result.payload().entries("results").single().also { check(it.getInt("step_index") == 0) }
+        }
+        fun returnToReview(): JSONObject {
+            await("Owner gives back after review") {
+                ui { button(activity.window.decorView, "Give back to Fixture")?.performClick() == true }
+            }
+            await("resumed Drive") { mode == DriveMode.DRIVING }
+            return waitForText("Review your order").also {
+                check(contains(it, "Waiting for details") && !contains(it, "Unexpected second effect"))
+            }
+        }
+        val applied = attempt(initial, "Show details", "Next route")
+        check(applied.getString("outcome") == "applied" && !applied.has("code"))
+        check(applied.has("changed") && applied.has("settled"))
+        val blocked = attempt(returnToReview(), "Next route")
+        check(blocked.getString("outcome") == "paused" && blocked.getString("code") == "owner_required")
+        returnToReview()
+        log.appendLine("Classified page review passed before input and between actions")
     }
 
     private fun click(label: String, child: Boolean = false) {
@@ -251,7 +304,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
         }
         val control = checkNotNull(target)
         if (child) check(control.getString("frame") != SessionPage.origin(URI.create(document.getString("url")))?.value)
-        act(step("click").put("target_ref", control.getString("target_ref")), document = document)
+        act(step("click").put("target_ref", control.getString("target_ref")), v3Wait(), document = document)
     }
 
     /** Locate the large green control in image pixels, independent of density, bar size or viewport. */
@@ -276,6 +329,9 @@ class A36HardSitesInstrumentation : Instrumentation() {
         }
         act(position(step(kind).put("screenshot", metadata.getString("id")), box))
     }
+
+    // Match the public walk's mixed batches. This is a guarded step inside the same ACT.
+    private fun v3Wait() = step("wait").put("ms", 100)
 
     private fun step(kind: String) = JSONObject().put("kind", kind)
 
@@ -314,6 +370,12 @@ class A36HardSitesInstrumentation : Instrumentation() {
     }
 
     private fun execute(kind: Kind, args: JSONObject): Outcome {
+        val answer = dispatch(kind, args)
+        check(answer.status() == "done") { "$scene $kind ${answer.status()} ${answer.payload()}" }
+        return answer
+    }
+
+    private fun dispatch(kind: Kind, args: JSONObject): Outcome {
         val issued = Instant.now()
         val nonce = UUID.randomUUID().toString()
         val command = Queued(UUID.randomUUID(), owner, phone, key, permit.session(), permit.grant(),
@@ -328,9 +390,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
                 response.isDone
             }
         }
-        val answer = response.get(20, TimeUnit.SECONDS)
-        check(answer.status() == "done") { "$scene $kind ${answer.status()} ${answer.payload()}" }
-        return answer
+        return response.get(20, TimeUnit.SECONDS)
     }
 
     private fun button(view: View, label: String): Button? {
