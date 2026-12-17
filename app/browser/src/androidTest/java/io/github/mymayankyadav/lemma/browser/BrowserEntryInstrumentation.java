@@ -26,6 +26,7 @@ import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
@@ -44,8 +45,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import org.lemma.browser.core.InstalledDriveRuntime;
 import org.lemma.browser.shell.ManualTabView;
 import org.lemma.browser.shell.tabs.TabDatabase;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSessionSettings;
 
 /** Exercises Android's real filters and the Kit instance that receives each launch. */
 public final class BrowserEntryInstrumentation extends Instrumentation {
@@ -247,8 +251,13 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         resetFixturePersonalTabs(getTargetContext());
         var launcher = new Intent(getTargetContext(), BrowserActivity.class).setAction(Intent.ACTION_MAIN)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var video = new ByteArrayOutputStream();
+        try (var input = getContext().getAssets().open("a26/lecture.mp4")) {
+            byte[] buffer = new byte[4096];
+            for (int n; (n = input.read(buffer)) != -1;) video.write(buffer, 0, n);
+        }
         var activity = (BrowserActivity) startActivitySync(launcher);
-        try {
+        try (var fixture = new A26MediaLoopback(video.toByteArray())) {
             awaitUi(() -> find(activity.findViewById(android.R.id.content), ManualTabView.class,
                     shell -> shell.isShown()) != null, "The cold browser did not mount its manual shell");
             awaitUi(() -> {
@@ -271,9 +280,33 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                                 && label(content, "Watch and Drive need a Lemma update") == null,
                         "Blank-page Start reached Core or discarded the setup");
             });
-            String selected = "https://example.invalid/session-start";
-            getTargetContext().startActivity(linkIntent(selected));
-            awaitAddress(activity, selected);
+            // A failed DNS load has no actionable tab address. Learn the existing fixture's exact
+            // ephemeral leaf in a detached session. Only ACTION_VIEW can change the selected tab.
+            String selected = fixture.getAddress();
+            var probe = new AtomicReference<GeckoSession>();
+            try {
+                runOnMainSync(() -> {
+                    var session = new GeckoSession(new GeckoSessionSettings.Builder().contextId("personal").build());
+                    probe.set(session);
+                    session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {});
+                    session.setContentDelegate(new GeckoSession.ContentDelegate() {
+                        @Override public void onTitleChange(GeckoSession source, String title) {
+                            if (!"A26 media ready".equals(title) || source != probe.get()) return;
+                            source.setContentDelegate(null);
+                            getTargetContext().startActivity(linkIntent(selected));
+                        }
+                    });
+                    session.open(InstalledDriveRuntime.INSTANCE.personalRuntime(activity));
+                    session.setActive(true);
+                    fixture.load(session);
+                });
+                awaitAddress(activity, selected);
+            } finally {
+                runOnMainSync(() -> {
+                    var session = probe.getAndSet(null);
+                    if (session != null && session.isOpen()) session.close();
+                });
+            }
             awaitUi(() -> {
                 View content = activity.findViewById(android.R.id.content);
                 var pane = find(content, BrowserSessionPane.class, view -> true);
