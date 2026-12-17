@@ -14,6 +14,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -284,8 +285,7 @@ public final class MiniBrowserHostInstrumentation {
                 "The native Tutor option was unavailable on " + route);
         Rect ask = ui(instrumentation, () -> screenBounds(find(fixture.content, "Ask")));
         tap(instrumentation, ask.centerX(), ask.centerY());
-        awaitMenuItem(instrumentation, "Ask Claude about this page");
-        Rect tutor = awaitMenuItem(instrumentation, "Ask the tutor here");
+        Rect tutor = awaitMenuItem(instrumentation, "Ask the tutor here", "Ask Claude about this page");
         tap(instrumentation, tutor.centerX(), tutor.centerY());
         await(instrumentation, () -> "Tutor composer focused".equals(fixture.web.getTitle()),
                 "The Tutor menu tap did not focus the workspace composer on " + route);
@@ -307,12 +307,7 @@ public final class MiniBrowserHostInstrumentation {
     private static void assertDockedControls(Instrumentation instrumentation, FixtureActivity fixture,
                                              AtomicReference<JSONObject> state, String tabId) throws Exception {
         String layout = ui(instrumentation, fixture.layer::workspaceLayout);
-        Rect capture = buttonBounds(instrumentation, fixture, "capture");
-        await(instrumentation, () -> {
-            var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
-            return options.isShown() && options.getWidth() > 0 && visibleGecko(fixture.content) != null
-                    && !Rect.intersects(screenBounds(options), capture);
-        }, "The docked Options button did not move clear of Capture");
+        Rect capture = awaitDockedCapture(instrumentation, fixture);
         if ("dock-bottom".equals(layout)) {
             Rect card = ui(instrumentation, () -> screenBounds(miniCard(fixture)));
             float density = ui(instrumentation, () -> fixture.getResources().getDisplayMetrics().density);
@@ -415,9 +410,32 @@ public final class MiniBrowserHostInstrumentation {
         return new int[]{bounds.centerX(), bounds.centerY()};
     }
 
+    private static Rect awaitDockedCapture(Instrumentation instrumentation, FixtureActivity fixture) throws Exception {
+        // Composer blur and docking resize the visual viewport asynchronously. Compare the
+        // live Capture bounds with Options, and use that same measured target for the tap.
+        long deadline = SystemClock.uptimeMillis() + 12_000;
+        while (SystemClock.uptimeMillis() < deadline) {
+            Rect capture = buttonBounds(instrumentation, fixture, "capture", deadline);
+            if (ui(instrumentation, () -> {
+                var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
+                return options.isShown() && options.getWidth() > 0 && visibleGecko(fixture.content) != null
+                        && !capture.isEmpty() && !Rect.intersects(screenBounds(options), capture);
+            })) return capture;
+            SystemClock.sleep(50);
+        }
+        throw new AssertionError("The docked Options button did not move clear of Capture");
+    }
+
     private static Rect buttonBounds(Instrumentation instrumentation, FixtureActivity fixture, String id) throws Exception {
+        return buttonBounds(instrumentation, fixture, id, SystemClock.uptimeMillis() + 5_000);
+    }
+
+    private static Rect buttonBounds(Instrumentation instrumentation, FixtureActivity fixture, String id,
+                                     long deadline) throws Exception {
         var position = new JSONArray(js(instrumentation, fixture, "(() => { const r=document.getElementById('" + id
-                + "').getBoundingClientRect(); return [r.left/innerWidth,r.top/innerHeight,r.right/innerWidth,r.bottom/innerHeight]; })()"));
+                + "').getBoundingClientRect(), v=window.visualViewport;"
+                + "const x=v?v.offsetLeft:0, y=v?v.offsetTop:0, w=v?v.width:innerWidth, h=v?v.height:innerHeight;"
+                + "return [(r.left-x)/w,(r.top-y)/h,(r.right-x)/w,(r.bottom-y)/h]; })()", deadline));
         Rect workspace = ui(instrumentation, () -> screenBounds(fixture.web));
         return new Rect(workspace.left + (int) Math.floor(position.getDouble(0) * workspace.width()),
                 workspace.top + (int) Math.floor(position.getDouble(1) * workspace.height()),
@@ -426,22 +444,42 @@ public final class MiniBrowserHostInstrumentation {
     }
 
     private static Rect awaitMenuItem(Instrumentation instrumentation, String label) {
+        return awaitMenuItem(instrumentation, label, null);
+    }
+
+    private static Rect awaitMenuItem(Instrumentation instrumentation, String label, String companion) {
         var automation = instrumentation.getUiAutomation();
         long deadline = SystemClock.uptimeMillis() + 5_000;
+        // A popup can publish accessibility nodes before its rows finish moving. Require
+        // both Ask choices in the same window and stable bounds before the single touch.
+        Rect previous = null;
+        int window = -1;
+        String missing = label;
         while (SystemClock.uptimeMillis() < deadline) {
             var root = automation.getRootInActiveWindow();
-            if (root != null) {
-                for (var node : root.findAccessibilityNodeInfosByText(label)) {
-                    if (label.contentEquals(node.getText() == null ? "" : node.getText())) {
-                        var bounds = new Rect();
-                        node.getBoundsInScreen(bounds);
-                        if (!bounds.isEmpty()) return bounds;
-                    }
-                }
-            }
+            if (root != null && root.refresh()) {
+                boolean paired = companion == null || menuBounds(root, companion) != null;
+                missing = paired ? label : companion;
+                Rect bounds = paired ? menuBounds(root, label) : null;
+                if (bounds != null && window == root.getWindowId() && bounds.equals(previous)) return bounds;
+                previous = bounds;
+                window = root.getWindowId();
+            } else previous = null;
             SystemClock.sleep(50);
         }
-        throw new AssertionError("Could not find the native owner menu item " + label);
+        throw new AssertionError("Could not find the native owner menu item " + missing);
+    }
+
+    private static Rect menuBounds(AccessibilityNodeInfo root, String label) {
+        for (var node : root.findAccessibilityNodeInfosByText(label)) {
+            if (node.refresh() && node.isVisibleToUser() && node.isEnabled()
+                    && label.contentEquals(node.getText() == null ? "" : node.getText())) {
+                var bounds = new Rect();
+                node.getBoundsInScreen(bounds);
+                if (!bounds.isEmpty()) return bounds;
+            }
+        }
+        return null;
     }
 
     private static void tap(Instrumentation instrumentation, float x, float y) {
@@ -458,9 +496,14 @@ public final class MiniBrowserHostInstrumentation {
     }
 
     private static String js(Instrumentation instrumentation, FixtureActivity fixture, String script) throws Exception {
+        return js(instrumentation, fixture, script, SystemClock.uptimeMillis() + 5_000);
+    }
+
+    private static String js(Instrumentation instrumentation, FixtureActivity fixture, String script,
+                             long deadline) throws Exception {
         var response = new CompletableFuture<String>();
         instrumentation.runOnMainSync(() -> fixture.web.evaluateJavascript(script, response::complete));
-        return response.get(5, TimeUnit.SECONDS);
+        return response.get(Math.min(5_000, deadline - SystemClock.uptimeMillis()), TimeUnit.MILLISECONDS);
     }
 
     private static void await(Instrumentation instrumentation, BooleanSupplier condition, String message) {

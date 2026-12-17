@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import org.lemma.browser.shell.ManualTabView;
 import org.mozilla.geckoview.GeckoView;
@@ -37,7 +38,6 @@ public final class BrowserStateInstrumentation {
     private static final String DRAFT_PAGE = """
             <!doctype html>
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>Draft fixture</title>
             <style>
               body { margin: 0 }
               textarea { display: block; width: 100%; height: 100vh; box-sizing: border-box; font-size: 16px }
@@ -47,6 +47,7 @@ public final class BrowserStateInstrumentation {
               document.getElementById('draft').addEventListener('input', () => {
                 document.title = 'Draft edited';
               });
+              document.title = 'Draft fixture';
             </script>
             """;
 
@@ -74,7 +75,9 @@ public final class BrowserStateInstrumentation {
                 });
                 require(awaitPage(shell, form) == before && onMain(before::getSession) == original,
                         "Preparing the draft replaced the original Gecko session");
-                var editor = focusEditor(instrumentation, before);
+                // An address change alone does not mean the form has installed its input listener.
+                var editor = focusEditor(instrumentation, before, () -> before.hasWindowFocus()
+                        && "Draft fixture".contentEquals(activity.getTitle()));
                 require(onEditor(editor, () -> editor.commitText(DRAFT, 1)), "Gecko refused the draft input");
                 await(() -> onMain(() -> "Draft edited".contentEquals(activity.getTitle()) ? Boolean.TRUE : null),
                         "The draft input never reached the fixture document");
@@ -95,7 +98,7 @@ public final class BrowserStateInstrumentation {
                 require(session != original && restored != before, "Resume reused the closed Gecko session");
                 require(onMain(() -> findShell(activity) == shell && tabId.equals(shell.selectedPersonalTab().getId())),
                         "Resume changed the shell or selected tab");
-                var restoredEditor = focusEditor(instrumentation, restored);
+                var restoredEditor = focusEditor(instrumentation, restored, restored::hasWindowFocus);
                 await(() -> DRAFT.equals(editorText(restoredEditor)) ? Boolean.TRUE : null,
                         "The restored form lost the unsaved draft");
 
@@ -130,9 +133,11 @@ public final class BrowserStateInstrumentation {
         }), "The manual browser did not reach " + address);
     }
 
-    private static InputConnection focusEditor(Instrumentation instrumentation, GeckoView view) throws Exception {
+    private static InputConnection focusEditor(Instrumentation instrumentation, GeckoView view,
+                                               BooleanSupplier ready) throws Exception {
         onMain(view::requestFocus);
         return await(() -> {
+            if (!onMain(ready::getAsBoolean)) return null;
             InputConnection connection = onMain(() -> {
                 var editor = new EditorInfo();
                 InputConnection candidate = view.onCreateInputConnection(editor);
@@ -140,7 +145,8 @@ public final class BrowserStateInstrumentation {
                 return type == InputType.TYPE_CLASS_TEXT && editor.initialSelStart >= 0 ? candidate : null;
             });
             if (connection == null) tapField(instrumentation, view);
-            return connection;
+            // EditorInfo alone does not establish that Gecko can service the connection yet.
+            return connection != null && editorText(connection) != null ? connection : null;
         }, "The fixture's plain text editor did not receive focus");
     }
 
