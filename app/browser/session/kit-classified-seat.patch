@@ -1,0 +1,320 @@
+diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
+index 244b7ce0..3d0a0a07 100644
+--- a/approvals-ui/GeckoDriveSeat.kt
++++ b/approvals-ui/GeckoDriveSeat.kt
+@@ -8,6 +8,7 @@ import android.view.WindowManager
+ import android.widget.FrameLayout
+ import org.lemma.browser.agent.AndroidDriveScheduler
+ import org.lemma.browser.agent.DriveAudit
++import org.lemma.browser.agent.DriveBrowser
+ import org.lemma.browser.agent.DriveAuditEvent
+ import org.lemma.browser.agent.DriveGeckoView
+ import org.lemma.browser.agent.DriveGuard
+@@ -25,16 +26,23 @@ import org.lemma.browser.agent.PageMapper
+ import org.lemma.browser.agent.PageRead
+ import org.lemma.browser.agent.PageScope
+ import org.lemma.browser.agent.PauseReason
++import org.lemma.browser.agent.PreparedBrowserStep
+ import org.lemma.browser.agent.StepContext
+ import org.lemma.browser.agent.StepOutcome
+ import org.lemma.browser.agent.StepPermission
+ import org.lemma.browser.agent.StepKind
+ import org.lemma.browser.agent.StepResult
+-import org.lemma.browser.agent.StepRunner
++import org.lemma.browser.agent.BoundDriveStep
+ import org.lemma.browser.agent.StepTarget
+ import org.lemma.browser.agent.tabs.DriveTabBinding
+ import org.lemma.browser.rules.Origin
+ import org.lemma.browser.agent.approval.ApprovalAuthority
++import org.lemma.browser.agent.classify.ClassifiedStepRunner
++import org.lemma.browser.agent.classify.DriveClassifier
++import org.lemma.browser.agent.classify.ReviewPage
++import org.lemma.browser.agent.classify.ReviewPageCheck
++import org.lemma.browser.agent.classify.ReviewReadUnavailable
++import org.lemma.browser.agent.classify.ReviewReferences
+ import org.lemma.browser.agent.deliverRead
+ import org.lemma.browser.agent.payment.DrivePaymentBoundary
+ import org.lemma.browser.agent.payment.PaymentHandover
+@@ -139,10 +147,25 @@ class GeckoDriveSeat @JvmOverloads constructor(
+         autofillSuppressed = suppress
+     }
+
+-    private lateinit var runner: StepRunner
++    private lateinit var runner: ClassifiedStepRunner
++    private val reviewReferences = ReviewReferences()
++    private class Run(
++        var bindRenewed: ((DriveStep, DriveStep) -> Boolean)?,
++        val bindings: List<DriveTabBinding>?,
++    ) {
++        val reply = CompletableFuture<List<StepResult>>()
++        var cancelPreparation: (() -> Unit)? = null
++        fun retireReferences() {
++            bindRenewed = null
++            val cancel = cancelPreparation
++            cancelPreparation = null
++            cancel?.invoke()
++        }
++    }
++    private var running: Run? = null
+     private val lifecycle = DriveLifecycle(activity, gecko,
+         passkeyApproval = { if (::runner.isInitialized) runner.state.passkeyApproval else null },
+-        onBrowserAvailable = { if (::runner.isInitialized) runner.onBrowserAvailable() },
++        onBrowserAvailable = { if (::runner.isInitialized) runner.stepRunner.onBrowserAvailable() },
+         pause = { reason ->
+             if (reason in setOf(PauseReason.LEFT, PauseReason.LOCKED, PauseReason.PICTURE_IN_PICTURE)) payment?.revokeTouch()
+             if (::runner.isInitialized) runner.pause(reason)
+@@ -200,7 +223,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+         if (hostPaused && hostResumeRequest != null) hostResumeRequest?.invoke()
+         else resumeToDrive()
+     }, ::stopFromOwner, { id, choice -> runner.decide(id, choice) }, browser::crop, browser::locate, { runner.pause(it) },
+-        browser::locateForDisplay, { browser.refreshApproval(runner, it) })
++        browser::locateForDisplay, { browser.refreshApproval(runner.stepRunner, it) })
+
+     private val visibleAudit = DriveAudit { event ->
+         activityLog.record(event)
+@@ -231,8 +254,15 @@ class GeckoDriveSeat @JvmOverloads constructor(
+                 event.copy(outcome = StepOutcome.YOUR_TURN)
+             } else event)
+         }
+-        runner = StepRunner(checked, stepPolicy, guard, stepAudit, scheduler, ::display, { view.showBlocked() },
+-            approvalAuthority = approvalAuthority)
++        val review = ReviewPageCheck(DriveClassifier()).also { it.onReferences = reviewReferences::observe }
++        runner = ClassifiedStepRunner(checked, stepPolicy, guard, stepAudit, scheduler,
++            { canRead -> classifiedReview(review, canRead) }, ::display, { view.showBlocked() },
++            prepareReferences = { steps, canRead -> captureReferences(steps, canRead, paymentHandover != null) },
++            renewReference = renew@{ original ->
++                val bind = running?.bindRenewed ?: return@renew null
++                val renewed = reviewReferences.renew(original) ?: return@renew null
++                renewed.takeIf { it === original || runCatching { bind(original, it) }.getOrDefault(false) }
++            }, approvalAuthority = approvalAuthority)
+         if (taskTabsEnabled) configureTaskGroup({ emptyList() }, {})
+         if (paymentHandover == null) {
+             view.setBrowserView(gecko)
+@@ -331,29 +361,185 @@ class GeckoDriveSeat @JvmOverloads constructor(
+         }
+     }
+
++    /** Existing callers retain the plain runner. Classification is a per-command opt-in. */
+     fun run(steps: List<DriveStep>): CompletableFuture<List<StepResult>> =
+-        reads.command {
++        reads.command { runBatch(steps, null, null) }
++
++    fun runBound(steps: List<BoundDriveStep>): CompletableFuture<List<StepResult>> =
++        reads.command { runBatch(steps.map { it.step }, steps.map { it.binding }, null) }
++
++    /** The host admits only a Kit-verified renewal of its exact current command's original step. */
++    fun runClassified(
++        steps: List<DriveStep>,
++        bindRenewed: (DriveStep, DriveStep) -> Boolean = { _, _ -> false },
++    ): CompletableFuture<List<StepResult>> = reads.command { runBatch(steps, null, bindRenewed) }
++
++    /** Classification retains every original task, generation, tab and version binding. */
++    fun runBoundClassified(
++        steps: List<BoundDriveStep>,
++        bindRenewed: (DriveStep, DriveStep) -> Boolean = { _, _ -> false },
++    ): CompletableFuture<List<StepResult>> =
++        reads.command { runBatch(steps.map { it.step }, steps.map { it.binding }, bindRenewed) }
++
++    private fun runBatch(
++        steps: List<DriveStep>, bindings: List<DriveTabBinding>?,
++        bindRenewed: ((DriveStep, DriveStep) -> Boolean)?,
++    ): CompletableFuture<List<StepResult>> {
++        if (running != null) return failed("A Drive batch is already active")
++        val job = Run(bindRenewed, bindings)
++        running = job
++        val classified = bindRenewed != null
++        fun dispatch(batch: List<DriveStep>): CompletableFuture<List<StepResult>> {
++            if (bindings == null) return if (classified) runner.run(batch) else runner.stepRunner.run(batch)
++            val bound = batch.mapIndexed { index, step -> BoundDriveStep(step, bindings[index]) }
++            return if (classified) runner.runBound(bound) else runner.stepRunner.runBound(bound)
++        }
++        fun retire() {
++            job.retireReferences()
++            if (running === job) {
++                reviewReferences.clear()
++                running = null
++            }
++        }
++        val batch = try {
+             val boundary = payment
+-            if (boundary == null) runner.run(steps)
+-            else paymentAudit.track { runner.run(steps.map(PaymentLink::forRunner)) }.thenApply { outcomes ->
++            if (boundary == null) dispatch(steps)
++            else paymentAudit.track { dispatch(steps.map(PaymentLink::forRunner)) }.thenApply { outcomes ->
+                 val last = outcomes.last()
+-                if (boundary.publishedStatus != null && last.outcome != StepOutcome.APPLIED) {
++                if (boundary.publishedStatus != null && last.outcome != StepOutcome.APPLIED &&
++                    (bindings == null || last.code != "stale_tab")) {
+                     outcomes.dropLast(1) + last.copy(outcome = StepOutcome.YOUR_TURN)
+                 } else outcomes
+             }
++        } catch (failure: RuntimeException) {
++            retire()
++            throw failure
++        }
++        batch.deliver { outcomes, failure ->
++            retire()
++            if (failure == null) job.reply.complete(checkNotNull(outcomes))
++            else job.reply.completeExceptionally(failure)
++        }
++        job.reply.whenComplete { _, _ ->
++            if (classified && job.reply.isCancelled) scheduler.dispatch {
++                if (running === job) {
++                    job.retireReferences()
++                    runner.pause(PauseReason.TAKE_OVER)
++                }
++            }
+         }
++        return job.reply
++    }
+
+-    fun runBound(steps: List<org.lemma.browser.agent.BoundDriveStep>): CompletableFuture<List<StepResult>> =
+-        reads.command {
+-            val boundary = payment
+-            if (boundary == null) runner.runBound(steps)
+-            else paymentAudit.track { runner.runBound(steps.map { it.copy(step = PaymentLink.forRunner(it.step)) }) }.thenApply { outcomes ->
+-                val last = outcomes.last()
+-                if (boundary.publishedStatus != null && last.outcome != StepOutcome.APPLIED && last.code != "stale_tab") {
+-                    outcomes.dropLast(1) + last.copy(outcome = StepOutcome.YOUR_TURN)
+-                } else outcomes
++    /** Native preparation is a read: every continuation retains this exact command and document. */
++    private fun captureReferences(
++        steps: List<DriveStep>, canRead: (StepContext) -> Boolean, paymentRequired: Boolean,
++    ): CompletableFuture<Unit> {
++        reviewReferences.clear()
++        val job = running ?: return CompletableFuture.completedFuture(Unit)
++        val binding = browser.readBinding() ?: return CompletableFuture.completedFuture(Unit)
++        val boundary = payment
++        val tabBinding = browser.currentTabBinding()
++        var live = true
++        val pending = mutableSetOf<CompletableFuture<*>>()
++        fun authorized(): Boolean {
++            if (!live) return false
++            if (running !== job || job.bindRenewed == null || job.reply.isDone || closed ||
++                runner.state.mode != DriveMode.DRIVING || browser.readBinding() != binding ||
++                browser.currentTabBinding() != tabBinding ||
++                payment !== boundary || paymentRequired && boundary == null ||
++                boundary?.canRead() == false || !canRead(binding.context)) live = false
++            return live
++        }
++        fun <T> track(future: CompletableFuture<T>): CompletableFuture<T> {
++            pending.add(future)
++            future.whenComplete { _, _ -> scheduler.dispatch { pending.remove(future) } }
++            if (!authorized()) future.cancel(false)
++            return future
++        }
++        val cancel = {
++            live = false
++            val retired = pending.toList()
++            pending.clear()
++            retired.forEach { it.cancel(false) }
++        }
++        job.cancelPreparation = cancel
++        // paymentBrowser's asynchronous allowStep must cross the same fence again before Gecko is entered.
++        val native = object : DriveBrowser by browser {
++            override fun prepare(step: DriveStep): CompletionStage<PreparedBrowserStep?> =
++                if (authorized()) track(browser.prepare(step)) else CompletableFuture.completedFuture(null)
++        }
++        val checked = if (boundary == null) native else paymentBrowser(native) { boundary.takeIf { authorized() } }
++        val capture = try {
++            // Stop at the first mismatched position, before capture skips steps without refs.
++            // Dispatch still owns the complete batch and reports any valid prefix and stale_tab.
++            val prefix = job.bindings?.let { submitted ->
++                steps.take(submitted.takeWhile { it == tabBinding }.size)
++            } ?: steps
++            reviewReferences.capture(prefix) { step ->
++                if (!authorized()) CompletableFuture.completedFuture(null)
++                else {
++                    val reply = track(CompletableFuture<PreparedBrowserStep?>())
++                    val preparation = track(checked.prepare(step).toCompletableFuture())
++                    preparation.deliver { prepared, failure ->
++                        if (!reply.isDone) {
++                            if (failure != null) reply.completeExceptionally(failure)
++                            else reply.complete(prepared.takeIf { authorized() })
++                        }
++                    }
++                    reply
++                }
+             }
++        } catch (failure: RuntimeException) {
++            cancel()
++            if (job.cancelPreparation === cancel) job.cancelPreparation = null
++            throw failure
+         }
++        capture.whenComplete { _, _ -> scheduler.dispatch {
++            cancel()
++            if (job.cancelPreparation === cancel) job.cancelPreparation = null
++        } }
++        return capture
++    }
++
++    /** A classified review is still a payment-protected read, including a fresh before/after proof. */
++    private fun classifiedReview(
++        review: ReviewPageCheck, canRead: (StepContext) -> Boolean,
++    ): CompletableFuture<ReviewPage?> {
++        val job = running ?: return failed("The review command has retired")
++        fun current() = running === job && job.bindRenewed != null && !job.reply.isDone && !closed &&
++            runner.state.mode == DriveMode.DRIVING
++        val boundary = payment ?: return review.examine(browser, guard, scheduler) { current() && canRead(it) }
++        val binding = browser.readBinding() ?: return failed("The review page is loading")
++        val reply = CompletableFuture<ReviewPage?>()
++        var pending: CompletableFuture<*>? = null
++        fun authorized() = current() && payment === boundary && browser.readBinding() == binding &&
++            boundary.canRead() && canRead(binding.context)
++        fun refuse() { reply.completeExceptionally(ReviewReadUnavailable()) }
++        fun <T> follow(future: CompletableFuture<T>, accept: (T?) -> Unit) {
++            pending = future
++            future.deliver { value, failure ->
++                if (!reply.isDone) {
++                    if (failure != null) reply.completeExceptionally(failure)
++                    else try { accept(value) } catch (invalid: RuntimeException) { reply.completeExceptionally(invalid) }
++                }
++            }
++        }
++        reply.whenComplete { _, _ -> scheduler.dispatch { pending?.cancel(false) } }
++        if (!authorized()) refuse()
++        else try {
++            follow(boundary.beginRead()) { proof ->
++                if (proof == null || !authorized()) refuse()
++                else follow(review.examine(browser, guard, scheduler) { context -> authorized() && canRead(context) }) { evidence ->
++                    if (!authorized()) refuse()
++                    else follow(proof.verify()) { verified ->
++                        if (verified == true && authorized()) reply.complete(evidence) else refuse()
++                    }
++                }
++            }
++        } catch (failure: RuntimeException) { reply.completeExceptionally(failure) }
++        return reply
++    }
+
+     fun read(request: PageRead = PageRead()): CompletableFuture<MappedPage> {
+         val binding = browser.readBinding()
+@@ -525,7 +711,8 @@ class GeckoDriveSeat @JvmOverloads constructor(
+     fun listTabs(): CompletableFuture<List<DriveTab>> {
+         if (payment?.prompt != null) return failed(payment?.publishedStatus?.wireValue ?: "Drive cannot read the tab list")
+         val binding = browser.readBinding() ?: return failed("Drive cannot read the tab list")
+-        return runner.readTabs(binding.context, { browser.readBinding() == binding }) {
++        if (!runner.canRead(binding.context)) return failed("Drive cannot read the tab list")
++        return runner.stepRunner.readTabs(binding.context, { browser.readBinding() == binding }) {
+             read().thenApply { page -> page.tabLabel(binding.context.page) }
+         }
+     }
+@@ -536,7 +723,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+             browser::closeOwnerTab, files, openTaskChat,
+             switchMode = browser::switchOwnerProfile, canSwitch = { personalHandoff != null },
+             openPersonal = browser::openOwnerPersonalTab,
+-            pendingRequest = { assignmentPending || runner.hasPendingWork() || browser.hasPendingRequests() })
++            pendingRequest = { assignmentPending || running != null || runner.stepRunner.hasPendingWork() || browser.hasPendingRequests() })
+     }
+
+     fun showModeSwitch() {
+@@ -557,6 +744,9 @@ class GeckoDriveSeat @JvmOverloads constructor(
+     fun onPictureInPictureModeChanged(active: Boolean) = lifecycle.onPictureInPictureModeChanged(active)
+
+     private fun display(state: DriveState) {
++        if (state.mode in setOf(DriveMode.YOUR_TURN, DriveMode.YOU_ARE_DRIVING, DriveMode.STOPPED)) {
++            running?.retireReferences()
++        }
+         if (state.mode == DriveMode.STOPPED) approvedFiles?.close()
+         else if (state.pauseReason in setOf(PauseReason.LEFT, PauseReason.LOCKED, PauseReason.ACTIVITY_STOP))
+             approvedFiles?.clear()

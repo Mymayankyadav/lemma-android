@@ -1,0 +1,16 @@
+package org.lemma.browser.agent.payment
+import org.lemma.browser.agent.*
+import java.util.concurrent.*
+internal class DrivePaymentBoundary {
+    var allowed=true
+    val issued=mutableListOf<CompletableFuture<Boolean>>()
+    val firstAllow get()=issued.first()
+    val publishedStatus: PaymentStatus? = null
+    fun canRead()=allowed
+    fun allowStep(step:DriveStep): CompletableFuture<Boolean> = object:CompletableFuture<Boolean>() {
+        override fun cancel(mayInterruptIfRunning:Boolean)=false
+    }.also { issued.add(it) }
+    fun beginStep(step:DriveStep):(Boolean)->Unit = { }
+    fun canComplete(step:DriveStep)=allowed
+    fun confirmStep(step:DriveStep)=CompletableFuture.completedFuture(true)
+}

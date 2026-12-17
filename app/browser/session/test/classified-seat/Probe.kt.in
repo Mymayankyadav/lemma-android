@@ -1,0 +1,289 @@
+package org.lemma.browser.agent.classify
+import org.lemma.browser.agent.*
+import org.lemma.browser.agent.payment.*
+import java.net.URI
+import java.util.concurrent.*
+import java.lang.reflect.Proxy
+import org.lemma.browser.agent.tabs.*
+
+private class LateFuture<T>: CompletableFuture<T>() {
+    override fun cancel(mayInterruptIfRunning: Boolean): Boolean = false
+}
+private class Probe(private val paid: Boolean = false, private val successful: Boolean = false, private val applyPrefix: Boolean = false, private val requireBinding: Boolean = true) {
+@state@
+
+    private val readInProgress = false
+    private var closed = false
+    private val paymentHandover: Any? = if (paid) Any() else null
+    private val payment = if (paid) DrivePaymentBoundary() else null
+    private val paymentAudit = PaymentStepAudit()
+    private val scheduler = object: DriveScheduler {
+        override fun nowMillis() = 0L
+        override fun dispatch(action: () -> Unit) = action()
+        override fun after(delayMillis: Long, action: () -> Unit): AutoCloseable {
+            if (delayMillis == 0L && applyPrefix) action()
+            return AutoCloseable { }
+        }
+    }
+    private val reads = DriveReadGate(scheduler) { false }
+
+    data class Binding(val context: StepContext, val document: Long = 1)
+    var binding = Binding(StepContext(DriveStep.ReadMap, "t1", URI("https://one.test/")))
+    var tabBinding = DriveTabBinding("t1", 1, DriveTabProfile.PRIVATE)
+
+    private val delayed = mutableMapOf<String,LateFuture<PreparedBrowserStep?>>()
+    val issued = mutableListOf<String>()
+    var performed = 0
+    var renewal = 0
+    var replacementRenewal = 0
+    var workActive = true
+    val audit = mutableListOf<DriveAuditEvent>()
+    private fun target(step: DriveStep): PreparedBrowserStep = object: PreparedBrowserStep {
+        override fun screenPresentation() = CompletableFuture.completedFuture(applyPrefix)
+        override val context = StepContext(step, binding.context.tabId, binding.context.page,
+            target = StepTarget((step as DriveStep.Click).target, "button", "Continue", "", false, null, null, emptyList(), true, TargetRect(1f,1f,20f,20f)))
+    }
+    private val nativeApi = Proxy.newProxyInstance(DriveBrowser::class.java.classLoader, arrayOf(DriveBrowser::class.java)) { _, method, args ->
+        when (method.name) {
+            "isAvailable" -> true
+            "needsOwnerAfterSecureFill" -> false
+            "tabs" -> listOf<DriveTab>()
+            "getRequiresTabBinding" -> requireBinding
+            "currentTabBinding" -> tabBinding
+            "observeTabBoundary" -> AutoCloseable { }
+
+            "prepare" -> {
+                if (args!![0] is DriveStep.Wait) {
+                    issued.add("wait@"+binding.context.tabId)
+                    return@newProxyInstance CompletableFuture.completedFuture(object: PreparedBrowserStep {
+                        override val context = binding.context.copy(step = args[0] as DriveStep.Wait)
+                    })
+                }
+                val step=args[0] as DriveStep.Click
+                val ref=step.target.ref
+                issued.add(ref+"@"+binding.context.tabId)
+                if (ref.endsWith("1") && ref !in delayed) LateFuture<PreparedBrowserStep?>().also { delayed[ref]=it }
+                else CompletableFuture.completedFuture(if (successful) target(step) else null)
+            }
+            "perform" -> { performed++; CompletableFuture.completedFuture(applyPrefix) }
+            "settle" -> CompletableFuture.completedFuture(StepSettlement(settled = true))
+            "takeRefusal" -> null
+            "observeSecurePromptFocus", "onDriveModeChanged", "cancelInput", "clearStepVisuals" -> Unit
+            else -> error(method.name)
+        }
+    } as DriveBrowser
+    private val browser = object: DriveBrowser by nativeApi {
+        fun readBinding(): Binding? = binding
+        override fun prepare(step:DriveStep):CompletableFuture<PreparedBrowserStep?> = nativeApi.prepare(step).toCompletableFuture()
+        override fun currentTabBinding() = tabBinding
+
+    }
+    private val checked = if (paid) paymentBrowser(browser) { payment } else browser
+    private val stepPolicy = DrivePolicy { if (workActive) StepPermission.Allow else StepPermission.Block }
+    private val guard = DriveGuard {
+        if (!applyPrefix) CompletableFuture<GuardLease>() else CompletableFuture.completedFuture(object: GuardLease {
+            override fun finish() = CompletableFuture.completedFuture(true)
+            override fun cancel() = Unit
+        })
+    }
+    private val stepAudit = DriveAudit { audit.add(it) }
+    private val approvalAuthority = null
+    private val view = object { fun showBlocked() {} }
+    val review = Unit
+    private val reviewReply = CompletableFuture<ReviewPage?>()
+    private fun classifiedReview(review: Unit, canRead: (StepContext)->Boolean) = reviewReply
+    init {
+@init@
+    }
+@commands@
+
+@deliver@
+
+@display@
+    }
+
+    private fun start(steps: List<DriveStep>, binder: (DriveStep,DriveStep)->Boolean) =
+        if (requireBinding) runBoundClassified(steps.map { BoundDriveStep(it, tabBinding) }, binder)
+        else runClassified(steps, binder)
+
+
+    fun prefixProbe(kind: String, shape: String) {
+        check(runner.giveBack())
+        val stale = when (kind) {
+            "tab" -> tabBinding.copy(tabRef="t2")
+            "profile" -> tabBinding.copy(profile=DriveTabProfile.PERSONAL)
+            "version" -> tabBinding.copy(tabVersion=2L)
+            else -> error(kind)
+        }
+        val first=DriveStep.Click(ElementRef("123-456-789:1","e1"))
+        val second=DriveStep.Click(ElementRef("123-456-789:1","e2"))
+        val suffix=DriveStep.Click(ElementRef("123-456-789:1","e3"))
+        val wait = DriveStep.Wait(100L)
+        val prefix = when (shape) {
+            "first" -> emptyList()
+            "later","stale-no-ref","same-ref" -> listOf(first)
+            "no-ref" -> listOf(wait)
+            "offset" -> listOf(wait,first)
+            else -> error(shape)
+        }
+        val staleStep = when (shape) {
+            "stale-no-ref" -> wait
+            "same-ref" -> first
+            else -> second
+        }
+        val submitted = prefix.map { BoundDriveStep(it,tabBinding) } +
+            BoundDriveStep(staleStep,stale) + BoundDriveStep(suffix,tabBinding)
+        val reply = runBoundClassified(submitted) { _,_ -> renewal++;true }
+        if (paid && first in prefix) {
+            check(issued.isEmpty() && payment!!.issued.size == 1)
+            payment!!.firstAllow.complete(true)
+        }
+        if (first in prefix) delayed.getValue("e1").complete(target(first))
+        val captures = if (first in prefix) listOf("e1@t1") else emptyList()
+        check(issued == captures) { "native preparation $issued, expected $captures" }
+        if (paid) check(payment!!.issued.size == captures.size) { "payment preparation count = " + payment.issued.size }
+        check(performed == 0 && renewal == 0)
+        reviewReply.complete(null)
+        if (paid) repeat(prefix.size) { idx ->
+            check(payment!!.issued.size == captures.size+idx+1)
+            payment.issued.last().complete(true)
+        }
+        val expected = captures + prefix.map { if(it == wait) "wait@t1" else "e1@t1" }
+        check(issued == expected) { "native dispatch $issued, expected $expected" }
+        if (paid) check(payment!!.issued.size == expected.size)
+        check(reply.isDone) { "no final dispatch result: issued=$issued effects=$performed records=$audit" }
+        val results = reply.join()
+        check(results.size == prefix.size+1) { "outcomes $results" }
+        check(results.dropLast(1).all { it.outcome == StepOutcome.APPLIED && it.settled && it.page == tabBinding })
+        check(results.last().outcome == StepOutcome.BLOCKED && results.last().code == "stale_tab")
+        check(performed == prefix.size && renewal == 0)
+        check(audit.size == results.size && audit.map { it.outcome } == results.map { it.outcome })
+        runner.stop()
+        println("PASS prefix $shape $kind paid=$paid prepared=$issued applied=$performed code=stale_tab")
+    }
+    fun bindingProbe(kind:String, staleFirst:Boolean=false) {
+        check(runner.giveBack())
+        val stale=when(kind) {
+            "tab" -> tabBinding.copy(tabRef="t2")
+            "profile" -> tabBinding.copy(profile=DriveTabProfile.PERSONAL)
+            "version" -> tabBinding.copy(tabVersion=2L)
+            else -> error(kind)
+        }
+        val first=DriveStep.Click(ElementRef("123-456-789:1","e1"))
+        val second=DriveStep.Click(ElementRef("123-456-789:1","e2"))
+        val submitted=listOf(BoundDriveStep(first,if(staleFirst) stale else tabBinding), BoundDriveStep(second,stale))
+        val reply=runBoundClassified(submitted){ _,_-> renewal++;true }
+        if(staleFirst) {
+            check(issued.isEmpty() && reply.isDone)
+            check(reply.join().single().code=="stale_tab")
+            println("PASS FIRST " + kind + " refused stale_tab, no native preparation")
+        } else {
+            check(issued==listOf("e1@t1"))
+            delayed.getValue("e1").complete(null)
+            check(performed==0 && renewal==0)
+            println("PASS LATER "+kind+" issued="+issued+" performed="+performed+" renewal="+renewal)
+            check(issued==listOf("e1@t1")) { "stale later ref reached native prepare()" }
+        }
+        runner.stop()
+    }
+    fun probe(scenario:String) {
+        check(runner.giveBack())
+        val steps = (1..3).map { DriveStep.Click(ElementRef("123-456-789:1","e"+it)) }
+        val reply = start(steps) { _,_ -> renewal++; true }
+        check(issued == if (paid) emptyList<String>() else listOf("e1@t1"))
+        when (scenario) {
+            "pause" -> runner.pause(PauseReason.TAKE_OVER)
+            "stop" -> runner.stop()
+            "cancel", "replacement" -> check(reply.cancel(false))
+            "lock" -> runner.pause(PauseReason.LOCKED)
+            "lease-withdrawn" -> workActive = false
+            "switched" -> binding = Binding(StepContext(DriveStep.ReadMap, "t2", URI("https://two.test/")))
+            "document" -> binding = binding.copy(document=2)
+            "task-version" -> tabBinding = tabBinding.copy(tabVersion = 2)
+
+            else -> error(scenario)
+        }
+        if (scenario == "replacement") {
+            check(runner.giveBack())
+            start((1..3).map { DriveStep.Click(ElementRef("123-456-789:2","e"+(it+10))) }) { _,_ -> replacementRenewal++; true }
+        }
+        val before=issued.toList()
+        if (paid) payment!!.firstAllow.complete(true) else delayed.getValue("e1").complete(null)
+        val after=issued.toList()
+        // A replacement command has its own authorization. Complete only the old request here.
+        check(after==before) { "$scenario paid=$paid started stale preparation: before=$before after=$after" }
+        check(performed==0 && renewal==0 && replacementRenewal==0)
+        runner.stop()
+        println("PASS $scenario paid=$paid: no new native preparation or stale renewal/effect")
+    }
+    fun rejectStalePlainBinding() {
+        check(runner.giveBack())
+        val step = DriveStep.Click(ElementRef("123-456-789:1", "e1"))
+        val stale = tabBinding.copy(tabVersion = tabBinding.tabVersion + 1)
+        val result = runBound(listOf(BoundDriveStep(step, stale))).join().single()
+        check(result.outcome == StepOutcome.BLOCKED && result.code == "stale_tab")
+        check(issued.isEmpty() && performed == 0)
+        runner.stop()
+        println("PASS runBound refused stale version before preparation")
+    }
+
+    fun rejectUnbound() {
+        check(runner.giveBack())
+        val step = DriveStep.Click(ElementRef("123-456-789:1","e1"))
+        val result = runClassified(listOf(step)).join().single()
+        check(result.code == "stale_tab" && result.outcome == StepOutcome.BLOCKED)
+        check(issued.isEmpty() && performed == 0)
+        runner.stop()
+        println("PASS binding required: rejected unbound command")
+    }
+    fun positive() {
+        check(runner.giveBack())
+        val steps=(1..3).map { DriveStep.Click(ElementRef("123-456-789:1","e"+it)) }
+        start(steps) { original, renewed ->
+            check(original === steps[0])
+            check((renewed as DriveStep.Click).target.snapshotId=="123-456-789:2")
+            renewal++;true
+        }
+        delayed.getValue("e1").complete(target(steps[0]))
+        check(issued==listOf("e1@t1","e2@t1","e3@t1"))
+        reviewReferences.observe(binding.context,"123-456-789:2",steps.map {
+            ReviewReference(it.target.ref,"button","Continue")
+        })
+        reviewReply.complete(null)
+        check(renewal==1 && issued.last()=="e1@t1" && performed==0)
+        runner.stop()
+        println("PASS current command: three captured refs and exact original-step renewal preserved")
+    }
+}
+fun main(args:Array<String>) {
+
+    if (args.firstOrNull()=="prefix") {
+        var failed=0
+        for (paid in listOf(false,true)) for (shape in listOf("first","later","no-ref","offset","stale-no-ref","same-ref")) {
+            for (kind in listOf("tab","version","profile")) {
+                runCatching { Probe(paid,true,true).prefixProbe(kind,shape) }.onFailure {
+                    failed++; println("FAIL prefix $shape $kind paid=$paid $it")
+                }
+            }
+        }
+        check(failed==0) { "$failed binding prefix cases failed" }
+        return
+    }
+    if(args.firstOrNull()=="mixed") {
+        var failed=0
+        for(first in listOf(true,false)) for(kind in listOf("tab","version","profile")) {
+            runCatching { Probe().bindingProbe(kind, first) }.onFailure { failed++; println("FAIL $kind first=$first $it") }
+        }
+        check(failed==0)
+        return
+    }
+    Probe().rejectStalePlainBinding()
+    Probe().rejectUnbound()
+    val scenarios=listOf("pause","stop","cancel","lock","lease-withdrawn","switched","document","replacement","task-version")
+    for (bound in listOf(false, true)) {
+        for (paid in listOf(false, true)) for (scenario in scenarios) {
+            Probe(paid, requireBinding = bound).probe(scenario)
+        }
+        Probe(successful = true, requireBinding = bound).positive()
+    }
+}
