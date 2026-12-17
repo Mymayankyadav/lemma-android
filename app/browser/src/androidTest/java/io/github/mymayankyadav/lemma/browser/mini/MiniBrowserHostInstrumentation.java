@@ -38,6 +38,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.mozilla.geckoview.BasicSelectionActionDelegate;
 import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSession.SelectionActionDelegate;
 import org.mozilla.geckoview.GeckoView;
 
 /** Runs the real native layer and B39 against a local, no-network workspace document. */
@@ -139,7 +140,8 @@ public final class MiniBrowserHostInstrumentation {
     private static void assertOwnerContext(Instrumentation instrumentation, FixtureActivity fixture,
                                            AtomicReference<JSONObject> state, String pageUrl) {
         GeckoView gecko = ui(instrumentation, () -> visibleGecko(fixture.content));
-        require(gecko != null && gecko.getSession() != null, "The fixture page has no visible GeckoView session");
+        require(gecko != null && ui(instrumentation, () -> gecko.getSession() != null),
+                "The fixture page has no visible GeckoView session");
         selectGeckoText(instrumentation, gecko);
         require("consent_required".equals(context(instrumentation, fixture).optString("error")),
                 "A workspace call shared page context without an Owner tap");
@@ -153,10 +155,13 @@ public final class MiniBrowserHostInstrumentation {
         tap(instrumentation, send.centerX(), send.centerY());
         await(instrumentation, () -> "tutor".equals(destination.get()), "The native Send menu did not authorize Tutor context");
         JSONObject authorized = context(instrumentation, fixture);
-        require(authorized.optBoolean("ok") && pageUrl.equals(authorized.optString("url"))
-                && "Browser entry test".equals(authorized.optString("title"))
-                && SELECTION_TEXT.equals(authorized.optString("selection")),
-                "The explicit Send tap did not authorize the selected Gecko text and page");
+        boolean ok = authorized.optBoolean("ok");
+        boolean page = pageUrl.equals(authorized.optString("url"));
+        boolean title = "Browser entry test".equals(authorized.optString("title"));
+        boolean selection = SELECTION_TEXT.equals(authorized.optString("selection"));
+        require(ok && page && title && selection,
+                "The explicit Send tap did not authorize the selected Gecko text and page"
+                        + " (ok=" + ok + ", page=" + page + ", title=" + title + ", selection=" + selection + ")");
         require("consent_required".equals(context(instrumentation, fixture).optString("error")),
                 "The explicit Send tap authorized more than one context call");
 
@@ -186,9 +191,16 @@ public final class MiniBrowserHostInstrumentation {
         SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 250L);
         pointer(instrumentation, down, MotionEvent.ACTION_UP, center[0], center[1]);
         await(instrumentation, () -> {
-            if (!(gecko.getSession().getSelectionActionDelegate() instanceof BasicSelectionActionDelegate delegate)) return false;
+            // Options captures the selection before its popup takes focus. Wait for the
+            // same copyable, non-editable selection that MiniSelection can read at that point.
+            GeckoSession session = gecko.getSession();
+            if (!gecko.hasWindowFocus() || session == null
+                    || !(session.getSelectionActionDelegate() instanceof BasicSelectionActionDelegate delegate)) return false;
             var selection = delegate.getSelection();
-            return selection != null && SELECTION_TEXT.equals(selection.text);
+            int blocked = SelectionActionDelegate.FLAG_IS_COLLAPSED | SelectionActionDelegate.FLAG_IS_EDITABLE
+                    | SelectionActionDelegate.FLAG_IS_PASSWORD;
+            return selection != null && SELECTION_TEXT.equals(selection.text) && (selection.flags & blocked) == 0
+                    && selection.isActionAvailable(SelectionActionDelegate.ACTION_COPY);
         }, "The native touch did not make a real text selection in Gecko");
     }
 
@@ -319,7 +331,7 @@ public final class MiniBrowserHostInstrumentation {
 
         Rect allocation = ui(instrumentation, () -> screenBounds(fixture.web));
         GeckoSession original = ui(instrumentation, () -> visibleGecko(fixture.content).getSession());
-        require(original != null && original.isOpen(), "The docked browser has no live Gecko session");
+        require(original != null && ui(instrumentation, original::isOpen), "The docked browser has no live Gecko session");
         String pageUrl = state.get().optString("url");
         var destination = new AtomicReference<String>();
         instrumentation.runOnMainSync(() -> fixture.layer.setContextReadyListener(destination::set));
@@ -414,16 +426,21 @@ public final class MiniBrowserHostInstrumentation {
         // Composer blur and docking resize the visual viewport asynchronously. Compare the
         // live Capture bounds with Options, and use that same measured target for the tap.
         long deadline = SystemClock.uptimeMillis() + 12_000;
+        String blocked = "no measurement";
         while (SystemClock.uptimeMillis() < deadline) {
             Rect capture = buttonBounds(instrumentation, fixture, "capture", deadline);
-            if (ui(instrumentation, () -> {
+            blocked = ui(instrumentation, () -> {
                 var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
-                return options.isShown() && options.getWidth() > 0 && visibleGecko(fixture.content) != null
-                        && !capture.isEmpty() && !Rect.intersects(screenBounds(options), capture);
-            })) return capture;
+                if (!options.isShown() || options.getWidth() <= 0) return "Options not displayed";
+                if (visibleGecko(fixture.content) == null) return "Gecko not visible";
+                if (capture.isEmpty()) return "empty Capture bounds";
+                Rect button = screenBounds(options);
+                return Rect.intersects(button, capture) ? "Options " + button + " overlaps Capture " + capture : null;
+            });
+            if (blocked == null) return capture;
             SystemClock.sleep(50);
         }
-        throw new AssertionError("The docked Options button did not move clear of Capture");
+        throw new AssertionError("The docked Options button did not move clear of Capture (" + blocked + ")");
     }
 
     private static Rect buttonBounds(Instrumentation instrumentation, FixtureActivity fixture, String id) throws Exception {
