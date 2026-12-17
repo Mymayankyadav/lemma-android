@@ -246,6 +246,19 @@ object A37ProfilesInstrumentation {
             id
         }
 
+        private fun blankPersonalId(label: String): String {
+            // The host can regain focus before the Private source confirms the reserved blank.
+            visible(PERSONAL)
+            byId(KitR.id.new_tab_search, label)
+            var id: String? = null
+            test.runOnMainSync {
+                val shell = checkNotNull(BrowserActivity.personalShell())
+                check(shell.selectedPersonalTab() == null)
+                id = shell.selectedOrdinaryTabId()
+            }
+            return checkNotNull(id)
+        }
+
         @android.annotation.TargetApi(29)
         fun profiles(url: String, outside: Intent) {
             val initial = selectedPersonalId(url + "?read")
@@ -307,9 +320,8 @@ object A37ProfilesInstrumentation {
             find("preserved edit") { it.isEditable && it.text?.toString() == "Keep my note" }
             press(PRIVATE)
             press("Switch to Personal")
-            visible(PERSONAL)
-            test.runOnMainSync { check(BrowserActivity.personalShell()?.selectedPersonalTab() == null) }
-            byId(KitR.id.new_tab_search, "blank Personal replacement")
+            val replacement = blankPersonalId("blank Personal replacement")
+            check(replacement !in setOf(initial, seeded, transferred))
 
             test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?read") == true) }
             visible("A37 signed in")
@@ -323,8 +335,8 @@ object A37ProfilesInstrumentation {
             byId(KitR.id.new_tab_search, "blank Private replacement")
             besideStar(PRIVATE)
             press(PRIVATE)
-            visible(PERSONAL)
-            byId(KitR.id.new_tab_search, "fresh Personal after replacement")
+            val fresh = blankPersonalId("fresh Personal after replacement")
+            check(fresh !in setOf(initial, seeded, transferred, replacement))
             done("switch")
             savePrivateImage(url)
         }
