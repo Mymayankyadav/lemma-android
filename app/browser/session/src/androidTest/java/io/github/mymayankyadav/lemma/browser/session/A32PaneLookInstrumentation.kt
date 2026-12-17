@@ -154,7 +154,7 @@ object A32PaneLookInstrumentation {
             pane.setV12Look(false)
             val inset = Math.round(16 * pane.resources.displayMetrics.density)
             check(form.paddingLeft == inset && form.paddingTop == inset) { "The open form did not get its inset back" }
-            val heading = checkNotNull(label(pane, "Let Claude drive")) { "The open form was lost" }
+            val heading = checkNotNull(label(form, "Let Claude drive")) { "The open form was lost" }
             check(Math.abs(heading.textSize - sp(pane, 18f)) < 0.5f) { "The earlier look's title size changed" }
             val start = checkNotNull(label(pane, "Start")) as Button
             check(start.stateListAnimator != null && start.currentTextColor != V12PaneLook.palette(pane.context).onAccent()) {

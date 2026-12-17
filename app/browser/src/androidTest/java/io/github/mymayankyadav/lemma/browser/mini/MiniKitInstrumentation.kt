@@ -1,7 +1,8 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
-import android.app.Instrumentation
 import android.app.AlertDialog
+import android.app.Dialog
+import android.app.Instrumentation
 import android.content.ComponentName
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
@@ -283,9 +284,10 @@ object MiniKitInstrumentation {
                         { authorized.set(false) }))
                 })
             }
-            val obscuredPrompt = openDrivePrompt(instrumentation, activity, adapter, controller, handoff)
+            val guardedPage = checkNotNull(MiniDriveAddress.forGuardedEntry(target))
+            val obscuredPrompt = openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
             drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
-            val dialog = openDrivePrompt(instrumentation, activity, adapter, controller, handoff)
+            val dialog = openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
                 check(siteAccess.account.window.get() === watchGateway.binding) {
@@ -370,17 +372,40 @@ object MiniKitInstrumentation {
 
     private fun openDrivePrompt(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
-        handoff: MiniDriveHandoff): AlertDialog {
-        await(instrumentation, "The mini page never became interactive before its Drive menu") {
-            true.takeIf { activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true }
+        handoff: MiniDriveHandoff, tab: String, guardedPage: String): AlertDialog {
+        var state = ""
+        val button = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
+            // The Kit decides which rows to create at open time. A visible Gecko surface alone
+            // does not establish that the selected Personal tab has its HTTPS address yet.
+            val page = checkNotNull(B39.call(controller, "getSnapshot"))
+            val selected = B39.call(page, "getSelectedTabId") == tab
+            val address = PersonalBrowserSession.registry(activity).knownPage(tab)?.address
+            val eligible = address?.endsWith("#reference") == true && MiniDriveAddress.forGuardedEntry(address) == guardedPage
+            val menu = declared(adapter.view(), "menu") as View
+            state = "selected=$selected eligible=$eligible ownerFocus=${activity.hasWindowFocus()} shown=${menu.isShown}"
+            menu.takeIf { selected && eligible && activity.hasWindowFocus() && B39.call(page, "getPageVisible") == true &&
+                adapter.watchPageVisible() && menu.isShown && menu.isEnabled && menu.isLaidOut &&
+                !menu.isLayoutRequested && menu.getLocalVisibleRect(Rect()) }
         }
-        tapDriveView(instrumentation, ui(instrumentation) { declared(adapter.view(), "menu") as View })
-        val item = await(instrumentation, "The shipped Let Claude drive menu item did not appear") {
-            val menu = declared(adapter.view(), "menus") ?: return@await null
-            val popup = declared(menu, "popup") as? PopupWindow ?: return@await null
-            val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
-            check(label != 0)
-            findDriveView(popup.contentView) { it is TextView && it.text.toString() == activity.getString(label) }
+        tapDriveView(instrumentation, button)
+        val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
+        check(label != 0)
+        state = ""
+        val item = await(instrumentation, "The shipped Let Claude drive menu item did not appear", { state }) {
+            // Follow the Kit's live look. Only the menu owned by this mini can supply the row.
+            val menus = checkNotNull(declared(adapter.view(), "menus"))
+            val v12 = MiniLook.enabled(activity)
+            val popup = declared(menus, "popup") as? PopupWindow
+            val sheet = declared(menus, "sheet") as? Dialog
+            val root = if (v12) sheet?.takeIf { it.isShowing }?.window?.decorView
+                else popup?.takeIf { it.isShowing }?.contentView
+            val row = root?.let { view ->
+                findDriveView(view) { it is TextView && it.text.toString() == activity.getString(label) }
+            }
+            state = "v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
+                "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()}"
+            row?.takeIf { it.hasWindowFocus() && it.isShown && it.isEnabled && it.isClickable &&
+                it.width > 0 && it.height > 0 }
         }
         ui(instrumentation) { item.requestRectangleOnScreen(Rect(0, 0, item.width, item.height), true) }
         instrumentation.waitForIdleSync()
@@ -431,8 +456,10 @@ object MiniKitInstrumentation {
             check(view.isShown && view.width > 0 && view.height > 0)
             val bounds = Rect()
             check(view.getGlobalVisibleRect(bounds) && !bounds.isEmpty)
+            // A scrolled row can be clipped. Inject inside its visible portion in screen coordinates.
+            check(view.getLocalVisibleRect(bounds) && !bounds.isEmpty)
             val screen = IntArray(2).also(view::getLocationOnScreen)
-            floatArrayOf(screen[0] + view.width / 2f, screen[1] + view.height / 2f)
+            floatArrayOf(screen[0] + bounds.exactCenterX(), screen[1] + bounds.exactCenterY())
         }
         tapDrivePoint(instrumentation, point)
     }
@@ -452,13 +479,14 @@ object MiniKitInstrumentation {
         it.get(target)
     }
 
-    private fun <T> await(instrumentation: Instrumentation, failure: String, resolve: () -> T?): T {
+    private fun <T> await(instrumentation: Instrumentation, failure: String,
+                          detail: (() -> String)? = null, resolve: () -> T?): T {
         val deadline = SystemClock.elapsedRealtime() + 10_000
         while (SystemClock.elapsedRealtime() < deadline) {
             ui(instrumentation, resolve)?.let { return it }
             SystemClock.sleep(50)
         }
-        error(failure)
+        error(if (detail == null) failure else "$failure (${detail()})")
     }
 
     private fun <T> ui(instrumentation: Instrumentation, action: () -> T): T {

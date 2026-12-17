@@ -1,5 +1,5 @@
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index 4cb83e68..64d6aa38 100644
+index 4cb83e68..7157cfe7 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 @@ -16,6 +16,7 @@ import android.content.pm.PackageManager
@@ -54,7 +54,7 @@ index 4cb83e68..64d6aa38 100644
 -            // Android 8/9 have no isolated Strict runtime; keep B47's Personal VIEW behaviour.
 -            openPersonalAddress(target)
 +            return
-+        }
+         }
 +        browserSettingsDialog?.dismiss()
 +        siteInformationDialog?.dismiss()
 +        navigationDialog?.dismiss()
@@ -64,7 +64,7 @@ index 4cb83e68..64d6aa38 100644
 +        val selected = tabs.snapshot.selected
 +        if (pages[selected]?.canReuseStartPage != true && tabs.snapshot.tabs.size < MAX_TABS) {
 +            if (!change { tabs.open(nativeHome = true) } || tabs.snapshot.selected == selected) return
-         }
++        }
 +        closeSwitcher()
 +        navigate(target)
      }
@@ -95,11 +95,14 @@ index 4cb83e68..64d6aa38 100644
          val profilesEnabled = chromePreferences.profileRoutingEnabled()
          if (!profilesEnabled && attached !== opener) return null
          if (opener.released || opener.switchingProfile) {
-@@ -2805,6 +2825,39 @@ class ManualTabView private constructor(
+@@ -2805,6 +2825,44 @@ class ManualTabView private constructor(
          }
      }
  
-+    /** Release Personal sessions only after every live Gecko page supplies a fresh checkpoint. */
++    /**
++     * Release Personal sessions only after every live Gecko page supplies a fresh checkpoint. The future completes
++     * once every released session has closed: B44's port drain can run BrowserPage.close() after closeBrowser().
++     */
 +    fun suspendForSession(): CompletableFuture<Unit> {
 +        check(!closed && !privateMode && !suspending && !suspended && popups.isEmpty())
 +        suspending = true
@@ -113,14 +116,16 @@ index 4cb83e68..64d6aa38 100644
 +                check(!closed && popups.isEmpty() && live.all { (page, browser) -> page.browser === browser }) {
 +                    "Personal tabs changed during checkpoint"
 +                }
-+                live.forEachIndexed { index, (page, _) -> page.suspendBrowser(captures[index].join()) }
++                val sessionsClosed = live.mapIndexed { index, (page, _) ->
++                    page.suspendBrowser(captures[index].join())
++                }
 +                viewport.removeAllViews()
 +                suspended = true
-+                Unit
++                CompletableFuture.allOf(*sessionsClosed.toTypedArray())
 +            } finally {
 +                suspending = false
 +            }
-+        }
++        }.thenCompose { it }.thenApply { }
 +    }
 +
 +    fun resumeAfterSession() {
@@ -135,7 +140,7 @@ index 4cb83e68..64d6aa38 100644
      override fun close() {
          if (closed) return
          closed = true
-@@ -2992,6 +3045,9 @@ class ManualTabView private constructor(
+@@ -2992,6 +3050,9 @@ class ManualTabView private constructor(
          val scroll = ChromeScroll(dp(16))
          var browser: BrowserPage? = null
              private set
@@ -145,7 +150,7 @@ index 4cb83e68..64d6aa38 100644
          var tools: PageTools.Document? = null
              private set
          private var gecko: GeckoChromeSession? = null
-@@ -3693,7 +3749,7 @@ class ManualTabView private constructor(
+@@ -3693,7 +3754,7 @@ class ManualTabView private constructor(
          }
  
          private fun ownsVisiblePage(): Boolean = isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
@@ -154,7 +159,7 @@ index 4cb83e68..64d6aa38 100644
              !released && !retainedForUndo && !pictureInPicture && !omnibox.isShowing && attached === this &&
              !navigation.atNativeHome && failure == null && !activity.isFinishing && !activity.isDestroyed
  
-@@ -3749,16 +3805,21 @@ class ManualTabView private constructor(
+@@ -3749,16 +3810,21 @@ class ManualTabView private constructor(
          }
  
          fun open(): BrowserPage? {
@@ -178,7 +183,7 @@ index 4cb83e68..64d6aa38 100644
                  page
              } catch (_: IllegalStateException) {
                  closeBrowser()
-@@ -3836,6 +3897,7 @@ class ManualTabView private constructor(
+@@ -3836,6 +3902,7 @@ class ManualTabView private constructor(
  
          fun navigate(address: String, checkInitialAttachment: Boolean) {
              showPopupOrigin = false
@@ -186,20 +191,42 @@ index 4cb83e68..64d6aa38 100644
              this.checkInitialAttachment = checkInitialAttachment
              val wasHome = navigation.atNativeHome
              val hadFailure = failure != null
-@@ -3958,6 +4020,12 @@ class ManualTabView private constructor(
+@@ -3958,7 +4025,16 @@ class ManualTabView private constructor(
              removeCallbacks(slowNotice)
          }
  
-+        fun suspendBrowser(checkpoint: GeckoSession.SessionState) {
+-        fun closeBrowser() {
++        /** Completes once the page's session has closed, which B44's port drain may defer past closeBrowser(). */
++        fun suspendBrowser(checkpoint: GeckoSession.SessionState): CompletableFuture<Unit> {
 +            restoration = checkpoint
 +            cancelOwnerInteraction()
-+            closeBrowser()
++            val sessionClosed = CompletableFuture<Unit>()
++            closeBrowser { sessionClosed.complete(Unit) }
++            return sessionClosed
 +        }
 +
-         fun closeBrowser() {
++        fun closeBrowser(onClosed: () -> Unit = {}) {
              tabId?.let(::returnMiniTab)
              removeMenuDelegates()
-@@ -4017,6 +4085,7 @@ class ManualTabView private constructor(
+             menuInstalling = false
+@@ -3985,12 +4061,14 @@ class ManualTabView private constructor(
+             // B44 (#86): the peers were asked to disconnect above; the session closes once they have.
+             val closing = browser
+             browser = null
+-            if (closing != null) {
++            if (closing == null) {
++                onClosed()
++            } else {
+                 closingSessions++
+                 portDrain.closeThen({}) {
+                     try { closing.close() } finally {
+                         closingSessions--
+-                        releaseRootIfClosed()
++                        try { releaseRootIfClosed() } finally { onClosed() }
+                     }
+                 }
+             }
+@@ -4017,6 +4095,7 @@ class ManualTabView private constructor(
          }
  
          override fun onLocation(location: String) {
