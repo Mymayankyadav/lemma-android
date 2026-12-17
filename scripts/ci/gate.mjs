@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import {
   CONFIG, CONTROL_REPO, OWNER, api, paginate, repoPath, appendSummary, matchesAny, validAgentName, NAME_FORMATS,
-  parseLine1, loadBoard, boardTaskFor, scopeFindings, dependencyChanges, renderFeedback, upsertFeedback,
+  parseLine1, signalsFor, loadBoard, boardTaskFor, scopeFindings, dependencyChanges, renderFeedback, upsertFeedback,
 } from './lib.mjs';
 
 const fail = (rule, what, how) => ({ rule, msg: `[${rule}] ${what} To comply: ${how}` });
@@ -77,6 +77,50 @@ export function evaluateGate(ctx, cfg = CONFIG) {
   return { failures, warnings, task: found.id };
 }
 
+export function isIntegrationPR(pr) {
+  return pr.base.ref === 'main' && pr.head.ref === 'integration/' + CONFIG.repo &&
+    !!pr.base.repo?.id && pr.head.repo?.id === pr.base.repo.id;
+}
+
+// Task PRs are squash-merged by approve.mjs. Match only commits in this PR,
+// excluding previous integrations and closed PRs that were never merged.
+export async function integrationGate(pr, ctx, list = paginate) {
+  const failures = [], warnings = [], tasks = [];
+  const commits = await list(repoPath(`/pulls/${pr.number}/commits`));
+  if (!commits.length || commits.length !== pr.commits || commits.at(-1).sha !== pr.head.sha) {
+    failures.push(fail('INTEGRATION-HISTORY', 'Empty, incomplete or changed integration history.', 'verify the PR head and commit list.'));
+    return { failures, warnings, tasks };
+  }
+  const closed = await list(repoPath('/pulls?state=closed&base=' + encodeURIComponent(pr.head.ref)));
+  const merged = new Map(closed.filter(p => p.merged_at && p.base.ref === pr.head.ref)
+    .map(p => [p.merge_commit_sha, p]));
+  for (const { sha } of commits) {
+    const p = merged.get(sha);
+    if (!p) {
+      failures.push(fail('INTEGRATION-PR', `No merged task PR for ${sha}.`, 'use the task PR merge bot.'));
+      continue;
+    }
+    const task = boardTaskFor(p.number, p.title, ctx.board, CONFIG.repo);
+    tasks.push(`#${p.number} — ${task?.id ?? 'unknown task'} at ${p.head.sha}`);
+    if (!task) {
+      failures.push(fail('TASK-ID', `#${p.number} has no matching board task for ${CONFIG.repo}.`, 'check the task board and PR title.'));
+    } else {
+      // The foreman marks tasks done after their merge. Apply the original
+      // task checks to each component, never a union of everyone's scope.
+      const board = { ...ctx.board, [task.id]: { ...ctx.board[task.id], done: false } };
+      const result = evaluateGate({ ...ctx, board, number: p.number, title: p.title,
+        body: p.body, author: p.user?.login, files: await list(repoPath(`/pulls/${p.number}/files`)) });
+      for (const f of result.failures) failures.push({ ...f, msg: `#${p.number}: ${f.msg}` });
+      warnings.push(...result.warnings.map(w => `#${p.number}: ${w}`));
+    }
+    const comments = await list(repoPath(`/issues/${p.number}/comments`));
+    if (!signalsFor(comments, p.head.sha).ready) {
+      failures.push(fail('INTEGRATION-READY', `#${p.number} lacks Ready for ${p.head.sha}.`, 'provide the signed Ready comment on that task PR.'));
+    }
+  }
+  return { failures, warnings, tasks };
+}
+
 async function main() {
   const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')) : {};
   const number = Number(process.env.PR_NUMBER || event.pull_request?.number);
@@ -90,9 +134,10 @@ async function main() {
     files: await paginate(repoPath(`/pulls/${number}/files`)),
     openPrs: (await paginate(repoPath('/pulls?state=open'))).map((p) => ({ number: p.number, title: p.title, body: p.body || '' })),
   };
-  const res = evaluateGate(ctx);
+  const res = board && isIntegrationPR(pr) ? await integrationGate(pr, ctx) : evaluateGate(ctx);
   const ok = res.failures.length === 0;
   const lines = [`## gate: ${ok ? 'passed' : 'FAILED'}`, '', `PR #${number} "${pr.title}" (task: ${res.task ?? '-'})`, ''];
+  for (const task of res.tasks || []) { lines.push(`- ${task}`); console.log(`Integration task ${task}`); }
   for (const f of res.failures) { lines.push(`- ❌ ${f.msg}`); console.log(`::error title=gate ${f.rule}::${f.msg}`); }
   for (const w of res.warnings) { lines.push(`- ⚠️ ${w}`); console.log(`::warning title=gate review hint::${w}`); }
   if (ok && !res.warnings.length) lines.push('- ✅ all gate rules satisfied');
