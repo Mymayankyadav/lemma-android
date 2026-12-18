@@ -16,6 +16,10 @@ name: browser-device
 # `browser-device` for the whole suite) and a chain run wakes focused-device.yml. Without `pr` nothing is posted, as before.
 # A tests run is never cancelled by a newer one: it queues, and every run finishes.
 on:
+  # The rules merge adds this file once. The read-only plan verifies the addition, PR and exact failed head.
+  push:
+    branches: [main]
+    paths: [scripts/ci/a35-order.mjs]
   workflow_dispatch:
     inputs:
       sha:
@@ -64,9 +68,9 @@ permissions:
   contents: read
 concurrency:
   # A tests run has its own group, so it never cancels a whole-suite run of the same commit, or the other way round.
-  group: browser-device-${{ inputs.sha }}-${{ inputs.journey }}${{ inputs.tests != '' && '-tests' || '' }}
+  group: browser-device-${{ inputs.sha || github.run_id }}-${{ inputs.journey }}${{ inputs.tests != '' && '-tests' || '' }}
   # A whole-suite run of the same commit replaces the older one, as before. A tests run is never cancelled: it waits.
-  cancel-in-progress: ${{ inputs.tests == '' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.tests == '' }}
 env:
   SHA: ${{ inputs.sha }}
   # The commit status this run posts when `pr` is set (see the header).
@@ -75,7 +79,39 @@ env:
   SHARDS: 3
 
 jobs:
+  order-plan:
+    if: github.event_name == 'push' && github.repository == 'Mymayankyadav/lemma-android' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      matrix: ${{ steps.order.outputs.matrix }}
+      sha: ${{ steps.order.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - id: order
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          [[ $BEFORE =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA"
+          # Editing or removing this diagnostic later must not start another trial.
+          change=$(git diff --no-renames --name-status "$BEFORE" "$GITHUB_SHA" -- scripts/ci/a35-order.mjs)
+          if [[ $change == $'A\tscripts/ci/a35-order.mjs' ]]; then
+            node scripts/ci/a35-order.mjs plan
+          fi
+
   plan:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -136,13 +172,18 @@ jobs:
           { echo "devices=$devices"; echo "modes=$modes"; echo "count=$count"; } >> "$GITHUB_OUTPUT"
 
   device:
-    needs: plan
-    name: browser device (${{ matrix.device }}, ${{ matrix.mode }}, shard ${{ matrix.shard }})
+    needs: [plan, order-plan]
+    if: ${{ !cancelled() && (needs.plan.result == 'success' || (needs.order-plan.result == 'success' && needs.order-plan.outputs.matrix != '')) }}
+    name: browser device (${{ matrix.device }}, ${{ matrix.mode }}, shard ${{ matrix.shard }})${{ matrix.sample && format(' {0}', matrix.sample) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
+    env:
+      SHA: ${{ inputs.sha || needs.order-plan.outputs.sha }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      # A35 repeats three focused lists at the usual four-leg concurrency. Other matrices are unchanged.
+      max-parallel: ${{ github.event_name == 'push' && 4 || 256 }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix || needs.order-plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -150,8 +191,9 @@ jobs:
           persist-credentials: false
       - name: Check that this commit understands tests
         # A commit from before A40's tests argument would ignore it and run the whole unsharded suite for an hour.
-        if: inputs.tests != ''
+        if: inputs.tests != '' || github.event_name == 'push'
         run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then [[ $(git rev-parse HEAD) == "$SHA" ]]; fi
           if ! grep -q 'parseTests' app/browser/src/androidTest/java/io/github/mymayankyadav/lemma/browser/BrowserEntryShards.java; then
             echo "::error::this commit predates the tests input (A40 tests argument); merge main into the branch first"
             exit 1
@@ -273,7 +315,7 @@ jobs:
         # The same stage as scripts/build-community-android.sh: the locked public web source with this commit's
         # Android files on top, and the pinned Kit with its session patches.
         env:
-          SUITE: ${{ inputs.suite }}
+          SUITE: ${{ github.event_name == 'push' || inputs.suite }}
         run: |
           upstream=$(sed -n 's/^upstream=\([0-9a-f]\{40\}\)$/\1/p' scripts/build-community-android.sh)
           [[ $upstream =~ ^[0-9a-f]{40}$ ]]
@@ -303,17 +345,21 @@ jobs:
         shell: bash
         env:
           MODE: ${{ matrix.mode }}
-          RUNNERS: ${{ inputs.runners }}
-          SUITE: ${{ inputs.suite }}
-          JOURNEY: ${{ inputs.journey }}
-          TESTS: ${{ inputs.tests }}
+          RUNNERS: ${{ github.event_name == 'push' && 'none' || inputs.runners }}
+          SUITE: ${{ github.event_name == 'push' || inputs.suite }}
+          JOURNEY: ${{ github.event_name == 'push' && 'none' || inputs.journey }}
+          TESTS: ${{ matrix.tests || inputs.tests }}
           # A40w: this leg's shard. A journey runs one leg with no shard arguments.
           SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_COUNT: ${{ needs.plan.outputs.count }}
-          SHARD_OFFSET: ${{ inputs.shard_offset }}
+          SHARD_COUNT: ${{ needs.plan.outputs.count || '1' }}
+          SHARD_OFFSET: ${{ github.event_name == 'push' && '0' || inputs.shard_offset }}
           # A fixed PIN for the throwaway CI emulator only, used by runners that need a screen lock; not a secret.
           LEMMA_TEST_PIN: '3591'
         run: |
+          # An empty selector must never turn a diagnostic into a full run.
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            [[ -n $TESTS && $SUITE == true && $RUNNERS == none && $JOURNEY == none ]] || exit 1
+          fi
           adb="$ANDROID_HOME/platform-tools/adb"
           deadline=$((SECONDS + 600))
           until [[ $(timeout 5 "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
@@ -476,7 +522,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ inputs.journey }}-${{ env.SHA }}-shard${{ matrix.shard }}
+          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ matrix.sample || inputs.journey }}-${{ env.SHA }}-shard${{ matrix.shard }}
           path: |
             build/results/
             build/runners/
@@ -486,6 +532,26 @@ jobs:
             build/walk-fixtures.log
           retention-days: 7
           if-no-files-found: warn
+
+  # Diagnostics only. No commit status, full run or follow-up dispatch, even if all 36 legs pass.
+  order-result:
+    needs: [order-plan, device]
+    if: ${{ !cancelled() && needs.order-plan.result == 'success' && needs.order-plan.outputs.matrix != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: browser-device-*-a35-*-${{ needs.order-plan.outputs.sha }}-shard0
+          path: shards
+      - name: Compare all three lists and fail on any missing or failed sample
+        env:
+          LEGS: ${{ needs.device.result }}
+        run: node scripts/ci/a35-order.mjs result
 
   # A40w: one result for the whole run. Passes only when every leg succeeded and, for the BrowserEntry suite, every leg
   # saw the same suite, the legs together ran every step exactly once, and every step passed; every selected registered
@@ -692,7 +758,7 @@ jobs:
   report:
     name: report
     needs: [plan, device, browser-device]
-    if: ${{ always() && inputs.pr != '' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
