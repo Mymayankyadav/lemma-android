@@ -15,6 +15,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.mini.A35MiniV12Instrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBlankPanelInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniKitInstrumentation;
@@ -112,6 +113,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 new Step("A32BrowserLookInstrumentation", () -> A32BrowserLookInstrumentation.run(this)),
                 new Step("MiniBrowserHostInstrumentation", () -> miniHostRan = MiniBrowserHostInstrumentation.run(this)),
                 new Step("MiniKitInstrumentation", () -> MiniKitInstrumentation.run(this)),
+                new Step("A35MiniV12Instrumentation", () -> A35MiniV12Instrumentation.run(this)),
                 // Last, so that a kit regression here cannot hide the results above.
                 new Step("MiniBlankPanelInstrumentation",
                         () -> blankPanelRan = MiniBlankPanelInstrumentation.run(this)));
@@ -182,6 +184,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
                     + "A26_FEATURES_PASS Personal media, menu hooks and Companion host\n"
                     + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection\n"
+                    + "A35_V12_PASS no options button in the v12 look, the app rows at the end of the kit menu and the Owner gate\n"
                     + "A32_V12_PASS Menu rows for Picture-in-picture, Watch and Drive, the v12 session pane and the look switch\n"
                     + (blankPanelRan ? "AB58_PASS nothing native over the workspace on a cold start or after closing a restored "
                     + "tab, and only the restored bubble on a relaunch\n" : "")
