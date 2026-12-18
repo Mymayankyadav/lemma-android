@@ -326,3 +326,82 @@ test('Options requires the resized Capture square and the drawn target on the or
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a resize report moves floating Options and invalidates the previously drawn target', t => {
+  const { document, reports, place } = fixture(t);
+  const window = document.defaultView;
+  // MiniBrowserHostInstrumentation's 48px CSS square, 17px from the right and 37px from the bottom.
+  function resize(height) {
+    Object.defineProperty(window, 'innerWidth', { value: 411 });
+    Object.defineProperty(window, 'innerHeight', { value: height });
+    place(document.querySelector('.v7-capture'), 346, height - 85, 48, 48);
+    const count = reports.length;
+    window.dispatchEvent(new window.Event('resize'));
+    assert.equal(reports.length, count + 1, 'the workspace must publish the new Capture projection');
+    const { bounds, obscured } = reports.at(-1);
+    assert.equal(obscured, false);
+    assert.deepEqual(bounds, [346 / 411, (height - 85) / height, 394 / 411, (height - 37) / height]);
+    return bounds;
+  }
+  const before = resize(800);
+  const after = resize(385);
+
+  const dir = mkdtempSync(join(tmpdir(), 'mini-options-resize-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sources = [
+    fileURLToPath(new URL('MiniBrowserHostLayout.java', safetySource)),
+    fileURLToPath(new URL('MiniBrowserKit.java', safetySource)),
+    fileURLToPath(new URL(
+      '../../src/androidTest/java/io/github/mymayankyadav/lemma/browser/mini/MiniOptionsFrame.java', import.meta.url)),
+  ];
+  function source(name, body) {
+    const path = join(dir, name + '.java');
+    writeFileSync(path, body);
+    sources.push(path);
+  }
+  // Only Android types referenced by the Kit interface. Placement uses the real host layout.
+  source('KeyEvent', 'package android.view; public class KeyEvent {}');
+  source('View', 'package android.view; public class View {}');
+  source('Color', 'package android.graphics; public class Color { public static final int TRANSPARENT = 0; }');
+  const pkg = 'io.github.mymayankyadav.lemma.browser.mini';
+  source('ResizeProbe', `package ${pkg};
+    import ${pkg}.MiniBrowserHostLayout.Frame;
+
+    public class ResizeProbe {
+      record Target(Frame hit, Frame capture) {}
+      static Target project(String[] reports, int start, boolean current) {
+        float left = Float.parseFloat(reports[start]);
+        float top = Float.parseFloat(reports[start + 1]);
+        float right = Float.parseFloat(reports[start + 2]);
+        float bottom = Float.parseFloat(reports[start + 3]);
+        assert MiniOptionsFrame.currentCapture(411, 385, right - left, bottom - top) == current;
+        // Both reports reach the same short viewport. Model the workspace's minimum
+        // reservation and 16px Large card margins at unit density with a 24px top inset.
+        int reserve = Math.max(56, (int) Math.ceil(385 * (1f - top)));
+        var viewport = MiniBrowserHostLayout.browser(411, 385, 0, 24, 0, 0, reserve, false);
+        var card = new Frame(16, 16, viewport.width() - 16, viewport.height() - 16);
+        var capture = new Frame((int) Math.floor(411 * left), (int) Math.floor(385 * top) - viewport.top(),
+            (int) Math.ceil(411 * right), (int) Math.ceil(385 * bottom) - viewport.top());
+        var hit = MiniBrowserHostLayout.floatingOptions(card, capture, viewport.width(), viewport.height(), 48, 4);
+        assert hit != null && hit.width() == 48 && hit.height() == 48;
+        assert hit.fits(viewport.width(), viewport.height()) && !hit.intersects(capture);
+        return new Target(hit, capture);
+      }
+      public static void main(String[] args) {
+        var stale = project(args, 0, false);
+        var fresh = project(args, 4, true);
+        int oldCenter = (stale.hit.top() + stale.hit.bottom()) / 2;
+        assert oldCenter >= fresh.hit.bottom() : "the old tap would miss the corrected button";
+        var frame = new MiniOptionsFrame<Target>(7);
+        frame.onDraw(7, stale);
+        assert frame.current(7, fresh) == null;
+        frame.onDraw(7, fresh);
+        assert frame.current(7, new Target(fresh.hit, stale.capture)) == null;
+        var measured = project(args, 4, true);
+        assert frame.current(7, measured) == measured : "independently measured equal bounds must work";
+        assert frame.current(8, measured) == null;
+      }
+    }`);
+  execFileSync('javac', ['--release', '17', '-d', dir, ...sources]);
+  execFileSync('java', ['-ea', '-cp', dir, pkg + '.ResizeProbe', ...before.map(String), ...after.map(String)]);
+});
