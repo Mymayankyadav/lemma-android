@@ -87,15 +87,13 @@ internal object MiniWatchCompanionInstrumentation {
                 previous
             }
             try {
-                ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
-                await(instrumentation, "The loopback Watch results did not paint") {
-                    visible(activity, controller) && pageTitle(activity, controller) == "Watch fixture passed"
-                }
-                val dock = openWatchOnlyPanel(instrumentation, activity, adapter, "dockCompanion")
+                val tab = ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
+                val dock = openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "dockCompanion",
+                    "The loopback Watch results did not paint")
                 tapButton(instrumentation, dock, "×")
                 ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
-                await(instrumentation, "The floating Watch page did not regain visibility") { visible(activity, controller) }
-                openWatchOnlyPanel(instrumentation, activity, adapter, "floatCompanion")
+                openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "floatCompanion",
+                    "The floating Watch page did not regain visibility")
                 check(live.get() == null && !fixture.ownsSession(gateway.permit.session())) {
                     "Opening the Companion strip started Watch before the Owner chose Start Watch"
                 }
@@ -171,12 +169,37 @@ internal object MiniWatchCompanionInstrumentation {
     }
 
     private fun openWatchOnlyPanel(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                   adapter: MiniBrowserKit, slot: String): View {
+                                   adapter: MiniBrowserKit, controller: Any, tab: String, slot: String, failure: String): View {
         val kit = adapter.view()
-        tap(instrumentation, ui(instrumentation) { field(kit, "askButton") as View })
-        return awaitValue(instrumentation, "The Watch strip did not mount in $slot") {
-            val panel = field(kit, "companionView") as? View ?: return@awaitValue null
-            if (!panel.isShown || panel.height == 0 || panel.parent !== field(kit, slot)) return@awaitValue null
+        val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit) }
+        var state = ""
+        // The title can change while the dock is still resizing after returning from Drive.
+        // Use the existing paint/visibility wait for the real Ask button on this same tab.
+        val target = awaitValue(instrumentation, failure, { state }) {
+            val current = B39.call(controller, "getSelectedTab")
+            val selected = current != null && B39.call(current, "getId") == tab
+            val page = PersonalBrowserSession.registry(activity).knownPage(tab)
+            val painted = page?.title == "Watch fixture passed" && !page.loading
+            val ready = selected && painted && visible(activity, controller) && adapter.watchPageVisible()
+            val sample = card.sample(field(kit, "askButton") as View, ready, forTap = true)
+            state = "selected=$selected painted=$painted ${card.detail}"
+            sample
+        }
+        // Observe the actual effect of this one physical tap without waiting for unrelated
+        // Gecko and WebView work to drain. Do not reopen a dismissed Companion.
+        tap(instrumentation, target.hit, waitForIdle = false)
+        var sawPanel = false
+        return awaitValue(instrumentation, "The Watch strip did not mount in $slot", { state }) {
+            val panel = field(kit, "companionView") as? View
+            sawPanel = sawPanel || panel != null
+            val mounted = panel != null && panel.parent === field(kit, slot)
+            val sameDocument = card.sameDocument(target.document)
+            val ready = card.workspaceReady()
+            state = "sawPanel=$sawPanel mounted=$mounted shown=${panel?.isShown == true} height=${panel?.height} " +
+                "ownerFocus=${activity.hasWindowFocus()} sameDocument=$sameDocument ready=$ready"
+            if (!sameDocument || !ready || panel == null || !panel.isShown || panel.height == 0 || !mounted) {
+                return@awaitValue null
+            }
             val controls = panel.visibleCompanionControls()
             check(controls.map { (it as? Button)?.text?.toString() } == listOf(activity.getString(R.string.mini_watch_start), "×")) {
                 "The Companion offered controls beyond Watch and Close without a transport"
@@ -479,12 +502,6 @@ internal object MiniWatchCompanionInstrumentation {
     private fun visible(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any) =
         activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true
 
-    private fun pageTitle(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any): String? {
-        val tab = B39.call(controller, "getSelectedTab") ?: return null
-        val id = B39.call(tab, "getId") as String
-        return PersonalBrowserSession.registry(activity).knownPage(id)?.title
-    }
-
     private fun tapButton(instrumentation: Instrumentation, root: View, label: String) {
         val button = awaitValue(instrumentation, "The Companion button $label was absent") {
             root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
@@ -550,14 +567,14 @@ internal object MiniWatchCompanionInstrumentation {
         return Rect(position[0], position[1], position[0] + view.width, position[1] + view.height)
     }
 
-    private fun tap(instrumentation: Instrumentation, rect: Rect) {
+    private fun tap(instrumentation: Instrumentation, rect: Rect, waitForIdle: Boolean = true) {
         val started = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(started, SystemClock.uptimeMillis(), action, rect.exactCenterX(), rect.exactCenterY(), 0)
             event.source = InputDevice.SOURCE_TOUCHSCREEN
             try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
         }
-        instrumentation.waitForIdleSync()
+        if (waitForIdle) instrumentation.waitForIdleSync()
     }
 
     private fun field(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name).let {
@@ -569,13 +586,14 @@ internal object MiniWatchCompanionInstrumentation {
         awaitValue(instrumentation, message) { Unit.takeIf { condition() } }
     }
 
-    private fun <T> awaitValue(instrumentation: Instrumentation, message: String, ready: () -> T?): T {
+    private fun <T> awaitValue(instrumentation: Instrumentation, message: String,
+                               detail: (() -> String)? = null, ready: () -> T?): T {
         val deadline = SystemClock.elapsedRealtime() + 10_000
         while (SystemClock.elapsedRealtime() < deadline) {
             ui(instrumentation, ready)?.let { return it }
             SystemClock.sleep(50)
         }
-        error(message)
+        error(if (detail == null) message else "$message (${detail()})")
     }
 
     private fun <T> ui(instrumentation: Instrumentation, action: () -> T): T {
