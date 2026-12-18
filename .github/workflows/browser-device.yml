@@ -185,7 +185,101 @@ jobs:
       max-parallel: ${{ github.event_name == 'push' && 4 || 256 }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix || needs.order-plan.outputs.matrix) }}
     steps:
+      - name: Bound extra Git attempts for this checkout and the pinned public fetch
+        id: transfer
+        shell: bash
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/ci-transfer.XXXXXXXX")
+          real=$(command -v git)
+          cat > "$dir/git" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          # Only the tested checkout and the two pinned source fetches. Never inspect or log auth configuration.
+          if [[ ( $# == 9 || $# == 10 ) && $1 == -c && $2 == protocol.version=2 && $3 == fetch &&
+                $4 == --no-tags && $5 == --prune && $6 == --no-recurse-submodules &&
+                $SHA =~ ^[0-9a-f]{40}$ &&
+                ( ( $# == 9 && $7 == --depth=1 && $8 == origin && $9 == "$SHA" ) ||
+                  ( $# == 10 && $7 == --progress && $8 == --depth=1 && $9 == origin && ${10} == "$SHA" ) ) ]]; then
+            source=checkout
+            url=https://github.com/Mymayankyadav/lemma-android
+          elif [[ $# == 7 && $1 == -C && $2 == "$RUNNER_TEMP/stage" && $3 == fetch &&
+                  $4 == --no-tags && $5 == --depth=1 && $6 == https://github.com/Mymayankyadav/lemma.git &&
+                  ${UPSTREAM:-} =~ ^[0-9a-f]{40}$ && $7 == "$UPSTREAM" ]]; then
+            source=public
+            url=https://github.com/Mymayankyadav/lemma.git
+          elif [[ $# == 7 && $1 == -C && $2 == "$RUNNER_TEMP/kit-source" && $3 == fetch &&
+                  $4 == --no-tags && $5 == --depth=1 && $6 == https://github.com/Mymayankyadav/lemma-browser.git &&
+                  ${KIT:-} =~ ^[0-9a-f]{40}$ && $7 == "$KIT" ]]; then
+            source=kit
+            url=https://github.com/Mymayankyadav/lemma-browser.git
+          else
+            exec "$REAL_GIT" "$@"
+          fi
+          dir=${0%/*}
+          err=$(mktemp "$dir/stderr.XXXXXXXX")
+          timer="$err.timer"
+          trap 'rm -f "$err" "$timer"' EXIT
+          prefix="fatal: unable to access '$url/': "
+          rpc='error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503'
+          while true; do
+            status=0
+            # Bound each network transfer only. 50386244672 hung for 300 seconds fetching the Kit.
+            # Separate Git stderr so a child returning 124 cannot impersonate a watchdog timeout.
+            LC_ALL=C timeout --verbose --kill-after=5s 45s bash -c 'exec "$@" 2>&3 3>&-' _ \
+              "$REAL_GIT" "$@" 3>"$err" 2>"$timer" || status=$?
+            cat "$err" "$timer" >&2
+            if (( status == 0 )); then exit 0; fi
+            mapfile -t lines < "$err"
+            if (( status == 124 )); then
+              [[ ! -s $err && $(< "$timer") == "timeout: sending signal TERM to command 'bash'" ]] || exit "$status"
+            elif [[ $status == 128 && ! -s $timer ]]; then
+              [[ ( ${#lines[@]} == 1 && ( ${lines[0]} == "${prefix}The requested URL returned error: 503" ||
+                   ${lines[0]} =~ ^"${prefix}Connection timed out after "[0-9]+" milliseconds"$ ||
+                   ${lines[0]} =~ ^"${prefix}Failed to connect to github.com port 443 after "[0-9]+" ms: Could not connect to server"$ ) ) ||
+                 ( ${#lines[@]} == 2 && ${lines[0]} == "$rpc" && ${lines[1]} == "fatal: expected 'packfile'" ) ]] || exit "$status"
+            else
+              exit "$status"
+            fi
+            # checkout v4 may invoke Git three times. Share two extra attempts across those calls.
+            if [[ ! -e $dir/$source.10 ]]; then delay=10
+            elif [[ ! -e $dir/$source.30 ]]; then delay=30
+            else exit "$status"
+            fi
+            touch "$dir/$source.$delay"
+            sleep "$delay"
+          done
+          SH
+          chmod 700 "$dir/git"
+          cat > "$dir/source" <<'SH'
+          set -euo pipefail
+          pin=$1 stage=$2 pack=$3 url=$4
+          [[ $pin =~ ^[0-9a-f]{40}$ ]]
+          mkdir "$stage"
+          git -C "$stage" init -q --template=''
+          if [[ $CACHE_HIT == true ]]; then
+            # The pack is untrusted. Supply the shallow boundary ourselves, never cached config, hooks or files.
+            [[ -f $pack && ! -L $pack ]]
+            printf '%s\n' "$pin" > "$stage/.git/shallow"
+            git -C "$stage" index-pack --stdin < "$pack"
+          else
+            "$TRANSFER_DIR/git" -C "$stage" fetch --no-tags --depth=1 "$url" "$pin"
+            fetched=$(git -C "$stage" rev-parse FETCH_HEAD)
+            [[ $fetched == "$pin" ]]
+          fi
+          git -C "$stage" fsck --full --strict --no-dangling "$pin"
+          git -C "$stage" checkout --detach --quiet "$pin"
+          checked=$(git -C "$stage" rev-parse HEAD)
+          [[ $checked == "$pin" ]]
+          if [[ $CACHE_HIT != true ]]; then
+            rm -f -- "$pack"
+            git -C "$stage" pack-objects --stdout --revs <<< "$pin" > "$pack"
+          fi
+          SH
+          printf 'dir=%s\ngit=%s\npath=%s:%s\n' "$dir" "$real" "$dir" "$PATH" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        env:
+          PATH: ${{ steps.transfer.outputs.path }}
+          REAL_GIT: ${{ steps.transfer.outputs.git }}
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
@@ -198,6 +292,69 @@ jobs:
             echo "::error::this commit predates the tests input (A40 tests argument); merge main into the branch first"
             exit 1
           fi
+      - name: Verify the tested commit and read its public source pin
+        id: web
+        shell: bash
+        run: |
+          checked=$(git rev-parse HEAD)
+          [[ $checked == "$SHA" ]]
+          upstream=$(sed -n 's/^upstream=\([0-9a-f]\{40\}\)$/\1/p' scripts/build-community-android.sh)
+          [[ $upstream =~ ^[0-9a-f]{40}$ ]]
+          [[ -f app/browser/kit.sha && ! -L app/browser/kit.sha ]]
+          kit=$(< app/browser/kit.sha)
+          [[ $kit =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$upstream" >> "$GITHUB_OUTPUT"
+          echo "kit=$kit" >> "$GITHUB_OUTPUT"
+      - name: Restore only the public Git objects for this pin
+        id: web-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lemma-web.pack
+          key: web-source-v1-${{ steps.web.outputs.sha }}
+      - name: Restore only the Kit Git objects for this pin
+        id: kit-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lemma-kit.pack
+          key: kit-source-v1-${{ steps.web.outputs.kit }}
+      - name: Prepare the pinned public web source
+        shell: bash
+        env:
+          UPSTREAM: ${{ steps.web.outputs.sha }}
+          CACHE_HIT: ${{ steps.web-cache.outputs.cache-hit }}
+          REAL_GIT: ${{ steps.transfer.outputs.git }}
+          TRANSFER_DIR: ${{ steps.transfer.outputs.dir }}
+        run: |
+          bash "$TRANSFER_DIR/source" "$UPSTREAM" "$RUNNER_TEMP/stage" "$RUNNER_TEMP/lemma-web.pack" https://github.com/Mymayankyadav/lemma.git
+          echo "STAGE=$RUNNER_TEMP/stage" >> "$GITHUB_ENV"
+      - name: Prepare the pinned browser Kit source
+        shell: bash
+        env:
+          KIT: ${{ steps.web.outputs.kit }}
+          CACHE_HIT: ${{ steps.kit-cache.outputs.cache-hit }}
+          REAL_GIT: ${{ steps.transfer.outputs.git }}
+          TRANSFER_DIR: ${{ steps.transfer.outputs.dir }}
+        run: |
+          bash "$TRANSFER_DIR/source" "$KIT" "$RUNNER_TEMP/kit-source" "$RUNNER_TEMP/lemma-kit.pack" https://github.com/Mymayankyadav/lemma-browser.git
+      - name: Remove the temporary Git wrapper
+        if: always() && steps.transfer.outputs.dir != ''
+        env:
+          TRANSFER_DIR: ${{ steps.transfer.outputs.dir }}
+        run: |
+          [[ $TRANSFER_DIR == "$RUNNER_TEMP"/ci-transfer.* ]]
+          rm -rf -- "$TRANSFER_DIR"
+      - name: Save only verified public Git objects
+        if: steps.web-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lemma-web.pack
+          key: web-source-v1-${{ steps.web.outputs.sha }}
+      - name: Save only verified Kit Git objects
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lemma-kit.pack
+          key: kit-source-v1-${{ steps.web.outputs.kit }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -317,20 +474,14 @@ jobs:
         env:
           SUITE: ${{ github.event_name == 'push' || inputs.suite }}
         run: |
-          upstream=$(sed -n 's/^upstream=\([0-9a-f]\{40\}\)$/\1/p' scripts/build-community-android.sh)
-          [[ $upstream =~ ^[0-9a-f]{40}$ ]]
-          stage="$RUNNER_TEMP/stage"
-          echo "STAGE=$stage" >> "$GITHUB_ENV"
-          mkdir -p "$stage"
-          git -C "$stage" init -q
-          git -C "$stage" fetch --no-tags --depth=1 https://github.com/Mymayankyadav/lemma.git "$upstream"
-          git -C "$stage" checkout --detach --quiet "$upstream"
+          stage="$STAGE"
           git -C "$stage" rm -r --quiet android
           git archive "$SHA" android app/browser app/lookup gateway health usage mail bridge beta/host/src/main beta/web \
             capacitor.config.json package.json package-lock.json tests \
             scripts/android-icons.mjs scripts/android-web.mjs scripts/build-community-android.sh scripts/generate-icons.mjs \
             scripts/brand/android-colors.mjs scripts/brand/lemma-mark.mjs | tar -xf - -C "$stage"
-          bash "$stage/app/browser/session/prepare-kit.sh" "$stage/android/.gradle/browser-kit" --online > /dev/null
+          LEMMA_BROWSER_KIT_REPOSITORY="$RUNNER_TEMP/kit-source" \
+            bash "$stage/app/browser/session/prepare-kit.sh" "$stage/android/.gradle/browser-kit" --offline > /dev/null
           cd "$stage"
           npm ci
           npm run build:android
