@@ -1,5 +1,5 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index 62341ea9..7500321e 100644
+index 680af6e2..2abf8a2b 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
 @@ -64,6 +64,8 @@ import kotlin.math.floor
@@ -42,9 +42,9 @@ index 62341ea9..7500321e 100644
  
      /** B48 Part B: a point step's aim, in the view's own pixels, bound to the screenshot it was aimed with. */
      private class PointPlan(
-@@ -462,6 +481,8 @@ class GeckoDriveBrowser(
-     private val downloadChecks = java.util.concurrent.Executors.newSingleThreadExecutor()
+@@ -463,6 +482,8 @@ class GeckoDriveBrowser(
      private var elementOperation: ElementOperation? = null
+     private val drivingDisplay = DrivingTargetDisplay()
      private var agentLoad: GeckoSession? = null
 +    private var ownerNavigation: OwnerNavigation? = null
 +    private var driveGeneration = 0L
@@ -145,7 +145,7 @@ index 62341ea9..7500321e 100644
      override fun holdRequest(
          step: PreparedBrowserStep,
          network: GuardLease,
-@@ -2084,16 +2174,20 @@ class GeckoDriveBrowser(
+@@ -2098,16 +2188,20 @@ class GeckoDriveBrowser(
                  tab.mapper.releaseSnapshot()
                  tab.location++
                  tab.uri = parseUri(url)
@@ -170,7 +170,7 @@ index 62341ea9..7500321e 100644
  
              override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
                  if (!allowOwnedPopups) return null
-@@ -2116,6 +2210,7 @@ class GeckoDriveBrowser(
+@@ -2130,6 +2224,7 @@ class GeckoDriveBrowser(
                  tab.navigation++
                  tab.loading = true
                  tab.loaded = false
@@ -178,7 +178,7 @@ index 62341ea9..7500321e 100644
                  tab.mapper.invalidateDocument()
                  replaceTaskDocument(tab, agentLoad === session)
              }
-@@ -2123,6 +2218,7 @@ class GeckoDriveBrowser(
+@@ -2137,6 +2232,7 @@ class GeckoDriveBrowser(
              override fun onPageStop(session: GeckoSession, success: Boolean) {
                  tab.loading = false
                  tab.loaded = success
@@ -186,7 +186,7 @@ index 62341ea9..7500321e 100644
                  if (agentLoad === session) agentLoad = null
              }
          }
-@@ -2255,6 +2351,7 @@ class GeckoDriveBrowser(
+@@ -2269,6 +2365,7 @@ class GeckoDriveBrowser(
      }
  
      override fun cancelInput() {
