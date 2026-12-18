@@ -89,9 +89,11 @@ object A35MiniV12Instrumentation {
                     assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE)
 
                     val sends = AtomicInteger()
+                    var firstSend: ContextRead? = null
                     ui(instrumentation) {
                         layer.setContextReadyListener { destination ->
                             check(destination == "tutor")
+                            if (sends.get() == 0) firstSend = readContext(layer)
                             sends.incrementAndGet()
                         }
                         val rows = layer.menuRows(tab)
@@ -114,12 +116,8 @@ object A35MiniV12Instrumentation {
                     }
                     instrumentation.waitForIdleSync()
                     ui(instrumentation) {
-                        check(sends.get() == 1)
-                        var reply: JSONObject? = null
-                        layer.context { reply = it }
-                        check(checkNotNull(reply).optBoolean("ok"))
-                        layer.context { reply = it }
-                        check(checkNotNull(reply).optString("error") == "consent_required")
+                        check(sends.get() == 1) { "The menu-close action ran more than once" }
+                        checkNotNull(firstSend).verify(url)
 
                         // The shipped kit calls closed before running the selected row.
                         val rows = layer.menuRows(tab)
@@ -146,6 +144,30 @@ object A35MiniV12Instrumentation {
                 edit.apply()
             }
         }
+    }
+
+    // The host gives the owner a one-use, expiring grant. Read it when the owner is notified.
+    // Gecko can keep the main queue busy beyond the grant's lifetime. Keep the idle barrier
+    // for the duplicate-delivery checks, and report any failure on the instrumentation thread.
+    private data class ContextRead(val sent: JSONObject?, val replay: JSONObject?) {
+        fun verify(url: String) {
+            val result = checkNotNull(sent)
+            check(result.getBoolean("ok")) { "The notified owner could not consume context" }
+            check(result.getString("url") == url && result.getString("title") == "A35 page") {
+                "The owner received a different page"
+            }
+            check(checkNotNull(replay).optString("error") == "consent_required") {
+                "The same owner grant was usable twice"
+            }
+        }
+    }
+
+    private fun readContext(layer: MiniBrowserLayer): ContextRead {
+        var sent: JSONObject? = null
+        var replay: JSONObject? = null
+        layer.context { sent = it }
+        layer.context { replay = it }
+        return ContextRead(sent, replay)
     }
 
     /** A kit view built in legacy must serve the actual menu for this tab after the live switch. */
@@ -175,9 +197,11 @@ object A35MiniV12Instrumentation {
 
         // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.
         val sends = mutableListOf<Pair<String, Boolean>>()
+        var firstSend: ContextRead? = null
         val sheet = ui(instrumentation) {
             check(samePage())
             layer.setContextReadyListener { destination ->
+                if (sends.isEmpty()) firstSend = readContext(layer)
                 sends.add(destination to (activity.hasWindowFocus() && field(layer, "kitMenuOpen") == false))
             }
             val menu = field(kit, "menu") as View
@@ -211,12 +235,7 @@ object A35MiniV12Instrumentation {
         instrumentation.waitForIdleSync()
         ui(instrumentation) {
             check(samePage() && sends == listOf("tutor" to true))
-            var reply: JSONObject? = null
-            layer.context { reply = it }
-            val sent = checkNotNull(reply)
-            check(sent.getBoolean("ok") && sent.getString("url") == url && sent.getString("title") == "A35 page")
-            layer.context { reply = it }
-            check(checkNotNull(reply).optString("error") == "consent_required")
+            checkNotNull(firstSend).verify(url)
             prefs.edit().putBoolean(MiniLook.KEY, false).apply()
         }
 
