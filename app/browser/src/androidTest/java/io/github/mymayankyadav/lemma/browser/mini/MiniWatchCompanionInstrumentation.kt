@@ -14,6 +14,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.Window
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -95,6 +96,7 @@ internal object MiniWatchCompanionInstrumentation {
                 previous
             }
             try {
+                checkSecondaryWindow(instrumentation, activity, fixture, gateway, live)
                 val tab = ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
                 val dock = openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "dockCompanion",
                     "The loopback Watch results did not paint")
@@ -206,6 +208,68 @@ internal object MiniWatchCompanionInstrumentation {
                 }
             }
         }
+    }
+
+    // Exercise the framework's first secure secondary window before admitting Watch. There
+    // is no request, Allow control or lease here. The later Ask tap pins its own document.
+    private fun checkSecondaryWindow(instrumentation: Instrumentation,
+        activity: MiniBrowserHostInstrumentation.FixtureActivity, fixture: MiniWatchConnection,
+        gateway: FixtureGateway, live: AtomicReference<WatchSession>) {
+        fun unstarted() {
+            check(live.get() == null && gateway.recipient == null && gateway.approvals == 0 &&
+                !fixture.ownsSession(gateway.permit.session()) && field(fixture, "review") == null)
+        }
+        val dialog = ui(instrumentation) {
+            unstarted()
+            AlertDialog.Builder(activity).setMessage(R.string.mini_watch_ready)
+                .setNegativeButton(android.R.string.cancel, null).create().apply {
+                    checkNotNull(window).addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+        }
+        try {
+            ui(instrumentation) { dialog.show() }
+            var measured = false
+            await(instrumentation, "The secure secondary window did not settle and return focus before Watch") {
+                unstarted()
+                val safety = field(activity.layer, "safety") as WorkspaceBrowserSafety
+                if (!activity.resumed || activity.isFinishing || activity.isDestroyed || !safety.ready()) return@await false
+                if (!measured && dialogTarget(dialog, AlertDialog.BUTTON_NEGATIVE) != null) {
+                    measured = true
+                    dialog.dismiss()
+                }
+                measured && !dialog.isShowing && !dialog.window!!.decorView.isAttachedToWindow && activity.hasWindowFocus()
+            }
+        } finally {
+            ui(instrumentation) { dialog.dismiss() }
+        }
+    }
+
+    private data class DialogTarget(val button: Button, val hit: Rect, val decor: Rect, val frame: Rect)
+
+    // A dismissed View can retain its local bounds but return the screen origin. Only use
+    // geometry collected in the same UI turn as the secure dialog and focus checks.
+    private fun dialogTarget(dialog: AlertDialog, which: Int): DialogTarget? {
+        val window = dialog.window ?: return null
+        val decor = window.decorView
+        val button = dialog.getButton(which) ?: return null
+        if (!dialog.isShowing || window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0 ||
+            !decor.isAttachedToWindow || button.rootView !== decor || !button.isAttachedToWindow ||
+            !button.hasWindowFocus() || !button.isShown || !button.isEnabled || !button.isClickable ||
+            !button.hasOnClickListeners() || button.width <= 0 || button.height <= 0 ||
+            generateSequence<View>(button) { it.parent as? View }.any { !it.isLaidOut || it.isLayoutRequested }) return null
+        val bounds = screenBounds(decor)
+        val frame = Rect().also(button::getWindowVisibleDisplayFrame)
+        if (Build.VERSION.SDK_INT >= 30) {
+            val insets = decor.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars() or
+                WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()) ?: return null
+            bounds.inset(insets.left, insets.top, insets.right, insets.bottom)
+        }
+        val hit = Rect()
+        if (!button.getLocalVisibleRect(hit) || hit.isEmpty) return null
+        val location = IntArray(2).also(button::getLocationOnScreen)
+        hit.offset(location[0], location[1])
+        if (!bounds.contains(hit) || !frame.contains(hit)) return null
+        return DialogTarget(button, hit, bounds, frame)
     }
 
     private class WatchPanel(val view: View, val document: Long)
@@ -329,6 +393,7 @@ internal object MiniWatchCompanionInstrumentation {
         private val safety = field(activity.layer, "safety") as WorkspaceBrowserSafety
         private val card = MiniKitInstrumentation.CardReadiness(activity, adapter.view())
         private val notice = MiniKitInstrumentation.WorkspaceReply<AccessRequest>(activity, document)
+        private val approval = MiniKitInstrumentation.WorkspaceReply<DialogTarget>(activity, document)
         private val history = MiniKitInstrumentation.WorkspaceHistory(activity, document)
         private val lease = checkNotNull(gateway.recipient)
         private fun sameDocument() = safety.documentEpoch() == document
@@ -339,6 +404,7 @@ internal object MiniWatchCompanionInstrumentation {
             !paused() && attached() && Instant.now().isBefore(gateway.attach.expires())
         fun ownerReady() = live() && activity.hasWindowFocus() && adapter.watchPageVisible()
         fun noticeReady(request: AccessRequest) = notice.observed(request.takeIf { ownerReady() })
+        fun approvalReady(target: DialogTarget?) = approval.observed(target?.takeIf { live() })
         // An absent button also resets the stability sample.
         fun shareTarget(button: Button?) =
             card.sample(button ?: adapter.view(), button != null && ownerReady(), forTap = true)
@@ -486,6 +552,8 @@ internal object MiniWatchCompanionInstrumentation {
         }
         val matching = gateway.pending()
         var delivered = false
+        var presented: AlertDialog? = null
+        var original: PendingRequest? = null
         var state = ""
         val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog", { state }) {
             // Route once from the focused page. The secure review window then owns focus.
@@ -495,18 +563,31 @@ internal object MiniWatchCompanionInstrumentation {
             }
             val dialog = field(fixture, "review") as? AlertDialog
             val reviewed = field(fixture, "reviewed") as? PendingRequest
-            val current = reviewed != null && reviewed.access == matching && reviewed.current()
+            if (delivered && dialog != null && presented == null) {
+                presented = dialog
+                original = reviewed
+            }
+            val current = reviewed != null && reviewed === original && reviewed.access == matching && reviewed.current()
             val button = dialog?.getButton(AlertDialog.BUTTON_POSITIVE)
             val secure = dialog?.window?.attributes?.flags?.let { it and WindowManager.LayoutParams.FLAG_SECURE != 0 } == true
+            check(gateway.approvals == 0)
+            val target = if (delivered && current && dialog != null && dialog === presented && fixture.visibleAndUnlocked())
+                dialogTarget(dialog, AlertDialog.BUTTON_POSITIVE) else null
+            val settled = window.approvalReady(target)
             state = "${window.state("notice")} delivered=$delivered current=$current dialog=${dialog?.isShowing == true} " +
-                "secure=$secure focus=${button?.hasWindowFocus() == true}"
-            button?.takeIf { delivered && current && window.live() && fixture.visibleAndUnlocked() && secure &&
-                dialog?.isShowing == true && it.hasWindowFocus() && it.isShown && it.isEnabled && it.width > 0 && it.height > 0 }
+                "secure=$secure focus=${button?.hasWindowFocus() == true} attachedButton=${button?.isAttachedToWindow == true} " +
+                "measured=${target != null} settled=$settled"
+            target?.hit?.takeIf { settled }
         }
-        ui(instrumentation) { check(gateway.approvals == 0) }
-        tap(instrumentation, allow)
-        await(instrumentation, "The owner's Allow tap did not approve the matching Core request") {
-            gateway.approvals == 1 && activity.hasWindowFocus() && window.ownerReady()
+        // Send one UID-targeted gesture to the measured screen rectangle. Observe the grant
+        // immediately, without another UI lookup or draining unrelated work first.
+        tap(instrumentation, allow, waitForIdle = false)
+        awaitValue(instrumentation, "The owner's Allow tap did not approve the matching Core request", { state }) {
+            val focused = activity.hasWindowFocus()
+            val ready = window.ownerReady()
+            state = "${window.state("approval")} approvals=${gateway.approvals} ownerReady=$ready " +
+                "originalDialog=${field(fixture, "review") === presented} showing=${presented?.isShowing == true}"
+            Unit.takeIf { gateway.approvals == 1 && focused && ready }
         }
         check(gateway.submit(Kind.ATTACH, JSONObject().put("attach_ref", gateway.attach.reference())).get(3, TimeUnit.SECONDS).status() == "done")
         ui(instrumentation) {
