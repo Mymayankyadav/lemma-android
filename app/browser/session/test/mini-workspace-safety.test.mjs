@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
 
-const java = readFileSync(new URL('../../src/main/java/io/github/mymayankyadav/lemma/browser/mini/WorkspaceBrowserSafety.java',
-  import.meta.url), 'utf8');
+const safetySource = new URL('../../src/main/java/io/github/mymayankyadav/lemma/browser/mini/WorkspaceBrowserSafety.java',
+  import.meta.url);
+const java = readFileSync(safetySource, 'utf8');
 const observer = java.match(/private static final String OBSERVE = """\n([\s\S]*?)\n\s*""";/)[1];
 const layer = readFileSync(new URL('../../src/main/java/io/github/mymayankyadav/lemma/browser/mini/MiniBrowserLayer.java',
   import.meta.url), 'utf8');
@@ -151,4 +156,138 @@ test('a queued Tutor focus is dropped after navigation and outside the workspace
   const outside = tutorFixture(t, foreign);
   outside.eval(`${focusTutor}(${JSON.stringify(foreign)})`);
   assert.equal(outside.document.activeElement, outside.document.body);
+});
+
+// Use the production Java implementation. Android's clock, WebView and ports are
+// deterministic host doubles. Only the fixed, unobscured observer reply is needed.
+test('workspace replies keep the same channel through 2000 ms, then silence closes it', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'workspace-heartbeat-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sources = [fileURLToPath(safetySource)];
+  function source(pkg, name, body) {
+    const path = join(dir, name + '.java');
+    writeFileSync(path, 'package ' + pkg + ';\n' + body);
+    sources.push(path);
+  }
+  source('android.os', 'SystemClock', `
+    public class SystemClock {
+      public static long now;
+      public static long elapsedRealtime() { return now; }
+    }`);
+  source('android.net', 'Uri', `
+    public record Uri(String value) {
+      public static Uri parse(String value) { return new Uri(value); }
+    }`);
+  source('android.webkit', 'WebMessage', `
+    public record WebMessage(String getData, WebMessagePort[] ports) {
+      public WebMessage(String data) { this(data, null); }
+    }`);
+  source('android.webkit', 'WebMessagePort', `
+    public class WebMessagePort {
+      public abstract static class WebMessageCallback {
+        public abstract void onMessage(WebMessagePort port, WebMessage message);
+      }
+      private WebMessageCallback callback;
+      public boolean closed;
+      public String lastSent;
+      public void setWebMessageCallback(WebMessageCallback value) { callback = value; }
+      public void postMessage(WebMessage message) { lastSent = message.getData(); }
+      public void close() { closed = true; }
+      public void reply() { callback.onMessage(this, new WebMessage(org.json.JSONObject.REPLY)); }
+    }`);
+  source('android.webkit', 'WebView', `
+    import android.os.SystemClock;
+    public class WebView {
+      public WebMessagePort port;
+      private Runnable poll;
+      private long due;
+      public String url = "https://localhost/lemma/";
+      public int progress = 100;
+      public String getUrl() { return url; }
+      public int getProgress() { return progress; }
+      public void evaluateJavascript(String script, java.util.function.Consumer<String> installed) {
+        installed.accept("true");
+      }
+      public WebMessagePort[] createWebMessageChannel() {
+        port = new WebMessagePort();
+        return new WebMessagePort[] { port, new WebMessagePort() };
+      }
+      public void postWebMessage(WebMessage message, android.net.Uri origin) {}
+      public void postDelayed(Runnable run, long delay) {
+        if (delay != 250 || poll != null) throw new AssertionError("Expected one 250 ms check");
+        poll = run;
+        due = SystemClock.now + delay;
+      }
+      public void removeCallbacks(Runnable run) { if (run == poll) poll = null; }
+      public void advance(long elapsed) {
+        SystemClock.now += elapsed;
+        if (SystemClock.now < due) throw new AssertionError("Early poll");
+        var next = poll;
+        poll = null;
+        next.run();
+      }
+    }`);
+  source('org.json', 'JSONException', 'public class JSONException extends Exception {}');
+  source('org.json', 'JSONObject', String.raw`
+    public class JSONObject {
+      public static final String REPLY = "{\"obscured\":false}";
+      public JSONObject(String text) throws JSONException { if (!REPLY.equals(text)) throw new JSONException(); }
+      public static String quote(String text) { return "\"" + text + "\""; }
+      public Object opt(String key) { return "obscured".equals(key) ? Boolean.FALSE : null; }
+      public Bounds optJSONArray(String key) { return null; }
+      public interface Bounds { int length(); double getDouble(int index); }
+    }`);
+  const pkg = 'io.github.mymayankyadav.lemma.browser.mini';
+  source(pkg, 'HeartbeatTest', `
+    import android.os.SystemClock;
+    import android.webkit.WebView;
+    public class HeartbeatTest {
+      public static void main(String[] args) {
+        for (boolean navigate : new boolean[] { true, false }) {
+          var web = new WebView();
+          try (var safety = new WorkspaceBrowserSafety(web, WorkspaceBrowserSafety::isWorkspaceUrl, ignored -> {})) {
+            safety.resume();
+            web.port.reply();
+            assert safety.ready();
+            if (navigate) web.url += "different";
+            else web.progress = 99;
+            safety.verifyDocument();
+            assert web.port.closed && !safety.ready() : "Document changes must disconnect immediately";
+          }
+        }
+        for (int age : new int[] { 1999, 2000, 2001, 2250 }) {
+          SystemClock.now = 10000;
+          var web = new WebView();
+          var changes = new java.util.ArrayList<Boolean>();
+          try (var safety = new WorkspaceBrowserSafety(web, WorkspaceBrowserSafety::isWorkspaceUrl,
+              status -> changes.add(status.obscured()))) {
+            safety.resume();
+            var original = web.port;
+            long epoch = safety.documentEpoch();
+            original.reply();
+            for (int i = 0; i < 7; i++) web.advance(250);
+            assert safety.ready() && !original.closed : "Lost the live workspace within 1750 ms";
+            original.reply(); // The deadline runs from this reply, not connection time.
+            for (int i = 0; i < 6; i++) web.advance(250);
+            original.lastSent = null;
+            web.advance(age - 1500); // One delayed poll per independent scenario.
+            if (age <= 2000) {
+              assert web.port == original && !original.closed && "check".equals(original.lastSent) : age;
+              assert safety.documentEpoch() == epoch && safety.ready() : age;
+              assert changes.equals(java.util.List.of(false)) : changes;
+            } else {
+              assert original.closed && "close".equals(original.lastSent) && web.port != original : age;
+              assert safety.documentEpoch() != epoch && !safety.ready() : age;
+              assert changes.equals(java.util.List.of(false, true)) : changes;
+              original.reply(); // A delayed callback cannot revive the old channel.
+              assert !safety.ready();
+              web.port.reply();
+              assert safety.ready() && changes.equals(java.util.List.of(false, true, false));
+            }
+          }
+        }
+      }
+    }`);
+  execFileSync('javac', ['--release', '17', '-d', dir, ...sources]);
+  execFileSync('java', ['-ea', '-cp', dir, pkg + '.HeartbeatTest']);
 });
