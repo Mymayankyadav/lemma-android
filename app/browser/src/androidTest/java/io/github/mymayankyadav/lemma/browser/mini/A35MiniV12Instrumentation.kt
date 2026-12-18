@@ -183,40 +183,56 @@ object A35MiniV12Instrumentation {
         }
 
         assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.VISIBLE)
-        await(instrumentation, "Legacy fixture has no shareable page") {
-            true.takeIf { samePage() && activity.hasWindowFocus() && (field(layer, "safety") as WorkspaceBrowserSafety).ready() }
+        val document = await(instrumentation, "Legacy fixture has no shareable page") {
+            val safety = field(layer, "safety") as WorkspaceBrowserSafety
+            safety.documentEpoch().takeIf { samePage() && activity.hasWindowFocus() && safety.ready() }
         }
         ui(instrumentation) { prefs.edit().putBoolean(MiniLook.KEY, true).apply() }
-        // The preference listener can hide Options before the switched mini has a visible page.
-        assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE) {
-            val menu = field(kit, "menu") as View
-            samePage() && activity.hasWindowFocus() && adapter.watchPageVisible() &&
-                (field(layer, "safety") as WorkspaceBrowserSafety).ready() &&
-                menu.isLaidOut && !menu.isLayoutRequested && menu.getGlobalVisibleRect(Rect())
-        }
-
-        // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.
         val sends = mutableListOf<Pair<String, Boolean>>()
         var firstSend: ContextRead? = null
-        val sheet = ui(instrumentation) {
-            check(samePage())
-            layer.setContextReadyListener { destination ->
-                if (sends.isEmpty()) firstSend = readContext(layer)
-                sends.add(destination to (activity.hasWindowFocus() && field(layer, "kitMenuOpen") == false))
-            }
-            val menu = field(kit, "menu") as View
-            check(menu.isShown && menu.isEnabled && menu.performClick())
-            field(checkNotNull(field(kit, "menus")), "sheet") as Dialog
-        }
         var state = ""
+        val (card, history) = ui(instrumentation) {
+            MiniKitInstrumentation.CardReadiness(activity, kit) to MiniKitInstrumentation.WorkspaceHistory(activity, document)
+        }
+        fun originalPage() = card.sameDocument(document) && card.workspaceReady() && samePage()
+        val sheet = MiniKitInstrumentation.withMenuMotion(instrumentation, kit) {
+            // Options can hide before this same page and the switched menu are ready.
+            assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE, { state }) {
+                val menu = field(kit, "menu") as View
+                val eligible = originalPage() && activity.hasWindowFocus() && adapter.watchPageVisible() &&
+                    menu.isLaidOut && !menu.isLayoutRequested && menu.getGlobalVisibleRect(Rect())
+                val target = card.sample(menu, eligible, forTap = true)
+                state = "${card.detail} ${history.sample("switch")}"
+                target?.document == document
+            }
+            // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.
+            ui(instrumentation) {
+                check(originalPage() && activity.hasWindowFocus() && adapter.watchPageVisible())
+                layer.setContextReadyListener { destination ->
+                    if (sends.isEmpty()) firstSend = readContext(layer)
+                    sends.add(destination to (activity.hasWindowFocus() && field(layer, "kitMenuOpen") == false))
+                }
+                val menu = field(kit, "menu") as View
+                check(menu.isShown && menu.isEnabled && menu.performClick())
+                val dialog = field(checkNotNull(field(kit, "menus")), "sheet") as Dialog
+                check(dialog.window?.attributes?.windowAnimations == 0) {
+                    "The shipped v12 sheet did not use the Kit's reduced motion setting"
+                }
+                dialog
+            }
+        }
         val scroll = await(instrumentation, "The kit did not open the v12 menu", { state }) {
             val root = sheet.window?.decorView
             val content = root?.let(::findScroll)
+            val original = originalPage()
+            val hostOpen = field(layer, "kitMenuOpen") == true
             state = "showing=${sheet.isShowing} focused=${root?.hasWindowFocus() == true} scroll=${content != null} " +
-                "hostOpen=${field(layer, "kitMenuOpen") == true} ownerFocus=${activity.hasWindowFocus()}"
-            content?.takeIf { sheet.isShowing && root?.hasWindowFocus() == true && it.isShown && it.height > 0 }
+                "hostOpen=$hostOpen ownerFocus=${activity.hasWindowFocus()} originalPage=$original ${history.sample("sheet")}"
+            content?.takeIf { original && hostOpen && activity.resumed && sheet.isShowing &&
+                root?.hasWindowFocus() == true && it.isShown && it.height > 0 }
         }
         ui(instrumentation) {
+            check(originalPage() && activity.resumed && sheet.isShowing && scroll.hasWindowFocus())
             check(field(layer, "kitMenuOpen") == true && sends.isEmpty())
             val content = scroll.getChildAt(0) as ViewGroup
             scroll.scrollTo(0, content.height)
@@ -260,8 +276,8 @@ object A35MiniV12Instrumentation {
 
     private fun assertMode(instrumentation: Instrumentation, layer: MiniBrowserLayer,
                            workspace: MiniBrowserWorkspace, mode: Mode, visibility: Int,
-                           ready: () -> Boolean = { true }) {
-        await(instrumentation, "Options did not become visibility $visibility in $mode") {
+                           detail: (() -> String)? = null, ready: () -> Boolean = { true }) {
+        await(instrumentation, "Options did not become visibility $visibility in $mode", detail) {
             val snapshot = field(layer, "snapshot") as? MiniBrowserKit.Snapshot
             true.takeIf { snapshot?.mode() == mode && snapshot.layout()?.browser() != null &&
                 workspace.options().visibility == visibility && !workspace.isLayoutRequested && ready() }
