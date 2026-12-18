@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.app.Instrumentation
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
@@ -72,7 +73,7 @@ internal object MiniWatchCompanionInstrumentation {
             val extension = gecko(instrumentation) { installLoopbackWatch(runtime) }
             val gateway = FixtureGateway()
             val audits = mutableListOf<Int>()
-            val live = AtomicReference<Any>()
+            val live = AtomicReference<WatchSession>()
             val fixture = MiniWatchConnection(activity, { !activity.isFinishing }, { visible(activity, controller) },
                 { loopback.address.toString() }, { binding ->
                     attachLoopbackWatch(controller, adapter.view(), binding, loopback.address) { visible(activity, controller) }
@@ -258,26 +259,34 @@ internal object MiniWatchCompanionInstrumentation {
 
     private fun assertShortFloatOptionsStart(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
-        fixture: MiniWatchConnection, gateway: FixtureGateway, live: AtomicReference<Any>, audits: MutableList<Int>) {
+        fixture: MiniWatchConnection, gateway: FixtureGateway, live: AtomicReference<WatchSession>, audits: MutableList<Int>) {
         val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
         val savedHeight = ui(instrumentation) { workspace.layoutParams.height }
         val previous = live.get()
         val density = activity.resources.displayMetrics.density
         try {
-            ui(instrumentation) {
+            val shortHeight = ui(instrumentation) {
                 fixture.end()
                 // Exercise a short native viewport without rotating the test Activity or replacing its session.
-                workspace.layoutParams = workspace.layoutParams.apply { height = minOf(workspace.height, (385 * density).roundToInt()) }
+                val requested = minOf(workspace.height, (385 * density).roundToInt())
+                workspace.layoutParams = workspace.layoutParams.apply { height = requested }
                 check(adapter.show(Mode.FLOAT, Size.LARGE))
+                requested
             }
-            await(instrumentation, "The short Floating Large page did not settle") {
-                visible(activity, controller) && !fixture.ownsSession(gateway.permit.session()) &&
-                    B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getWatchAttached") == false
-            }
-            ui(instrumentation) {
-                val viewport = screenBounds(adapter.view())
-                val card = screenBounds(field(adapter.view(), "card") as View)
+            val document = awaitValue(instrumentation, "The short Floating Large page did not settle") {
+                val safety = field(activity.layer, "safety") as WorkspaceBrowserSafety
+                val kit = adapter.view()
+                val panel = field(kit, "card") as View
                 val anchor = workspace.options()
+                // Visibility can precede the traversal requested by the height and size changes.
+                if (workspace.height != shortHeight || listOf(workspace, kit, panel, anchor).any {
+                        !it.isLaidOut || it.isLayoutRequested
+                    } || !visible(activity, controller) || !safety.ready() || fixture.ownsSession(gateway.permit.session()) ||
+                    B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getWatchAttached") != false) {
+                    return@awaitValue null
+                }
+                val viewport = screenBounds(kit)
+                val card = screenBounds(panel)
                 val bounds = screenBounds(anchor)
                 val space = (48 * density).roundToInt() + (4 * density).roundToInt()
                 check(card.top - viewport.top < space && viewport.bottom - card.bottom < space) {
@@ -287,13 +296,24 @@ internal object MiniWatchCompanionInstrumentation {
                     bounds.height() >= (48 * density).roundToInt() && viewport.contains(bounds)) {
                     "Options has no usable touch target in the short Floating Large viewport"
                 }
+                safety.documentEpoch()
             }
             val before = ui(instrumentation) { audits.size }
             tapOwnerOptions(instrumentation, activity, controller, R.string.mini_host_start_watch)
-            await(instrumentation, "The short-window Options Watch tap never started its authorized session") {
-                fixture.ownsSession(gateway.permit.session()) && live.get() !== previous
-            }
-            val read = ui(instrumentation) { B39.readWatch(checkNotNull(live.get())) }.get(5, TimeUnit.SECONDS).getJSONArray("items")
+            var started: WatchSession? = null
+            var owner: WatchWindow? = null
+            // Start can attach a Watch session before its content port connects. Bind the first
+            // session and lease, then issue the single read on the same UI turn as readiness.
+            val read = awaitValue(instrumentation, "The short-window Options Watch tap did not yield a readable session") {
+                val current = live.get() ?: return@awaitValue null
+                if (started == null && current !== previous) started = current
+                if (started == null) return@awaitValue null
+                check(current === started) { "The short-window Watch session was replaced before its read" }
+                if (owner == null && gateway.recipient != null && fixture.ownsSession(gateway.permit.session())) {
+                    owner = WatchWindow(activity, adapter, fixture, gateway, document)
+                }
+                if (owner?.ownerReady() == true && current.hasDocument) B39.readWatch(current) else null
+            }.get(5, TimeUnit.SECONDS).getJSONArray("items")
             val names = (0 until read.length()).map { read.getJSONObject(it).optString("name") }
             check(names.containsAll(listOf("Fixture heading", "Fixture link")))
             ui(instrumentation) { check(audits.size > before && audits.last() == 2) }
@@ -403,29 +423,35 @@ internal object MiniWatchCompanionInstrumentation {
                            adapter: MiniBrowserKit, gateway: FixtureGateway, window: WatchWindow) {
         var state = ""
         val target = AtomicReference<Intent>()
-        val chooser = object : Instrumentation.ActivityMonitor() {
+        // A synthetic ActivityResult pauses and resumes the host even for startActivity.
+        // Observe the real chooser first, then block its launch without delivering a result.
+        val observer = object : Instrumentation.ActivityMonitor() {
             override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
                 if (intent.action != Intent.ACTION_CHOOSER) return null
                 @Suppress("DEPRECATION")
                 target.set(intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
-                return Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null)
+                return null
             }
         }
-        instrumentation.addMonitor(chooser)
+        val blocker = Instrumentation.ActivityMonitor(IntentFilter(Intent.ACTION_CHOOSER), null, true)
+        instrumentation.addMonitor(observer)
         try {
+            instrumentation.addMonitor(blocker)
             val (button, hit) = shareTarget(instrumentation, adapter.view(),
                 activity.getString(R.string.mini_watch_open_claude), window, "open")
             tapShare(instrumentation, button, hit)
-            awaitValue(instrumentation, "The Watch attach button did not reach the chooser", { state }) {
-                state = "${window.state("chooser")} chooser=${target.get() != null}"
+            val opened = awaitValue(instrumentation, "The Watch attach button did not reach the chooser", { state }) {
+                state = "${window.state("chooser")} chooser=${target.get() != null} blocked=${blocker.hits}"
                 target.get()?.takeIf { window.ownerReady() }
             }
-            check(target.get().action == Intent.ACTION_VIEW &&
-                target.get().dataString == gateway.attach.claudeLink().toASCIIString()) {
+            check(blocker.hits == 1) { "Expected exactly one blocked Watch chooser, got ${blocker.hits}" }
+            check(opened.action == Intent.ACTION_VIEW &&
+                opened.dataString == gateway.attach.claudeLink().toASCIIString()) {
                 "The Watch button did not pass the current attach instruction to Claude"
             }
         } finally {
-            instrumentation.removeMonitor(chooser)
+            instrumentation.removeMonitor(blocker)
+            instrumentation.removeMonitor(observer)
         }
     }
 
