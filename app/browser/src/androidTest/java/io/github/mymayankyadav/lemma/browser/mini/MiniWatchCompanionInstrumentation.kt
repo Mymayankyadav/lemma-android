@@ -11,6 +11,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import io.github.mymayankyadav.lemma.browser.R
@@ -57,6 +58,10 @@ internal object MiniWatchCompanionInstrumentation {
             adapter: MiniBrowserKit, controller: Any) {
         val fixtureDocument = activity.assets.open("a24-fixture/bf4-watch.html").use { it.readBytes() }
         Loopback(fixtureDocument).use { loopback ->
+            // Keep clipboard setup and cleanup outside the live Watch lease.
+            val clipboard = activity.getSystemService(ClipboardManager::class.java)
+            val previousClip = ui(instrumentation) { clipboard.primaryClip }
+            var copying = false
             val runtime = ui(instrumentation) { InstalledDriveRuntime.personalRuntime(activity) }
             val installed = gecko(instrumentation) { runtime.webExtensionController.list() }
             installed.firstOrNull { it.id == "watch-view@lemma.invalid" }?.let { existing ->
@@ -104,8 +109,10 @@ internal object MiniWatchCompanionInstrumentation {
                 await(instrumentation, "Stop Watch did not have a full touch target alongside the attach code") {
                     adapter.view().hasWatchTouchTarget(activity.getString(R.string.mini_watch_stop_button))
                 }
-                assertCopyAndOpen(instrumentation, activity, adapter, gateway)
-                assertNotificationAndApproval(instrumentation, activity, adapter, gateway, fixture)
+                val window = ui(instrumentation) { WatchWindow(activity, adapter, fixture, gateway) }
+                copying = true
+                assertCopyAndOpen(instrumentation, activity, adapter, gateway, clipboard, window)
+                assertNotificationAndApproval(instrumentation, activity, adapter, gateway, fixture, window)
                 fun read() = gateway.submit(Kind.SNAPSHOT).get(3, TimeUnit.SECONDS)
                 expectRefusalSoon(::read, "approval without explicit Resume")
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_resume))
@@ -159,11 +166,24 @@ internal object MiniWatchCompanionInstrumentation {
                 }
                 assertShortFloatOptionsStart(instrumentation, activity, adapter, controller, fixture, gateway, live, audits)
             } finally {
-                ui(instrumentation) {
-                    fixture.close()
-                    adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }.set(adapter, savedWatch)
+                try {
+                    ui(instrumentation) {
+                        try {
+                            fixture.close()
+                        } finally {
+                            adapter.javaClass.getDeclaredField("watch").apply { isAccessible = true }.set(adapter, savedWatch)
+                        }
+                    }
+                } finally {
+                    try {
+                        if (copying) ui(instrumentation) {
+                            if (previousClip != null) clipboard.setPrimaryClip(previousClip)
+                            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) clipboard.clearPrimaryClip()
+                        }
+                    } finally {
+                        gecko(instrumentation) { runtime.webExtensionController.uninstall(extension) }
+                    }
                 }
-                gecko(instrumentation) { runtime.webExtensionController.uninstall(extension) }
             }
         }
     }
@@ -261,48 +281,78 @@ internal object MiniWatchCompanionInstrumentation {
         }
     }
 
+    // The notice route can outlive the active lease. Observe both without resuming Watch.
+    private class WatchWindow(private val activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                              private val adapter: MiniBrowserKit, private val fixture: MiniWatchConnection,
+                              private val gateway: FixtureGateway) {
+        private val safety = field(activity.layer, "safety") as WorkspaceBrowserSafety
+        private val document = safety.documentEpoch()
+        private val lease = checkNotNull(gateway.recipient)
+        private fun sameDocument() = safety.documentEpoch() == document
+        private fun attached() = field(fixture, "attachment") === gateway.attach
+        private fun paused() = field(fixture, "serverPaused") == true
+        fun live() = sameDocument() && safety.ready() && activity.resumed && !activity.isFinishing &&
+            !activity.isDestroyed && gateway.recipient === lease && fixture.ownsSession(gateway.permit.session()) &&
+            !paused() && attached() && Instant.now().isBefore(gateway.attach.expires())
+        fun ownerReady() = live() && activity.hasWindowFocus() && adapter.watchPageVisible()
+
+        fun state() = "sameDocument=${sameDocument()} ready=${safety.ready()} resumed=${activity.resumed} " +
+            "ownerFocus=${activity.hasWindowFocus()} page=${adapter.watchPageVisible()} lease=${gateway.recipient === lease} " +
+            "paused=${paused()} attached=${attached()} route=${fixture.ownsSession(gateway.permit.session())}"
+    }
+
+    // A synchronous platform clipboard read must not occupy the main thread while the
+    // workspace is answering safety checks. Reject even a matching reply past the deadline.
+    private fun copied(clipboard: ClipboardManager, expected: String): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val matches = clipboard.primaryClip?.getItemAt(0)?.text == expected
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            if (matches) return true
+            SystemClock.sleep(minOf(50L, remaining))
+        }
+        return false
+    }
+
     private fun assertCopyAndOpen(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                  adapter: MiniBrowserKit, gateway: FixtureGateway) {
-        val clipboard = activity.getSystemService(ClipboardManager::class.java)
-        val previous = ui(instrumentation) { clipboard.primaryClip }
+                                  adapter: MiniBrowserKit, gateway: FixtureGateway, clipboard: ClipboardManager,
+                                  window: WatchWindow) {
+        var state = ""
+        tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_copy), window)
+        check(copied(clipboard, gateway.attach.line())) { "Copy lost its attachment when the down event paused Watch" }
+        awaitValue(instrumentation, "Resume lost its full touch target after Copy", { state }) {
+            val label = activity.getString(R.string.mini_watch_resume)
+            val full = adapter.view().hasWatchTouchTarget(label)
+            val shown = adapter.view().findButtons(label).any { it.isShown }
+            state = "${window.state()} resumeShown=$shown full=$full"
+            Unit.takeIf { full && window.ownerReady() }
+        }
+        val target = AtomicReference<Intent>()
+        val chooser = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action != Intent.ACTION_CHOOSER) return null
+                @Suppress("DEPRECATION")
+                target.set(intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
+                return Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null)
+            }
+        }
+        instrumentation.addMonitor(chooser)
         try {
-            tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_copy))
-            await(instrumentation, "Copy lost its attachment when the down event paused Watch") {
-                clipboard.primaryClip?.getItemAt(0)?.text == gateway.attach.line()
-            }
-            await(instrumentation, "Resuming Watch lost its full touch target while the attach code was still visible") {
-                adapter.view().hasWatchTouchTarget(activity.getString(R.string.mini_watch_resume))
-            }
-            val target = AtomicReference<Intent>()
-            val chooser = object : Instrumentation.ActivityMonitor() {
-                override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
-                    if (intent.action != Intent.ACTION_CHOOSER) return null
-                    @Suppress("DEPRECATION")
-                    target.set(intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
-                    return Instrumentation.ActivityResult(android.app.Activity.RESULT_CANCELED, null)
-                }
-            }
-            instrumentation.addMonitor(chooser)
-            try {
-                tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_open_claude))
-                await(instrumentation, "The Watch attach button did not reach the chooser") { target.get() != null }
-                check(target.get().action == Intent.ACTION_VIEW &&
-                    target.get().dataString == gateway.attach.claudeLink().toASCIIString()) {
-                    "The Watch button did not pass the current attach instruction to Claude"
-                }
-            } finally {
-                instrumentation.removeMonitor(chooser)
+            tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_open_claude), window)
+            await(instrumentation, "The Watch attach button did not reach the chooser") { target.get() != null }
+            check(target.get().action == Intent.ACTION_VIEW &&
+                target.get().dataString == gateway.attach.claudeLink().toASCIIString()) {
+                "The Watch button did not pass the current attach instruction to Claude"
             }
         } finally {
-            ui(instrumentation) {
-                if (previous != null) clipboard.setPrimaryClip(previous)
-                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) clipboard.clearPrimaryClip()
-            }
+            instrumentation.removeMonitor(chooser)
         }
     }
 
     private fun assertNotificationAndApproval(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                              adapter: MiniBrowserKit, gateway: FixtureGateway, fixture: MiniWatchConnection) {
+                                              adapter: MiniBrowserKit, gateway: FixtureGateway, fixture: MiniWatchConnection,
+                                              window: WatchWindow) {
         fun route(id: UUID) = MiniWatchNotice.intent(activity, activity.javaClass, id).apply {
             if (Build.VERSION.SDK_INT >= 29) setIdentifier(null)
         }
@@ -312,7 +362,7 @@ internal object MiniWatchCompanionInstrumentation {
         val genericWake = Intent(activity, activity.javaClass).setAction(Intent.ACTION_MAIN)
         check(firstRoute.filterEquals(route(first)))
         check(!firstRoute.filterEquals(secondRoute) && !firstRoute.filterEquals(genericWake) && !secondRoute.filterEquals(genericWake))
-        fun deliver(request: AccessRequest) = ui(instrumentation) {
+        fun deliver(request: AccessRequest) {
             val notification = MiniWatchNotice.intent(activity, activity.javaClass, request.id())
             check(notification.data == null && notification.extras?.size() == 1)
             val id = checkNotNull(MiniWatchNotice.takeRequest(notification))
@@ -322,19 +372,36 @@ internal object MiniWatchCompanionInstrumentation {
         val unrelated = gateway.pending(session = UUID.randomUUID())
         val stale = gateway.pending(current = false)
         for (rejected in listOf(unrelated, stale)) {
-            deliver(rejected)
+            ui(instrumentation) { deliver(rejected) }
             instrumentation.waitForIdleSync()
-            ui(instrumentation) { check(field(fixture, "review") == null && gateway.approvals == 0) }
+            ui(instrumentation) {
+                check(gateway.lastRead == rejected.id() && field(checkNotNull(field(fixture, "delivery")), "pending") == null)
+                check(field(fixture, "review") == null && gateway.approvals == 0)
+            }
         }
         val matching = gateway.pending()
-        deliver(matching)
-        val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog") {
-            (field(fixture, "review") as? AlertDialog)?.getButton(AlertDialog.BUTTON_POSITIVE)?.takeIf { it.hasWindowFocus() }
+        var delivered = false
+        var state = ""
+        val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog", { state }) {
+            // Route once from the focused page. The secure review window then owns focus.
+            if (!delivered && window.ownerReady()) {
+                delivered = true
+                deliver(matching)
+            }
+            val dialog = field(fixture, "review") as? AlertDialog
+            val reviewed = field(fixture, "reviewed") as? PendingRequest
+            val current = reviewed != null && reviewed.access == matching && reviewed.current()
+            val button = dialog?.getButton(AlertDialog.BUTTON_POSITIVE)
+            val secure = dialog?.window?.attributes?.flags?.let { it and WindowManager.LayoutParams.FLAG_SECURE != 0 } == true
+            state = "${window.state()} delivered=$delivered current=$current dialog=${dialog?.isShowing == true} " +
+                "secure=$secure focus=${button?.hasWindowFocus() == true}"
+            button?.takeIf { delivered && current && window.live() && fixture.visibleAndUnlocked() && secure &&
+                dialog?.isShowing == true && it.hasWindowFocus() && it.isShown && it.isEnabled && it.width > 0 && it.height > 0 }
         }
         ui(instrumentation) { check(gateway.approvals == 0) }
         tap(instrumentation, allow)
         await(instrumentation, "The owner's Allow tap did not approve the matching Core request") {
-            gateway.approvals == 1 && activity.hasWindowFocus()
+            gateway.approvals == 1 && activity.hasWindowFocus() && window.ownerReady()
         }
         check(gateway.submit(Kind.ATTACH, JSONObject().put("attach_ref", gateway.attach.reference())).get(3, TimeUnit.SECONDS).status() == "done")
         ui(instrumentation) {
@@ -370,7 +437,8 @@ internal object MiniWatchCompanionInstrumentation {
         val permit = CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null, 1, Instant.now().plusSeconds(720))
         val attach = Attach(UUID.randomUUID().toString(), UUID.randomUUID().toString(), Instant.now().plusSeconds(260))
         private val pending = mutableMapOf<UUID, PendingRequest>()
-        @Volatile private var recipient: CommandGateway.Recipient? = null
+        @Volatile var recipient: CommandGateway.Recipient? = null
+            private set
         @Volatile var approvals = 0
             private set
         var stops = 0
@@ -387,7 +455,12 @@ internal object MiniWatchCompanionInstrumentation {
         }
 
         override fun hasStartPage() = true
-        override fun pendingRequest(id: UUID) = CompletableFuture.completedFuture(pending[id])
+        var lastRead: UUID? = null
+            private set
+        override fun pendingRequest(id: UUID): CompletableFuture<PendingRequest?> {
+            lastRead = id
+            return CompletableFuture.completedFuture(pending[id])
+        }
         override fun start(setup: Setup) = window()
         override fun resume(paused: Started) = window()
         private fun window(): CompletableFuture<Started> {
@@ -502,11 +575,17 @@ internal object MiniWatchCompanionInstrumentation {
     private fun visible(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any) =
         activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true
 
-    private fun tapButton(instrumentation: Instrumentation, root: View, label: String) {
-        val button = awaitValue(instrumentation, "The Companion button $label was absent") {
+    private fun tapButton(instrumentation: Instrumentation, root: View, label: String, window: WatchWindow? = null) {
+        var state = ""
+        val button = awaitValue(instrumentation, "The Companion button $label was absent", { state }) {
+            if (window != null) {
+                state = window.state()
+                if (!window.ownerReady()) return@awaitValue null
+            }
             root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
         }
-        tap(instrumentation, button)
+        // Copy and Open have their own observable results. Do not wait for unrelated UI work.
+        tap(instrumentation, button, waitForIdle = window == null)
     }
 
     private fun View.hasWatchTouchTarget(label: String): Boolean {
@@ -549,7 +628,7 @@ internal object MiniWatchCompanionInstrumentation {
         else -> emptyList()
     }
 
-    private fun tap(instrumentation: Instrumentation, view: View) {
+    private fun tap(instrumentation: Instrumentation, view: View, waitForIdle: Boolean = true) {
         val rect = ui(instrumentation) {
             Rect().also { area ->
                 check(view.getLocalVisibleRect(area) && !area.isEmpty)
@@ -558,7 +637,7 @@ internal object MiniWatchCompanionInstrumentation {
                 area.offset(position[0], position[1])
             }
         }
-        tap(instrumentation, rect)
+        tap(instrumentation, rect, waitForIdle)
     }
 
     private fun screenBounds(view: View): Rect {
