@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
+import android.app.Application
 import android.app.Instrumentation
 import android.content.ClipData
 import android.content.ContentUris
@@ -24,8 +25,13 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import org.lemma.browser.shell.PrivateCompanionEvent
+import org.lemma.browser.shell.PrivateCompanionService
+import org.lemma.browser.shell.PrivateCompanionTab
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.R as KitR
+import org.lemma.browser.shell.companion.PrivateCompanionLiveSession
+import org.lemma.browser.shell.companion.PrivateCompanionRelay
 import org.lemma.browser.shell.features.DownloadController
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
@@ -36,6 +42,7 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /** The browser fixture runs on narrow phones and tablets, once in each system theme. */
@@ -259,6 +266,42 @@ object A37ProfilesInstrumentation {
             return checkNotNull(id)
         }
 
+        /** A37 checks the registered-host layout. Only the self-targeting test APK owns this
+         * process. Keep real foreground admission and only count session lifetimes and sends. */
+        @android.annotation.TargetApi(29)
+        private fun withPrivateProfileHost(observe: () -> Unit) {
+            val context = test.targetContext
+            check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            check(context.packageName == "io.github.mymayankyadav.lemma.browser.test" &&
+                Application.getProcessName() == context.packageName)
+            val opened = AtomicInteger()
+            val closed = AtomicInteger()
+            val sends = AtomicInteger()
+            val host = object : PrivateCompanionRelay {
+                override fun open(tab: PrivateCompanionTab, receive: (String) -> Unit): PrivateCompanionLiveSession {
+                    opened.incrementAndGet()
+                    return object : PrivateCompanionLiveSession {
+                        override val canStartTask = false
+                        override fun canReadPage(origin: String) = false
+                        override fun send(event: PrivateCompanionEvent): Boolean {
+                            sends.incrementAndGet()
+                            return false
+                        }
+                        override fun close() { closed.incrementAndGet() }
+                    }
+                }
+            }
+            try {
+                PrivateCompanionService.installRelay(context, host, askOffForSite = { true }).use {
+                    observe()
+                }
+            } finally {
+                check(sends.get() == 0) { "Profile layout attempted a Private Companion send" }
+                check(closed.get() == opened.get()) { "Profile layout kept a Private Companion session" }
+            }
+            check(opened.get() > 0) { "No visible Private tab reached the profile host" }
+        }
+
         @android.annotation.TargetApi(29)
         fun profiles(url: String, outside: Intent) {
             val initial = selectedPersonalId(url + "?read")
@@ -278,14 +321,16 @@ object A37ProfilesInstrumentation {
             visible("Field notebook")
             visible(PERSONAL)
             test.runOnMainSync { checkNotNull(BrowserActivity.personalShell()).openTabSwitcher() }
-            test.runOnMainSync { check(activity.findViewById<View>(KitR.id.tab_switcher_add).performClick()) }
-            visible(PRIVATE)
-            byId(KitR.id.new_tab_search, "blank Private tab from Personal plus")
-            navigate(url + "?read")
-            visible(PRIVATE)
-            visible("A37 signed out")
-            besideStar(PRIVATE)
-            picture("a37-switch-private")
+            withPrivateProfileHost {
+                test.runOnMainSync { check(activity.findViewById<View>(KitR.id.tab_switcher_add).performClick()) }
+                visible(PRIVATE)
+                byId(KitR.id.new_tab_search, "blank Private tab from Personal plus")
+                navigate(url + "?read")
+                visible(PRIVATE)
+                visible("A37 signed out")
+                besideStar(PRIVATE)
+                picture("a37-switch-private")
+            }
             done("plus")
             press("Read my notebook", long = true)
             visible("Open in new tab, Private")
@@ -330,10 +375,12 @@ object A37ProfilesInstrumentation {
             press("Stay")
             find("preserved Personal edit") { it.isEditable && it.text?.toString() == "Keep my Personal note" }
             press(PERSONAL)
-            press("Switch to Private")
-            visible(PRIVATE)
-            byId(KitR.id.new_tab_search, "blank Private replacement")
-            besideStar(PRIVATE)
+            withPrivateProfileHost {
+                press("Switch to Private")
+                visible(PRIVATE)
+                byId(KitR.id.new_tab_search, "blank Private replacement")
+                besideStar(PRIVATE)
+            }
             press(PRIVATE)
             val fresh = blankPersonalId("fresh Personal after replacement")
             check(fresh !in setOf(initial, seeded, transferred, replacement))
