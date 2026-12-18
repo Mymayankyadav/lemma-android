@@ -211,15 +211,27 @@ object MiniKitInstrumentation {
         }
         val overlayId = activity.resources.getIdentifier("omnibox_overlay", "id", activity.packageName)
         val inputId = activity.resources.getIdentifier("browser_address", "id", activity.packageName)
-        ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
-        await(instrumentation, "The mini page did not become visible before opening the shared omnibox") {
-            val state = checkNotNull(B39.call(controller, "getSnapshot"))
-            true.takeIf { B39.call(state, "getPageVisible") == true }
+        val card = ui(instrumentation) {
+            check(adapter.show(Mode.FLOAT, null))
+            CardReadiness(activity, adapter.view())
         }
-        ui(instrumentation) { check((declared(adapter.view(), "address") as View).performClick()) }
-        await(instrumentation, "The B28 overlay did not open inside the mini card") {
-            val overlay = adapter.view().findViewById<View>(overlayId)?.takeIf { it.isShown && it.width > 0 } ?: return@await null
-            val input = overlay.findViewById<EditText>(inputId) ?: return@await null
+        val document = await(instrumentation, "The mini page did not become visible before opening the shared omnibox",
+            { card.detail }) {
+            val state = checkNotNull(B39.call(controller, "getSnapshot"))
+            val address = declared(adapter.view(), "address") as View
+            val target = card.sample(address, B39.call(state, "getPageVisible") == true && adapter.watchPageVisible())
+                ?: return@await null
+            // Click in the same main-thread turn that checked the live, interactive card.
+            check(address.performClick())
+            target.document
+        }
+        var detail = ""
+        await(instrumentation, "The B28 overlay did not open inside the mini card", { detail }) {
+            val overlay = adapter.view().findViewById<View>(overlayId)
+            val input = overlay?.findViewById<EditText>(inputId)
+            detail = "present=${overlay != null} shown=${overlay?.isShown == true} measured=${(overlay?.width ?: 0) > 0} " +
+                "editor=${input != null} sameDocument=${card.safety.documentEpoch() == document}"
+            if (overlay == null || !overlay.isShown || overlay.width <= 0 || input == null) return@await null
             check(overlay.width <= adapter.view().width)
             true.takeIf { input.selectionStart == 0 && input.selectionEnd == input.length() }
         }
@@ -430,12 +442,36 @@ object MiniKitInstrumentation {
         override fun close() = binding.close()
     }
 
-    private data class MenuTarget(val button: View, val hit: Rect, val window: Rect, val document: Long)
+    private data class CardTarget(val button: View, val hit: Rect, val window: Rect, val document: Long)
+
+    /** A visible card can be from the last draw before the workspace disconnected. Require the
+     * same eligible button and document across a new reply from the real workspace observer. */
+    private class CardReadiness(private val activity: MiniBrowserHostInstrumentation.FixtureActivity, private val kit: View) {
+        val safety = declared(activity.layer, "safety") as WorkspaceBrowserSafety
+        private val start = SystemClock.elapsedRealtime()
+        private var previous: CardTarget? = null
+        private var lastReply = start
+        var detail = ""
+            private set
+
+        fun sample(button: View, eligible: Boolean): CardTarget? {
+            val reply = declared(safety, "lastReply") as Long
+            val ready = safety.ready() && reply > start
+            val target = if (eligible && ready && activity.hasWindowFocus())
+                cardTarget(activity, kit, button, safety.documentEpoch()) else null
+            val settled = target != null && target == previous && reply > lastReply
+            previous = target
+            lastReply = reply
+            detail = "ownerFocus=${activity.hasWindowFocus()} shown=${button.isShown} ready=$ready " +
+                "hit=${target != null} settled=$settled"
+            return target?.takeIf { settled }
+        }
+    }
 
     /** The editor and workspace sheet can change the floating card's screen position.
      * A child's visible rectangle does not account for its siblings or an ongoing resize. */
-    private fun menuTarget(activity: MiniBrowserHostInstrumentation.FixtureActivity, kit: View,
-                           button: View, document: Long): MenuTarget? {
+    private fun cardTarget(activity: MiniBrowserHostInstrumentation.FixtureActivity, kit: View,
+                           button: View, document: Long): CardTarget? {
         if (button.rootView !== activity.window.decorView || !button.hasWindowFocus() ||
             !button.isShown || !button.isEnabled || !button.isClickable || !button.hasOnClickListeners() ||
             !button.isLaidOut || generateSequence(button) { it.parent as? View }.any { it.isLayoutRequested }) return null
@@ -459,16 +495,14 @@ object MiniKitInstrumentation {
         (kit.parent as View).getLocationOnScreen(screen)
         val capture = declared(workspace, "protectedCapture") as Rect
         if (capture.contains(hit.centerX() - screen[0], hit.centerY() - screen[1])) return null
-        return MenuTarget(button, hit, window, document)
+        return CardTarget(button, hit, window, document)
     }
 
     private fun openDrivePrompt(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
         handoff: MiniDriveHandoff, tab: String, guardedPage: String): AlertDialog {
         var state = ""
-        val safety = ui(instrumentation) { declared(activity.layer, "safety") as WorkspaceBrowserSafety }
-        val start = SystemClock.elapsedRealtime()
-        var previous: MenuTarget? = null
+        val card = ui(instrumentation) { CardReadiness(activity, adapter.view()) }
         val target = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
             // The Kit decides which rows to create at open time. A visible Gecko surface alone
             // does not establish that the selected Personal tab has its HTTPS address yet.
@@ -479,22 +513,17 @@ object MiniKitInstrumentation {
             val network = MiniDriveAddress.forGuardedEntry(address) == guardedPage
             val eligible = fragment && network
             val menu = declared(adapter.view(), "menu") as View
-            val ready = safety.ready() && (declared(safety, "lastReply") as Long) > start
-            val sample = if (selected && eligible && ready && activity.hasWindowFocus() &&
+            val sample = card.sample(menu, selected && eligible &&
                 B39.call(page, "getPageVisible") == true && adapter.watchPageVisible())
-                menuTarget(activity, adapter.view(), menu, safety.documentEpoch()) else null
-            val settled = sample != null && sample == previous
-            previous = sample
-            state = "selected=$selected eligible=$eligible fragment=$fragment network=$network " +
-                "ownerFocus=${activity.hasWindowFocus()} shown=${menu.isShown} ready=$ready hit=${sample != null} settled=$settled"
-            sample?.takeIf { settled }
+            state = "selected=$selected eligible=$eligible fragment=$fragment network=$network ${card.detail}"
+            sample
         }
         tapDrivePoint(instrumentation, floatArrayOf(target.hit.exactCenterX(), target.hit.exactCenterY()))
         val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
         check(label != 0)
         state = ""
         var sawMenu = false
-        val item = await(instrumentation, "The shipped Let Claude drive menu item did not appear", { state }) {
+        val point = await(instrumentation, "The shipped Let Claude drive menu item did not appear", { state }) {
             // Follow the Kit's live look. Only the menu owned by this mini can supply the row.
             val menus = checkNotNull(declared(adapter.view(), "menus"))
             val v12 = MiniLook.enabled(activity)
@@ -508,15 +537,20 @@ object MiniKitInstrumentation {
             sawMenu = sawMenu || root != null
             state = "v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
                 "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()} " +
-                "sawMenu=$sawMenu sameDocument=${safety.documentEpoch() == target.document}"
-            row?.takeIf { it.hasWindowFocus() && it.isShown && it.isEnabled && it.isClickable &&
-                it.width > 0 && it.height > 0 }
+                "sawMenu=$sawMenu sameDocument=${card.safety.documentEpoch() == target.document}"
+            if (card.safety.documentEpoch() != target.document || !card.safety.ready() ||
+                row == null || !row.hasWindowFocus() || !row.isShown || !row.isEnabled || !row.isClickable ||
+                row.width <= 0 || row.height <= 0) return@await null
+            // Request an immediate scroll and measure the same focused menu in this UI turn.
+            row.requestRectangleOnScreen(Rect(0, 0, row.width, row.height), true)
+            drivePoint(row)
         }
-        ui(instrumentation) { item.requestRectangleOnScreen(Rect(0, 0, item.width, item.height), true) }
-        instrumentation.waitForIdleSync()
-        tapDriveView(instrumentation, item)
+        tapDrivePoint(instrumentation, point)
         return await(instrumentation, "The real menu tap was lost before the owner Drive prompt") {
-            (declared(handoff, "prompt") as? AlertDialog)?.takeIf { it.isShowing }
+            val dialog = declared(handoff, "prompt") as? AlertDialog ?: return@await null
+            val confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            dialog.takeIf { it.isShowing && confirm != null && confirm.hasWindowFocus() &&
+                confirm.isShown && confirm.width > 0 && confirm.height > 0 }
         }
     }
 
@@ -536,6 +570,7 @@ object MiniKitInstrumentation {
                 screen[1] + (fractions.getDouble(1) * activity.web.height).toFloat())
         }
         tapDrivePoint(instrumentation, point)
+        instrumentation.waitForIdleSync()
         await(instrumentation, "The real approval button did not receive input after the mini prompt yielded") {
             true.takeIf { activity.web.title == "Approval tapped" }
         }
@@ -557,18 +592,22 @@ object MiniKitInstrumentation {
     }
 
     private fun tapDriveView(instrumentation: Instrumentation, view: View) {
-        val point = ui(instrumentation) {
-            check(view.isShown && view.width > 0 && view.height > 0)
-            val bounds = Rect()
-            check(view.getGlobalVisibleRect(bounds) && !bounds.isEmpty)
-            // A scrolled row can be clipped. Inject inside its visible portion in screen coordinates.
-            check(view.getLocalVisibleRect(bounds) && !bounds.isEmpty)
-            val screen = IntArray(2).also(view::getLocationOnScreen)
-            floatArrayOf(screen[0] + bounds.exactCenterX(), screen[1] + bounds.exactCenterY())
-        }
-        tapDrivePoint(instrumentation, point)
+        tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(view) })
+        instrumentation.waitForIdleSync()
     }
 
+    private fun drivePoint(view: View): FloatArray {
+        check(view.isShown && view.width > 0 && view.height > 0)
+        val bounds = Rect()
+        check(view.getGlobalVisibleRect(bounds) && !bounds.isEmpty)
+        // A scrolled row can be clipped. Inject inside its visible portion in screen coordinates.
+        check(view.getLocalVisibleRect(bounds) && !bounds.isEmpty)
+        val screen = IntArray(2).also(view::getLocationOnScreen)
+        return floatArrayOf(screen[0] + bounds.exactCenterX(), screen[1] + bounds.exactCenterY())
+    }
+
+    // sendPointerSync delivers each event. Observe the actual menu or prompt immediately,
+    // without waiting for unrelated Gecko, media and IME work to drain the entire queue.
     private fun tapDrivePoint(instrumentation: Instrumentation, point: FloatArray) {
         val down = SystemClock.uptimeMillis()
         listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
@@ -576,7 +615,6 @@ object MiniKitInstrumentation {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
             try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
         }
-        instrumentation.waitForIdleSync()
     }
 
     private fun declared(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name).let {
