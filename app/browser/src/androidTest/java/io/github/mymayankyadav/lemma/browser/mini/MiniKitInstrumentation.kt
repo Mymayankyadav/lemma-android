@@ -360,11 +360,11 @@ object MiniKitInstrumentation {
                         { authorized.set(false) }))
                 })
             }
-            val obscuredPrompt = withDriveMenuMotion(instrumentation, adapter.view()) {
+            val obscuredPrompt = withMenuMotion(instrumentation, adapter.view()) {
                 openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
             }
             drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
-            val dialog = withDriveMenuMotion(instrumentation, adapter.view()) {
+            val dialog = withMenuMotion(instrumentation, adapter.view()) {
                 openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
             }
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
@@ -467,6 +467,48 @@ object MiniKitInstrumentation {
         }
     }
 
+    /** Read only during existing UI samples. A later recovery must not erase the first observed loss. */
+    internal class WorkspaceHistory(private val activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                                    private val document: Long) {
+        private val safety = declared(activity.layer, "safety") as WorkspaceBrowserSafety
+        private val start = SystemClock.elapsedRealtime()
+        private var previous = start
+        private var maxGap = 0L
+        private var maxAge: Long? = null
+        private var firstDocumentLoss: String? = null
+        private var firstReadyLoss: String? = null
+        private var firstLeaseLoss: String? = null
+        private var firstAttachmentLoss: String? = null
+        private var firstServerPause: String? = null
+
+        fun sample(stage: String, recipient: Boolean? = null, attached: Boolean? = null, serverPaused: Boolean? = null): String {
+            val now = SystemClock.elapsedRealtime()
+            val gap = now - previous
+            previous = now
+            val original = safety.documentEpoch() == document
+            val ready = safety.ready()
+            val reply = declared(safety, "lastReply") as Long
+            val age = if (reply in 1L..now) now - reply else null
+            maxGap = maxOf(maxGap, gap)
+            if (original && age != null) maxAge = maxOf(maxAge ?: 0L, age)
+            val mark = "$stage+${now - start}ms"
+            if (firstReadyLoss == null && !ready) firstReadyLoss = mark
+            if (firstLeaseLoss == null && recipient == false) firstLeaseLoss = mark
+            if (firstAttachmentLoss == null && attached == false) firstAttachmentLoss = mark
+            if (firstServerPause == null && serverPaused == true) firstServerPause = mark
+            if (firstDocumentLoss == null && !original) {
+                val address = declared(safety, "address")
+                firstDocumentLoss = "$mark ready=$ready active=${declared(safety, "active")} " +
+                    "addressMatches=${address != null && address == activity.web.url} loaded=${activity.web.progress == 100} " +
+                    "resumed=${activity.resumed} ownerFocus=${activity.hasWindowFocus()} gapMs=$gap replyAgeMs=${age ?: "absent"}"
+            }
+            val watch = if (recipient == null) "" else " firstLeaseLoss=${firstLeaseLoss ?: "none"}" +
+                " firstAttachmentLoss=${firstAttachmentLoss ?: "none"} firstServerPause=${firstServerPause ?: "none"}"
+            return "maxGapMs=$maxGap maxOriginalAgeMs=${maxAge ?: "absent"} firstDocumentLoss=[${firstDocumentLoss ?: "none"}] " +
+                "firstReadyLoss=${firstReadyLoss ?: "none"}$watch"
+        }
+    }
+
     internal data class CardTarget(val button: View, val hit: Rect, val window: Rect, val document: Long)
 
     /** A visible card can be from the last draw before the workspace disconnected. Require the
@@ -539,7 +581,7 @@ object MiniKitInstrumentation {
 
     // Only this Kit view uses reduced motion while opening the shipped menu and prompt.
     // Settle card placement before measuring the physical tap, and restore even on failure.
-    private fun <T> withDriveMenuMotion(instrumentation: Instrumentation, kit: View, open: () -> T): T {
+    internal fun <T> withMenuMotion(instrumentation: Instrumentation, kit: View, open: () -> T): T {
         val previous = ui(instrumentation) { declared(kit, "reducedMotion") as Boolean }
         try {
             ui(instrumentation) { B39.call(kit, "setReducedMotion", true) }
