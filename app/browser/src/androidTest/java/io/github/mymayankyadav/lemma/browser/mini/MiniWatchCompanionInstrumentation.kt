@@ -18,6 +18,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.PopupMenu
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
@@ -150,7 +151,7 @@ internal object MiniWatchCompanionInstrumentation {
                 tap(instrumentation, title)
                 expectRefusalSoon(::read, "owner input")
                 await(instrumentation, "Watch page did not regain focus after the owner's touch") { visible(activity, controller) }
-                tapOwnerOptions(instrumentation, activity, controller, R.string.mini_host_resume_watch)
+                tapOwnerOptions(instrumentation, activity, adapter, controller, R.string.mini_host_resume_watch)
                 awaitRead(instrumentation, ::read, audits)
                 for ((event, suspend) in listOf<Pair<String, () -> Unit>>(
                     "bubble" to { check(adapter.show(Mode.BUBBLE, null)) },
@@ -343,7 +344,7 @@ internal object MiniWatchCompanionInstrumentation {
                 val panel = field(kit, "card") as View
                 val anchor = workspace.options()
                 // Visibility can precede the traversal requested by the height and size changes.
-                if (workspace.height != shortHeight || listOf(workspace, kit, panel, anchor).any {
+                if (workspace.height != shortHeight || !currentCapture(activity) || listOf(workspace, kit, panel, anchor).any {
                         !it.isLaidOut || it.isLayoutRequested
                     } || !visible(activity, controller) || !safety.ready() || fixture.ownsSession(gateway.permit.session()) ||
                     B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getWatchAttached") != false) {
@@ -363,7 +364,7 @@ internal object MiniWatchCompanionInstrumentation {
                 safety.documentEpoch()
             }
             val before = ui(instrumentation) { audits.size }
-            tapOwnerOptions(instrumentation, activity, controller, R.string.mini_host_start_watch)
+            tapOwnerOptions(instrumentation, activity, adapter, controller, R.string.mini_host_start_watch, document)
             var started: WatchSession? = null
             var owner: WatchWindow? = null
             // Start can attach a Watch session before its content port connects. Bind the first
@@ -792,14 +793,91 @@ internal object MiniWatchCompanionInstrumentation {
         }
     }
 
+    private data class OptionsTarget(val anchor: View, val hit: Rect, val viewport: Rect, val card: Rect,
+                                     val capture: Rect, val window: Rect)
+
+    private fun currentCapture(activity: MiniBrowserHostInstrumentation.FixtureActivity): Boolean {
+        val web = activity.web
+        val capture = field(web.parent, "capture") as? WorkspaceBrowserSafety.Capture ?: return false
+        return MiniOptionsFrame.currentCapture(web.width, web.height, capture.right() - capture.left(),
+            capture.bottom() - capture.top())
+    }
+
     private fun tapOwnerOptions(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                controller: Any, label: Int) {
-        val anchor = awaitValue(instrumentation, "The native Options button was absent") {
-            (activity.web.parent as MiniBrowserWorkspace).options().takeIf { it.isShown && it.width > 0 }
+                                adapter: MiniBrowserKit, controller: Any, label: Int, original: Long? = null) {
+        val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
+        val anchor = ui(instrumentation) { workspace.options() }
+        val kit = ui(instrumentation) { adapter.view() }
+        val panel = ui(instrumentation) { field(kit, "card") as View }
+        val safety = ui(instrumentation) { field(activity.layer, "safety") as WorkspaceBrowserSafety }
+        val document = original ?: ui(instrumentation) { safety.documentEpoch() }
+        val frame = MiniOptionsFrame<OptionsTarget>(document)
+        val reply = ui(instrumentation) { MiniKitInstrumentation.WorkspaceReply<OptionsTarget>(activity, document) }
+        val history = ui(instrumentation) { MiniKitInstrumentation.WorkspaceHistory(activity, document) }
+        val size = (48 * activity.resources.displayMetrics.density).roundToInt()
+        var state = ""
+        fun target(): OptionsTarget? {
+            if (!anchor.isAttachedToWindow || anchor !== workspace.options() || !anchor.isShown || !anchor.isEnabled ||
+                !anchor.isClickable || !anchor.hasOnClickListeners() || !anchor.hasWindowFocus() || !currentCapture(activity) ||
+                listOf(workspace, activity.web, kit, panel, anchor, anchor.parent as View).any {
+                    !it.isLaidOut || it.isLayoutRequested
+                }) return null
+            val hit = screenBounds(anchor)
+            val viewport = screenBounds(kit)
+            val window = Rect().also(anchor::getWindowVisibleDisplayFrame)
+            val local = Rect()
+            if (!anchor.getLocalVisibleRect(local) || local != Rect(0, 0, anchor.width, anchor.height) ||
+                hit.width() < size || hit.height() < size || !viewport.contains(hit) || !window.contains(hit)) return null
+            val capture = Rect(field(workspace, "protectedCapture") as Rect)
+            val overlay = screenBounds(anchor.parent as View)
+            capture.offset(overlay.left, overlay.top)
+            if (Rect.intersects(hit, capture)) return null
+            return OptionsTarget(anchor, hit, viewport, screenBounds(panel), capture, window)
         }
-        tap(instrumentation, anchor)
-        await(instrumentation, "The Options popup did not withdraw B39 page visibility") {
-            !activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == false
+        // Kit posts a second layout after onSizeChanged. The WebView can also deliver new
+        // normalized Capture bounds after that resize. Start observing in the next animation
+        // frame and require the same drawn target across a fresh reply before one physical tap.
+        val draw = ViewTreeObserver.OnDrawListener { frame.onDraw(safety.documentEpoch(), target()) }
+        val arm = Runnable {
+            workspace.viewTreeObserver.addOnDrawListener(draw)
+            workspace.invalidate()
+        }
+        val hit = try {
+            ui(instrumentation) { workspace.postOnAnimation(arm) }
+            awaitValue(instrumentation, "The native Options button was absent", { state }) {
+                val eligible = visible(activity, controller) && adapter.watchPageVisible() && safety.ready() &&
+                    field(activity.layer, "options") == null
+                val current = frame.current(safety.documentEpoch(), if (eligible) target() else null)
+                if (eligible && current == null) workspace.postInvalidateOnAnimation()
+                val settled = reply.observed(current)
+                state = "eligible=$eligible currentCapture=${currentCapture(activity)} drawn=${current != null} " +
+                    "bounds=${screenBounds(anchor)} settled=$settled ${history.sample("options")}"
+                current?.hit?.takeIf { settled }
+            }.also { tap(instrumentation, it, waitForIdle = false) }
+        } finally {
+            ui(instrumentation) {
+                workspace.removeCallbacks(arm)
+                workspace.viewTreeObserver.removeOnDrawListener(draw)
+            }
+        }
+        var firstPopup: PopupMenu? = null
+        var sawFocusLoss = false
+        var sawHidden = false
+        awaitValue(instrumentation, "The Options popup did not withdraw B39 page visibility", { state }) {
+            val popup = field(activity.layer, "options") as? PopupMenu
+            if (firstPopup == null) firstPopup = popup
+            val focused = activity.hasWindowFocus()
+            val page = B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible")
+            sawFocusLoss = sawFocusLoss || !focused
+            sawHidden = sawHidden || page == false
+            val sameDocument = safety.documentEpoch() == document
+            val current = popup != null && popup === firstPopup
+            val enabled = popup?.menu?.findItem(label)?.isEnabled == true
+            state = "tap=$hit bounds=${screenBounds(anchor)} shown=${anchor.isShown} popup=${popup != null} " +
+                "sawPopup=${firstPopup != null} current=$current enabled=$enabled ownerFocus=$focused " +
+                "pageVisible=$page sawFocusLoss=$sawFocusLoss sawHidden=$sawHidden sameDocument=$sameDocument " +
+                "ready=${safety.ready()} ${history.sample("popup")}"
+            Unit.takeIf { current && enabled && sameDocument && safety.ready() && !focused && page == false }
         }
         val text = activity.getString(label)
         val automation = instrumentation.uiAutomation
@@ -810,12 +888,19 @@ internal object MiniWatchCompanionInstrumentation {
             val bounds = Rect()
             node?.getBoundsInScreen(bounds)
             if (!bounds.isEmpty) {
+                ui(instrumentation) {
+                    check(field(activity.layer, "options") === firstPopup && safety.ready() &&
+                        safety.documentEpoch() == document && !activity.hasWindowFocus() &&
+                        B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == false) {
+                        "The original Options popup lost its document or focus before the owner action ($state)"
+                    }
+                }
                 tap(instrumentation, bounds)
                 return
             }
             SystemClock.sleep(50)
         }
-        error("The real native Options popup did not show $text")
+        error("The real native Options popup did not show $text ($state)")
     }
 
     private fun View.findButtons(label: String): List<Button> = when {

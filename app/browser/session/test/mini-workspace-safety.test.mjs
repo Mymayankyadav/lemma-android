@@ -291,3 +291,38 @@ test('workspace replies keep the same channel through 2000 ms, then silence clos
   execFileSync('javac', ['--release', '17', '-d', dir, ...sources]);
   execFileSync('java', ['-ea', '-cp', dir, pkg + '.HeartbeatTest']);
 });
+
+test('Options requires the resized Capture square and the drawn target on the original document', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mini-options-'));
+  try {
+    const source = fileURLToPath(new URL(
+      '../../src/androidTest/java/io/github/mymayankyadav/lemma/browser/mini/MiniOptionsFrame.java', import.meta.url));
+    const probe = join(dir, 'OptionsProbe.java');
+    writeFileSync(probe, `package io.github.mymayankyadav.lemma.browser.mini;
+      public final class OptionsProbe {
+        public static void main(String[] args) {
+          float width = 48f / 411;
+          float oldHeight = 48f / 800;
+          float currentHeight = 48f / 385;
+          assert MiniOptionsFrame.currentCapture(411, 800, width, oldHeight);
+          assert !MiniOptionsFrame.currentCapture(411, 385, width, oldHeight);
+          assert MiniOptionsFrame.currentCapture(411, 385, width, currentHeight);
+          assert !MiniOptionsFrame.currentCapture(411, 385, 0, 0);
+          var frame = new MiniOptionsFrame<Integer>(7);
+          assert frame.current(7, 185) == null;
+          frame.onDraw(7, 185);
+          assert frame.current(7, 156) == null;
+          frame.onDraw(7, 156);
+          assert frame.current(7, 156) == 156;
+          assert frame.current(7, null) == null;
+          assert frame.current(8, 156) == null;
+          frame.onDraw(8, 156);
+          assert frame.current(8, 156) == null && frame.current(7, 156) == null;
+        }
+      }`);
+    execFileSync('javac', ['--release', '17', '-d', dir, source, probe]);
+    execFileSync('java', ['-ea', '-cp', dir, 'io.github.mymayankyadav.lemma.browser.mini.OptionsProbe']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
