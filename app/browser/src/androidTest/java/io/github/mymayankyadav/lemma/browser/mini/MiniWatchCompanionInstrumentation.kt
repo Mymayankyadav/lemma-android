@@ -95,9 +95,9 @@ internal object MiniWatchCompanionInstrumentation {
                 val tab = ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
                 val dock = openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "dockCompanion",
                     "The loopback Watch results did not paint")
-                tapButton(instrumentation, dock, "×")
+                tapButton(instrumentation, dock.view, "×")
                 ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
-                openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "floatCompanion",
+                val floating = openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "floatCompanion",
                     "The floating Watch page did not regain visibility")
                 check(live.get() == null && !fixture.ownsSession(gateway.permit.session())) {
                     "Opening the Companion strip started Watch before the Owner chose Start Watch"
@@ -109,7 +109,7 @@ internal object MiniWatchCompanionInstrumentation {
                 await(instrumentation, "Stop Watch did not have a full touch target alongside the attach code") {
                     adapter.view().hasWatchTouchTarget(activity.getString(R.string.mini_watch_stop_button))
                 }
-                val window = ui(instrumentation) { WatchWindow(activity, adapter, fixture, gateway) }
+                val window = ui(instrumentation) { WatchWindow(activity, adapter, fixture, gateway, floating.document) }
                 copying = true
                 assertCopyAndOpen(instrumentation, activity, adapter, gateway, clipboard, window)
                 assertNotificationAndApproval(instrumentation, activity, adapter, gateway, fixture, window)
@@ -188,12 +188,14 @@ internal object MiniWatchCompanionInstrumentation {
         }
     }
 
+    private class WatchPanel(val view: View, val document: Long)
+
     private fun openWatchOnlyPanel(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                   adapter: MiniBrowserKit, controller: Any, tab: String, slot: String, failure: String): View {
+                                   adapter: MiniBrowserKit, controller: Any, tab: String, slot: String, failure: String): WatchPanel {
         val kit = adapter.view()
         val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit) }
         var state = ""
-        // The title can change while the dock is still resizing after returning from Drive.
+        // The title can change while the dock is still resizing.
         // Use the existing paint/visibility wait for the real Ask button on this same tab.
         val target = awaitValue(instrumentation, failure, { state }) {
             val current = B39.call(controller, "getSelectedTab")
@@ -224,7 +226,7 @@ internal object MiniWatchCompanionInstrumentation {
             check(controls.map { (it as? Button)?.text?.toString() } == listOf(activity.getString(R.string.mini_watch_start), "×")) {
                 "The Companion offered controls beyond Watch and Close without a transport"
             }
-            panel
+            WatchPanel(panel, target.document)
         }
     }
 
@@ -284,9 +286,10 @@ internal object MiniWatchCompanionInstrumentation {
     // The notice route can outlive the active lease. Observe both without resuming Watch.
     private class WatchWindow(private val activity: MiniBrowserHostInstrumentation.FixtureActivity,
                               private val adapter: MiniBrowserKit, private val fixture: MiniWatchConnection,
-                              private val gateway: FixtureGateway) {
+                              private val gateway: FixtureGateway, private val document: Long) {
         private val safety = field(activity.layer, "safety") as WorkspaceBrowserSafety
-        private val document = safety.documentEpoch()
+        private val card = MiniKitInstrumentation.CardReadiness(activity, adapter.view())
+        private val notice = MiniKitInstrumentation.WorkspaceReply<AccessRequest>(activity, document)
         private val lease = checkNotNull(gateway.recipient)
         private fun sameDocument() = safety.documentEpoch() == document
         private fun attached() = field(fixture, "attachment") === gateway.attach
@@ -295,6 +298,11 @@ internal object MiniWatchCompanionInstrumentation {
             !activity.isDestroyed && gateway.recipient === lease && fixture.ownsSession(gateway.permit.session()) &&
             !paused() && attached() && Instant.now().isBefore(gateway.attach.expires())
         fun ownerReady() = live() && activity.hasWindowFocus() && adapter.watchPageVisible()
+        fun noticeReady(request: AccessRequest) = notice.observed(request.takeIf { ownerReady() })
+        // An absent button also resets the stability sample.
+        fun shareTarget(button: Button?) =
+            card.sample(button ?: adapter.view(), button != null && ownerReady(), forTap = true)
+                ?.takeIf { it.document == document }?.hit
 
         fun state() = "sameDocument=${sameDocument()} ready=${safety.ready()} resumed=${activity.resumed} " +
             "ownerFocus=${activity.hasWindowFocus()} page=${adapter.watchPageVisible()} lease=${gateway.recipient === lease} " +
@@ -340,7 +348,10 @@ internal object MiniWatchCompanionInstrumentation {
         instrumentation.addMonitor(chooser)
         try {
             tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_open_claude), window)
-            await(instrumentation, "The Watch attach button did not reach the chooser") { target.get() != null }
+            awaitValue(instrumentation, "The Watch attach button did not reach the chooser", { state }) {
+                state = "${window.state()} chooser=${target.get() != null}"
+                target.get()?.takeIf { window.ownerReady() }
+            }
             check(target.get().action == Intent.ACTION_VIEW &&
                 target.get().dataString == gateway.attach.claudeLink().toASCIIString()) {
                 "The Watch button did not pass the current attach instruction to Claude"
@@ -384,7 +395,7 @@ internal object MiniWatchCompanionInstrumentation {
         var state = ""
         val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog", { state }) {
             // Route once from the focused page. The secure review window then owns focus.
-            if (!delivered && window.ownerReady()) {
+            if (!delivered && window.noticeReady(matching)) {
                 delivered = true
                 deliver(matching)
             }
@@ -577,15 +588,17 @@ internal object MiniWatchCompanionInstrumentation {
 
     private fun tapButton(instrumentation: Instrumentation, root: View, label: String, window: WatchWindow? = null) {
         var state = ""
+        var hit: Rect? = null
         val button = awaitValue(instrumentation, "The Companion button $label was absent", { state }) {
-            if (window != null) {
-                state = window.state()
-                if (!window.ownerReady()) return@awaitValue null
-            }
-            root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
+            val current = root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
+            if (window == null) return@awaitValue current
+            hit = window.shareTarget(current)
+            state = "${window.state()} button=${current != null} settled=${hit != null}"
+            current?.takeIf { hit != null }
         }
-        // Copy and Open have their own observable results. Do not wait for unrelated UI work.
-        tap(instrumentation, button, waitForIdle = window == null)
+        // Copy and Open use the same measured visible position that passed the workspace check.
+        if (window == null) tap(instrumentation, button)
+        else tap(instrumentation, checkNotNull(hit), waitForIdle = false)
     }
 
     private fun View.hasWatchTouchTarget(label: String): Boolean {
