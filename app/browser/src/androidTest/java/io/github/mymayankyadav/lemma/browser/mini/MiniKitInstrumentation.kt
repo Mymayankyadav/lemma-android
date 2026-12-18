@@ -15,6 +15,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.PopupWindow
@@ -429,11 +430,46 @@ object MiniKitInstrumentation {
         override fun close() = binding.close()
     }
 
+    private data class MenuTarget(val button: View, val hit: Rect, val window: Rect, val document: Long)
+
+    /** The editor and workspace sheet can change the floating card's screen position.
+     * A child's visible rectangle does not account for its siblings or an ongoing resize. */
+    private fun menuTarget(activity: MiniBrowserHostInstrumentation.FixtureActivity, kit: View,
+                           button: View, document: Long): MenuTarget? {
+        if (button.rootView !== activity.window.decorView || !button.hasWindowFocus() ||
+            !button.isShown || !button.isEnabled || !button.isClickable || !button.hasOnClickListeners() ||
+            !button.isLaidOut || generateSequence(button) { it.parent as? View }.any { it.isLayoutRequested }) return null
+        if (Build.VERSION.SDK_INT >= 30 && button.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) != false) return null
+        if (button.width <= 0 || button.height <= 0) return null
+        val hit = Rect()
+        if (!button.getGlobalVisibleRect(hit) || hit.isEmpty) return null
+        if (!button.getLocalVisibleRect(hit) || hit.isEmpty) return null
+        val screen = IntArray(2).also(button::getLocationOnScreen)
+        hit.offset(screen[0], screen[1])
+        val window = Rect().also(button::getWindowVisibleDisplayFrame)
+        if (!window.contains(hit)) return null
+        val workspace = activity.web.parent as MiniBrowserWorkspace
+        val options = workspace.options()
+        if (options.isShown) {
+            options.getLocationOnScreen(screen)
+            if (Rect(screen[0], screen[1], screen[0] + options.width, screen[1] + options.height)
+                    .contains(hit.centerX(), hit.centerY())) return null
+        }
+        // CaptureSafeFrame dispatches this area to the workspace before the Kit sees DOWN.
+        (kit.parent as View).getLocationOnScreen(screen)
+        val capture = declared(workspace, "protectedCapture") as Rect
+        if (capture.contains(hit.centerX() - screen[0], hit.centerY() - screen[1])) return null
+        return MenuTarget(button, hit, window, document)
+    }
+
     private fun openDrivePrompt(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
         handoff: MiniDriveHandoff, tab: String, guardedPage: String): AlertDialog {
         var state = ""
-        val button = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
+        val safety = ui(instrumentation) { declared(activity.layer, "safety") as WorkspaceBrowserSafety }
+        val start = SystemClock.elapsedRealtime()
+        var previous: MenuTarget? = null
+        val target = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
             // The Kit decides which rows to create at open time. A visible Gecko surface alone
             // does not establish that the selected Personal tab has its HTTPS address yet.
             val page = checkNotNull(B39.call(controller, "getSnapshot"))
@@ -443,16 +479,21 @@ object MiniKitInstrumentation {
             val network = MiniDriveAddress.forGuardedEntry(address) == guardedPage
             val eligible = fragment && network
             val menu = declared(adapter.view(), "menu") as View
+            val ready = safety.ready() && (declared(safety, "lastReply") as Long) > start
+            val sample = if (selected && eligible && ready && activity.hasWindowFocus() &&
+                B39.call(page, "getPageVisible") == true && adapter.watchPageVisible())
+                menuTarget(activity, adapter.view(), menu, safety.documentEpoch()) else null
+            val settled = sample != null && sample == previous
+            previous = sample
             state = "selected=$selected eligible=$eligible fragment=$fragment network=$network " +
-                "ownerFocus=${activity.hasWindowFocus()} shown=${menu.isShown}"
-            menu.takeIf { selected && eligible && activity.hasWindowFocus() && B39.call(page, "getPageVisible") == true &&
-                adapter.watchPageVisible() && menu.isShown && menu.isEnabled && menu.isLaidOut &&
-                !menu.isLayoutRequested && menu.getLocalVisibleRect(Rect()) }
+                "ownerFocus=${activity.hasWindowFocus()} shown=${menu.isShown} ready=$ready hit=${sample != null} settled=$settled"
+            sample?.takeIf { settled }
         }
-        tapDriveView(instrumentation, button)
+        tapDrivePoint(instrumentation, floatArrayOf(target.hit.exactCenterX(), target.hit.exactCenterY()))
         val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
         check(label != 0)
         state = ""
+        var sawMenu = false
         val item = await(instrumentation, "The shipped Let Claude drive menu item did not appear", { state }) {
             // Follow the Kit's live look. Only the menu owned by this mini can supply the row.
             val menus = checkNotNull(declared(adapter.view(), "menus"))
@@ -464,8 +505,10 @@ object MiniKitInstrumentation {
             val row = root?.let { view ->
                 findDriveView(view) { it is TextView && it.text.toString() == activity.getString(label) }
             }
+            sawMenu = sawMenu || root != null
             state = "v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
-                "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()}"
+                "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()} " +
+                "sawMenu=$sawMenu sameDocument=${safety.documentEpoch() == target.document}"
             row?.takeIf { it.hasWindowFocus() && it.isShown && it.isEnabled && it.isClickable &&
                 it.width > 0 && it.height > 0 }
         }
