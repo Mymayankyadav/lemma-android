@@ -58,7 +58,7 @@ index 6fffac81..ae4682a1 100644
 +        commit(withInserted(batch, background))
          return batch
      }
- 
+
 -    private fun withInserted(batch: List<ManualTab>): TabSnapshot {
 +    private fun withInserted(batch: List<ManualTab>, background: Boolean = false): TabSnapshot {
          val ordered = snapshot.tabs.toMutableList()
