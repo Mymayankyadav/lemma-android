@@ -358,9 +358,13 @@ object MiniKitInstrumentation {
                         { authorized.set(false) }))
                 })
             }
-            val obscuredPrompt = openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+            val obscuredPrompt = withDriveMenuMotion(instrumentation, adapter.view()) {
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+            }
             drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
-            val dialog = openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+            val dialog = withDriveMenuMotion(instrumentation, adapter.view()) {
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+            }
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
                 check(siteAccess.account.window.get() === watchGateway.binding) {
@@ -512,9 +516,27 @@ object MiniKitInstrumentation {
         return CardTarget(button, hit, window, document)
     }
 
+    // Only this Kit view uses reduced motion while opening the shipped menu and prompt.
+    // Settle card placement before measuring the physical tap, and restore even on failure.
+    private fun <T> withDriveMenuMotion(instrumentation: Instrumentation, kit: View, open: () -> T): T {
+        val previous = ui(instrumentation) { declared(kit, "reducedMotion") as Boolean }
+        try {
+            ui(instrumentation) { B39.call(kit, "setReducedMotion", true) }
+            return open()
+        } finally {
+            ui(instrumentation) { B39.call(kit, "setReducedMotion", previous) }
+        }
+    }
+
     private fun openDrivePrompt(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
         handoff: MiniDriveHandoff, tab: String, guardedPage: String): AlertDialog {
+        fun samePage(): Boolean {
+            val snapshot = checkNotNull(B39.call(controller, "getSnapshot"))
+            val current = PersonalBrowserSession.registry(activity).knownPage(tab)
+            return B39.call(snapshot, "getSelectedTabId") == tab && current?.loading == false &&
+                current.title == "A26 media ready" && current.address == "$guardedPage#reference"
+        }
         var state = ""
         val card = ui(instrumentation) { CardReadiness(activity, adapter.view()) }
         val target = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
@@ -556,10 +578,14 @@ object MiniKitInstrumentation {
             sawRow = sawRow || row != null
             sawFocus = sawFocus || row?.hasWindowFocus() == true
             val sameDocument = card.sameDocument(target.document)
+            val unchanged = samePage()
+            if (!v12 && root != null) check(popup?.animationStyle == 0) {
+                "The shipped Drive popup did not use the Kit's reduced motion setting"
+            }
             state = "v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
                 "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()} " +
-                "sawMenu=$sawMenu sawRow=$sawRow sawFocus=$sawFocus sameDocument=$sameDocument"
-            if (!sameDocument || !card.workspaceReady() || row == null || !row.isShown ||
+                "sawMenu=$sawMenu sawRow=$sawRow sawFocus=$sawFocus sameDocument=$sameDocument samePage=$unchanged"
+            if (!sameDocument || !card.workspaceReady() || !unchanged || row == null || !row.isShown ||
                 !row.isEnabled || !row.isClickable || row.width <= 0 || row.height <= 0) return@await null
             // Scroll as soon as the real menu has measured the row. Its own window can take
             // focus later. Only a focused, actually visible row may supply the physical tap.
@@ -568,11 +594,22 @@ object MiniKitInstrumentation {
             drivePoint(row)
         }
         tapDrivePoint(instrumentation, point)
-        return await(instrumentation, "The real menu tap was lost before the owner Drive prompt") {
-            val dialog = declared(handoff, "prompt") as? AlertDialog ?: return@await null
-            val confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            dialog.takeIf { it.isShowing && confirm != null && confirm.hasWindowFocus() &&
-                confirm.isShown && confirm.width > 0 && confirm.height > 0 }
+        var sawPending = false
+        var sawPrompt = false
+        return await(instrumentation, "The real menu tap was lost before the owner Drive prompt", { state }) {
+            val dialog = declared(handoff, "prompt") as? AlertDialog
+            val confirm = dialog?.getButton(AlertDialog.BUTTON_POSITIVE)
+            val sameDocument = card.sameDocument(target.document)
+            val ready = card.workspaceReady()
+            val unchanged = samePage()
+            // The prompt owns window focus here. Its Activity must still be the resumed owner.
+            val owner = activity.resumed && !activity.isFinishing && !activity.isDestroyed
+            sawPending = sawPending || declared(handoff, "pendingAction") != null
+            sawPrompt = sawPrompt || dialog?.isShowing == true
+            state = "sawPending=$sawPending sawPrompt=$sawPrompt focused=${confirm?.hasWindowFocus() == true} " +
+                "sameDocument=$sameDocument ready=$ready samePage=$unchanged owner=$owner"
+            dialog?.takeIf { sameDocument && ready && unchanged && owner && it.isShowing &&
+                confirm != null && confirm.hasWindowFocus() && confirm.isShown && confirm.width > 0 && confirm.height > 0 }
         }
     }
 
