@@ -391,11 +391,11 @@ object MiniKitInstrumentation {
                 })
             }
             val obscuredPrompt = withMenuMotion(instrumentation, adapter.view()) {
-                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage, opening = 1)
             }
             drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
             val dialog = withMenuMotion(instrumentation, adapter.view()) {
-                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage, opening = 2)
             }
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
@@ -677,7 +677,7 @@ object MiniKitInstrumentation {
 
     private fun openDrivePrompt(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
-        handoff: MiniDriveHandoff, tab: String, guardedPage: String): AlertDialog {
+        handoff: MiniDriveHandoff, tab: String, guardedPage: String, opening: Int): AlertDialog {
         fun samePage(): Boolean {
             val snapshot = checkNotNull(B39.call(controller, "getSnapshot"))
             val current = PersonalBrowserSession.registry(activity).knownPage(tab)
@@ -703,6 +703,7 @@ object MiniKitInstrumentation {
             state = "selected=$selected eligible=$eligible stopped=$stopped fragment=$fragment network=$network ${card.detail}"
             sample
         }
+        val menuStart = SystemClock.elapsedRealtime()
         tapDrivePoint(instrumentation, floatArrayOf(target.hit.exactCenterX(), target.hit.exactCenterY()))
         val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
         check(label != 0)
@@ -711,7 +712,7 @@ object MiniKitInstrumentation {
         var sawRow = false
         var sawFocus = false
         val rowReply = ui(instrumentation) { WorkspaceReply<Pair<View, List<Float>>>(activity, target.document) }
-        val point = await(instrumentation, "The shipped Let Claude drive menu item did not appear", { state }) {
+        val point = await(instrumentation, "Drive menu row not ready on opening $opening", { state }) {
             // Follow the Kit's live look. Only the menu owned by this mini can supply the row.
             val menus = checkNotNull(declared(adapter.view(), "menus"))
             val v12 = MiniLook.enabled(activity)
@@ -724,16 +725,31 @@ object MiniKitInstrumentation {
             }
             sawMenu = sawMenu || root != null
             sawRow = sawRow || row != null
+            val hadFocus = sawFocus
             sawFocus = sawFocus || row?.hasWindowFocus() == true
             val sameDocument = card.sameDocument(target.document)
             val unchanged = samePage()
             if (!v12 && root != null) check(popup?.animationStyle == 0) {
                 "The shipped Drive popup did not use the Kit's reduced motion setting"
             }
-            state = "v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
+            // A new connection always advances the epoch, even at the same workspace URL.
+            // This gesture can never become valid again. Record the first mismatching sample.
+            val ready = card.workspaceReady()
+            val elapsed = SystemClock.elapsedRealtime() - menuStart
+            check(sameDocument) {
+                val firstFocus = when {
+                    hadFocus -> "earlier"
+                    sawFocus -> "sameSample"
+                    else -> "unseen"
+                }
+                "Drive menu workspace changed (opening=$opening elapsedMs=$elapsed firstFocus=$firstFocus " +
+                    "sawMenu=$sawMenu sawRow=$sawRow samePage=$unchanged ready=$ready " +
+                    "resumed=${activity.resumed} ownerFocus=${activity.hasWindowFocus()})"
+            }
+            state = "elapsedMs=$elapsed ready=$ready v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
                 "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()} " +
                 "sawMenu=$sawMenu sawRow=$sawRow sawFocus=$sawFocus sameDocument=$sameDocument samePage=$unchanged"
-            if (!sameDocument || !card.workspaceReady() || !unchanged || row == null || !row.isShown ||
+            if (!ready || !unchanged || row == null || !row.isShown ||
                 !row.isEnabled || !row.isClickable || row.width <= 0 || row.height <= 0) {
                 rowReply.observed(null)
                 return@await null
