@@ -85,9 +85,14 @@ public final class BrowserStateInstrumentation {
                 enterDraft(instrumentation, activity, before, original, inputSeen);
                 String tabId = onMain(() -> shell.selectedPersonalTab().getId());
 
+                long suspendStart = SystemClock.uptimeMillis();
                 onMain(shell::suspendForSession).get(5, TimeUnit.SECONDS);
                 onMain(() -> {
-                    require(!original.isOpen() && before.getSession() == null, "Suspension left the first Gecko session open");
+                    boolean sessionClosed = !original.isOpen();
+                    boolean viewReleased = before.getSession() == null;
+                    require(sessionClosed && viewReleased, "Suspension left the first Gecko session open"
+                            + " sessionClosed=" + sessionClosed + " viewReleased=" + viewReleased
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - suspendStart));
                     require(findShell(activity) == shell, "Suspension discarded the manual shell");
                     require(tabId.equals(shell.selectedPersonalTab().getId()), "Suspension replaced the selected tab");
                     shell.resumeAfterSession();
