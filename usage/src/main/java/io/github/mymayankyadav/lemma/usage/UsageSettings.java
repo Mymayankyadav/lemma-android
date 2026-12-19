@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.usage;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
@@ -60,6 +61,20 @@ public final class UsageSettings {
         if (day == null) return;
         if (!access()) pending.discard(today);
         else if (day.isBefore(today)) DailyUsageJob.scheduleCatchUp(context);
+    }
+
+    /** Close over this opt-in epoch. Re-enabling collection cannot revive an earlier scope. */
+    public BooleanSupplier appAccess(String app) {
+        String epoch = consent.epoch();
+        if (epoch == null || !apps().contains(app) || !access()) return () -> false;
+        return () -> epoch.equals(consent.epoch()) && apps().contains(app) && access();
+    }
+
+    /** No UsageEvents query or second collection. Current opt-in and OS permission are both required. */
+    public AppTotals appTotals(String app, LocalDate start, LocalDate end, ZoneId zone) {
+        if (!access()) return null;
+        AppTotals total = consent.totals(app, start, end, zone);
+        return access() ? total : null;
     }
 
     public Set<String> apps() {
