@@ -411,3 +411,20 @@ test('a bare wildcard Scope, another task\'s base or a mismatched task line neve
   const m=fixture(2,files4,'A40');m.pr.body=body;
   assert.ok((await m.gate()).failures.length);
 });
+test('the trial selector is read by the launcher\'s own parser, so a gate pass always launches',async()=>{
+  const variants=[
+    focus.replace('Focused tests: ','Focused tests: `').replace('Instrumentation#','Instrumentation`#'),
+    focus+',',focus.replace('Focused tests: ','Focused tests:'),
+  ];
+  for(const line of variants){
+    const r=fixture(2,files4,'A40');
+    for(const p of r.open)p.body=p.body.replace(focus,line);
+    assert.deepEqual((await r.gate()).failures,[],line);
+    await r.work();
+    assert.equal(r.posts.length,3,line);
+    assert.equal(r.posts[0].inputs.tests,tests,line);
+  }
+  const bad=fixture(2,files4,'A40');
+  for(const p of bad.open)p.body=p.body.replace(focus,focus+', Foo*');
+  assert.ok((await bad.gate()).failures.length);
+});

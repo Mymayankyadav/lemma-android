@@ -110,7 +110,7 @@ export async function experimentContext(pr,ctx,read,list) {
   check(mine.length===1 && owner(anchor) && boardTaskFor(anchor.number,anchor.title,ctx.board)?.id===task &&
     sha(parent) && pr.base.sha===parent && open.filter(p=>p.head?.ref===pr.base.ref).length===1 &&
     (anchor.base.ref===integration || stacked) && pr.number!==anchor.number &&
-    typeof focus==='string' && /^Focused tests: \S/.test(focus) && literal(anchor,focus) &&
+    typeof focus==='string' && literal(anchor,focus) &&
     parseLine1(anchor.body)?.task===task,'task PR missing, ambiguous or changed');
   const siblings=all.filter(p=>name(p.head?.ref)?.[1]===task);
   check(all.length<=PER_REPO && all.every(p=>name(p.head?.ref) && native(p.head?.repo)) &&
@@ -173,7 +173,11 @@ export async function experimentContext(pr,ctx,read,list) {
     head=commit.parents[0].sha;
   }
   check(pr.commits===depth && !dependencyChanges(files).length,'invalid history or dependency change');
-  const tests=focus.slice(15).replaceAll(' ','');
+  // The launcher reads the same line with parseFocused: use exactly its result, never a second parser.
+  const { parseFocused }=await import('./focused.mjs');
+  const parsed=parseFocused(anchor.body), own=parseFocused(pr.body);
+  check(parsed?.tests && !parsed.problem && own?.tests===parsed.tests && !own.problem,'unparseable Focused line');
+  const tests=parsed.tests;
   return { files,earlier,spec:{task,anchor:anchor.number,parent,focus,tests},
     openPrs:open.filter(p=>p!==anchor && !siblings.includes(p)) };
 }
