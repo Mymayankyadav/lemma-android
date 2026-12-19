@@ -63,6 +63,18 @@ public final class LifeDataSessionClient {
         return session == null ? null : session.ownerId;
     }
 
+    /** A local capability snapshot. Never pass the token or the transport to a site provider. */
+    record SiteIdentity(String owner, String sessionId, long expiresAt) {}
+
+    SiteIdentity siteIdentity() {
+        SessionStore.Session session = sessions.get();
+        JSONObject claims = firstPartyClaims(session);
+        if (claims == null) return null;
+        if (!usable(session, clockMillis.getAsLong())) return new SiteIdentity(session.ownerId, null, 0);
+        long expiry = Math.min(session.expiresAt, java.util.concurrent.TimeUnit.SECONDS.toMillis(claims.optLong("exp")));
+        return new SiteIdentity(session.ownerId, claims.optString("session_id"), expiry - 30_000L);
+    }
+
     /** Owner of the stored first-party session, even when its token needs renewal. For local use only. */
     public String storedOwnerId() {
         try {

@@ -1,6 +1,9 @@
 package io.github.mymayankyadav.lemma.browser
 
 import android.app.Activity
+import io.github.mymayankyadav.lemma.browser.activity.LocalSites
+import io.github.mymayankyadav.lemma.browser.activity.SiteWindow
+import io.github.mymayankyadav.lemma.browser.activity.ledger.WindowState
 import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -115,6 +118,7 @@ class BrowserActivity : Activity() {
     private var browser: ManualTabView? = null
     private var features: AutoCloseable? = null
     private var featureContext: BrowserFeatureContext? = null
+    private var siteWindow: SiteWindow? = null
     private var started = false
     private var menuRowWhenFocused: Runnable? = null
     private lateinit var fileRequests: BrowserFileRequests
@@ -341,6 +345,7 @@ class BrowserActivity : Activity() {
         if (::pane.isInitialized) {
             pane.setResumed(true)
             localFiles?.foreground(hasWindowFocus() && pane.visibleAndUnlocked())
+            siteWindow?.refresh()
             driveController?.resume()
             deliverAccessRequest()
             deliverHostRequests()
@@ -354,6 +359,7 @@ class BrowserActivity : Activity() {
         menuRowWhenFocused = null
         driveController?.pause()
         if (::pane.isInitialized) pane.setResumed(false)
+        siteWindow?.refresh()
         super.onPause()
     }
 
@@ -364,6 +370,7 @@ class BrowserActivity : Activity() {
         if (::pane.isInitialized) {
             pane.setTopResumed(isTopResumedActivity)
             localFiles?.foreground(isTopResumedActivity && hasWindowFocus() && pane.visibleAndUnlocked())
+            siteWindow?.refresh()
             if (isTopResumedActivity) {
                 deliverAccessRequest()
                 deliverHostRequests()
@@ -375,6 +382,7 @@ class BrowserActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         localFiles?.foreground(hasFocus && ::pane.isInitialized && pane.visibleAndUnlocked())
         if (!hasFocus) workflow?.close()
+        siteWindow?.refresh()
         if (hasFocus && ::pane.isInitialized) main.post {
             deliverAccessRequest()
             deliverHostRequests()
@@ -563,6 +571,19 @@ class BrowserActivity : Activity() {
         val context = BrowserFeatureContext(this, shell, ::pickFile, personalTabs)
         features = BrowserFeatures.attach(context)
         featureContext = context
+        siteWindow = LocalSites.track(shell) {
+            val selected = shell.selectedOrdinaryTabId()
+            WindowState(
+                personal = !destroyed && !isFinishing && browser === shell && context === featureContext &&
+                    !openingGuard && guarded == null && mounting == null && companionWatch == null &&
+                    personalTabs?.canDisplay != false && !gateway.siteAccessObscuresPage(),
+                // Kit additionally checks the profile and attended page. No address leaves the shell.
+                selected = selected != null,
+                visible = started && !isInPictureInPictureMode && shell.isShown,
+                focused = hasWindowFocus(),
+                unlocked = ::pane.isInitialized && pane.visibleAndUnlocked(),
+            )
+        }
         context.mediaForeground?.invoke(started)
         syncSessionRows()
     }
@@ -570,6 +591,7 @@ class BrowserActivity : Activity() {
     internal fun startCompanionWatch(watch: CompanionPersonalWatch): Boolean {
         if (companionWatch != null || featureContext == null) return false
         companionWatch = watch
+        siteWindow?.refresh()
         val started = pane.startCompanionWatch(companionSetup) {
             if (companionWatch === watch) {
                 companionWatch = null
@@ -609,6 +631,8 @@ class BrowserActivity : Activity() {
     internal fun closeFeatures() {
         localFiles?.close()
         localFiles = null
+        siteWindow?.close()
+        siteWindow = null
         menuRowWhenFocused = null
         fileRequests.abandon()
         featureContext = null
