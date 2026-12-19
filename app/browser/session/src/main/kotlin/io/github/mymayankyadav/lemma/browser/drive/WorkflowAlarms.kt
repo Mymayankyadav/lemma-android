@@ -24,23 +24,6 @@ interface WorkflowPhone {
     fun publicRead(grant: String, recipe: String): Boolean
 }
 
-/** Installed by the owner-authenticated OS-L70 client. Implementations must be application scoped.
- * Recheck the signed-in account, slot/revision and fresh input binding at the final RPC. */
-internal interface ScheduleSource : WakeAuthority {
-    val owner: String
-    fun enabled(): Boolean
-    fun online(): Boolean
-    fun quietUntil(): Long?
-    fun approvedStart(ticket: WakeTicket): ScheduledStart?
-    fun workflowStart(args: org.json.JSONObject): String?
-    override fun start(ticket: WakeTicket): Boolean {
-        val approval = approvedStart(ticket) ?: return false
-        return enabled() && online() && approval.submit(ticket, System.currentTimeMillis(), ::workflowStart)
-    }
-    /** Elapsed milliseconds from the native grant for the exact tab, or absent. */
-    fun personalGrantAgeMs(ticket: WakeTicket): Long? = null
-}
-
 /** Single inexact process alarm. If Android drops the process, the next application start restores
  * the encrypted hints and records elapsed windows before attempting any continuation. */
 object WorkflowAlarms {
@@ -53,8 +36,8 @@ object WorkflowAlarms {
     @JvmStatic fun sessionChanged() { installed?.sessionChanged() }
 
     internal fun sourceFor(owner: String) = installed?.sourceFor(owner)
-    internal fun source(source: ScheduleSource) { installed?.supply(source) }
-    internal fun enqueue(source: ScheduleSource, ticket: WakeTicket) { installed?.submit(source, ticket) }
+    internal fun schedules(source: ScheduleSource, tickets: List<WakeTicket>) { installed?.supply(source, tickets) }
+    internal fun withdraw(source: ScheduleSource) { installed?.withdraw(source) }
     internal fun cancel(owner: String, key: String) { installed?.cancel(owner, key) }
     internal fun refresh() { installed?.refresh() }
     internal fun inbox(task: String) = installed?.inbox(task).orEmpty()
@@ -166,14 +149,16 @@ private class PhoneAlarms(
 
     fun sourceFor(owner: String) = source?.takeIf { it.owner == owner && currentOwner() }
 
-    fun supply(next: ScheduleSource) = update {
-        if (owner == next.owner) source = next
+    // Reconcile only once the entire response is present so keep-one can coalesce overlapping slots.
+    fun supply(next: ScheduleSource, tickets: List<WakeTicket> = emptyList()) = update { queue ->
+        if (owner == next.owner && next.enabled()) {
+            source = next
+            tickets.forEach { queue.enqueue(it) }
+        }
     }
 
+    fun withdraw(prior: ScheduleSource) = update { if (source === prior) source = null }
     fun refresh() = update()
-    fun submit(from: ScheduleSource, ticket: WakeTicket) = update {
-        if (source === from && from.owner == owner && from.enabled()) it.enqueue(ticket)
-    }
 
     fun cancel(identity: String, key: String) = update { if (owner == identity) it.cancel(key) }
 
@@ -218,7 +203,7 @@ private class PhoneAlarms(
         val activity = app.getSystemService(ActivityManager::class.java)
         val current = source?.takeIf { currentOwner() && it.owner == owner }
         val enabled = current?.enabled() == true
-        val notifications = enabled && manager?.areNotificationsEnabled() == true &&
+        val notifications = enabled && current?.alertsAllowed() == true && manager?.areNotificationsEnabled() == true &&
             manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
         val now = WakeClock(System.currentTimeMillis(), SystemClock.elapsedRealtime(),
             Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT).toLong())
@@ -248,7 +233,9 @@ private class PhoneAlarms(
 
     override fun post(notice: WakeNotice): Boolean {
         val notices = manager ?: return false
-        if (!notices.areNotificationsEnabled() || !currentOwner()) return false
+        val authority = source ?: return false
+        if (!notices.areNotificationsEnabled() || !currentOwner() || !authority.alertsAllowed() ||
+            (authority.quietUntil() ?: 0L) > System.currentTimeMillis()) return false
         if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED) return false
         notices.createNotificationChannel(NotificationChannel(CHANNEL, "Workflow Inbox", NotificationManager.IMPORTANCE_DEFAULT))
@@ -257,7 +244,7 @@ private class PhoneAlarms(
             .setContentTitle(notice.title).setContentText(notice.text).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE).setAutoCancel(true)
             .setContentIntent(phone.open(notice.route)).build()
-        if (!currentOwner()) return false
+        if (!currentOwner() || source !== authority || !authority.alertsAllowed()) return false
         notices.notify(notice.key, NOTICE, notification)
         return true
     }

@@ -942,6 +942,11 @@ class BrowserActivity : Activity() {
         host.controls = runCatching {
             current()?.mountWorkflowControls(controller.controls, companion, runtime, host, target)
         }.getOrNull()
+        if (host.controls == null) {
+            workflow = null
+            host.close()
+            return null
+        }
         host.observeSchedule()
         return host.runner
     }
