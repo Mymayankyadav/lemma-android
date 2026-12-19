@@ -9,6 +9,7 @@ import android.content.ContentUris
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.graphics.Region
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
@@ -23,6 +24,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import org.lemma.browser.shell.PrivateCompanionEvent
@@ -173,6 +175,73 @@ object A37ProfilesInstrumentation {
             else -> find(label) { it.text?.toString() == label || it.contentDescription?.toString() == label }
         }
 
+        // Only after the toolbar wait fails. A shown view may have a transparent ancestor, or
+        // Android may mark its exported node invisible after clipping against higher windows.
+        // Compare the snapshots by window ID. Never report page text or window titles.
+        private fun toolbarEvidence(id: Int, mode: String?, exported: AccessibilityNodeInfo?): String {
+            val remote = exported?.let { Rect().also(it::getBoundsInScreen) }
+            var local: AccessibilityNodeInfo? = null
+            var transparent = false
+            var transition = false
+            var personal = "missing"
+            var siblingVisible: Boolean? = null
+            fun inspectPersonal() {
+                val view = activity.findViewById<View>(id) ?: return
+                local = view.createAccessibilityNodeInfo()
+                var ancestor: View? = view
+                while (ancestor != null) {
+                    if (ancestor.alpha <= 0f) transparent = true
+                    if (Build.VERSION.SDK_INT >= 29 && ancestor.transitionAlpha <= 0f) transition = true
+                    ancestor = ancestor.parent as? View
+                }
+                val bounds = Rect()
+                val shown = view.getGlobalVisibleRect(bounds)
+                val otherId = if (id == KitR.id.browser_ask) KitR.id.b49_profile_switch else KitR.id.browser_ask
+                siblingVisible = activity.findViewById<View>(otherId)?.createAccessibilityNodeInfo()?.isVisibleToUser
+                val bars = if (Build.VERSION.SDK_INT >= 30)
+                    view.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars()) else null
+                personal = "focus=${activity.hasWindowFocus()} attached=${view.isAttachedToWindow} " +
+                    "shown=${view.isShown} enabled=${view.isEnabled} visible=$shown bounds=$bounds " +
+                    "modeMatches=${mode == null || view.contentDescription?.toString() == mode} bars=$bars"
+            }
+            test.runOnMainSync {
+                // A stale view must not raise an exception on the application's main thread.
+                try { inspectPersonal() } catch (_: Exception) { personal = "unavailable" }
+            }
+            val same = local != null && exported != null && local?.windowId == exported.windowId
+            var windowDetails = ""
+            val region = if (Build.VERSION.SDK_INT >= 30 && exported != null && remote != null) {
+                val windows = try { test.uiAutomation.windows } catch (_: Exception) { emptyList() }
+                val target = windows.singleOrNull { it.id == exported.windowId }
+                target?.let {
+                    val remaining = Region().also(it::getRegionInScreen)
+                    fun describe(window: AccessibilityWindowInfo, area: Region) =
+                        "id=${window.id} type=${window.type} layer=${window.layer} bounds=${area.bounds}"
+                    val targetDetails = describe(it, remaining)
+                    var count = 0
+                    val higher = mutableListOf<String>()
+                    for (other in windows) {
+                        if (other.displayId == it.displayId && other.layer > it.layer &&
+                            other.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                            val area = Region().also(other::getRegionInScreen)
+                            if (Region(area).op(remote, Region.Op.INTERSECT)) {
+                                count++
+                                if (higher.size < 4) higher.add(describe(other, area))
+                            }
+                            remaining.op(area, Region.Op.DIFFERENCE)
+                        }
+                    }
+                    windowDetails = " target=[$targetDetails] intersecting=$count higher=$higher"
+                    "reject=${remaining.quickReject(remote)} center=${remaining.contains(remote.centerX(), remote.centerY())}"
+                }
+            } else null
+            val nativeBounds = local?.let { Rect().also(it::getBoundsInScreen) }
+            return "local=${local?.isVisibleToUser} exported=${exported?.isVisibleToUser} sameWindow=$same " +
+                "zeroAlpha=$transparent zeroTransition=$transition ${region ?: "region=unknown"} " +
+                "siblingVisible=$siblingVisible localRect=$nativeBounds exportedRect=$remote " +
+                "modeMatches=${mode == null || exported?.contentDescription?.toString() == mode} PersonalView=[$personal]$windowDetails"
+        }
+
         // The shell replaces the profile button when the selected tab changes. Ask Android for
         // the native ID directly, without enumerating a changing Gecko subtree to reach the row.
         private fun toolbarControl(id: Int, label: String, mode: String? = null): AccessibilityNodeInfo {
@@ -182,26 +251,18 @@ object A37ProfilesInstrumentation {
             var roots = 0
             var found = 0
             var visible = 0
+            var lastMatch: AccessibilityNodeInfo? = null
             fun details(): String {
                 val elapsed = SystemClock.elapsedRealtime() - started
-                var personal = "missing"
-                test.runOnMainSync {
-                    activity.findViewById<View>(id)?.let { view ->
-                        val bounds = Rect()
-                        val shown = view.getGlobalVisibleRect(bounds)
-                        personal = "focus=${activity.hasWindowFocus()} attached=${view.isAttachedToWindow} " +
-                            "shown=${view.isShown} enabled=${view.isEnabled} visible=$shown bounds=$bounds " +
-                            "modeMatches=${mode == null || view.contentDescription?.toString() == mode}"
-                    }
-                }
-                return " after ${elapsed}ms polls=$polls lastRoots=$roots idMatches=$found " +
-                    "visibleNodes=$visible PersonalView=[$personal]"
+                val evidence = try { toolbarEvidence(id, mode, lastMatch) } catch (_: Exception) { "probe=unavailable" }
+                return " after ${elapsed}ms polls=$polls lastRoots=$roots idMatches=$found visibleNodes=$visible $evidence"
             }
             return await(label, ::details) {
                 polls++
                 roots = 0
                 found = 0
                 visible = 0
+                lastMatch = null
                 val automation = test.uiAutomation
                 if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
                 val active = automation.rootInActiveWindow?.takeIf {
@@ -219,6 +280,7 @@ object A37ProfilesInstrumentation {
                         root.findAccessibilityNodeInfosByViewId(name).firstOrNull { node ->
                             if (node.viewIdResourceName != name) return@firstOrNull false
                             found++
+                            lastMatch = node
                             if (!node.isVisibleToUser) return@firstOrNull false
                             visible++
                             mode == null || node.contentDescription?.toString() == mode
