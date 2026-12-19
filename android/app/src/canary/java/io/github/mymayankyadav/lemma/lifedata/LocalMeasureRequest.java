@@ -67,8 +67,7 @@ record LocalMeasureRequest(DeviceMeasures.Identity identity, String action, JSON
             default -> false;
         }) return false;
         if (DeviceMeasures.APP.equals(scope.measureId())) return "seconds".equals(scope.unit());
-        return scope.alias().matches("site_[1-9][0-9]{0,15}") &&
-                (VISITS.equals(scope.measureId()) && "count".equals(scope.unit()) ||
+        return (VISITS.equals(scope.measureId()) && "count".equals(scope.unit()) ||
                  ACTIVE.equals(scope.measureId()) && "seconds".equals(scope.unit()));
     }
 

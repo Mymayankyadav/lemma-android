@@ -110,4 +110,44 @@ public class LocalMeasureRequestTest {
         assertFalse(call.result(reading.put("value", 1), NOW).getBoolean("ok"));
         assertNull(parse(request("read").put("scope", local.put("purpose", "widget").put("placement","today"))));
     }
+
+    @Test public void opaqueGoalAliasRequiresLocalSelectionAndDoesNotReturnTheMapping() throws Exception {
+        var requested = scope().put("alias", "checkin_9f206a7a82a24200bd130502abcdef01");
+        var range = DeviceMeasures.Scope.parse(requested);
+        var consent = parse(request("approve").put("scope", requested));
+        var read = parse(request("read").put("scope", requested));
+        var remove = parse(request("remove").put("scope", requested));
+        var links = new SiteGrantBindings();
+        assertNull(links.resolve(read, range, 1, NOW));
+        assertFalse(links.put(consent, range, "a.private.host", read.grant(), 1, NOW));
+        assertTrue(links.put(consent, range, "site_84", read.grant(), 1, NOW));
+        for (int i = 0; i < 4; i++) {
+            var mapped = links.resolve(read, range, 1, NOW);
+            assertEquals("site_84", mapped.get("alias"));
+            assertEquals(requested.get("binding"), mapped.get("binding"));
+            assertEquals(requested.get("alias"), read.scope().get("alias"));
+            assertFalse(consent.result(read.grant(), NOW).toString().contains("site_84"));
+        }
+        assertNull(links.resolve(read, DeviceMeasures.Scope.parse(scope()), 1, NOW));
+        assertNull(links.resolve(read, range, 2, NOW));
+        assertNotNull(links.resolve(remove, range, 2, NOW));
+        assertNull(links.resolve(read, range, 1, NOW));
+        assertNull(links.resolve(remove, range, 2, NOW));
+    }
+
+    @Test public void sharedSiteConsentIsSingleUseAndSessionRetirementErasesBindings() throws Exception {
+        var requested = scope().put("alias", "widget_alias").put("purpose", "widget").put("placement", "tutor");
+        var range = DeviceMeasures.Scope.parse(requested);
+        var consent = parse(request("approve").put("scope", requested));
+        var read = parse(request("read").put("scope", requested));
+        var links = new SiteGrantBindings();
+        assertTrue(links.put(consent, range, "site_84", read.grant(), 5, NOW));
+        var different = parse(request("read").put("scope", requested).put("sessionId", OWNER));
+        assertNull(links.resolve(different, range, 5, NOW));
+        assertNotNull(links.resolve(read, range, 5, NOW));
+        assertNull(links.resolve(read, range, 5, NOW));
+        assertTrue(links.put(consent, range, "site_8", read.grant(), 5, NOW));
+        links.clear();
+        assertNull(links.resolve(read, range, 5, NOW));
+    }
 }

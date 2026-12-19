@@ -25,7 +25,7 @@ import org.json.JSONObject;
 /** UI-thread owner of native grants. The workspace never chooses a package or a reference area. */
 final class CanaryLocalMeasures {
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Map<String, Scope> siteGrants = new HashMap<>();
+    private final SiteGrantBindings siteGrants = new SiteGrantBindings();
     private final Map<String, DeviceMeasures> sources = new HashMap<>();
     private final CanaryLemmaApplication app;
     private final LifeDataSessionClient sessions;
@@ -39,11 +39,12 @@ final class CanaryLocalMeasures {
         JourneyAccess.observe(() -> main.post(this::retire));
     }
 
-    void sessionChanged() { main.post(this::retire); }
+    void sessionChanged() {
+        main.post(() -> { siteGrants.clear(); retire(); });
+    }
 
     private void retire() {
         generation++;
-        siteGrants.clear();
         if (selection != null) selection.close();
         selection = null;
         if (approving != null) approving.close();
@@ -82,41 +83,43 @@ final class CanaryLocalMeasures {
         catch (Exception invalid) { send.accept(call.failure(false)); return; }
         Consumer<Object> done = result -> host.runOnUiThread(() -> {
             if (!current.getAsBoolean()) {
-                if ("approve".equals(call.action()) && result instanceof String token) {
-                    if (call.site()) SiteMeasures.remove(user.owner(), user.sessionId(), call.scope(), token, false);
-                    else release(token);
-                }
+                if (!call.site() && "approve".equals(call.action()) && result instanceof String token) release(token);
                 send.accept(call.failure(false));
             } else {
-                if (call.site() && "approve".equals(call.action()) && result instanceof String token)
-                    siteGrants.put(token, scope);
                 send.accept(call.result(result, System.currentTimeMillis()));
             }
         });
         if ("availability".equals(call.action())) {
             done.accept(available(host, user));
         } else if (call.site()) {
-            switch (call.action()) {
-                case "approve" -> {
-                    var consent = call.sharing()
-                        ? SiteMeasures.approveShare(host, user.owner(), user.sessionId(), call.scope(), call.expiresAt())
-                        : SiteMeasures.approve(host, user.owner(), user.sessionId(), call.scope(), call.expiresAt());
-                    consent.whenComplete((token, error) -> done.accept(error == null ? token : null));
-                }
-                case "read" -> {
-                    if (!scope.equals(siteGrants.get(call.grant()))) { done.accept(null); return; }
-                    if (call.sharing()) siteGrants.remove(call.grant());
-                    var reading = call.sharing()
-                        ? SiteMeasures.readShare(host, user.owner(), user.sessionId(), call.scope(), call.grant())
-                        : SiteMeasures.read(host, user.owner(), user.sessionId(), call.scope(), call.grant());
-                    reading.whenComplete((value, error) -> done.accept(error == null ? value : null));
-                }
-                case "remove" -> {
-                    siteGrants.remove(call.grant(), scope);
-                    SiteMeasures.remove(user.owner(), user.sessionId(), call.scope(), call.grant(), call.erase())
-                        .whenComplete((removed, error) -> done.accept(error == null && Boolean.TRUE.equals(removed)));
-                }
-                default -> done.accept(null);
+            if ("approve".equals(call.action())) {
+                SiteMeasures.choose(host, user.owner(), user.sessionId(), call.scope()).whenComplete((local, error) ->
+                    host.runOnUiThread(() -> {
+                        if (error != null || local == null || !current.getAsBoolean()) { done.accept(null); return; }
+                        var consent = call.sharing()
+                            ? SiteMeasures.approveShare(host, user.owner(), user.sessionId(), local, call.expiresAt())
+                            : SiteMeasures.approve(host, user.owner(), user.sessionId(), local, call.expiresAt());
+                        consent.whenComplete((token, failure) -> host.runOnUiThread(() -> {
+                            if (failure != null || token == null) { done.accept(null); return; }
+                            if (!current.getAsBoolean() || !siteGrants.put(call, scope, (String) local.opt("alias"),
+                                    token, window, System.currentTimeMillis())) {
+                                SiteMeasures.remove(user.owner(), user.sessionId(), local, token, false);
+                                done.accept(null);
+                            } else done.accept(token);
+                        }));
+                    }));
+                return;
+            }
+            JSONObject local = siteGrants.resolve(call, scope, window, System.currentTimeMillis());
+            if (local == null) { done.accept(null); return; }
+            if ("read".equals(call.action())) {
+                var reading = call.sharing()
+                    ? SiteMeasures.readShare(host, user.owner(), user.sessionId(), local, call.grant())
+                    : SiteMeasures.read(host, user.owner(), user.sessionId(), local, call.grant());
+                reading.whenComplete((value, error) -> done.accept(error == null ? value : null));
+            } else {
+                SiteMeasures.remove(user.owner(), user.sessionId(), local, call.grant(), call.erase())
+                    .whenComplete((removed, error) -> done.accept(error == null && Boolean.TRUE.equals(removed)));
             }
         } else {
             if ("approve".equals(call.action())) {

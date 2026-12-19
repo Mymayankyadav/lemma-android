@@ -51,3 +51,22 @@ test('the installed promise uses the workspace guard, native selection and scope
   }
   assert.doesNotMatch(chooser, /getIntent\(|\.putExtra\(|JSONArray|JSONObject|[.](?:get|opt)Double\(|\bLog\./)
 })
+
+test('native run selection mounts the exact executor and signed schedule before returning a runner', () => {
+  const pkg = 'io/github/mymayankyadav/lemma/browser/'
+  const controller = source('app/browser/src/canary/java/'+pkg+'features/DriveTaskController.kt')
+  const browser = source('app/browser/src/canary/java/'+pkg+'BrowserActivity.kt')
+  const adapter = source('app/browser/session/kit-b56/InstalledWorkflowKit.kt')
+  const participant = source('app/browser/session/src/main/kotlin/'+pkg+'drive/WorkflowAlarms.kt')
+  for (const hook of ['ActiveJourney.workflows(target.owner)', 'WorkflowDiscovery(target, port, ::valid)',
+      'NativeSchedule(target, port, ::valid', 'WorkflowAlarms.schedules(source,', 'source.optIn(isChecked)',
+      'Needs input', 'activity.bindWorkflow(', 'runtime.attach(runner)', 'Workflow Inbox', 'clearSchedule()']) {
+    assert.ok(controller.includes(hook), hook)
+  }
+  assert.match(adapter,/runtime as\? NativeWorkflowSession \?: return null/)
+  assert.match(adapter,/NativeWorkflowAdapter\(session,/)
+  assert.match(browser,/if \(host\.controls == null\) \{[\s\S]+?host\.close\(\)[\s\S]+?return null[\s\S]+?host\.observeSchedule\(\)/)
+  assert.match(participant,/!authority\.alertsAllowed\(\)/)
+  assert.match(participant,/authority\.quietUntil\(\)/)
+  assert.match(participant,/Manifest\.permission\.POST_NOTIFICATIONS/)
+})
