@@ -535,6 +535,98 @@ object MiniKitInstrumentation {
 
     internal data class CardTarget(val button: View, val hit: Rect, val window: Rect, val document: Long)
 
+    /** Diagnostics only for the polling Drive menu and Watch Open waits. Record already sampled
+     * values before CardReadiness mutates its history. Keep all formatting on the timeout path. */
+    internal class CardAdvances {
+        private var acquisitions = 0
+        private var lastAcquisitionMs = -1L
+        private var absent = 0
+        private var ineligible = 0
+        private var unready = 0
+        private var changed = 0
+        private var lastChangeMask = 0
+        private var suppressedAdvances = 0
+        private var noAdvance = 0
+        private var valid = 0
+        private var gapOnly = 0
+        private var staleOnly = 0
+        private var both = 0
+        private var lastValidMs = -1L
+        private var resetReason = 0
+        private var resetMs = -1L
+        private var resetIntervals = 0
+        private var resetDelta = 0L
+        private var resetAge = 0L
+
+        fun observe(previous: CardTarget?, target: CardTarget?, eligible: Boolean, ready: Boolean,
+                    sameTarget: Boolean, advanced: Boolean, intervals: Int, delta: Long, age: Long, elapsed: Long) {
+            if (!sameTarget && advanced) suppressedAdvances++
+            val reason = when {
+                target == null -> {
+                    absent++
+                    if (!eligible) ineligible++ else if (!ready) unready++
+                    if (previous == null) return // Repeated misses must not erase the last loss.
+                    ABSENT
+                }
+                previous == null -> {
+                    acquisitions++
+                    lastAcquisitionMs = elapsed
+                    return
+                }
+                !sameTarget -> {
+                    changed++
+                    // Button, hit rect, visible window, document. Never retain a View or coordinates.
+                    lastChangeMask = (if (target.button !== previous.button) 1 else 0) or
+                        (if (target.hit != previous.hit) 2 else 0) or
+                        (if (target.window != previous.window) 4 else 0) or
+                        (if (target.document != previous.document) 8 else 0)
+                    CHANGED
+                }
+                !advanced -> {
+                    noAdvance++
+                    return
+                }
+                delta > 500L && age !in 0L..250L -> { both++; BOTH }
+                delta > 500L -> { gapOnly++; GAP }
+                age !in 0L..250L -> { staleOnly++; STALE }
+                else -> {
+                    valid++
+                    lastValidMs = elapsed
+                    return
+                }
+            }
+            resetReason = reason
+            resetMs = elapsed
+            resetIntervals = intervals
+            resetDelta = delta
+            resetAge = age
+        }
+
+        fun summary(): String {
+            val reason = when (resetReason) {
+                ABSENT -> "absent"
+                CHANGED -> "changed"
+                GAP -> "gap"
+                STALE -> "stale"
+                BOTH -> "gap+stale"
+                else -> "none"
+            }
+            return "neverAcquired=${acquisitions == 0} acquired=$acquisitions lastAcquisitionMs=$lastAcquisitionMs " +
+                "absent=$absent ineligible=$ineligible unready=$unready changed=$changed lastChangeMask=$lastChangeMask " +
+                "suppressedAdvances=$suppressedAdvances noAdvance=$noAdvance valid=$valid lastValidMs=$lastValidMs " +
+                "gapOnly=$gapOnly staleOnly=$staleOnly both=$both lastReset=$reason resetMs=$resetMs " +
+                "resetIntervals=$resetIntervals resetDeltaMs=$resetDelta resetAgeMs=$resetAge"
+        }
+
+        private companion object {
+            const val ABSENT = 1
+            const val CHANGED = 2
+            const val GAP = 3
+            const val STALE = 4
+            const val BOTH = 5
+        }
+    }
+
     /** A visible card can be from the last draw before the workspace disconnected. Require the
      * same eligible button and document across a new reply from the real workspace observer. */
     internal class CardReadiness(private val activity: MiniBrowserHostInstrumentation.FixtureActivity, private val kit: View,
@@ -564,7 +656,8 @@ object MiniKitInstrumentation {
         fun sameDocument(document: Long) = safety.documentEpoch() == document
         fun workspaceReady() = safety.ready()
 
-        fun sample(button: View, eligible: Boolean, forTap: Boolean = false, preDraw: Boolean = false): CardTarget? {
+        fun sample(button: View, eligible: Boolean, forTap: Boolean = false, preDraw: Boolean = false,
+                   diagnostics: CardAdvances? = null): CardTarget? {
             val reply = declared(safety, "lastReply") as Long
             val ready = safety.ready() && reply > start
             val observed = if (eligible && ready && activity.hasWindowFocus())
@@ -582,6 +675,8 @@ object MiniKitInstrumentation {
             val age = now - reply
             val sameTarget = target != null && target == previous
             val advanced = reply > lastReply
+            diagnostics?.observe(previous, target, eligible, ready, sameTarget, advanced, steadyIntervals,
+                reply - lastReply, age, now - start)
             maxGap = maxOf(maxGap, now - lastSample)
             lastSample = now
             if (preDraw) draws++
@@ -669,8 +764,10 @@ object MiniKitInstrumentation {
                 current.title == "A26 media ready" && current.address == "$guardedPage#reference"
         }
         var state = ""
+        val diagnostics = CardAdvances()
         val card = ui(instrumentation) { CardReadiness(activity, adapter.view()) }
-        val target = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
+        val target = await(instrumentation, "The mini page never became interactive before its Drive menu",
+            { "$state ${card.history()} ${diagnostics.summary()}" }) {
             // The Kit decides which rows to create at open time. A visible Gecko surface alone
             // does not establish that the selected Personal tab has its HTTPS address yet.
             val page = checkNotNull(B39.call(controller, "getSnapshot"))
@@ -683,7 +780,8 @@ object MiniKitInstrumentation {
             val eligible = fragment && network
             val menu = declared(adapter.view(), "menu") as View
             val sample = card.sample(menu, selected && eligible && stopped &&
-                B39.call(page, "getPageVisible") == true && adapter.watchPageVisible(), forTap = true)
+                B39.call(page, "getPageVisible") == true && adapter.watchPageVisible(), forTap = true,
+                diagnostics = diagnostics)
             state = "selected=$selected eligible=$eligible stopped=$stopped fragment=$fragment network=$network ${card.detail}"
             sample
         }

@@ -506,10 +506,11 @@ internal object MiniWatchCompanionInstrumentation {
         fun noticeReady(request: AccessRequest) = notice.observed(request.takeIf { ownerReady() })
         fun approvalReady(target: DialogTarget?) = approval.observed(target?.takeIf { live() })
         // An absent button also resets the stability sample.
-        fun shareTarget(button: Button?) =
-            card.sample(button ?: adapter.view(), button != null && ownerReady(), forTap = true)
+        fun shareTarget(button: Button?, diagnostics: MiniKitInstrumentation.CardAdvances?) =
+            card.sample(button ?: adapter.view(), button != null && ownerReady(), forTap = true, diagnostics = diagnostics)
                 ?.takeIf { it.document == document }?.hit
         fun shareDetail() = card.detail
+        fun shareHistory() = card.history()
 
         fun state(stage: String) = "sameDocument=${sameDocument()} ready=${safety.ready()} resumed=${activity.resumed} " +
             "ownerFocus=${activity.hasWindowFocus()} page=${adapter.watchPageVisible()} lease=${gateway.recipient === lease} " +
@@ -605,7 +606,7 @@ internal object MiniWatchCompanionInstrumentation {
         try {
             instrumentation.addMonitor(blocker)
             val (button, hit) = shareTarget(instrumentation, adapter.view(),
-                activity.getString(R.string.mini_watch_open_claude), window, "open")
+                activity.getString(R.string.mini_watch_open_claude), window, "open", MiniKitInstrumentation.CardAdvances())
             tapShare(instrumentation, button, hit)
             val opened = awaitValue(instrumentation, "The Watch attach button did not reach the chooser", { state }) {
                 state = "${window.state("chooser")} chooser=${target.get() != null} blocked=${blocker.hits}"
@@ -963,11 +964,15 @@ internal object MiniWatchCompanionInstrumentation {
     }
 
     private fun shareTarget(instrumentation: Instrumentation, root: View, label: String,
-                            window: WatchWindow, stage: String): Pair<Button, Rect> {
+                            window: WatchWindow, stage: String,
+                            diagnostics: MiniKitInstrumentation.CardAdvances? = null): Pair<Button, Rect> {
         var state = ""
-        return awaitValue(instrumentation, "The Companion button $label did not settle", { state }) {
+        return awaitValue(instrumentation, "The Companion button $label did not settle", {
+            if (diagnostics == null) state
+            else "$state ${window.shareHistory()} ${diagnostics.summary()} postCardDocumentRejection=unresolved"
+        }) {
             val current = root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
-            val hit = window.shareTarget(current)
+            val hit = window.shareTarget(current, diagnostics)
             state = "button=${current != null} ${window.shareDetail()} ${window.state(stage)}"
             if (current != null && hit != null) current to hit else null
         }
