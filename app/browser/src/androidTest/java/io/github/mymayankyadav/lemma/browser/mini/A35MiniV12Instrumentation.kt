@@ -12,6 +12,7 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import org.json.JSONObject
@@ -114,7 +115,7 @@ object A35MiniV12Instrumentation {
                     await(instrumentation, "The owner action did not run after menu close") {
                         true.takeIf { sends.get() == 1 }
                     }
-                    instrumentation.waitForIdleSync()
+                    BrowserIdle.await(instrumentation, "A35MiniV12 after the first owner send")
                     ui(instrumentation) {
                         check(sends.get() == 1) { "The menu-close action ran more than once" }
                         checkNotNull(firstSend).verify(url)
@@ -130,7 +131,7 @@ object A35MiniV12Instrumentation {
                     await(instrumentation, "The close-before-run row lost its captured page") {
                         true.takeIf { sends.get() == 2 }
                     }
-                    instrumentation.waitForIdleSync()
+                    BrowserIdle.await(instrumentation, "A35MiniV12 after the close-before-run rows")
                     check(sends.get() == 2) { "A selected row ran more than once" }
                 } finally {
                     ui(instrumentation) { activity.finish() }
@@ -248,7 +249,7 @@ object A35MiniV12Instrumentation {
         await(instrumentation, "Send to Tutor did not run after the real menu closed") {
             true.takeIf { !sheet.isShowing && activity.hasWindowFocus() && sends.isNotEmpty() }
         }
-        instrumentation.waitForIdleSync()
+        BrowserIdle.await(instrumentation, "A35MiniV12 after Send to Tutor")
         ui(instrumentation) {
             check(samePage() && sends == listOf("tutor" to true))
             checkNotNull(firstSend).verify(url)
