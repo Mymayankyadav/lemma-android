@@ -3,16 +3,21 @@ package io.github.mymayankyadav.lemma.browser;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.PointF;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import java.io.BufferedReader;
@@ -25,8 +30,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import org.lemma.browser.shell.ManualTabView;
+import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoView;
 
 /** Exercises the installed shell's opaque Gecko checkpoint with an unsaved local draft. */
@@ -35,16 +42,18 @@ public final class BrowserStateInstrumentation {
     private static final String DRAFT_PAGE = """
             <!doctype html>
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>Draft fixture</title>
             <style>
               body { margin: 0 }
-              textarea { display: block; width: 100%; height: 96px; box-sizing: border-box; font-size: 16px }
+              textarea { display: block; width: 100%; height: 100vh; box-sizing: border-box; font-size: 16px }
             </style>
             <form><textarea id="draft" name="draft" aria-label="Draft"></textarea></form>
             <script>
               document.getElementById('draft').addEventListener('input', () => {
                 document.title = 'Draft edited';
+                // Bodyless loopback diagnostic only. The title and exact text remain mandatory.
+                fetch('/draft-input', {cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer'});
               });
+              document.title = 'Draft fixture';
             </script>
             """;
 
@@ -52,7 +61,8 @@ public final class BrowserStateInstrumentation {
 
     public static void run(Instrumentation instrumentation) throws Exception {
         try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
-            Thread fixture = new Thread(() -> serve(server), "browser-state-fixture");
+            var inputSeen = new AtomicBoolean();
+            Thread fixture = new Thread(() -> serve(server, inputSeen), "browser-state-fixture");
             fixture.setDaemon(true);
             fixture.start();
             String origin = "http://127.0.0.1:" + server.getLocalPort();
@@ -72,11 +82,7 @@ public final class BrowserStateInstrumentation {
                 });
                 require(awaitPage(shell, form) == before && onMain(before::getSession) == original,
                         "Preparing the draft replaced the original Gecko session");
-                var editor = focusEditor(instrumentation, before);
-                require(onEditor(editor, () -> editor.commitText(DRAFT, 1)), "Gecko refused the draft input");
-                await(() -> onMain(() -> "Draft edited".contentEquals(activity.getTitle()) ? Boolean.TRUE : null),
-                        "The draft input never reached the fixture document");
-                require(DRAFT.equals(editorText(editor)), "The fixture did not contain the unsaved draft");
+                enterDraft(instrumentation, activity, before, original, inputSeen);
                 String tabId = onMain(() -> shell.selectedPersonalTab().getId());
 
                 onMain(shell::suspendForSession).get(5, TimeUnit.SECONDS);
@@ -93,7 +99,7 @@ public final class BrowserStateInstrumentation {
                 require(session != original && restored != before, "Resume reused the closed Gecko session");
                 require(onMain(() -> findShell(activity) == shell && tabId.equals(shell.selectedPersonalTab().getId())),
                         "Resume changed the shell or selected tab");
-                var restoredEditor = focusEditor(instrumentation, restored);
+                var restoredEditor = focusEditor(instrumentation, restored, null);
                 await(() -> DRAFT.equals(editorText(restoredEditor)) ? Boolean.TRUE : null,
                         "The restored form lost the unsaved draft");
 
@@ -128,27 +134,161 @@ public final class BrowserStateInstrumentation {
         }), "The manual browser did not reach " + address);
     }
 
-    private static InputConnection focusEditor(Instrumentation instrumentation, GeckoView view) throws Exception {
+    private static void enterDraft(Instrumentation instrumentation, BrowserActivity activity,
+                                   GeckoView view, GeckoSession original, AtomicBoolean inputSeen) throws Exception {
+        var focus = onMain(() -> new DraftFocus(original, view, activity));
+        try {
+            var editor = focusEditor(instrumentation, view, focus);
+            focus.accepted = onEditor(editor, () -> {
+                require(focus.confirmed != 0 && focus.active == focus.confirmed, "Draft editor lost focus before input");
+                focus.commitMs = focus.elapsed();
+                return editor.commitText(DRAFT, 1);
+            });
+            require(focus.accepted, "Gecko refused the draft input");
+            await(() -> onMain(() -> "Draft edited".contentEquals(activity.getTitle()) ? Boolean.TRUE : null),
+                    "The draft input never reached the fixture document");
+            focus.titleMs = focus.elapsed();
+            focus.textMatches = DRAFT.equals(editorText(editor));
+            require(focus.textMatches, "The fixture did not contain the unsaved draft");
+        } finally {
+            onMain(() -> {
+                focus.restore(inputSeen.get());
+                return null;
+            });
+        }
+        require(onMain(() -> original.getTextInput().getDelegate() == focus.previous
+                && original.getTextInput().getView() == view), "The original text input delegate or view changed");
+    }
+
+    /**
+     * Gecko can expose a readable shadow editor before it can send edits to its focused child.
+     * Its public FOCUS restart follows child selection and synchronization, in either order of
+     * the focus and IME-context notifications. Observe that restart for the original tap only.
+     */
+    private static final class DraftFocus implements GeckoSession.TextInputDelegate {
+        private final GeckoSession session;
+        private final GeckoView view;
+        private final BrowserActivity activity;
+        private final GeckoSession.TextInputDelegate previous;
+        private final long started = SystemClock.uptimeMillis();
+        private long lastTapMs = -1;
+        private int generation, confirmed;
+        private volatile int active;
+        private long focusMs = -1, blurMs = -1, commitMs = -1, titleMs = -1;
+        private boolean accepted, textMatches;
+
+        DraftFocus(GeckoSession session, GeckoView view, BrowserActivity activity) {
+            this.session = session;
+            this.view = view;
+            this.activity = activity;
+            previous = session.getTextInput().getDelegate();
+            session.getTextInput().setDelegate(this);
+        }
+
+        long elapsed() { return SystemClock.uptimeMillis() - started; }
+
+        boolean sameSession() {
+            return session.isOpen() && view.getSession() == session && session.getTextInput().getView() == view
+                    && session.getTextInput().getDelegate() == this && view.isAttachedToWindow() && view.isShown();
+        }
+
+        boolean currentPage() {
+            if (!sameSession() || !"Draft fixture".contentEquals(activity.getTitle())) {
+                lastTapMs = -1;
+                active = 0;
+                return false;
+            }
+            return true;
+        }
+
+        boolean ready() { return currentPage() && view.hasWindowFocus(); }
+
+        boolean needsTap() {
+            if (!ready() || active != 0) return false;
+            // Recover a missed first paint without double-tapping or disturbing an acknowledged editor.
+            long now = elapsed();
+            if (lastTapMs >= 0 && now - lastTapMs <= ViewConfiguration.getDoubleTapTimeout()) return false;
+            lastTapMs = now;
+            return true;
+        }
+
+        @Override public void restartInput(GeckoSession source, int reason) {
+            previous.restartInput(source, reason);
+            if (source != session) return;
+            if (reason == RESTART_REASON_BLUR) {
+                active = 0;
+                blurMs = elapsed();
+            } else if (reason == RESTART_REASON_FOCUS && lastTapMs >= 0 && currentPage()) {
+                active = ++generation;
+                focusMs = elapsed();
+            }
+        }
+
+        @Override public void showSoftInput(GeckoSession source) { previous.showSoftInput(source); }
+        @Override public void hideSoftInput(GeckoSession source) { previous.hideSoftInput(source); }
+        @Override public void updateSelection(GeckoSession source, int start, int end, int from, int to) {
+            previous.updateSelection(source, start, end, from, to);
+        }
+        @Override public void updateExtractedText(GeckoSession source, ExtractedTextRequest request, ExtractedText text) {
+            previous.updateExtractedText(source, request, text);
+        }
+        @Override public void updateCursorAnchorInfo(GeckoSession source, CursorAnchorInfo info) {
+            previous.updateCursorAnchorInfo(source, info);
+        }
+
+        void restore(boolean inputSeen) {
+            boolean same = sameSession();
+            active = 0;
+            if (session.getTextInput().getDelegate() == this) session.getTextInput().setDelegate(previous);
+            Log.w("BrowserState", "Draft focusMs=" + focusMs + " blurMs=" + blurMs + " commitMs=" + commitMs
+                    + " accepted=" + accepted + " inputSeenAtCheck=" + inputSeen + " titleMs=" + titleMs
+                    + " sameSession=" + same + " textMatches=" + textMatches);
+        }
+    }
+
+    private static InputConnection focusEditor(Instrumentation instrumentation, GeckoView view,
+                                               DraftFocus focus) throws Exception {
         onMain(view::requestFocus);
         return await(() -> {
+            if (!onMain(() -> focus == null ? view.hasWindowFocus() : focus.ready())) return null;
+            if (focus != null && onMain(focus::needsTap)) {
+                tapField(instrumentation, view);
+                return null;
+            }
+            int generation = focus == null ? -1 : focus.active;
+            if (generation == 0) return null;
             InputConnection connection = onMain(() -> {
                 var editor = new EditorInfo();
                 InputConnection candidate = view.onCreateInputConnection(editor);
                 int type = editor.inputType & (InputType.TYPE_MASK_CLASS | InputType.TYPE_MASK_VARIATION);
                 return type == InputType.TYPE_CLASS_TEXT && editor.initialSelStart >= 0 ? candidate : null;
             });
-            if (connection == null) tapField(instrumentation, view);
+            if (connection == null && focus == null) tapField(instrumentation, view);
+            if (connection == null || editorText(connection) == null) return null;
+            if (focus != null && !onMain(() -> {
+                if (!focus.ready() || !view.hasFocus() || focus.active != generation) return false;
+                focus.confirmed = generation;
+                return true;
+            })) return null;
             return connection;
         }, "The fixture's plain text editor did not receive focus");
     }
 
+    /**
+     * The textarea fills the page's viewport, so the centre of the Gecko view's visible area is inside it on every
+     * device. A point near the view's top edge is not: on a phone the view starts at the top of the window, where the
+     * status bar and the test APK's default action bar sit, and an injected touch there misses the page or is
+     * rejected because it lands in the system UI's window.
+     */
     private static void tapField(Instrumentation instrumentation, GeckoView view) throws Exception {
         PointF position = onMain(() -> {
+            var visible = new Rect();
+            if (!view.isAttachedToWindow() || !view.isShown() || !view.getLocalVisibleRect(visible)) return null;
             int[] screen = new int[2];
             view.getLocationOnScreen(screen);
-            return new PointF(screen[0] + view.getWidth() / 2f,
-                    screen[1] + 32 * view.getResources().getDisplayMetrics().density);
+            return new PointF(screen[0] + visible.exactCenterX(), screen[1] + visible.exactCenterY());
         });
+        require(position != null, "The Gecko view left the window before the fixture could tap its editor");
         long down = SystemClock.uptimeMillis();
         for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
             var event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, position.x, position.y, 0);
@@ -208,7 +348,7 @@ public final class BrowserStateInstrumentation {
         return null;
     }
 
-    private static void serve(ServerSocket server) {
+    private static void serve(ServerSocket server, AtomicBoolean inputSeen) {
         while (!server.isClosed()) {
             try (Socket socket = server.accept()) {
                 socket.setSoTimeout(2_000);
@@ -217,6 +357,12 @@ public final class BrowserStateInstrumentation {
                 if (firstLine == null) continue;
                 for (String line = request.readLine(); line != null && !line.isEmpty(); line = request.readLine()) {
                     // Consume this request's headers before replying.
+                }
+                if (firstLine.startsWith("GET /draft-input ")) {
+                    inputSeen.set(true);
+                    socket.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                            .getBytes(StandardCharsets.US_ASCII));
+                    continue;
                 }
                 String markup = firstLine.startsWith("GET /draft ") ? DRAFT_PAGE : "<!doctype html><title>Previous entry</title>";
                 byte[] page = markup.getBytes(StandardCharsets.UTF_8);

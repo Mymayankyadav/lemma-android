@@ -1,5 +1,11 @@
 [
   {
+    "id": "a36-hard-sites",
+    "tasks": ["A36"],
+    "component": "io.github.mymayankyadav.lemma.browser.test/io.github.mymayankyadav.lemma.browser.session.A36HardSitesInstrumentation",
+    "verifier": "walk/drive/hard-sites.mjs"
+  },
+  {
     "id": "a37-profiles",
     "tasks": ["A37"],
     "component": "io.github.mymayankyadav.lemma.browser.test/io.github.mymayankyadav.lemma.browser.A37ProfilesRunner",

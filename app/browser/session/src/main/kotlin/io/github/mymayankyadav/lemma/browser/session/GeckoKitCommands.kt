@@ -9,7 +9,11 @@ import io.github.mymayankyadav.lemma.gateway.WireValues
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.DriveTab
 import org.lemma.browser.agent.ElementRef
+import org.lemma.browser.agent.MappedPage
+import org.lemma.browser.agent.PageRead
+import org.lemma.browser.agent.PageScope
 import org.lemma.browser.agent.ScrollDirection
 import org.lemma.browser.securefill.FillKind
 import java.util.UUID
@@ -17,14 +21,35 @@ import java.util.concurrent.CompletableFuture
 
 /** Adapts the fixed Core command vocabulary to the Kit's guarded seat. */
 class GeckoKitCommands(
-    private val guardedSeat: () -> GeckoKitSeat?,
+    private val guardedSeat: () -> Seat?,
     private val pauseSeat: () -> Unit,
-    private val history: GeckoKitHistory?,
+    private val history: History?,
     private val allowHistory: () -> Boolean,
 ) : BrowserSessionHost.Kit {
-    private data class Target(val kind: String, val options: Set<String>, val secureKind: String?)
-    private data class Snapshot(val publicRef: String, val kitRef: String, val targets: Map<String, Target>)
+    interface Seat {
+        val ownerOpening: Boolean
+        fun activeTab(): String?
+        fun read(work: Work, request: PageRead = PageRead()): CompletableFuture<MappedPage>
+        fun listTabs(work: Work): CompletableFuture<List<DriveTab>>
+        fun run(work: Work, steps: List<DriveStep>): CompletableFuture<Outcome>
+    }
+
+    fun interface History {
+        fun read(work: Work, count: Int): CompletableFuture<Outcome>
+    }
+
+    private data class Snapshot(
+        val session: UUID,
+        val publicRef: String,
+        val kitRef: String,
+        val targets: Map<String, DriveProjection.Target>,
+        val source: JSONObject? = null,
+        val scope: PageScope? = null,
+    )
     private var snapshot: Snapshot? = null
+
+    /** Keep no pixels. The Kit independently verifies geometry, document epoch, scroll and target at dispatch. */
+    private var latest: DriveScreenshotUpload.Shot? = null
 
     override fun execute(work: Work): CompletableFuture<Outcome> {
         if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
@@ -33,14 +58,7 @@ class GeckoKitCommands(
         val args = work.claim().args()
         return try {
             when (work.command().kind()) {
-                Kind.SNAPSHOT, Kind.NEXT -> {
-                    require(args.length() == 0)
-                    snapshot = null
-                    seat.read(work).thenApply { page ->
-                        if (!work.active().asBoolean) Outcome.refused("owner_required")
-                        else project(work, page.data)
-                    }
-                }
+                Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(work, seat, args)
                 Kind.TABS -> {
                     require(args.length() == 0)
                     seat.listTabs(work).thenApply { tabs ->
@@ -55,6 +73,7 @@ class GeckoKitCommands(
                     if (!allowHistory()) completed(Outcome.refused("denied"))
                     else history?.read(work, count.toInt()) ?: completed(Outcome.refused("unsupported"))
                 }
+                Kind.SCREENSHOT -> screenshot(work, seat, args)
                 Kind.ACT -> run(work, seat, args)
                 else -> completed(Outcome.refused("unsupported"))
             }
@@ -65,76 +84,132 @@ class GeckoKitCommands(
         }
     }
 
-    private fun project(work: Work, data: JSONObject): Outcome {
-        require(data.opt("untrusted") == true)
-        val kitRef = WireValues.text(data, "id")
-        require(kitRef.matches(Regex("[0-9-]{5,40}:[1-9][0-9]{0,10}")))
-        val elements = data.getJSONArray("elements")
-        val entries = JSONArray()
-        val targets = linkedMapOf<String, Target>()
-        for (i in 0 until elements.length()) {
-            val element = elements.getJSONObject(i)
-            val label = clean(element.optString("name"))
-            if (label.isEmpty()) continue
-            val ref = element.optString("ref").takeIf { it.matches(Regex("e[1-9][0-9]{0,10}")) } ?: continue
-            if (element.optJSONObject("states")?.optBoolean("disabled") == true || ref in targets) continue
-            val secureKind = MaskedFillTarget.kind(element)
-            val kind = when (element.optString("role")) {
-                "link" -> "link"
-                "button", "summary" -> "button"
-                "textbox", "combobox", "spinbutton", "searchbox" ->
-                    if (element.has("value") && secureKind == null || element.optJSONObject("states")?.optBoolean("readonly") == true) continue
-                    else "field"
-                else -> continue
-            }
-            val target = JSONObject().put("target_ref", ref).put("kind", kind).put("label", label)
-            val options = mutableSetOf<String>()
-            val choices = JSONArray()
-            val source = element.optJSONArray("options")
-            if (kind == "field" && secureKind == null && source != null) {
-                for (j in 0 until source.length()) {
-                    val opt = source.getJSONObject(j)
-                    if (opt.optBoolean("disabled")) continue
-                    val option = opt.optString("ref").takeIf { it.matches(Regex("e[1-9][0-9]{0,10}")) } ?: continue
-                    val name = clean(opt.optString("name"))
-                    if (name.isEmpty()) continue
-                    if (!options.add(option)) continue
-                    choices.put(JSONObject().put("option_ref", option).put("label", name))
-                    if (choices.length() == 20) break
-                }
-            }
-            if (kind == "field" && choices.length() > 0) target.put("choices", choices)
-            targets[ref] = Target(kind, options, secureKind)
-            entries.put(target)
-            if (entries.length() == 20) break
-        }
-        val publicRef = UUID.randomUUID().toString()
-        snapshot = Snapshot(publicRef, kitRef, targets)
-        val title = clean(data.optString("title"))
-        val content = buildString {
-            if (title.isNotEmpty()) append(title)
-            for (i in 0 until elements.length()) {
-                val element = elements.getJSONObject(i)
-                val role = element.opt("role")
-                if ((role != "text" && role != "heading") || length >= 160) continue
-                val text = clean(element.optString("name"))
-                if (text.isNotEmpty()) {
-                    if (isNotEmpty()) append(' ')
-                    append(text)
-                }
+    private fun readSnapshot(work: Work, seat: Seat, args: JSONObject): CompletableFuture<Outcome> {
+        val v3 = work.command().protocol() == 3
+        val session = work.command().session()
+        if (!v3) {
+            require(args.length() == 0)
+            snapshot = null
+            return seat.read(work).thenApply { page ->
+                if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
+                val ref = UUID.randomUUID().toString()
+                val projection = DriveProjection.v1(session.toString(), ref, page.data)
+                snapshot = Snapshot(session, ref, projection.kitRef, projection.targets)
+                snapshotResult(projection)
             }
         }
-        val document = JSONObject().put("session_id", work.command().session().toString())
-            .put("snapshot_ref", publicRef).put("summary", clean(content).ifEmpty { "Visible page" })
-            .put("targets", entries)
-        return Outcome.done(JSONObject().put("kind", "snapshot").put("document", document))
+        require(work.command().kind() == Kind.SNAPSHOT && work.permit().mode() == Mode.DRIVE)
+        require(args.keys().asSequence().all { it == "scope" || it == "from" })
+        val scope = when (if (args.has("scope")) WireValues.text(args, "scope") else "viewport") {
+            "viewport" -> PageScope.VIEWPORT
+            "page" -> PageScope.PAGE
+            else -> throw IllegalArgumentException("Unknown scope")
+        }
+        val from = if (args.has("from")) WireValues.integer(args, "from").also {
+            require(it in 0..Int.MAX_VALUE.toLong())
+        }.toInt() else 0
+        val previous = snapshot?.takeIf { it.session == session && it.scope == scope && from > 0 }
+        if (from > 0 && previous == null) return completed(Outcome.refused("stale_ref"))
+        if (from == 0) snapshot = null
+        // Every page gets a guarded current-document check. Pagination itself uses the original
+        // immutable read so dynamic insertions cannot shift a control into the requested slice.
+        return seat.read(work, PageRead(scope = scope, publish = from == 0)).thenApply { page ->
+            if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
+            if (previous != null && (snapshot !== previous || !sameDocument(previous, page.data))) {
+                snapshot = null
+                return@thenApply Outcome.refused("stale_ref")
+            }
+            // MappedPage.data and its nested arrays are mutable. Retain a private copy of
+            // the published read so a subsequent seat update cannot change later slices.
+            val source = previous?.source ?: JSONObject(page.data.toString())
+            val ref = previous?.publicRef ?: UUID.randomUUID().toString()
+            val projection = try {
+                DriveProjection.v3(session.toString(), ref, source, from)
+            } catch (_: DriveProjection.InvalidOffset) {
+                return@thenApply Outcome.refused("invalid_request")
+            }
+            snapshot = Snapshot(session, ref, projection.kitRef,
+                previous?.targets.orEmpty() + projection.targets, source, scope)
+            snapshotResult(projection)
+        }
     }
 
-    private fun run(work: Work, seat: GeckoKitSeat, args: JSONObject): CompletableFuture<Outcome> {
+    private fun sameDocument(prior: Snapshot, data: JSONObject): Boolean =
+        prior.source?.opt("tab") == data.opt("tab") &&
+            prior.source?.opt("url") == data.opt("url") &&
+            DriveProjection.sameDocument(prior.kitRef, data.optString("id"))
+
+    private fun observeDocument(data: JSONObject) {
+        val last = snapshot
+        if (last != null && !sameDocument(last, data)) snapshot = null
+    }
+
+    private fun pageIdentity(data: JSONObject) = JSONObject()
+        .put("url", WireValues.text(data, "url").also { raw ->
+            require(raw.length in 1..2048 && raw.none { it.isISOControl() })
+            val url = java.net.URI.create(raw)
+            require(url.scheme in setOf("http", "https") && !url.host.isNullOrEmpty() && url.userInfo == null)
+        })
+        .put("title", DriveProjection.clean(data.optString("title"), 500))
+        .put("tab", WireValues.text(data, "tab").also { require(it.matches(Regex("t[1-5]"))) })
+
+    private fun snapshotResult(projection: DriveProjection.Projection): Outcome =
+        Outcome.done(JSONObject().put("kind", "snapshot").put("document", projection.document))
+
+    private fun screenshot(work: Work, seat: Seat, args: JSONObject): CompletableFuture<Outcome> {
+        require(work.command().protocol() == 3 && work.permit().mode() == Mode.DRIVE)
+        val request = DriveScreenshotUpload.request(args)
+        latest = null
+        return seat.read(work, request).thenApply { page ->
+            if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
+            observeDocument(page.data)
+            val visual = page.visual ?: return@thenApply Outcome.refused("unavailable")
+            if (visual.tabId != seat.activeTab()) return@thenApply Outcome.refused("stale_screenshot")
+            val envelope = DriveScreenshotUpload.from(page) ?: return@thenApply Outcome.refused("unavailable")
+            val outcome = Outcome.screenshot(work, envelope)
+            if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
+            if (outcome.status() == "done") {
+                latest = DriveScreenshotUpload.Shot(work.command().session(), visual.tabId, visual.ref.id, visual.width, visual.height)
+            }
+            outcome
+        }
+    }
+
+    private fun run(work: Work, seat: Seat, args: JSONObject): CompletableFuture<Outcome> {
         if (work.permit().mode() != Mode.DRIVE) return completed(Outcome.refused("denied"))
+        if (work.command().protocol() == 3) {
+            require(args.length() == if (args.has("snapshot_ref")) 2 else 1)
+            val ref = if (args.has("snapshot_ref")) WireValues.text(args, "snapshot_ref").also {
+                require(WireValues.opaque(it))
+            } else null
+            val current = snapshot?.takeIf {
+                it.publicRef == ref && it.session == work.command().session() &&
+                    (it.source == null || it.source.opt("tab") == seat.activeTab())
+            }
+            val typed = try {
+                DriveStepsV3.parseBatch(args.getJSONArray("steps")) { targetRef ->
+                    current?.targets?.get(targetRef)?.let { target ->
+                        DriveStepsV3.Target(ElementRef(current.kitRef, targetRef),
+                            target.kind, target.options, target.secureKind)
+                    }
+                }
+            } catch (_: DriveStepsV3.UnsupportedStep) {
+                return completed(Outcome.refused("unsupported_step"))
+            } catch (stale: DriveStepsV3.StaleRef) {
+                return completed(Outcome("stale_ref", JSONObject().put("target_ref", stale.ref)))
+            }
+            // L62 keeps secure-fill proofs on the audited v1 claim path. Never run a mixed
+            // batch whose receipt could omit the proof for a completed fill.
+            if (typed.any { it is DriveStep.SecureFill }) return completed(Outcome.refused("unsupported_step"))
+            if (typed.any { !DriveScreenshotUpload.validPoint(latest, work.command().session(), seat.activeTab(), it) }) return completed(Outcome.refused("stale_screenshot"))
+            // B48's guarded seat validates document and screenshot binding at dispatch.
+            // No alternate input path: the command fence and audited receipt still own the batch.
+            return perform(work, seat, typed)
+        }
         val ref = WireValues.text(args, "snapshot_ref")
         require(WireValues.opaque(ref) && args.length() == 2)
-        val current = snapshot?.takeIf { it.publicRef == ref }
+        val current = snapshot?.takeIf { it.publicRef == ref && it.session == work.command().session() &&
+            (it.source == null || it.source.opt("tab") == seat.activeTab()) }
             ?: return completed(Outcome("stale_ref", JSONObject().put("target_ref", ref)))
         val steps = args.getJSONArray("steps")
         require(steps.length() in 1..5)
@@ -187,36 +262,70 @@ class GeckoKitCommands(
                 }
                 "select" -> {
                     val option = WireValues.text(step, "option_ref")
-                    require(fields == 3 && target.kind == "field" && option in target.options)
+                    require(fields == 3 && target.kind in setOf("field", "select") && option in target.options)
                     DriveStep.Select(element, ElementRef(current.kitRef, option))
                 }
                 else -> throw IllegalArgumentException("Invalid step")
             }
         }
+        if (current.source != null) return perform(work, seat, typed)
         snapshot = null
         return if (work.active().asBoolean) seat.run(work, typed)
             else completed(Outcome.refused("owner_required"))
+    }
+
+    private fun perform(work: Work, seat: Seat, typed: List<DriveStep>): CompletableFuture<Outcome> {
+        if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
+        return seat.run(work, typed).thenCompose { outcome ->
+            val result = outcome.payload()
+            val protected = result.has("audit") || result.has("payment")
+            fun withoutPage(): Outcome {
+                snapshot = null
+                latest = null
+                // A post-read cannot undo input. Preserve every applied row without claiming
+                // a fresh page, even when the owner paused after the last effect.
+                return if (!protected && work.command().protocol() == 3 && outcome.status() == "done")
+                    Outcome("paused", result) else outcome
+            }
+            if (!work.active().asBoolean || outcome.status() in setOf("paused", "handed_over") || protected) {
+                return@thenCompose completed(withoutPage())
+            }
+            val reading = try {
+                seat.read(work)
+            } catch (_: Exception) {
+                return@thenCompose completed(withoutPage())
+            }
+            reading.handle { page, failure ->
+                if (failure != null || !work.active().asBoolean || page?.data?.opt("untrusted") != true) {
+                    return@handle withoutPage()
+                }
+                try {
+                    observeDocument(page.data)
+                    if (work.command().protocol() == 3) result.put("page", pageIdentity(page.data))
+                    outcome
+                } catch (_: IllegalArgumentException) {
+                    withoutPage()
+                } catch (_: org.json.JSONException) {
+                    withoutPage()
+                }
+            }
+        }
     }
 
     private fun list(kind: String, key: String, items: List<Pair<String, String>>): Outcome {
         val labels = JSONArray()
         items.take(20).forEach { (id, title) ->
             if (WireValues.opaque(id)) labels.put(JSONObject().put("tab_ref", id)
-                .put("title", clean(title, 120).ifEmpty { "Browser tab" }))
+                .put("title", DriveProjection.clean(title, 120).ifEmpty { "Browser tab" }))
         }
         return Outcome.done(JSONObject().put("kind", kind).put(key, labels))
     }
 
     override fun pause() {
         snapshot = null
+        latest = null
         pauseSeat()
     }
 
     private fun completed(result: Outcome) = CompletableFuture.completedFuture(result)
-
-    private fun clean(value: String, limit: Int = 160): String {
-        val text = value.replace(Regex("[<>\\u0000-\\u001f\\u007f-\\u009f\\u202a-\\u202e\\u2066-\\u2069]"), " ").trim()
-        val count = text.codePointCount(0, text.length)
-        return text.substring(0, text.offsetByCodePoints(0, minOf(limit, count)))
-    }
 }
