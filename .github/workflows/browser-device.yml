@@ -19,7 +19,7 @@ on:
   # The rules merge adds this file once. The read-only plan verifies the addition, PR and exact failed head.
   push:
     branches: [main]
-    paths: [scripts/ci/a35-order.mjs]
+    paths: [scripts/ci/a35-order.mjs, scripts/ci/a37-draw.mjs]
   workflow_dispatch:
     inputs:
       sha:
@@ -91,6 +91,7 @@ jobs:
     outputs:
       matrix: ${{ steps.order.outputs.matrix }}
       sha: ${{ steps.order.outputs.sha }}
+      draw: ${{ steps.order.outputs.draw }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,7 +107,11 @@ jobs:
           git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA"
           # Editing or removing this diagnostic later must not start another trial.
           change=$(git diff --no-renames --name-status "$BEFORE" "$GITHUB_SHA" -- scripts/ci/a35-order.mjs)
-          if [[ $change == $'A\tscripts/ci/a35-order.mjs' ]]; then
+          draw=$(git diff --no-renames --name-status "$BEFORE" "$GITHUB_SHA" -- scripts/ci/a37-draw.mjs)
+          if [[ $draw == $'A\tscripts/ci/a37-draw.mjs' ]]; then
+            [[ -z $change ]]
+            node scripts/ci/a37-draw.mjs plan
+          elif [[ $change == $'A\tscripts/ci/a35-order.mjs' ]]; then
             node scripts/ci/a35-order.mjs plan
           fi
 
@@ -185,7 +190,7 @@ jobs:
       SHA: ${{ inputs.sha || needs.order-plan.outputs.sha }}
     strategy:
       fail-fast: false
-      # A35 repeats three focused lists at the usual four-leg concurrency. Other matrices are unchanged.
+      # Read-only diagnostics use the usual four-leg concurrency. Other matrices are unchanged.
       max-parallel: ${{ github.event_name == 'push' && 4 || 256 }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix || needs.order-plan.outputs.matrix) }}
     steps:
@@ -496,6 +501,14 @@ jobs:
           if [[ $SUITE != true ]]; then
             GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
           fi
+      - name: Read the drawing observer from the exact rules merge
+        if: github.event_name == 'push' && needs.order-plan.outputs.draw == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: .a37-rules
+          sparse-checkout: scripts/ci/a37
       - name: Run the browser host's device tests
         id: device_tests
         # Successful A35 device steps took 251–419 s. Leave room inside the 100-minute job for
@@ -508,6 +521,8 @@ jobs:
           SUITE: ${{ github.event_name == 'push' || inputs.suite }}
           JOURNEY: ${{ github.event_name == 'push' && 'none' || inputs.journey }}
           TESTS: ${{ matrix.tests || inputs.tests }}
+          DRAW: ${{ needs.order-plan.outputs.draw }}
+          DRAW_SAMPLE: ${{ matrix.sample }}
           # A40w: this leg's shard. A journey runs one leg with no shard arguments.
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_COUNT: ${{ needs.plan.outputs.count || '1' }}
@@ -584,6 +599,13 @@ jobs:
               print('BrowserEntry', label, 'sha256', hashlib.sha256(data).hexdigest(), flush=True)
           PYENTRY
           fi
+          draw_pid=
+          if [[ $GITHUB_EVENT_NAME == push && ${DRAW:-} == true ]]; then
+            probe="$root/.a37-rules/scripts/ci/a37/capture.py"
+            python3 "$probe" stage
+            timeout 3800 python3 "$probe" capture </dev/null &
+            draw_pid=$!
+          fi
           cd "$STAGE/android"
           status=0
           suite_status=-
@@ -610,6 +632,11 @@ jobs:
             status=$suite_status
             printf 'suite_exit=%s\n' "$suite_status" >> "$root/build/instrument/status.txt"
             if [[ $JOURNEY == siteaccess ]]; then echo "device journey END siteaccess exit=$suite_status"; fi
+          fi
+          if [[ -n $draw_pid ]]; then
+            # Only after Gradle has returned. Evidence cannot change the suite verdict.
+            touch "$root/build/instrument/a37-suite-finished"
+            wait "$draw_pid" || echo "::warning::drawing evidence unavailable"
           fi
           # Registered runners (Control, 15 Dec 2026): a task's own instrumentation entry and its Node verifier.
           # A runner passes only when `am instrument` ends OK and the verifier exits 0.
@@ -787,9 +814,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: browser-device-*-a35-*-${{ needs.order-plan.outputs.sha }}-shard0
+          pattern: browser-device-*-${{ needs.order-plan.outputs.draw == 'true' && 'a37' || 'a35' }}-*-${{ needs.order-plan.outputs.sha }}-shard0
           path: shards
+      - name: Compare drawing and fail on missing evidence or failed samples
+        if: needs.order-plan.outputs.draw == 'true'
+        env:
+          LEGS: ${{ needs.device.result }}
+        run: node scripts/ci/a37-draw.mjs result
       - name: Compare all three lists and fail on any missing or failed sample
+        if: needs.order-plan.outputs.draw != 'true'
         env:
           LEGS: ${{ needs.device.result }}
         run: node scripts/ci/a35-order.mjs result
