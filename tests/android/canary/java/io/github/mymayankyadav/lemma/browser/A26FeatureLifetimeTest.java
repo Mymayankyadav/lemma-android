@@ -43,13 +43,13 @@ public final class A26FeatureLifetimeTest {
         assertNull(picks.begin(uri -> { calls.add("duplicate"); return Unit.INSTANCE; }));
         picks.abandon();
         int second = picks.begin(uri -> { calls.add("second"); return Unit.INSTANCE; });
-        picks.deliver(first, null);
-        picks.deliver(second, null);
-        picks.deliver(second, null);
+        picks.deliver(first, null, 0);
+        picks.deliver(second, null, 0);
+        picks.deliver(second, null, 0);
         var restored = new BrowserFileRequests(picks.getNextCode());
         int third = restored.begin(uri -> { calls.add("restored"); return Unit.INSTANCE; });
-        restored.deliver(second, null);
-        restored.deliver(third, null);
+        restored.deliver(second, null, 0);
+        restored.deliver(third, null, 0);
         assertEquals(List.of("second", "restored"), calls);
     }
 }
