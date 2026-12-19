@@ -370,6 +370,7 @@ object MiniKitInstrumentation {
             }
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
+                check(watchGateway.permitCurrent()) { "The Watch permit expired before Drive confirmation" }
                 check(siteAccess.account.window.get() === watchGateway.binding) {
                     "An ordinary pause should retain Watch's resumable binding until Drive is confirmed"
                 }
@@ -379,7 +380,9 @@ object MiniKitInstrumentation {
                 val field = findDriveView(dialog.window!!.decorView) { it is EditText } as? EditText
                 checkNotNull(field).setText("Find the public fixture")
             }
-            tapDriveView(instrumentation, ui(instrumentation) { dialog.getButton(AlertDialog.BUTTON_POSITIVE) })
+            // The tap posts the owner action after focus returns. The guarded Activity below
+            // proves completion even while a visible Gecko texture is still producing frames.
+            tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(dialog.getButton(AlertDialog.BUTTON_POSITIVE)) })
             val deadline = SystemClock.elapsedRealtime() + 8_000
             while (SystemClock.elapsedRealtime() < deadline) {
                 val stack = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("dumpsys activity activities"))
@@ -387,6 +390,9 @@ object MiniKitInstrumentation {
                 if (stack.lineSequence().any { "topResumedActivity" in it && "GuardedDriveActivity" in it }) {
                     check(requests.get() == 1)
                     ui(instrumentation) {
+                        check(!dialog.isShowing && declared(handoff, "pendingAction") == null) {
+                            "Drive started with a visible prompt or another action armed"
+                        }
                         check(siteAccess.account.window.get() === siteAccess.binding) {
                             "Drive did not acquire the same account's real Site Access window"
                         }
@@ -421,6 +427,7 @@ object MiniKitInstrumentation {
         private val ends = Instant.now().plusSeconds(120)
         private val permit = CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null, 1, ends)
         val binding = siteAccess.windowBinding(permit.session(), canRequest = false)
+        fun permitCurrent() = Instant.now().isBefore(ends)
 
         override fun hasStartPage() = true
         override fun start(setup: BrowserSessionHost.Setup) = CompletableFuture.completedFuture(
@@ -699,9 +706,16 @@ object MiniKitInstrumentation {
                 screen[1] + (fractions.getDouble(1) * activity.web.height).toFloat())
         }
         tapDrivePoint(instrumentation, point)
-        BrowserIdle.await(instrumentation, "MiniKit after the workspace approval tap")
         await(instrumentation, "The real approval button did not receive input after the mini prompt yielded") {
             true.takeIf { activity.web.title == "Approval tapped" }
+        }
+        check(workspaceScript(instrumentation, activity, "document.getElementById('approval').open") == "false") {
+            "The approval tap left the workspace sheet open"
+        }
+        ui(instrumentation) {
+            check(!prompt.isShowing && declared(handoff, "pendingAction") == null) {
+                "The approval tap reopened Drive or left a deferred action armed"
+            }
         }
     }
 
@@ -718,11 +732,6 @@ object MiniKitInstrumentation {
             findDriveView(root.getChildAt(index), predicate)?.let { return it }
         }
         return null
-    }
-
-    private fun tapDriveView(instrumentation: Instrumentation, view: View) {
-        tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(view) })
-        BrowserIdle.await(instrumentation, "MiniKit after the Drive prompt tap")
     }
 
     private fun drivePoint(view: View): FloatArray {
