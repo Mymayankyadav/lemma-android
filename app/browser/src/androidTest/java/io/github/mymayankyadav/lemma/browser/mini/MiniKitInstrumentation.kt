@@ -68,23 +68,36 @@ object MiniKitInstrumentation {
         val context = instrumentation.targetContext
         val activity = instrumentation.startActivitySync(Intent(context, MiniBrowserHostInstrumentation.FixtureActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MiniBrowserHostInstrumentation.FixtureActivity
+        var draws: BrowserIdle.DrawSample? = null
         try {
             val adapter = await(instrumentation, "The A24 adapter did not install") {
                 MiniBrowserLayer.find(activity)?.let { declared(it, "kit") as MiniBrowserKit }
             }
             val controller = ui(instrumentation) { checkNotNull(B39.call(adapter.view(), "getController")) }
+            val sample = ui(instrumentation) {
+                BrowserIdle.DrawSample(activity, B39.call(adapter.view(), "getGeckoView") as GeckoView, "MiniKit")
+            }
+            draws = sample
             MiniAdapterContractInstrumentation.run(instrumentation, activity, adapter, controller)
             // Exercise Watch before starting the guarded process. Keep both owner flows
             // ahead of the six-tab eviction test and the shared omnibox's IME transition.
             MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ui(instrumentation) { sample.mark("before Drive") }
+                letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+                ui(instrumentation) { sample.mark("after Drive") }
+            }
             personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
             searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
         } finally {
-            ui(instrumentation, activity::finish)
-            BrowserIdle.await(instrumentation, "MiniKit fixture cleanup")
+            try {
+                ui(instrumentation, activity::finish)
+                BrowserIdle.await(instrumentation, "MiniKit fixture cleanup")
+            } finally {
+                ui(instrumentation) { draws?.close() }
+            }
         }
     }
 
