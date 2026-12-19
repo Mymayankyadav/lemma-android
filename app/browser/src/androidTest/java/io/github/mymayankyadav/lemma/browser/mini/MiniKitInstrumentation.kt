@@ -543,13 +543,25 @@ object MiniKitInstrumentation {
         private var previous: CardTarget? = null
         private var lastReply = start
         private var steadyIntervals = 0
+        private var drawnReply: Long? = null
+        private var lastSample = start
+        private var maxGap = 0L
+        private var maxAdvance = 0L
+        private var draws = 0
+        private var advances = 0
+        private var stale = 0
+        private var resets = 0
+        private var peak = 0
+        fun tapFresh() = SystemClock.elapsedRealtime() - lastReply in 0L..250L
+        fun history() = "draws=$draws maxGapMs=$maxGap advances=$advances maxAdvanceMs=$maxAdvance " +
+            "staleAdvances=$stale targetResets=$resets peakIntervals=$peak"
         var detail = ""
             private set
 
         fun sameDocument(document: Long) = safety.documentEpoch() == document
         fun workspaceReady() = safety.ready()
 
-        fun sample(button: View, eligible: Boolean, forTap: Boolean = false): CardTarget? {
+        fun sample(button: View, eligible: Boolean, forTap: Boolean = false, preDraw: Boolean = false): CardTarget? {
             val reply = declared(safety, "lastReply") as Long
             val ready = safety.ready() && reply > start
             val target = if (eligible && ready && activity.hasWindowFocus())
@@ -557,19 +569,37 @@ object MiniKitInstrumentation {
             // A reply can be newer than the last one but already stale when the UI thread
             // handles the sample. Before injecting DOWN, observe two healthy intervals of
             // the existing 250 ms workspace check on the same target. Never re-open a menu.
-            val age = SystemClock.elapsedRealtime() - reply
+            val now = SystemClock.elapsedRealtime()
+            val age = now - reply
             val sameTarget = target != null && target == previous
             val advanced = reply > lastReply
+            maxGap = maxOf(maxGap, now - lastSample)
+            lastSample = now
+            if (preDraw) draws++
+            if (previous != null && !sameTarget) resets++
+            if (advanced) {
+                advances++
+                maxAdvance = maxOf(maxAdvance, reply - lastReply)
+                if (age !in 0L..250L) stale++
+            }
             if (!sameTarget) steadyIntervals = 0
             else if (advanced) {
                 steadyIntervals = if (reply - lastReply <= 500L && age in 0L..250L) steadyIntervals + 1 else 0
             }
+            peak = maxOf(peak, steadyIntervals)
             val settled = sameTarget && advanced && (!forTap || steadyIntervals >= 2)
+            // A passive pre-draw can witness the second real interval before the poll.
+            // Only the poll can release input, after rechecking the whole target, the
+            // exact same reply and its age. A repeated read earns no interval.
+            if (!sameTarget || advanced) drawnReply = if (preDraw && forTap && settled) reply else null
+            val confirmed = !preDraw && forTap && sameTarget && steadyIntervals >= 2 &&
+                drawnReply == reply && age in 0L..250L
+            if (!preDraw) drawnReply = null
             previous = target
             lastReply = reply
             detail = "ownerFocus=${activity.hasWindowFocus()} shown=${button.isShown} ready=$ready " +
                 "hit=${target != null} ageMs=$age intervals=$steadyIntervals settled=$settled"
-            return target?.takeIf { settled }
+            return target?.takeIf { !preDraw && (settled || confirmed) }
         }
     }
 
