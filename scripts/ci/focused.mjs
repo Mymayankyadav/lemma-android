@@ -22,7 +22,7 @@
 // PRs into main or integration/*: a stacked PR lands only after it is retargeted there and passes its own three runs.
 import { api, appendSummary, CONFIG, matchesAny, paginate, repoPath, REPO } from './lib.mjs';
 
-import { FOCUSED, SLOTS, history, selection, reservation, inspect, launch, confirmed } from './parallel-focused.mjs';
+import { FOCUSED, SLOTS, history, selection, reservation, inspect, launch, confirmed, legacyStatus } from './parallel-focused.mjs';
 export { FOCUSED };
 export const E2E = 'browser-device';
 export const REPEATS = 3;
@@ -213,11 +213,19 @@ export async function handle(number) {
   }
   const selected = selection(pr, parseFocused(pr.body)?.tests);
   const batch = reservation(statuses, selected);
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  if (!batch && !isStackedBase(pr.base.ref) && ctx.focused) {
+    const old = await legacyStatus(statuses, api, pause);
+    if (old?.state === 'failure' && ctx.focused.state !== 'failure') {
+      await api('POST', repoPath('/statuses/' + sha), old);
+    }
+    ctx.focused = old;
+  }
   if (batch && !isStackedBase(pr.base.ref)) {
     if (batch.blocked) throw Error(batch.blocked);
     if (batch.changed) ctx.focused = null;
     else {
-      const result = await inspect(batch, statuses, api, ms => new Promise(resolve => setTimeout(resolve, ms)));
+      const result = await inspect(batch, statuses, api, pause);
       const f = ctx.focused;
       if (result.state === 'pending') {
         if (f?.state === 'success') {

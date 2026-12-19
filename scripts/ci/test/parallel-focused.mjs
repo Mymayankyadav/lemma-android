@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { REPO } from '../lib.mjs';
 import { parseFocused, evaluateFocused, handle } from '../focused.mjs';
-import { selection, reservation, inspect, history, launch, confirmed, FOCUSED } from '../parallel-focused.mjs';
+import { selection, reservation, inspect, history, launch, confirmed, legacyStatus, FOCUSED } from '../parallel-focused.mjs';
 
 const sha = 'a'.repeat(40), tests = 'Draft,BrowserEntryInstrumentation#links';
 const pr = { number: 82, head: { sha }, body: 'Task: A37\nFocused tests: Draft, BrowserEntryInstrumentation#links' };
@@ -127,6 +127,10 @@ test('missing, repeated, cross-head, cross-line and foreign evidence never count
 test('line edit while a serial run is in flight invalidates its later green result and forces a new generation', async () => {
   const r = rig();
   const serial = { state: 'success', context: FOCUSED, description: '3 of 3 passed', target_url: url(55) };
+  for (const n of [1, 2]) {
+    r.runs.set(String(n), { ...r.runs.get('55'), id: n });
+    r.put({ context: FOCUSED, state: 'pending', description: n + ' of 3 passed', target_url: url(n) });
+  }
   const legacy = r.put(serial);
   assert.equal(await confirmed(pr, tests, r.rows, r.read), legacy);
   r.put({ state: 'success', context: 'focused-line-changed/82', description: 'edited' });
@@ -184,6 +188,7 @@ test('status history preserves an older failure beyond the first page', async ()
   assert.equal(rows.length, 101);
   assert.equal(rows.at(-1).state, 'failure');
   await assert.rejects(history(sha, async () => data), /incomplete/);
+  await assert.rejects(history(sha, async (m, p) => p.endsWith('page=1') ? data : [{ id: 2, state: 'failure' }]), /ambiguous/);
 });
 
 const yml = name => readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url), 'utf8');
@@ -376,4 +381,35 @@ test('live pre-migration serial work must finish, legitimate failure survives, f
   safe.runs.get('55').repository = { full_name: 'someone/fork' };
   safe.put(failed);
   assert.equal((await safe.evidence()).state, 'success');
+});
+
+test('legacy green needs three real ordered completed runs and cannot erase an earlier failed restart', async () => {
+  for (const mode of ['clean', 'foreign red', 'failed', 'active', 'unknown', 'same run', 'wrong order', 'last only', 'no URL']) {
+    const r = rig();
+    const record = (state, description, id, who = creator) =>
+      r.put({ context: FOCUSED, state, description, target_url: id && url(id), creator: who });
+    for (const n of [1, 2, 3, 4]) r.runs.set(String(n), { ...r.runs.get('55'), id: n });
+    if (mode !== 'last only') {
+      for (const n of mode === 'wrong order' ? [2, 1] : [1, 2]) record('pending', n + ' of 3 passed', mode === 'same run' ? 1 : n);
+    }
+    if (['failed', 'foreign red', 'active', 'unknown'].includes(mode)) {
+      r.runs.get('3').conclusion = 'failure';
+      const who = mode === 'foreign red' ? { login: 'foreign' } : creator;
+      record('pending', 'run 3 of 3 running', 3, who);
+      record('failure', 'run 3 of 3 failed: browser device failure, plan success', 3, who);
+      if (mode === 'active') r.runs.get('3').status = 'in_progress';
+      if (mode === 'unknown') r.runs.delete('3');
+    }
+    record('success', '3 of 3 passed', mode === 'no URL' ? null : 4);
+    const verdict = await legacyStatus(r.rows, r.read);
+    const green = ['clean', 'foreign red'].includes(mode);
+    assert.equal(Boolean(await confirmed(pr, tests, r.rows, r.read)), green, mode);
+    assert.equal(evaluateFocused(ctx(verdict)).action, green ? 'full' : 'none', mode);
+    if (mode === 'failed') {
+      assert.equal(verdict.state, 'failure');
+      assert.equal(verdict.target_url, url(3));
+      const partial = (method, path) => path.endsWith('/4') ? Promise.reject(Error('outage')) : r.read(method, path);
+      assert.equal((await legacyStatus(r.rows, partial)).state, 'failure');
+    }
+  }
 });

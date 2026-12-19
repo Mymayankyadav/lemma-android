@@ -33,7 +33,8 @@ export async function history(sha, read = api) {
     const page = await read('GET', repoPath(`/commits/${sha}/statuses?per_page=100&page=${i}`));
     if (!Array.isArray(page) || page.length > 100) throw Error('invalid status page');
     for (const s of page) {
-      if (!validId(s.id)) throw Error('invalid status ID');
+      if (!Number.isSafeInteger(s?.id) || s.id <= 0) throw Error('invalid status ID');
+      if (rows.has(s.id) && JSON.stringify(rows.get(s.id)) !== JSON.stringify(s)) throw Error('ambiguous status history');
       rows.set(s.id, s);
     }
     if (page.length < 100) return [...rows.values()].sort((a, b) => b.id - a.id);
@@ -150,40 +151,63 @@ async function assess(b, rows, read, pause) {
 // Serial status writes predate reservations. A queued/running slot must finish, but a later
 // selector edit must not start the next serial slot. Parallel aggregate URLs are child URLs,
 // so exclude those from the set of actual old serial executions.
-async function serialEvidence(rows, read, pause) {
+async function serialEvidence(rows, read, pause, final = null) {
   const childUrls = new Set(rows.filter(s => s.context.startsWith(FOCUSED + '/')).map(s => s.target_url));
   const old = rows.filter(s => s.context === FOCUSED && !childUrls.has(s.target_url) &&
     /^(?:run [1-3] of 3 (?:queued|running|retrying|failed:)|[1-3] of 3 passed)/.test(s.description));
   const pending = { state: 'pending', reason: 'waiting for previous serial results' };
   const queued = old.filter(s => s.state === 'pending' && /^run [1-3] of 3 (queued|retrying)/.test(s.description));
-  const seen = new Set();
-  let unresolved = false;
-  for (const row of old) {
-    const url = row.target_url, id = url?.split('/').at(-1);
-    if (!validId(id) || url !== source(id) || seen.has(url)) continue;
+  const urls = [...new Set(old.map(s => s.target_url).filter(Boolean))];
+  const checks = await Promise.allSettled(urls.map(async url => {
+    const id = url.split('/').at(-1);
+    if (!validId(id) || url !== source(id)) return null;
     const load = () => read('GET', repoPath('/actions/runs/' + id));
+    const trusted = run => run?.path === '.github/workflows/browser-device.yml' && run.workflow_id === WORKFLOW_ID &&
+      run.repository?.full_name === REPO && run.event === 'workflow_dispatch' && run.head_branch === 'main' &&
+      run.actor?.login === BOT && String(run.id) === id && run.display_title === 'browser-device';
     let run = await load();
-    if (!run) { unresolved = true; continue; }
-    if (run.path !== '.github/workflows/browser-device.yml' || run?.workflow_id !== WORKFLOW_ID ||
-        run.repository?.full_name !== REPO || run.event !== 'workflow_dispatch' || run.head_branch !== 'main' ||
-        run.actor?.login !== BOT || String(run.id) !== id || run.display_title !== 'browser-device') continue;
-    seen.add(url);
+    if (!run) return pending;
+    if (!trusted(run)) return null;
     const byRun = old.filter(s => s.target_url === url);
     const failure = byRun.find(s => s.state === 'failure' && /^run [1-3] of 3 failed:/.test(s.description));
-    const pass = byRun.find(s => /^(?:[12] of 3 passed|3 of 3 passed)/.test(s.description) &&
+    const passes = byRun.filter(s => /^[123] of 3 passed$/.test(s.description) &&
       s.state === (s.description.startsWith('3') ? 'success' : 'pending'));
-    for (let i = 0; pause && (pass || failure) && run.status !== 'completed' && i < 12; i++) {
+    for (let i = 0; pause && (passes.length || failure) && run.status !== 'completed' && i < 12; i++) {
       await pause(5000);
       run = await load();
     }
-    if (run.status !== 'completed' || run.run_attempt !== 1 || String(run.id) !== id) unresolved = true;
-    else if (failure && ['failure', 'timed_out'].includes(run.conclusion)) {
+    if (!trusted(run) || run.status !== 'completed' || run.run_attempt !== 1) return pending;
+    if (failure && ['failure', 'timed_out'].includes(run.conclusion)) {
       return { state: 'failure', context: FOCUSED, description: failure.description, target_url: url };
-    } else if (!pass || failure || run.conclusion !== 'success') unresolved = true;
+    }
+    if (!passes.length || passes.some(s => s.description !== passes[0].description) ||
+        failure || run.conclusion !== 'success') return pending;
+    return { state: 'success', pass: passes[0] };
+  }));
+  const outcomes = checks.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value);
+  const failure = outcomes.find(r => r.state === 'failure');
+  if (failure) return failure;
+  if (checks.some(r => r.status === 'rejected') || outcomes.some(r => r.state !== 'success')) return pending;
+  const passed = outcomes.map(r => r.pass).sort((a, b) => a.id - b.id);
+  if (queued.some(q => !passed.some(s => s.id > q.id && s.description[0] === q.description[4]))) return pending;
+  // A late successful restart cannot stand in for the other two slots or erase an older failure.
+  // A replacement parallel list only waits for actual earlier work and receives no serial credit.
+  if (final) {
+    const one = passed.find(s => s.description[0] === '1');
+    const two = passed.find(s => s.description[0] === '2' && s.id > one?.id);
+    if (!two || !passed.includes(final) || final.description !== '3 of 3 passed' || final.id <= two.id) return pending;
   }
-  if (queued.some(q => !old.some(s => s.id > q.id && seen.has(s.target_url) &&
-      s.description.match(/^(?:run )?([123]) of 3 /)?.[1] === q.description[4]))) unresolved = true;
-  return unresolved ? pending : { state: 'success' };
+  return { state: 'success' };
+}
+
+export async function legacyStatus(rows, read = api, pause = null) {
+  const trusted = rows.filter(s => s.creator?.login === BOT);
+  const f = trusted.find(s => s.context === FOCUSED);
+  if (!f || (f.state !== 'success' && !trusted.some(s => s.context === FOCUSED && s.state === 'failure'))) return f;
+  const result = await serialEvidence(trusted, read, pause, f.state === 'success' ? f : null);
+  if (result.state === 'failure') return result;
+  if (result.state !== 'success') return { ...result, description: result.reason, parallelWaiting: true };
+  return f;
 }
 
 // A line edit creates new runs. It cannot delete evidence belonging to this same PR and SHA.
@@ -218,7 +242,10 @@ export async function inspect(b, rows, read = api, pause = null) {
 export async function confirmed(pr, tests, rows, read = api) {
   const f = rows.find(s => s.context === FOCUSED && s.creator?.login === BOT);
   const b = reservation(rows, selection(pr, tests));
-  if (!b) return f;
+  if (!b) {
+    const old = await legacyStatus(rows, read);
+    return old?.state === 'success' ? old : null;
+  }
   if (!f || b.changed || b.blocked || f.state !== 'success' || f.id <= b.start) return null;
   const result = await inspect(b, rows, read);
   return result.state === 'success' && current(f, result) ? f : null;
