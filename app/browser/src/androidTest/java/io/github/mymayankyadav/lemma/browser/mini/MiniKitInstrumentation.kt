@@ -20,6 +20,7 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.PopupWindow
 import android.widget.TextView
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.A26MediaLoopback
 import io.github.mymayankyadav.lemma.browser.BrowserSearch
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
@@ -67,23 +68,36 @@ object MiniKitInstrumentation {
         val context = instrumentation.targetContext
         val activity = instrumentation.startActivitySync(Intent(context, MiniBrowserHostInstrumentation.FixtureActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MiniBrowserHostInstrumentation.FixtureActivity
+        var draws: BrowserIdle.DrawSample? = null
         try {
             val adapter = await(instrumentation, "The A24 adapter did not install") {
                 MiniBrowserLayer.find(activity)?.let { declared(it, "kit") as MiniBrowserKit }
             }
             val controller = ui(instrumentation) { checkNotNull(B39.call(adapter.view(), "getController")) }
+            val sample = ui(instrumentation) {
+                BrowserIdle.DrawSample(activity, B39.call(adapter.view(), "getGeckoView") as GeckoView, "MiniKit")
+            }
+            draws = sample
             MiniAdapterContractInstrumentation.run(instrumentation, activity, adapter, controller)
             // Exercise Watch before starting the guarded process. Keep both owner flows
             // ahead of the six-tab eviction test and the shared omnibox's IME transition.
             MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ui(instrumentation) { sample.mark("before Drive") }
+                letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+                ui(instrumentation) { sample.mark("after Drive") }
+            }
             personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
             searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
         } finally {
-            ui(instrumentation, activity::finish)
-            instrumentation.waitForIdleSync()
+            try {
+                ui(instrumentation, activity::finish)
+                BrowserIdle.await(instrumentation, "MiniKit fixture cleanup")
+            } finally {
+                ui(instrumentation) { draws?.close() }
+            }
         }
     }
 
@@ -369,6 +383,7 @@ object MiniKitInstrumentation {
             }
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
+                check(watchGateway.permitCurrent()) { "The Watch permit expired before Drive confirmation" }
                 check(siteAccess.account.window.get() === watchGateway.binding) {
                     "An ordinary pause should retain Watch's resumable binding until Drive is confirmed"
                 }
@@ -378,7 +393,9 @@ object MiniKitInstrumentation {
                 val field = findDriveView(dialog.window!!.decorView) { it is EditText } as? EditText
                 checkNotNull(field).setText("Find the public fixture")
             }
-            tapDriveView(instrumentation, ui(instrumentation) { dialog.getButton(AlertDialog.BUTTON_POSITIVE) })
+            // The tap posts the owner action after focus returns. The guarded Activity below
+            // proves completion even while a visible Gecko texture is still producing frames.
+            tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(dialog.getButton(AlertDialog.BUTTON_POSITIVE)) })
             val deadline = SystemClock.elapsedRealtime() + 8_000
             while (SystemClock.elapsedRealtime() < deadline) {
                 val stack = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("dumpsys activity activities"))
@@ -386,6 +403,9 @@ object MiniKitInstrumentation {
                 if (stack.lineSequence().any { "topResumedActivity" in it && "GuardedDriveActivity" in it }) {
                     check(requests.get() == 1)
                     ui(instrumentation) {
+                        check(!dialog.isShowing && declared(handoff, "pendingAction") == null) {
+                            "Drive started with a visible prompt or another action armed"
+                        }
                         check(siteAccess.account.window.get() === siteAccess.binding) {
                             "Drive did not acquire the same account's real Site Access window"
                         }
@@ -420,6 +440,7 @@ object MiniKitInstrumentation {
         private val ends = Instant.now().plusSeconds(120)
         private val permit = CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null, 1, ends)
         val binding = siteAccess.windowBinding(permit.session(), canRequest = false)
+        fun permitCurrent() = Instant.now().isBefore(ends)
 
         override fun hasStartPage() = true
         override fun start(setup: BrowserSessionHost.Setup) = CompletableFuture.completedFuture(
@@ -698,9 +719,16 @@ object MiniKitInstrumentation {
                 screen[1] + (fractions.getDouble(1) * activity.web.height).toFloat())
         }
         tapDrivePoint(instrumentation, point)
-        instrumentation.waitForIdleSync()
         await(instrumentation, "The real approval button did not receive input after the mini prompt yielded") {
             true.takeIf { activity.web.title == "Approval tapped" }
+        }
+        check(workspaceScript(instrumentation, activity, "document.getElementById('approval').open") == "false") {
+            "The approval tap left the workspace sheet open"
+        }
+        ui(instrumentation) {
+            check(!prompt.isShowing && declared(handoff, "pendingAction") == null) {
+                "The approval tap reopened Drive or left a deferred action armed"
+            }
         }
     }
 
@@ -717,11 +745,6 @@ object MiniKitInstrumentation {
             findDriveView(root.getChildAt(index), predicate)?.let { return it }
         }
         return null
-    }
-
-    private fun tapDriveView(instrumentation: Instrumentation, view: View) {
-        tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(view) })
-        instrumentation.waitForIdleSync()
     }
 
     private fun drivePoint(view: View): FloatArray {
