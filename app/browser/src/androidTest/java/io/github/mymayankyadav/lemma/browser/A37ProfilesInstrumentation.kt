@@ -19,6 +19,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.format.Formatter
+import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -51,6 +52,7 @@ import kotlin.concurrent.thread
 object A37ProfilesInstrumentation {
     private const val PERSONAL = "Personal, switch to Private"
     private const val PRIVATE = "Private, switch to Personal"
+    private const val TAG = "A37Profiles"
 
     private fun handoffEnvelope() {
         fun request(name: String = "org.lemma.browser.personalHandoff") =
@@ -89,6 +91,8 @@ object A37ProfilesInstrumentation {
             val view = Intent(context, BrowserActivity::class.java).setAction(Intent.ACTION_VIEW)
                 .setData(Uri.parse(url + "?read")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             var activity: BrowserActivity? = null
+            val launched = mutableListOf<BrowserActivity>()
+            var primary: Throwable? = null
             try {
                 prefs.privateByDefault = false
                 prefs.v12Look = true
@@ -101,6 +105,7 @@ object A37ProfilesInstrumentation {
                 }
                 val opened = test.startActivitySync(view) as BrowserActivity
                 activity = opened
+                launched.add(opened)
                 val screen = Screen(test, opened)
                 screen.visible("A37 signed out")
                 check(!PersonalHandoffReceiver.enabled(opened))
@@ -118,24 +123,56 @@ object A37ProfilesInstrumentation {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     val enabled = test.startActivitySync(launcher) as BrowserActivity
                     activity = enabled
+                    launched.add(enabled)
                     check(enabled !== opened && PersonalHandoffReceiver.enabled(enabled))
                     Screen(test, enabled).profiles(url, view, disabledTab)
                 }
+            } catch (failure: Throwable) {
+                primary = failure
+                throw failure
             } finally {
                 test.runOnMainSync {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) PrivateTabsActivity.stop(context)
                     activity?.finish()
+                    launched.filterNot { it.isFinishing }.forEach(Activity::finish)
                     prefs.privateByDefault = previous
                     prefs.v12Look = previousLook
                 }
                 automation.serviceInfo = automation.serviceInfo.apply { this.flags = flags }
-                test.waitForIdleSync()
+                // The next step must not inherit this step's Personal shell or its Gecko views, above all
+                // after a failure. Reset the tab files only once the shell is gone.
+                if (!closed(test, launched)) {
+                    Log.e(TAG, "A37 cleanup: the Personal browser was not destroyed within 20000 ms")
+                    BrowserIdle.census("A37 cleanup")
+                }
+                // Stop finishes the Private activity but leaves the :lemma_private process running with its own
+                // GeckoRuntime, which keeps Gecko child services the test process's runtime needs later (the
+                // Mini steps then flood "different GeckoRuntime owner" and re-create their TextureView surface).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !BrowserIdle.endProcesses("A37 cleanup", ":lemma_private")) {
+                    Log.e(TAG, "A37 cleanup: the Private browser process was still running after 20000 ms")
+                }
+                // Bounded, and never hiding the step's own failure: the evidence goes to the log.
+                val settled = BrowserIdle.tryAwait(test, "A37 cleanup", 20_000L)
                 server.close()
                 worker.join(3_000L)
                 check(!worker.isAlive)
                 BrowserEntryInstrumentation.resetFixturePersonalTabs(context)
+                check(settled || primary != null) { "A37 cleanup: main thread not idle after 20000 ms" }
             }
         }
+    }
+
+    private fun closed(test: Instrumentation, activities: List<BrowserActivity>): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + 20_000
+        do {
+            var closed = false
+            test.runOnMainSync {
+                closed = activities.all { it.isDestroyed } && BrowserActivity.personalShell() == null
+            }
+            if (closed) return true
+            SystemClock.sleep(75)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        return false
     }
 
     private class Screen(val test: Instrumentation, val activity: BrowserActivity) {
@@ -332,21 +369,31 @@ object A37ProfilesInstrumentation {
                 !editor.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
                 test.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
             }
-            test.waitForIdleSync()
+            BrowserIdle.await(test, "A37 navigation")
         }
 
         private fun pressById(id: Int, label: String) {
             check(byId(id, label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
         }
 
-        private fun besideStar(profile: String) {
-            visible(profile)
-            val mode = toolbarControl(KitR.id.b49_profile_switch, "profile switch", profile)
-            val star = toolbarControl(KitR.id.browser_ask, "star")
-            check(mode.contentDescription?.toString() == profile)
-            check(mode.windowId == star.windowId) { "A37 profile switch and star are in different windows" }
+        private class StarRow(val mode: AccessibilityNodeInfo, val star: AccessibilityNodeInfo) {
             val modeBounds = Rect().also(mode::getBoundsInScreen)
             val starBounds = Rect().also(star::getBoundsInScreen)
+            fun sameGeometry(other: StarRow?) = other != null && other.mode.windowId == mode.windowId &&
+                other.star.windowId == star.windowId && other.modeBounds == modeBounds && other.starBounds == starBounds
+        }
+
+        private fun starRow(profile: String) = StarRow(
+            toolbarControl(KitR.id.b49_profile_switch, "profile switch", profile),
+            toolbarControl(KitR.id.browser_ask, "star"))
+
+        private fun checkBesideStar(profile: String, row: StarRow) {
+            val mode = row.mode
+            val star = row.star
+            check(mode.contentDescription?.toString() == profile)
+            check(mode.windowId == star.windowId) { "A37 profile switch and star are in different windows" }
+            val modeBounds = row.modeBounds
+            val starBounds = row.starBounds
             val minimum = (48f * activity.resources.displayMetrics.density).toInt()
             for (bounds in listOf(modeBounds, starBounds)) {
                 check(bounds.width() >= minimum && bounds.height() >= minimum) { "A37 chrome target is below 48dp" }
@@ -355,6 +402,40 @@ object A37ProfilesInstrumentation {
             check(modeBounds.right <= starBounds.left + 1 && starBounds.left - modeBounds.right <= tolerance &&
                 kotlin.math.abs(modeBounds.centerY() - starBounds.centerY()) <= 1) {
                 "The profile switch is not immediately beside the star: $modeBounds / $starBounds"
+            }
+        }
+
+        // The Kit rebuilds this row when the selected tab changes (setProfileSwitch), and the Private
+        // star goes from GONE to VISIBLE when the Companion host binds. Until the next layout pass the
+        // star keeps the slot the switch used while the star was gone, so both nodes report the same
+        // bounds. Measure a finished layout: the same geometry in two samples in a row, passing the
+        // unchanged checks. A layout that never settles fails at the usual deadline with the samples.
+        private fun besideStar(profile: String) {
+            visible(profile)
+            val deadline = SystemClock.elapsedRealtime() + 20_000
+            val seen = LinkedHashSet<String>()
+            var samples = 0
+            var previous: StarRow? = null
+            while (true) {
+                val row = starRow(profile)
+                samples++
+                if (seen.size < 6) seen.add("${row.modeBounds}/${row.starBounds}")
+                val passes = runCatching { checkBesideStar(profile, row) }.isSuccess
+                if (passes && row.sameGeometry(previous)) {
+                    if (samples > 2) {
+                        Log.w(TAG, "besideStar $profile settled after $samples samples ${row.modeBounds}/${row.starBounds} " +
+                            "seen=$seen")
+                    }
+                    return
+                }
+                previous = if (passes) row else null
+                if (SystemClock.elapsedRealtime() >= deadline) {
+                    Log.e(TAG, "besideStar $profile did not settle: samples=$samples seen=$seen")
+                    checkBesideStar(profile, row)
+                    error("A37 profile switch and star did not hold one layout for two samples: " +
+                        "samples=$samples seen=$seen")
+                }
+                SystemClock.sleep(75)
             }
         }
 
