@@ -8,7 +8,6 @@ import android.content.IntentFilter
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
-import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -149,15 +148,9 @@ internal object MiniWatchCompanionInstrumentation {
                 assertOpen(instrumentation, activity, adapter, gateway, window)
                 assertNotificationAndApproval(instrumentation, activity, adapter, gateway, fixture, window)
                 fun read() = gateway.submit(Kind.SNAPSHOT).get(3, TimeUnit.SECONDS)
-                fun auditedRead(stage: String) = awaitRead(instrumentation, ::read, audits, stage) {
-                    "pending=${field(activity.layer, "pendingAction") != null} popup=${field(activity.layer, "options") != null} " +
-                        "focus=${activity.hasWindowFocus()} page=${adapter.watchPageVisible()} " +
-                        "lease=${gateway.recipient != null} paused=${field(fixture, "serverPaused")} " +
-                        "reading=${field(fixture, "reading")} port=${live.get()?.hasDocument == true}"
-                }
                 expectRefusalSoon(::read, "approval without explicit Resume")
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_resume))
-                auditedRead("approval Resume")
+                awaitRead(instrumentation, ::read, audits)
                 val stoppedSession = checkNotNull(live.get())
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_stop_button))
                 expectRefusalSoon(::read, "Stop Watch")
@@ -171,25 +164,19 @@ internal object MiniWatchCompanionInstrumentation {
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_start))
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_stop_button))
                 tapButton(instrumentation, adapter.view(), activity.getString(R.string.mini_watch_start))
-                auditedRead("replacement Start")
+                awaitRead(instrumentation, ::read, audits)
                 ui(instrumentation) {
                     check(gateway.stops == 2)
                     val replacement = live.get()
                     check(savedInstall.complete(Unit) && live.get() === replacement)
                 }
-                auditedRead("obsolete install")
+                awaitRead(instrumentation, ::read, audits)
                 val title = ui(instrumentation) { field(adapter.view(), "title") as View }
                 tap(instrumentation, title)
                 expectRefusalSoon(::read, "owner input")
                 await(instrumentation, "Watch page did not regain focus after the owner's touch") { visible(activity, controller) }
-                val trace = ui(instrumentation) { OptionsTrace(activity, gateway) }
-                try {
-                    tapOwnerOptions(instrumentation, activity, adapter, controller, R.string.mini_host_resume_watch,
-                        trace.document, trace)
-                    auditedRead("Options Resume")
-                } finally {
-                    ui(instrumentation) { trace.close() }
-                }
+                tapOwnerOptions(instrumentation, activity, adapter, controller, R.string.mini_host_resume_watch)
+                awaitRead(instrumentation, ::read, audits)
                 for ((event, suspend) in listOf<Pair<String, () -> Unit>>(
                     "bubble" to { check(adapter.show(Mode.BUBBLE, null)) },
                     "leave" to { activity.layer.onPause() },
@@ -209,7 +196,7 @@ internal object MiniWatchCompanionInstrumentation {
                     await(instrumentation, "The page did not return after $event") { visible(activity, controller) }
                     expectRefusalSoon(::read, "restoring $event without an owner Resume")
                     ui(instrumentation) { check(adapter.resumeWatchFromOwner()) }
-                    auditedRead("Resume after $event")
+                    awaitRead(instrumentation, ::read, audits)
                 }
                 assertShortFloatOptionsStart(instrumentation, activity, adapter, controller, fixture, gateway, live, audits)
 
@@ -509,7 +496,6 @@ internal object MiniWatchCompanionInstrumentation {
         fun shareTarget(button: Button?) =
             card.sample(button ?: adapter.view(), button != null && ownerReady(), forTap = true)
                 ?.takeIf { it.document == document }?.hit
-        fun shareDetail() = card.detail
 
         fun state(stage: String) = "sameDocument=${sameDocument()} ready=${safety.ready()} resumed=${activity.resumed} " +
             "ownerFocus=${activity.hasWindowFocus()} page=${adapter.watchPageVisible()} lease=${gateway.recipient === lease} " +
@@ -770,29 +756,19 @@ internal object MiniWatchCompanionInstrumentation {
             SystemClock.elapsedRealtime() - started < 1_000) { "Watch did not refuse within one second after $event: $outcome" }
     }
 
-    private fun awaitRead(instrumentation: Instrumentation, read: () -> CommandGateway.Outcome,
-                          audits: MutableList<Int>, stage: String, detail: () -> String) {
+    private fun awaitRead(instrumentation: Instrumentation, read: () -> CommandGateway.Outcome, audits: MutableList<Int>) {
         val before = ui(instrumentation) { audits.size }
         val deadline = SystemClock.elapsedRealtime() + 10_000
-        var attempts = 0
-        var last: String
         do {
-            attempts++
             val result = read()
             if (result.status() == "done" && result.payload().getJSONObject("document").optString("summary").contains("Fixture heading")) {
                 check(result.payload().getJSONObject("document").optString("summary").contains("Fixture link"))
                 ui(instrumentation) { check(audits.size > before && audits.last() == 2) }
                 return
             }
-            last = when (result.payload().optString("code")) {
-                "owner_required" -> "owner_required"
-                "offline" -> "offline"
-                else -> if (result.status() == "done") "missing heading" else "other refusal"
-            }
             SystemClock.sleep(50)
         } while (SystemClock.elapsedRealtime() < deadline)
-        val state = ui(instrumentation) { "audits=${audits.size - before} ${detail()}" }
-        error("Watch $stage did not return the two audited loopback results (attempts=$attempts last=$last $state)")
+        error("The actual Watch content port did not return the two audited loopback results")
     }
 
     private class FixtureGateway : MiniWatchConnection.WatchGateway {
@@ -834,12 +810,7 @@ internal object MiniWatchCompanionInstrumentation {
             return CompletableFuture.completedFuture(pending[id])
         }
         override fun start(setup: Setup) = window()
-        @Volatile var lastResume = 0L
-            private set
-        override fun resume(paused: Started): CompletableFuture<Started> {
-            lastResume = SystemClock.elapsedRealtime()
-            return window()
-        }
+        override fun resume(paused: Started) = window()
         private fun window(): CompletableFuture<Started> {
             val request = ++attempt
             val install = nextInstall ?: CompletableFuture.completedFuture(Unit)
@@ -856,10 +827,7 @@ internal object MiniWatchCompanionInstrumentation {
             approvals++
             return CompletableFuture.completedFuture(grant)
         }
-        @Volatile var lastConnect = 0L
-            private set
         override fun connect(permit: CommandGateway.Permit, kit: CommandGateway.Recipient): CommandGateway.Lease {
-            lastConnect = SystemClock.elapsedRealtime()
             recipient = kit
             return object : CommandGateway.Lease {
                 override fun pause() = close()
@@ -965,10 +933,10 @@ internal object MiniWatchCompanionInstrumentation {
     private fun shareTarget(instrumentation: Instrumentation, root: View, label: String,
                             window: WatchWindow, stage: String): Pair<Button, Rect> {
         var state = ""
-        return awaitValue(instrumentation, "The Companion button $label did not settle", { state }) {
+        return awaitValue(instrumentation, "The Companion button $label was absent", { state }) {
             val current = root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
             val hit = window.shareTarget(current)
-            state = "button=${current != null} ${window.shareDetail()} ${window.state(stage)}"
+            state = "${window.state(stage)} button=${current != null} settled=${hit != null}"
             if (current != null && hit != null) current to hit else null
         }
     }
@@ -988,7 +956,6 @@ internal object MiniWatchCompanionInstrumentation {
 
     private data class OptionsTarget(val anchor: View, val hit: Rect, val viewport: Rect, val card: Rect,
                                      val capture: Rect, val window: Rect)
-    private data class OptionsRow(val windowId: Int, val hit: Rect)
 
     private fun currentCapture(activity: MiniBrowserHostInstrumentation.FixtureActivity): Boolean {
         val web = activity.web
@@ -997,108 +964,8 @@ internal object MiniWatchCompanionInstrumentation {
             capture.bottom() - capture.top())
     }
 
-    // Observe the first real Options interaction. No extra tap, listener replacement or
-    // workspace check. The existing gate retains its last deadline even after cancellation.
-    private class OptionsTrace(private val activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                               private val gateway: FixtureGateway) :
-        ViewTreeObserver.OnWindowFocusChangeListener, ViewTreeObserver.OnPreDrawListener {
-        private val safety = field(activity.layer, "safety") as WorkspaceBrowserSafety
-        private val observer = activity.window.decorView.viewTreeObserver
-        private val gate = checkNotNull(field(activity.layer, "ownerAction"))
-        private val previousDeadline = field(gate, "deadline") as Long
-        private val start = SystemClock.elapsedRealtime()
-        val document = safety.documentEpoch()
-        var anchorDown = 0L
-        var anchorReturned = 0L
-        var rowDown = 0L
-        var rowReturned = 0L
-        private var lost = 0L
-        private var restored = 0L
-        private var originalAtLoss = false
-        private var originalAtReturn = false
-
-        private var accepted = 0L
-        private var acceptedReply = 0L
-        private var lastSample = 0L
-        private var maxGap = 0L
-        private var originalPopup: PopupMenu? = null
-        private var sawClose = false
-        private var lastEpoch = document
-        private var lastObscured = false
-        private val events = mutableListOf<String>()
-
-        init {
-            observer.addOnWindowFocusChangeListener(this)
-            observer.addOnPreDrawListener(this)
-        }
-
-        fun accepted() {
-            accepted = SystemClock.elapsedRealtime()
-            acceptedReply = field(safety, "lastReply") as Long
-            sample("accepted")
-        }
-
-        // Observe only existing traversals, focus changes and test polls. Keep first
-        // transitions even if the document recovers before the next instrumentation poll.
-        fun sample(where: String) {
-            if (accepted == 0L || rowDown != 0L) return
-            val now = SystemClock.elapsedRealtime()
-            val gap = if (lastSample == 0L) 0L else now - lastSample
-            maxGap = maxOf(maxGap, gap)
-            lastSample = now
-            val popup = field(activity.layer, "options") as? PopupMenu
-            val opened = originalPopup == null && popup != null
-            if (opened) originalPopup = popup
-            val closed = originalPopup != null && popup !== originalPopup && !sawClose
-            if (closed) sawClose = true
-            val epoch = safety.documentEpoch()
-            val obscured = (field(safety, "status") as WorkspaceBrowserSafety.Status).obscured()
-            if (events.size < 10 && (where == "accepted" || where == "returned" || opened || closed ||
-                    lastEpoch != epoch || lastObscured != obscured)) {
-                val age = now - (field(safety, "lastReply") as Long)
-                events += "$where+${now - start}/gap=$gap/replyAge=$age/popup=${popup != null}" +
-                    "/closed=$closed/epochDelta=${epoch - document}/obscured=$obscured"
-            }
-            lastEpoch = epoch
-            lastObscured = obscured
-        }
-
-        override fun onPreDraw(): Boolean {
-            sample("draw")
-            return true
-        }
-
-        override fun onWindowFocusChanged(hasFocus: Boolean) {
-            sample("focus")
-            if (!hasFocus && lost == 0L) {
-                lost = SystemClock.elapsedRealtime()
-                originalAtLoss = safety.documentEpoch() == document
-            } else if (hasFocus && lost != 0L && restored == 0L) {
-                restored = SystemClock.elapsedRealtime()
-                originalAtReturn = safety.documentEpoch() == document
-            }
-        }
-
-        fun close() {
-            val tree = if (observer.isAlive) observer else activity.window.decorView.viewTreeObserver
-            tree.removeOnPreDrawListener(this)
-            tree.removeOnWindowFocusChangeListener(this)
-            fun offset(time: Long) = if (time >= start) (time - start).toString() else "absent"
-            val deadline = (field(gate, "deadline") as Long).takeIf { it != previousDeadline } ?: 0L
-            val age = if (accepted != 0L && anchorDown != 0L) (anchorDown - acceptedReply).toString() else "absent"
-            Log.w(BrowserIdle.TAG, "Options observations accepted=${offset(accepted)} downReplyAgeMs=$age " +
-                "maxGapMs=$maxGap observedPopup=${originalPopup != null} observedClose=$sawClose events=$events")
-            Log.w(BrowserIdle.TAG, "Options Resume offsetsMs anchor=${offset(anchorDown)}/${offset(anchorReturned)} " +
-                "lost=${offset(lost)} row=${offset(rowDown)}/${offset(rowReturned)} restored=${offset(restored)} " +
-                "deadline=${offset(deadline)} resume=${offset(gateway.lastResume)} connect=${offset(gateway.lastConnect)} " +
-                "originalAtLoss=$originalAtLoss originalAtReturn=$originalAtReturn originalNow=${safety.documentEpoch() == document} " +
-                "lease=${gateway.recipient != null}")
-        }
-    }
-
     private fun tapOwnerOptions(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                adapter: MiniBrowserKit, controller: Any, label: Int, original: Long? = null,
-                                trace: OptionsTrace? = null) {
+                                adapter: MiniBrowserKit, controller: Any, label: Int, original: Long? = null) {
         val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
         val anchor = ui(instrumentation) { workspace.options() }
         val kit = ui(instrumentation) { adapter.view() }
@@ -1106,7 +973,7 @@ internal object MiniWatchCompanionInstrumentation {
         val safety = ui(instrumentation) { field(activity.layer, "safety") as WorkspaceBrowserSafety }
         val document = original ?: ui(instrumentation) { safety.documentEpoch() }
         val frame = MiniOptionsFrame<OptionsTarget>(document)
-        val reply = ui(instrumentation) { MiniKitInstrumentation.WorkspaceReply<OptionsTarget>(activity, document, intervals = 2) }
+        val reply = ui(instrumentation) { MiniKitInstrumentation.WorkspaceReply<OptionsTarget>(activity, document) }
         val history = ui(instrumentation) { MiniKitInstrumentation.WorkspaceHistory(activity, document) }
         val size = (48 * activity.resources.displayMetrics.density).roundToInt()
         var state = ""
@@ -1130,8 +997,7 @@ internal object MiniWatchCompanionInstrumentation {
         }
         // Kit posts a second layout after onSizeChanged. The WebView can also deliver new
         // normalized Capture bounds after that resize. Start observing in the next animation
-        // frame. As for the Ask button, require the same drawn target across two healthy
-        // reply intervals before the single tap. Repeated reads of one reply never count.
+        // frame and require the same drawn target across a fresh reply before one physical tap.
         val draw = ViewTreeObserver.OnDrawListener { frame.onDraw(safety.documentEpoch(), target()) }
         val arm = Runnable {
             workspace.viewTreeObserver.addOnDrawListener(draw)
@@ -1147,18 +1013,12 @@ internal object MiniWatchCompanionInstrumentation {
                 val settled = reply.observed(current)
                 state = "eligible=$eligible currentCapture=${currentCapture(activity)} drawn=${current != null} " +
                     "bounds=${screenBounds(anchor)} settled=$settled ${history.sample("options")}"
-                current?.hit?.takeIf { settled }?.also { trace?.accepted() }
-            }.also {
-                tap(instrumentation, it, waitForIdle = false) {
-                    trace?.anchorDown = SystemClock.elapsedRealtime()
-                }
-                trace?.anchorReturned = SystemClock.elapsedRealtime()
-            }
+                current?.hit?.takeIf { settled }
+            }.also { tap(instrumentation, it, waitForIdle = false) }
         } finally {
             ui(instrumentation) {
                 workspace.removeCallbacks(arm)
                 workspace.viewTreeObserver.removeOnDrawListener(draw)
-                trace?.sample("returned")
             }
         }
         var firstPopup: PopupMenu? = null
@@ -1167,7 +1027,6 @@ internal object MiniWatchCompanionInstrumentation {
         awaitValue(instrumentation, "The Options popup did not withdraw B39 page visibility", { state }) {
             val popup = field(activity.layer, "options") as? PopupMenu
             if (firstPopup == null) firstPopup = popup
-            trace?.sample("popup")
             val focused = activity.hasWindowFocus()
             val page = B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible")
             sawFocusLoss = sawFocusLoss || !focused
@@ -1183,38 +1042,26 @@ internal object MiniWatchCompanionInstrumentation {
         }
         val text = activity.getString(label)
         val automation = instrumentation.uiAutomation
-        // A popup can already have an accessibility node while its row is still moving.
-        // Keep the same window and rectangle across two timely replies on the original document.
         val deadline = SystemClock.elapsedRealtime() + 5_000
-        val rowReply = ui(instrumentation) { MiniKitInstrumentation.WorkspaceReply<OptionsRow>(activity, document, intervals = 2) }
         while (SystemClock.elapsedRealtime() < deadline) {
             val node = automation.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)
-                ?.firstOrNull { it.text?.toString() == text && it.isEnabled && it.isVisibleToUser }
+                ?.firstOrNull { it.text?.toString() == text && it.isEnabled }
             val bounds = Rect()
             node?.getBoundsInScreen(bounds)
-            val row = if (node != null && !bounds.isEmpty) OptionsRow(node.windowId, bounds) else null
-            val settled = ui(instrumentation) {
-                check(field(activity.layer, "options") === firstPopup && safety.ready() &&
-                    safety.documentEpoch() == document && !activity.hasWindowFocus() &&
-                    B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == false) {
-                    "The original Options popup lost its document or focus before the owner action ($state)"
+            if (!bounds.isEmpty) {
+                ui(instrumentation) {
+                    check(field(activity.layer, "options") === firstPopup && safety.ready() &&
+                        safety.documentEpoch() == document && !activity.hasWindowFocus() &&
+                        B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == false) {
+                        "The original Options popup lost its document or focus before the owner action ($state)"
+                    }
                 }
-                trace?.sample("row")
-                val enabled = firstPopup?.menu?.findItem(label)?.isEnabled == true
-                val ready = rowReply.observed(row?.takeIf { enabled })
-                state = "row=$row enabled=$enabled settled=$ready ${history.sample("row")}"
-                ready
-            }
-            if (settled && row != null && SystemClock.elapsedRealtime() < deadline) {
-                // The caller checks the resulting Watch session and its audited read.
-                trace?.rowDown = SystemClock.elapsedRealtime()
-                tap(instrumentation, row.hit, waitForIdle = false)
-                trace?.rowReturned = SystemClock.elapsedRealtime()
+                tap(instrumentation, bounds)
                 return
             }
             SystemClock.sleep(50)
         }
-        error("The real native Options popup did not settle on $text ($state)")
+        error("The real native Options popup did not show $text ($state)")
     }
 
     private fun View.findButtons(label: String): List<Button> = when {

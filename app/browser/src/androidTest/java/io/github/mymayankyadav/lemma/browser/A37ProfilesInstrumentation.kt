@@ -176,72 +176,6 @@ object A37ProfilesInstrumentation {
     }
 
     private class Screen(val test: Instrumentation, val activity: BrowserActivity) {
-        // Only the first Stay after a Private edit. Neither a successful injection nor
-        // an exported label proves that the app handled the click or drew a dialog.
-        private var firstStay: StayTrace? = null
-
-        private class StayTrace {
-            var phase = 0
-            private var hit = 0
-            private var pollState = 0
-            private var saturated = 0
-            private var polls = 0
-            private var ever = 0
-            private var last = 0
-            private var root = 0
-            private val total = IntArray(5)
-            private val finalPoll = IntArray(5)
-
-            private fun increment(value: Int): Int {
-                if (value < 65_535) return value + 1
-                saturated = 1
-                return value
-            }
-
-            fun beginPoll() {
-                phase = 2
-                pollState = 1 // A throw during traversal leaves a partial sample.
-                polls = increment(polls)
-                finalPoll.fill(0)
-                last = 0
-            }
-
-            fun finishPoll(found: Boolean) {
-                pollState = if (found) 3 else 2
-                if (found) phase = 3
-            }
-
-            // Root attempts, null roots, package rejects, searched roots, visible predicates.
-            fun count(index: Int) {
-                total[index] = increment(total[index])
-                finalPoll[index] = increment(finalPoll[index])
-                if (index == 3) root = 0
-            }
-
-            fun observe(text: String?, byText: Boolean, matched: Boolean) {
-                if (matched) {
-                    hit = if (byText) 1 else 2
-                    return
-                }
-                // Only compare the already-read text. Never store a node or its content.
-                val marker = when (text) {
-                    "Switch to Personal?" -> 1
-                    "Switch to Personal" -> 2
-                    else -> return
-                }
-                root = root or marker
-                // Bit 4 requires both markers in the same root during the same poll.
-                last = last or marker or (if (root == 3) 4 else 0)
-                ever = ever or last
-            }
-
-            fun report() {
-                // At most 100 ASCII bytes. Keep formatting outside the search.
-                Log.w(TAG, "X1S1 p=$phase h=$hit q=$pollState s=$saturated n=$polls e=$ever f=$last " +
-                    "a=${total.joinToString(",")} z=${finalPoll.joinToString(",")}")
-            }
-        }
-
         private fun <T> await(label: String, read: () -> T?): T = await(label, { "" }, read)
 
         private fun <T> await(label: String, details: () -> String, read: () -> T?): T {
@@ -256,24 +190,13 @@ object A37ProfilesInstrumentation {
         private fun find(label: String, matches: (AccessibilityNodeInfo) -> Boolean) = await(label) { lookup(matches) }
 
         private fun lookup(matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
-            val trace = firstStay
-            trace?.beginPoll()
             val automation = test.uiAutomation
             if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
             // The keyboard can own the active window while a Private editor is visible.
             return automation.windows.asSequence().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
                 .sortedByDescending { it.layer }
-                .mapNotNull {
-                    trace?.count(0)
-                    it.root.also { root -> if (root == null) trace?.count(1) }
-                }.filter {
-                    val ownPackage = it.packageName?.toString() == activity.packageName
-                    if (!ownPackage) trace?.count(2)
-                    ownPackage
-                }.firstNotNullOfOrNull {
-                    trace?.count(3)
-                    search(it, matches)
-                }.also { trace?.finishPoll(it != null) }
+                .mapNotNull { it.root }.filter { it.packageName?.toString() == activity.packageName }
+                .firstNotNullOfOrNull { search(it, matches) }
         }
 
         private fun search(node: AccessibilityNodeInfo, matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
@@ -287,15 +210,7 @@ object A37ProfilesInstrumentation {
 
         fun visible(label: String) = when (label) {
             PERSONAL, PRIVATE -> toolbarControl(KitR.id.b49_profile_switch, label, label)
-            else -> find(label) {
-                val trace = firstStay
-                trace?.count(4)
-                val text = it.text?.toString()
-                val byText = text == label
-                val matched = byText || it.contentDescription?.toString() == label
-                trace?.observe(text, byText, matched)
-                matched
-            }
+            else -> find(label) { it.text?.toString() == label || it.contentDescription?.toString() == label }
         }
 
         // Only after the toolbar wait fails. A shown view may have a transparent ancestor, or
@@ -746,18 +661,8 @@ object A37ProfilesInstrumentation {
             visible(PRIVATE)
             visible("A37 signed out")
             editedNote("Keep my note")
-            val trace = StayTrace()
-            try {
-                press(PRIVATE)
-                trace.phase = 1 // Both checked injections returned.
-                firstStay = trace
-                press("Stay")
-            } catch (failure: Throwable) {
-                try { trace.report() } catch (_: Throwable) { /* Preserve the original failure. */ }
-                throw failure
-            } finally {
-                firstStay = null
-            }
+            press(PRIVATE)
+            press("Stay")
             find("preserved edit") { it.isEditable && it.text?.toString() == "Keep my note" }
             press(PRIVATE)
             press("Switch to Personal")
