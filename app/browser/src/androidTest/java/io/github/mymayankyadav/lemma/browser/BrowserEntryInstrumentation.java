@@ -460,7 +460,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             awaitAddress(initial, original);
         } finally {
             runOnMainSync(initial::finish);
-            waitForIdleSync();
+            BrowserIdle.await(this, "Personal links after first launch");
         }
 
         BrowserActivity restored = (BrowserActivity) startActivitySync(linkIntent(cold));
@@ -480,7 +480,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 "The browser persisted a query or fragment from the external URL");
         } finally {
             runOnMainSync(restored::finish);
-            waitForIdleSync();
+            BrowserIdle.await(this, "Personal links after cold and warm launches");
         }
     }
 
@@ -514,7 +514,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             require(rows.equals(saved.subList(1, saved.size())), "The browser changed other tabs at capacity");
         } finally {
             runOnMainSync(activity::finish);
-            waitForIdleSync();
+            BrowserIdle.await(this, "Personal links after launch at capacity");
         }
     }
 
