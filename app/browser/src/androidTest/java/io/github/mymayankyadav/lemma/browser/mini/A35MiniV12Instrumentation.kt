@@ -13,9 +13,11 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import org.json.JSONObject
+import org.mozilla.geckoview.GeckoView
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
@@ -44,12 +46,18 @@ object A35MiniV12Instrumentation {
                     Intent(instrumentation.targetContext, MiniBrowserHostInstrumentation.FixtureActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 ) as MiniBrowserHostInstrumentation.FixtureActivity
+                var draws: BrowserIdle.DrawSample? = null
                 try {
                     val layer = await(instrumentation, "The mini host did not install") {
                         activity.layer?.takeIf { activity.hasWindowFocus() }
                     }
                     val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
                     val adapter = ui(instrumentation) { field(layer, "kit") as MiniBrowserKit }
+                    val sample = ui(instrumentation) {
+                        BrowserIdle.DrawSample(activity, B39.call(adapter.view(), "getGeckoView") as GeckoView,
+                            "A35MiniV12 startV12=$startV12")
+                    }
+                    draws = sample
                     val url = "http://127.0.0.1:${server.localPort}/a35"
                     val tab = ui(instrumentation) {
                         var reply: JSONObject? = null
@@ -119,6 +127,7 @@ object A35MiniV12Instrumentation {
                     }
                     awaitOwnerDispatch(workspace, layer, "first owner send")
                     ui(instrumentation) {
+                        sample.mark("first owner send")
                         check(sends.get() == 1) { "The menu-close action ran more than once" }
                         checkNotNull(firstSend).verify(url)
 
@@ -136,8 +145,12 @@ object A35MiniV12Instrumentation {
                     awaitOwnerDispatch(workspace, layer, "close-before-run rows")
                     check(sends.get() == 2) { "A selected row ran more than once" }
                 } finally {
-                    ui(instrumentation) { activity.finish() }
-                    await(instrumentation, "The mini fixture did not close") { true.takeIf { activity.isDestroyed } }
+                    try {
+                        ui(instrumentation) { activity.finish() }
+                        await(instrumentation, "The mini fixture did not close") { true.takeIf { activity.isDestroyed } }
+                    } finally {
+                        ui(instrumentation) { draws?.close() }
+                    }
                 }
             }
         } finally {
