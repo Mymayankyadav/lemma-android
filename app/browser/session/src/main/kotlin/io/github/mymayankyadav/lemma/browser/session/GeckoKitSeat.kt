@@ -7,8 +7,14 @@ import io.github.mymayankyadav.lemma.browser.securefill.AndroidPasswordFill
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserPorts
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
+import io.github.mymayankyadav.lemma.browser.drive.DriveTaskBinding
+import io.github.mymayankyadav.lemma.browser.drive.DriveTabOpening
+import org.lemma.browser.agent.tabs.DriveTabBinding
+import org.lemma.browser.agent.tabs.DriveTabProfile
+import org.lemma.browser.approvals.DriveEndFile
 import org.lemma.browser.agent.DriveAudit
 import org.lemma.browser.agent.DriveGuard
+import org.lemma.browser.agent.DriveMode
 import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.DriveRulePolicy
 import org.lemma.browser.agent.DriveState
@@ -57,11 +63,18 @@ class GeckoKitSeat(
     onStop: () -> Unit,
     expectedScriptWrite: (StepContext) -> RequestEndpoint? = { null },
     onOwnerOpen: ((GeckoDriveBrowser.OwnerOpen) -> Unit)? = null,
+    override val driveTask: DriveTaskBinding? = null,
+    personalHandoff: ((String, GeckoSession, URI?) -> Unit)? = null,
+    verifyPersonalScreenLock: ((String, () -> Unit) -> Unit)? = null,
+    private val privateProfiles: (() -> Boolean)? = null,
 ) : AutoCloseable, GeckoKitCommands.Seat {
     private val fence = CommandRuleFence()
+    @Volatile private var driving = false
     private val actReceipt = AtomicReference<BrowserActReceipt?>()
     private val tabs = mutableMapOf<String, GeckoSession>()
     private var closed = false
+    private val hasRegistry = driveTask != null || privateProfiles != null
+    override val privateTabProfiles get() = !closed && driveTask == null && privateProfiles?.invoke() == true
     private var paymentBinding = BrowserSecureFillBinding.current(activity)
     private val paymentDeadline = paymentBinding?.let { binding ->
         OwnerPaymentSignals.beforeDeadline(binding.permit.ends(), Instant::now, SystemClock::elapsedRealtime) { true }
@@ -69,6 +82,7 @@ class GeckoKitSeat(
     private var ports = paymentBinding?.let(::openPorts)
     override var ownerOpening = false
         private set
+    private var approvedFiles: GeckoApprovedFiles? = null
     private val seat = run {
         val supervised = ports?.ownsDriveAutofill() == true
         val guarded = fence.policy(engine, { origin, action ->
@@ -88,9 +102,27 @@ class GeckoKitSeat(
                 }
             }
         } else policy
-        val installedPolicy = fence.dispatchPolicy(legacyPolicy, guarded)
+        val commandPolicy = fence.dispatchPolicy(legacyPolicy, guarded)
+        val installedPolicy = org.lemma.browser.agent.DrivePolicy { context ->
+            val files = approvedFiles
+            when {
+                files == null || !files.busy -> commandPolicy.evaluate(context)
+                !fence.idle -> org.lemma.browser.agent.StepPermission.Block
+                else -> files.permission(context, engine, inputs)
+            }
+        }
         GeckoDriveSeat(activity, runtime, extension, initialPage, theme,
-            policy = installedPolicy,
+            policy = installedPolicy, taskTabsEnabled = hasRegistry,
+            personalHandoff = personalHandoff.takeIf { driveTask != null },
+            verifyPersonalScreenLock = driveTask?.let { task ->
+                verifyPersonalScreenLock?.let { verify ->
+                    { site, grant ->
+                        if (!closed && task.current()) verify(site) {
+                            if (!closed && task.current()) grant()
+                        }
+                    }
+                }
+            },
             guard = guard, audit = DriveAudit { event ->
                 val performedAt = System.currentTimeMillis()
                 audit.record(event)
@@ -117,6 +149,43 @@ class GeckoKitSeat(
                 { link -> if (fence.active && InstalledRuleEvaluation.siteAccessEnabled(engine)) offer(link) }
             })
     }
+    init {
+        driveTask?.let { task ->
+            approvedFiles = GeckoApprovedFiles(task, seat, { driving && fence.idle }) { target ->
+                currentTaskTab(target.session, target.tab.ref, target.tab.profile.wire, target.tab.version, target.tab.site)
+            }
+            seat.configureTaskGroup({ task.files().map { (name, expiry) -> DriveEndFile(name, expiry) } }, task.showThread)
+        }
+    }
+
+    private data class DeviceTab(val current: DriveTabBinding, val origin: String, val live: List<DriveTabBinding>)
+    private var reported: DeviceTab? = null
+
+    /** No Work exists at bootstrap. Only B50's owner-only, content-free state may be read here. */
+    private fun deviceTab(): DeviceTab? {
+        if (closed || !hasRegistry || driveTask?.current?.invoke() == false) return null
+        val state = seat.taskTabState() ?: return null
+        if (driveTask == null && state.live.any { it.profile != DriveTabProfile.PRIVATE }) return null
+        val origin = SessionPage.selected(state.origin.toString())?.let(SessionPage::origin)?.value ?: return null
+        if (origin != state.origin.toString() || state.live.singleOrNull { it == state.current } == null) return null
+        return DeviceTab(state.current, origin, state.live.toList())
+    }
+
+    internal fun observeTaskTab() {
+        val task = driveTask ?: return
+        val live = deviceTab()
+        if (live != reported) {
+            reported = live
+            if (live != null) task.observe(live.current, live.origin, live.live) else task.unavailable()
+        }
+    }
+
+    internal fun currentTaskTab(session: java.util.UUID, ref: String, profile: String, version: Int, site: String): Boolean {
+        val live = deviceTab() ?: return false
+        return driveTask?.session == session && live.current.tabRef == ref && live.current.profile.wireName == profile &&
+            live.current.tabVersion == version.toLong() && live.origin == site && live == reported
+    }
+
     private var paymentWatch = paymentBinding?.let(::watchPayments)
     private val paymentOwnership = paymentBinding?.let {
         try {
@@ -134,14 +203,21 @@ class GeckoKitSeat(
 
     val view get() = seat.view
 
+    internal fun showModeSwitch() = seat.showModeSwitch()
+    internal fun showTaskGroup() = seat.showTaskGroup()
+
     fun showSetup(request: DriveSetupRequest, configure: (DriveSetupSelection) -> Boolean) =
         seat.showSetup(request, configure)
 
     fun onPictureInPictureModeChanged(active: Boolean) = seat.onPictureInPictureModeChanged(active)
 
     internal fun observeState(listener: (DriveState) -> Unit, resume: () -> Unit, stop: () -> Unit) =
-        InstalledDriveRuntime.bindOwnerLifecycle(seat, listener, resume, stop) {
-            InstalledRuleEvaluation.siteAccessAuthenticating(engine)
+        InstalledDriveRuntime.bindOwnerLifecycle(seat, { state ->
+            driving = !closed && state.mode == DriveMode.DRIVING
+            listener(state)
+        }, resume, stop) {
+            InstalledRuleEvaluation.siteAccessAuthenticating(engine) ||
+                (!closed && driveTask?.authenticating() == true)
         }
 
     internal fun pauseRetainingPage() {
@@ -204,9 +280,21 @@ class GeckoKitSeat(
     }
 
     override fun read(work: Work, request: PageRead) = fence.run(work) {
+        val profiled = driveTask != null || hasRegistry && work.command().protocol() == 3
+        val before = if (profiled) checkNotNull(deviceTab()) else null
         seat.read(request).thenApply { page ->
-            if (work.active().asBoolean) {
-                page.data.put("tab", activeTab())
+            val tab = activeTab()
+            if (work.active().asBoolean) page.data.put("tab", tab)
+            val task = driveTask
+            if (before != null && work.active().asBoolean) {
+                val live = checkNotNull(deviceTab())
+                check(before == live && (task == null || work.command().session() == task.session) && live.current.tabRef == tab &&
+                    SessionPage.selected(page.data.getString("url"))?.let(SessionPage::origin)?.value == live.origin)
+                page.data.put("profile", live.current.profile.wireName)
+                if (task != null && reported != live) {
+                    task.observe(live.current, live.origin, live.live)
+                    reported = live
+                }
             }
             page
         }
@@ -227,8 +315,24 @@ class GeckoKitSeat(
             capture.close()
         }
         try {
-            val running = fence.dispatchSteps(work, steps, seat::run, seat::runClassified)
-            val reply = running.thenApply { results -> capture.outcome(results, InstalledDriveRuntime.paymentOrigin(seat)) }
+            val task = driveTask
+            val before = if (hasRegistry) checkNotNull(deviceTab()) else null
+            val running = if (before == null) {
+                fence.dispatchSteps(work, steps, seat::run, seat::runClassified)
+            } else {
+                val binding = before.current
+                check(binding.tabRef == activeTab() && work.active().asBoolean &&
+                    (task == null || task.current() && work.command().session() == task.session))
+                if (task == null && work.claim().args().has("opening")) check(privateTabProfiles)
+                fence.dispatchBoundSteps(work, steps, binding, seat::runBound, seat::runBoundClassified)
+            }
+            val reply = running.thenApply { results ->
+                val rows = DriveTabOpening.distinguishOpener(steps, results, before?.current) {
+                    before?.takeIf { work.active().asBoolean && (task != null || privateTabProfiles) &&
+                        it == deviceTab() && it.current.tabRef == activeTab() }?.live
+                }
+                capture.outcome(rows, InstalledDriveRuntime.paymentOrigin(seat))
+            }
             reply.whenComplete { _, _ ->
                 release()
                 if (reply.isCancelled) running.cancel(false)
@@ -255,11 +359,13 @@ class GeckoKitSeat(
     override fun close() {
         if (closed) return
         closed = true
+        driving = false
         paymentWatch?.close()
         closePorts()
         paymentStop?.close()
         paymentOwnership?.close()
         tabs.clear()
+        driveTask?.retire?.invoke()
         seat.close()
     }
 }
