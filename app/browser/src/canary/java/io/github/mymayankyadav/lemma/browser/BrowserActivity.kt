@@ -820,6 +820,7 @@ class BrowserActivity : Activity() {
             !state.activeDevice || state.selectedCount != 1 || state.binding != target ||
             state.programDigest != program.digest || System.currentTimeMillis() >= target.expiresAt) return null
         workflow = host
+        host.observeSchedule()
         return host.runner
     }
 

@@ -27,6 +27,7 @@ import org.lemma.browser.shell.companion.drive.DriveTaskSnapshot
 internal interface WorkflowRuntime {
     fun capabilities(): LiveWorkflow?
     fun observationsAvailable(): Boolean
+    fun scheduleSource(): ScheduleSource? = null
     fun observe(call: DriveDispatch)
     fun transform(call: DriveDispatch)
     fun consult(call: DriveDispatch)
@@ -65,6 +66,10 @@ internal class AndroidWorkflowHost(
         private set
     private val journal = androidWorkflowJournal(context, binding, run)
     val runner = WorkflowRunner(program, binding, journal, authority, this, System::currentTimeMillis)
+
+    fun observeSchedule() {
+        WorkflowAlarms.bind(this, binding, program, journal, runtime?.scheduleSource())
+    }
 
     private fun <T> onOwnerThread(block: () -> T?): T? {
         if (closed) return null
@@ -165,6 +170,7 @@ internal class AndroidWorkflowHost(
         if (closed) return
         closed = true
         runner.retire()
+        WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.suspendForOwner()
             detached = true
@@ -174,6 +180,7 @@ internal class AndroidWorkflowHost(
     fun stop() {
         closed = true
         runner.retire()
+        WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.stop()
             runner.syncStop()
@@ -184,14 +191,18 @@ internal class AndroidWorkflowHost(
     fun erase() {
         closed = true
         runner.retire()
+        WorkflowAlarms.release(this)
         cancel()
         journal.erase()
     }
 }
 
-internal fun androidWorkflowJournal(context: Context, binding: WorkflowBinding, run: String): WorkflowJournal {
-    val alias = "lemma.a42.v1." + fingerprint((binding.owner + "\n" + binding.device).toByteArray())
-    return WorkflowJournal(context.noBackupFilesDir.toPath(), binding.owner, binding.device, run) {
+internal fun androidWorkflowJournal(context: Context, binding: WorkflowBinding, run: String): WorkflowJournal =
+    androidWorkflowJournal(context, binding.owner, binding.device, run)
+
+internal fun androidWorkflowJournal(context: Context, owner: String, device: String, run: String): WorkflowJournal {
+    val alias = "lemma.a42.v1." + fingerprint((owner + "\n" + device).toByteArray())
+    return WorkflowJournal(context.noBackupFilesDir.toPath(), owner, device, run) {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val existing = store.getKey(alias, null)
         if (existing != null) existing as SecretKey else {
