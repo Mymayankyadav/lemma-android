@@ -1,0 +1,1532 @@
+{
+  "format": "lemma.workflow.replay.v1",
+  "start_ms": 0,
+  "programs": {
+    "nested": {
+      "protocol_version": 3,
+      "plan_version": 1,
+      "plan_id": "fixture-plan",
+      "revision": 1,
+      "input_schema": [
+        {
+          "name": "again",
+          "value_type": "boolean",
+          "unit": "none"
+        },
+        {
+          "name": "limit",
+          "value_type": "number",
+          "unit": "seconds"
+        }
+      ],
+      "trigger": {
+        "kind": "calendar",
+        "zone": "Asia/Kolkata",
+        "weekdays": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "minute_of_day": 570,
+        "latest_minute": 585,
+        "active": "skip",
+        "missed": "keep_one"
+      },
+      "resources": [
+        {
+          "alias": "selected_tab",
+          "kind": "tab",
+          "version": 1,
+          "grant_ref": "fixture-selected_tab",
+          "ports": [
+            {
+              "name": "reading",
+              "value_type": "number",
+              "unit": "seconds"
+            },
+            {
+              "name": "again",
+              "value_type": "boolean",
+              "unit": "none"
+            }
+          ]
+        },
+        {
+          "alias": "agent",
+          "kind": "agent",
+          "version": 1,
+          "grant_ref": "fixture-agent",
+          "ports": []
+        },
+        {
+          "alias": "workspace",
+          "kind": "workspace",
+          "version": 1,
+          "grant_ref": "fixture-workspace",
+          "ports": []
+        }
+      ],
+      "permitted_operations": [
+        "read",
+        "consult",
+        "stage",
+        "approval",
+        "write",
+        "notify"
+      ],
+      "output_schema": [
+        {
+          "name": "summary",
+          "value_type": "document",
+          "unit": "none"
+        }
+      ],
+      "budgets": {
+        "steps": 100,
+        "loop_passes": 12,
+        "agent_calls": 4,
+        "read_retries": 2,
+        "repairs_per_failure": 1,
+        "reads": 10,
+        "captures": 3,
+        "approvals": 1,
+        "writes": 1,
+        "notifications": 3,
+        "deadline_ms": 3600000
+      },
+      "on_missing": "pause",
+      "on_failure": "fail",
+      "instruction_version": 1,
+      "instructions": [
+        {
+          "kind": "start",
+          "node_id": "start",
+          "effect": "none",
+          "next": 1
+        },
+        {
+          "kind": "repeat",
+          "node_id": "loop",
+          "effect": "none",
+          "rule": {
+            "kind": "while",
+            "predicate": {
+              "left": {
+                "kind": "input",
+                "port": "again"
+              },
+              "compare": "is_true",
+              "on_unknown": "pause"
+            },
+            "next_left": {
+              "kind": "output",
+              "node_id": "read",
+              "port": "again"
+            }
+          },
+          "max_passes": 2,
+          "deadline_ms": 50000,
+          "interval_ms": 1000,
+          "on_limit": "continue",
+          "body_pc": 2,
+          "next": 6
+        },
+        {
+          "kind": "observe",
+          "node_id": "read",
+          "effect": "read",
+          "alias": "selected_tab",
+          "outputs": [
+            {
+              "name": "reading",
+              "value_type": "number",
+              "unit": "seconds"
+            },
+            {
+              "name": "again",
+              "value_type": "boolean",
+              "unit": "none"
+            }
+          ],
+          "retries": 1,
+          "next": 3
+        },
+        {
+          "kind": "branch",
+          "node_id": "choose",
+          "effect": "none",
+          "predicate": {
+            "left": {
+              "kind": "output",
+              "node_id": "read",
+              "port": "reading"
+            },
+            "compare": "lt",
+            "right": {
+              "kind": "input",
+              "port": "limit"
+            },
+            "on_unknown": "pause"
+          },
+          "then_pc": 4,
+          "else_pc": 5,
+          "next": 1
+        },
+        {
+          "kind": "consult",
+          "node_id": "advise",
+          "effect": "consult",
+          "alias": "agent",
+          "inputs": [
+            {
+              "name": "reading",
+              "value_type": "number",
+              "unit": "seconds",
+              "source": {
+                "kind": "output",
+                "node_id": "read",
+                "port": "reading"
+              }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "message",
+              "value_type": "text",
+              "unit": "none"
+            }
+          ],
+          "timeout_ms": 15000,
+          "on_timeout": "pause",
+          "next": 1
+        },
+        {
+          "kind": "wait",
+          "node_id": "change",
+          "effect": "wait",
+          "signal": "value_change",
+          "alias": "selected_tab",
+          "timeout_ms": 12000,
+          "on_timeout": "continue",
+          "next": 1
+        },
+        {
+          "kind": "parallel",
+          "node_id": "group",
+          "effect": "consult",
+          "assignments": [
+            {
+              "assignment_id": "worker",
+              "mode": "read_only",
+              "alias": "agent",
+              "inputs": [
+                {
+                  "name": "limit",
+                  "value_type": "number",
+                  "unit": "seconds",
+                  "source": {
+                    "kind": "input",
+                    "port": "limit"
+                  }
+                }
+              ],
+              "output": {
+                "name": "message",
+                "value_type": "text",
+                "unit": "none"
+              },
+              "timeout_ms": 3000
+            },
+            {
+              "assignment_id": "reviewer",
+              "mode": "read_only",
+              "alias": "agent",
+              "inputs": [
+                {
+                  "name": "limit",
+                  "value_type": "number",
+                  "unit": "seconds",
+                  "source": {
+                    "kind": "input",
+                    "port": "limit"
+                  }
+                }
+              ],
+              "output": {
+                "name": "message",
+                "value_type": "text",
+                "unit": "none"
+              },
+              "timeout_ms": 3000
+            }
+          ],
+          "join": "all",
+          "timeout_ms": 4000,
+          "on_timeout": "fail",
+          "next": 7
+        },
+        {
+          "kind": "transform",
+          "node_id": "format",
+          "effect": "none",
+          "operation": "format_document",
+          "inputs": [
+            {
+              "name": "worker",
+              "value_type": "text",
+              "unit": "none",
+              "source": {
+                "kind": "output",
+                "node_id": "worker",
+                "port": "message"
+              }
+            },
+            {
+              "name": "reviewer",
+              "value_type": "text",
+              "unit": "none",
+              "source": {
+                "kind": "output",
+                "node_id": "reviewer",
+                "port": "message"
+              }
+            }
+          ],
+          "output": {
+            "name": "summary",
+            "value_type": "document",
+            "unit": "none"
+          },
+          "next": 8
+        },
+        {
+          "kind": "stage",
+          "node_id": "preview",
+          "effect": "stage",
+          "alias": "workspace",
+          "document": {
+            "kind": "output",
+            "node_id": "format",
+            "port": "summary"
+          },
+          "expected_version": 1,
+          "next": 9
+        },
+        {
+          "kind": "request_approval",
+          "node_id": "review",
+          "effect": "approval",
+          "staged_by": "preview",
+          "on_denied": "fail",
+          "timeout_ms": 60000,
+          "on_timeout": "pause",
+          "next": 10
+        },
+        {
+          "kind": "write",
+          "node_id": "save",
+          "effect": "write",
+          "alias": "workspace",
+          "expected_version": 1,
+          "staged_by": "preview",
+          "approved_by": "review",
+          "next": 11
+        },
+        {
+          "kind": "notify",
+          "node_id": "alert",
+          "effect": "notify",
+          "message": {
+            "kind": "output",
+            "node_id": "reviewer",
+            "port": "message"
+          },
+          "next": 12
+        },
+        {
+          "kind": "end",
+          "node_id": "finish",
+          "effect": "none",
+          "outputs": [
+            {
+              "name": "summary",
+              "value_type": "document",
+              "unit": "none",
+              "source": {
+                "kind": "output",
+                "node_id": "format",
+                "port": "summary"
+              }
+            }
+          ],
+          "next": null
+        }
+      ],
+      "maximum": {
+        "steps": 19,
+        "loop_passes": 2,
+        "agent_calls": 4,
+        "read_retries": 2,
+        "reads": 4,
+        "captures": 0,
+        "approvals": 1,
+        "writes": 1,
+        "notifications": 1
+      }
+    },
+    "zero": {
+      "protocol_version": 3,
+      "plan_version": 1,
+      "plan_id": "fixture-plan",
+      "revision": 1,
+      "input_schema": [],
+      "trigger": {
+        "kind": "manual"
+      },
+      "resources": [],
+      "permitted_operations": [],
+      "output_schema": [],
+      "budgets": {
+        "steps": 100,
+        "loop_passes": 12,
+        "agent_calls": 4,
+        "read_retries": 2,
+        "repairs_per_failure": 1,
+        "reads": 10,
+        "captures": 3,
+        "approvals": 1,
+        "writes": 1,
+        "notifications": 3,
+        "deadline_ms": 3600000
+      },
+      "on_missing": "pause",
+      "on_failure": "fail",
+      "instruction_version": 1,
+      "instructions": [
+        {
+          "kind": "start",
+          "node_id": "start",
+          "effect": "none",
+          "next": 1
+        },
+        {
+          "kind": "repeat",
+          "node_id": "empty",
+          "effect": "none",
+          "rule": {
+            "kind": "fixed",
+            "count": 0
+          },
+          "max_passes": 1,
+          "deadline_ms": 5000,
+          "interval_ms": 0,
+          "on_limit": "fail",
+          "body_pc": 2,
+          "next": 3
+        },
+        {
+          "kind": "wait",
+          "node_id": "delay",
+          "effect": "wait",
+          "signal": "time",
+          "timeout_ms": 1000,
+          "on_timeout": "continue",
+          "next": 1
+        },
+        {
+          "kind": "end",
+          "node_id": "end",
+          "effect": "none",
+          "outputs": [],
+          "next": null
+        }
+      ],
+      "maximum": {
+        "steps": 3,
+        "loop_passes": 0,
+        "agent_calls": 0,
+        "read_retries": 0,
+        "reads": 0,
+        "captures": 0,
+        "approvals": 0,
+        "writes": 0,
+        "notifications": 0
+      }
+    },
+    "waiting": {
+      "protocol_version": 3,
+      "plan_version": 1,
+      "plan_id": "fixture-wait",
+      "revision": 1,
+      "input_schema": [],
+      "trigger": {
+        "kind": "manual"
+      },
+      "resources": [
+        {
+          "alias": "selected_tab",
+          "kind": "tab",
+          "version": 1,
+          "grant_ref": "fixture-selected_tab",
+          "ports": [
+            {
+              "name": "reading",
+              "value_type": "number",
+              "unit": "seconds"
+            },
+            {
+              "name": "again",
+              "value_type": "boolean",
+              "unit": "none"
+            }
+          ]
+        }
+      ],
+      "permitted_operations": [],
+      "output_schema": [],
+      "budgets": {
+        "steps": 100,
+        "loop_passes": 12,
+        "agent_calls": 4,
+        "read_retries": 2,
+        "repairs_per_failure": 1,
+        "reads": 10,
+        "captures": 3,
+        "approvals": 1,
+        "writes": 1,
+        "notifications": 3,
+        "deadline_ms": 500
+      },
+      "on_missing": "pause",
+      "on_failure": "fail",
+      "instruction_version": 1,
+      "instructions": [
+        {
+          "kind": "start",
+          "node_id": "start",
+          "effect": "none",
+          "next": 1
+        },
+        {
+          "kind": "wait",
+          "node_id": "ready",
+          "effect": "wait",
+          "signal": "page_ready",
+          "alias": "selected_tab",
+          "timeout_ms": 200,
+          "on_timeout": "continue",
+          "next": 2
+        },
+        {
+          "kind": "end",
+          "node_id": "end",
+          "effect": "none",
+          "outputs": [],
+          "next": null
+        }
+      ],
+      "maximum": {
+        "steps": 3,
+        "loop_passes": 0,
+        "agent_calls": 0,
+        "read_retries": 0,
+        "reads": 0,
+        "captures": 0,
+        "approvals": 0,
+        "writes": 0,
+        "notifications": 0
+      }
+    }
+  },
+  "vectors": [
+    {
+      "name": "zero",
+      "program": "zero",
+      "run_id": "run-zero",
+      "inputs": {},
+      "history": [
+        {
+          "at_ms": 0,
+          "event": {
+            "run_id": "run-zero",
+            "revision": 1,
+            "epoch": 0,
+            "version": 0,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 1,
+            "epoch": 0,
+            "pc": 1,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 1,
+          "event": {
+            "run_id": "run-zero",
+            "revision": 1,
+            "epoch": 0,
+            "version": 1,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 2,
+            "epoch": 0,
+            "pc": 3,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 2,
+          "event": {
+            "run_id": "run-zero",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 0,
+            "pc": null,
+            "status": "done",
+            "reason": "end",
+            "requests": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "duplicate",
+      "program": "waiting",
+      "run_id": "run-duplicate",
+      "inputs": {},
+      "history": [
+        {
+          "at_ms": 0,
+          "event": {
+            "run_id": "run-duplicate",
+            "revision": 1,
+            "epoch": 0,
+            "version": 0,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 1,
+            "epoch": 0,
+            "pc": 1,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 1,
+          "event": {
+            "run_id": "run-duplicate",
+            "revision": 1,
+            "epoch": 0,
+            "version": 1,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 2,
+            "epoch": 0,
+            "pc": 1,
+            "status": "waiting",
+            "reason": "page_ready",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 10,
+          "event": {
+            "run_id": "run-duplicate",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "signal",
+            "signal": "page_ready",
+            "alias": "selected_tab",
+            "source_version": 2
+          },
+          "expect": {
+            "version": 2,
+            "epoch": 0,
+            "pc": 1,
+            "status": "waiting",
+            "reason": "page_ready",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 20,
+          "event": {
+            "run_id": "run-duplicate",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "signal",
+            "signal": "page_ready",
+            "alias": "selected_tab",
+            "source_version": 1
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 0,
+            "pc": 2,
+            "status": "running",
+            "reason": "signal",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 21,
+          "event": {
+            "run_id": "run-duplicate",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "signal",
+            "signal": "page_ready",
+            "alias": "selected_tab",
+            "source_version": 1
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 0,
+            "pc": 2,
+            "status": "running",
+            "reason": "signal",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 22,
+          "event": {
+            "run_id": "run-duplicate",
+            "revision": 1,
+            "epoch": 0,
+            "version": 3,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 4,
+            "epoch": 0,
+            "pc": null,
+            "status": "done",
+            "reason": "end",
+            "requests": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "local-timeout",
+      "program": "waiting",
+      "run_id": "run-local-timeout",
+      "inputs": {},
+      "history": [
+        {
+          "at_ms": 0,
+          "event": {
+            "run_id": "run-local-timeout",
+            "revision": 1,
+            "epoch": 0,
+            "version": 0,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 1,
+            "epoch": 0,
+            "pc": 1,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 1,
+          "event": {
+            "run_id": "run-local-timeout",
+            "revision": 1,
+            "epoch": 0,
+            "version": 1,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 2,
+            "epoch": 0,
+            "pc": 1,
+            "status": "waiting",
+            "reason": "page_ready",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 201,
+          "event": {
+            "run_id": "run-local-timeout",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "signal",
+            "signal": "page_ready",
+            "alias": "selected_tab",
+            "source_version": 1
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 0,
+            "pc": 2,
+            "status": "running",
+            "reason": "wait_timeout",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 202,
+          "event": {
+            "run_id": "run-local-timeout",
+            "revision": 1,
+            "epoch": 0,
+            "version": 3,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 4,
+            "epoch": 0,
+            "pc": null,
+            "status": "done",
+            "reason": "end",
+            "requests": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "deadline",
+      "program": "waiting",
+      "run_id": "run-deadline",
+      "inputs": {},
+      "history": [
+        {
+          "at_ms": 0,
+          "event": {
+            "run_id": "run-deadline",
+            "revision": 1,
+            "epoch": 0,
+            "version": 0,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 1,
+            "epoch": 0,
+            "pc": 1,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 1,
+          "event": {
+            "run_id": "run-deadline",
+            "revision": 1,
+            "epoch": 0,
+            "version": 1,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 2,
+            "epoch": 0,
+            "pc": 1,
+            "status": "waiting",
+            "reason": "page_ready",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 500,
+          "event": {
+            "run_id": "run-deadline",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "signal",
+            "signal": "page_ready",
+            "alias": "selected_tab",
+            "source_version": 1
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 0,
+            "pc": 1,
+            "status": "expired",
+            "reason": "deadline",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 501,
+          "event": {
+            "run_id": "run-deadline",
+            "revision": 1,
+            "epoch": 0,
+            "version": 3,
+            "kind": "signal",
+            "signal": "page_ready",
+            "alias": "selected_tab",
+            "source_version": 1
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 0,
+            "pc": 1,
+            "status": "expired",
+            "reason": "deadline",
+            "requests": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "stop",
+      "program": "waiting",
+      "run_id": "run-stop",
+      "inputs": {},
+      "history": [
+        {
+          "at_ms": 0,
+          "event": {
+            "run_id": "run-stop",
+            "revision": 1,
+            "epoch": 0,
+            "version": 0,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 1,
+            "epoch": 0,
+            "pc": 1,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 1,
+          "event": {
+            "run_id": "run-stop",
+            "revision": 1,
+            "epoch": 0,
+            "version": 1,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 2,
+            "epoch": 0,
+            "pc": 1,
+            "status": "waiting",
+            "reason": "page_ready",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 500,
+          "event": {
+            "run_id": "run-stop",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "stop"
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 1,
+            "pc": 1,
+            "status": "stopped",
+            "reason": "owner_stop",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 501,
+          "event": {
+            "run_id": "run-stop",
+            "revision": 1,
+            "epoch": 0,
+            "version": 3,
+            "kind": "signal",
+            "signal": "page_ready",
+            "alias": "selected_tab",
+            "source_version": 1
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 1,
+            "pc": 1,
+            "status": "stopped",
+            "reason": "owner_stop",
+            "requests": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "write",
+      "program": "nested",
+      "run_id": "run-write",
+      "inputs": {
+        "limit": 10,
+        "again": true
+      },
+      "history": [
+        {
+          "at_ms": 0,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 0,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 1,
+            "epoch": 0,
+            "pc": 1,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 1,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 1,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 2,
+            "epoch": 0,
+            "pc": 2,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 2,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 2,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 3,
+            "epoch": 0,
+            "pc": 2,
+            "status": "pending",
+            "reason": "observe",
+            "requests": [
+              "read"
+            ]
+          }
+        },
+        {
+          "at_ms": 3,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 3,
+            "kind": "failure",
+            "key": "[\"run-write\",\"read\",[0],0]",
+            "attempt": 0,
+            "retryable": true
+          },
+          "expect": {
+            "version": 4,
+            "epoch": 0,
+            "pc": 2,
+            "status": "pending",
+            "reason": "retry",
+            "requests": [
+              "read"
+            ]
+          }
+        },
+        {
+          "at_ms": 4,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 4,
+            "kind": "success",
+            "key": "[\"run-write\",\"read\",[0],0]",
+            "attempt": 0,
+            "values": {
+              "reading": 12,
+              "again": false
+            }
+          },
+          "expect": {
+            "version": 4,
+            "epoch": 0,
+            "pc": 2,
+            "status": "pending",
+            "reason": "retry",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 5,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 4,
+            "kind": "success",
+            "key": "[\"run-write\",\"read\",[0],0]",
+            "attempt": 1,
+            "values": {
+              "reading": 12,
+              "again": false
+            }
+          },
+          "expect": {
+            "version": 5,
+            "epoch": 0,
+            "pc": 3,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 6,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 5,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 6,
+            "epoch": 0,
+            "pc": 5,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 7,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 6,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 7,
+            "epoch": 0,
+            "pc": 5,
+            "status": "waiting",
+            "reason": "value_change",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 8,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 7,
+            "kind": "signal",
+            "signal": "value_change",
+            "alias": "selected_tab",
+            "source_version": 1
+          },
+          "expect": {
+            "version": 8,
+            "epoch": 0,
+            "pc": 1,
+            "status": "running",
+            "reason": "signal",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 9,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 8,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 9,
+            "epoch": 0,
+            "pc": 6,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 10,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 9,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 10,
+            "epoch": 0,
+            "pc": 6,
+            "status": "pending",
+            "reason": "parallel",
+            "requests": [
+              "worker",
+              "reviewer"
+            ]
+          }
+        },
+        {
+          "at_ms": 11,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 10,
+            "kind": "success",
+            "key": "[\"run-write\",\"group\",[],1]",
+            "attempt": 0,
+            "values": {
+              "message": "ok"
+            }
+          },
+          "expect": {
+            "version": 11,
+            "epoch": 0,
+            "pc": 6,
+            "status": "pending",
+            "reason": "parallel",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 12,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 11,
+            "kind": "success",
+            "key": "[\"run-write\",\"group\",[],0]",
+            "attempt": 0,
+            "values": {
+              "message": "sample"
+            }
+          },
+          "expect": {
+            "version": 12,
+            "epoch": 0,
+            "pc": 7,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 13,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 12,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 13,
+            "epoch": 0,
+            "pc": 7,
+            "status": "pending",
+            "reason": "transform",
+            "requests": [
+              "format"
+            ]
+          }
+        },
+        {
+          "at_ms": 14,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 13,
+            "kind": "success",
+            "key": "[\"run-write\",\"format\",[],0]",
+            "attempt": 0,
+            "values": {
+              "summary": "fixture-document"
+            }
+          },
+          "expect": {
+            "version": 14,
+            "epoch": 0,
+            "pc": 8,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 15,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 14,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 15,
+            "epoch": 0,
+            "pc": 8,
+            "status": "pending",
+            "reason": "stage",
+            "requests": [
+              "preview"
+            ]
+          }
+        },
+        {
+          "at_ms": 16,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 15,
+            "kind": "success",
+            "key": "[\"run-write\",\"preview\",[],0]",
+            "attempt": 0,
+            "values": {},
+            "receipt": "staged"
+          },
+          "expect": {
+            "version": 16,
+            "epoch": 0,
+            "pc": 9,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 17,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 16,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 17,
+            "epoch": 0,
+            "pc": 9,
+            "status": "needs_owner",
+            "reason": "request_approval",
+            "requests": [
+              "review"
+            ]
+          }
+        },
+        {
+          "at_ms": 18,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 17,
+            "kind": "success",
+            "key": "[\"run-write\",\"review\",[],0]",
+            "attempt": 0,
+            "values": {},
+            "approved": true,
+            "receipt": "approved"
+          },
+          "expect": {
+            "version": 18,
+            "epoch": 0,
+            "pc": 10,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 19,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 18,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 19,
+            "epoch": 0,
+            "pc": 10,
+            "status": "pending",
+            "reason": "write",
+            "requests": [
+              "save"
+            ]
+          }
+        },
+        {
+          "at_ms": 20,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 19,
+            "kind": "uncertain",
+            "key": "[\"run-write\",\"save\",[],0]",
+            "attempt": 0
+          },
+          "expect": {
+            "version": 20,
+            "epoch": 0,
+            "pc": 10,
+            "status": "needs_reconciliation",
+            "reason": "unconfirmed",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 21,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 20,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 20,
+            "epoch": 0,
+            "pc": 10,
+            "status": "needs_reconciliation",
+            "reason": "unconfirmed",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 22,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 20,
+            "kind": "success",
+            "key": "[\"run-write\",\"save\",[],0]",
+            "attempt": 0,
+            "values": {},
+            "receipt": "written"
+          },
+          "expect": {
+            "version": 21,
+            "epoch": 0,
+            "pc": 11,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 23,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 21,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 22,
+            "epoch": 0,
+            "pc": 11,
+            "status": "pending",
+            "reason": "notify",
+            "requests": [
+              "alert"
+            ]
+          }
+        },
+        {
+          "at_ms": 24,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 22,
+            "kind": "success",
+            "key": "[\"run-write\",\"alert\",[],0]",
+            "attempt": 0,
+            "values": {},
+            "receipt": "delivered"
+          },
+          "expect": {
+            "version": 23,
+            "epoch": 0,
+            "pc": 12,
+            "status": "running",
+            "reason": "next",
+            "requests": []
+          }
+        },
+        {
+          "at_ms": 25,
+          "event": {
+            "run_id": "run-write",
+            "revision": 1,
+            "epoch": 0,
+            "version": 23,
+            "kind": "tick"
+          },
+          "expect": {
+            "version": 24,
+            "epoch": 0,
+            "pc": null,
+            "status": "done",
+            "reason": "end",
+            "requests": []
+          }
+        }
+      ]
+    }
+  ]
+}

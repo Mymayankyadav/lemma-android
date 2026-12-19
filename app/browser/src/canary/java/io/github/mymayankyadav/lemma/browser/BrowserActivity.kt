@@ -29,6 +29,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
+import io.github.mymayankyadav.lemma.browser.drive.AndroidWorkflowHost
+import io.github.mymayankyadav.lemma.browser.drive.WorkflowRuntime
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowAuthority
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowBinding
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowProgram
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowRunner
 import io.github.mymayankyadav.lemma.browser.features.CompanionPersonalWatch
 import io.github.mymayankyadav.lemma.browser.features.DriveTaskController
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
@@ -108,6 +114,7 @@ class BrowserActivity : Activity() {
     private lateinit var fileRequests: BrowserFileRequests
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
+    private var workflow: AndroidWorkflowHost? = null
     internal var driveController: DriveTaskController? = null
         private set
     private var companionWatch: CompanionPersonalWatch? = null
@@ -327,6 +334,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        workflow?.close()
         featureContext?.stopProvenance?.invoke()
         menuRowWhenFocused = null
         driveController?.pause()
@@ -336,6 +344,7 @@ class BrowserActivity : Activity() {
 
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (!isTopResumedActivity) workflow?.close()
         if (!isTopResumedActivity) featureContext?.stopProvenance?.invoke()
         if (::pane.isInitialized) {
             pane.setTopResumed(isTopResumedActivity)
@@ -348,6 +357,7 @@ class BrowserActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) workflow?.close()
         if (hasFocus && ::pane.isInitialized) main.post {
             deliverAccessRequest()
             deliverHostRequests()
@@ -361,6 +371,7 @@ class BrowserActivity : Activity() {
         super.onPictureInPictureModeChanged(inPictureInPicture, configuration)
         if (!::pane.isInitialized) return
         if (inPictureInPicture) {
+            workflow?.close()
             featureContext?.stopProvenance?.invoke()
             pane.enteredPictureInPicture()
         }
@@ -399,6 +410,8 @@ class BrowserActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
+        workflow?.close()
+        workflow = null
         incomingPersonal?.cancel()
         incomingPersonal = null
         if (activeBrowser.get() === this) activeBrowser.clear()
@@ -777,6 +790,39 @@ class BrowserActivity : Activity() {
             relaxation = { policy.inputs(origin, it).relaxation })
     }
 
+    /** A42 is available only through a live, authenticated task. Never restore it on focus alone. */
+    internal fun bindWorkflow(
+        run: String, target: WorkflowBinding, program: WorkflowProgram,
+        authority: WorkflowAuthority, runtime: WorkflowRuntime?,
+    ): WorkflowRunner? {
+        if (Looper.myLooper() != Looper.getMainLooper() || destroyed || !hasWindowFocus() ||
+            runtime == null || workflow?.let { !it.detached || it.run != run } == true) return null
+        val owner = guarded ?: return null
+        val task = owner.seat.driveTask ?: return null
+        val companion = driveController?.companion() ?: return null
+        val commands = owner.commands
+        fun current(): GeckoKitSeat? {
+            val active = owner.binding
+            val phone = active.connection.phone()
+            return owner.seat.takeIf {
+                guarded === owner && owner.activated && owner.commands === commands && guardMode == DriveMode.DRIVING &&
+                    !destroyed && hasWindowFocus() && !gateway.siteAccessObscuresPage() && pane.visibleAndUnlocked() &&
+                    active.commandsActive() && active.gateway.current(active.connection) && active.permit.mode() == Mode.DRIVE &&
+                    active.permit.session() == task.session && Instant.now() < active.permit.ends() &&
+                    target.owner == phone.owner().toString() && target.device == phone.device().toString()
+            }
+        }
+        if (current() == null) return null
+        val host = AndroidWorkflowHost(this, run, target, program, authority, runtime, pane, companion, task, ::current, commands)
+        val state = runCatching { host.live() }.getOrNull() ?: return null
+        if (state.ownerPaused || state.serviceVersion == null || !state.workflows || !state.runtime ||
+            !state.ownerPresent || !state.visibleWatch ||
+            !state.activeDevice || state.selectedCount != 1 || state.binding != target ||
+            state.programDigest != program.digest || System.currentTimeMillis() >= target.expiresAt) return null
+        workflow = host
+        return host.runner
+    }
+
     private fun commands(seat: GeckoKitSeat, policy: BrowserSessionPolicy, setup: BrowserSessionHost.Setup): GeckoKitCommands {
         val history = if (setup.history()) GeckoKitHistory(HistoryStore.personal(this), policy.engine, policy::inputs, policy.audit) else null
         return GeckoKitCommands({ seat }, ::pauseGuarded, history) { guardMode == DriveMode.DRIVING }
@@ -905,6 +951,7 @@ class BrowserActivity : Activity() {
         seat.observeState({ state ->
             if (guarded?.seat !== seat) return@observeState
             guardMode = state.mode
+            if (state.mode != DriveMode.DRIVING) workflow?.close()
             if (state.mode != DriveMode.DRIVING) dismissOwnerLink()
             if (state.mode == DriveMode.YOU_ARE_DRIVING &&
                 state.pauseReason in setOf(PauseReason.TOUCH, PauseReason.KEY, PauseReason.KEYBOARD, PauseReason.TAKE_OVER)) {
@@ -952,6 +999,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun pauseGuarded() {
+        workflow?.close()
         dismissOwnerLink()
         val old = guarded
         if (old == null || !old.activated || !Instant.now().isBefore(old.binding.permit.ends())) {
@@ -965,6 +1013,8 @@ class BrowserActivity : Activity() {
     }
 
     private fun cancelGuarded() {
+        workflow?.stop()
+        workflow = null
         dismissOwnerLink()
         val pending = mounting
         mounting = null
