@@ -535,106 +535,10 @@ object MiniKitInstrumentation {
 
     internal data class CardTarget(val button: View, val hit: Rect, val window: Rect, val document: Long)
 
-    // X3: only the first docked wait supplies a trace. No views, text, IDs or epoch values in its records.
-    internal enum class Gate {
-        SELECTED, PAINTED, VISIBLE, WATCH_VISIBLE, ELIGIBLE, READY, FOCUS, OBSERVED, TARGET_EPOCH,
-        DRAWN_EQUAL, ANCHOR_EQUAL, ACCEPTED, SAME_TARGET, ADVANCED, GAP, AGE, SETTLED, CONFIRMED,
-        DETAIL_EPOCH, RETURNED
-    }
-
-    internal class DockTrace {
-        private enum class Slot { B, R, T, E, A, P, D }
-        val connection = WorkspaceBrowserSafety.EpochTrace()
-        private val flags = CharArray(Gate.entries.size)
-        private val saved = Array(Slot.entries.size) { CharArray(flags.size) }
-        private val sequence = IntArray(saved.size)
-        private val source = CharArray(saved.size)
-        private val intervals = IntArray(saved.size)
-        private var count = 0
-        private var overflow = false
-        private var reset = false
-
-        fun begin(selected: Boolean, painted: Boolean) {
-            if (count < 9999) count++ else overflow = true
-            flags.fill('-')
-            reset = false
-            mark(Gate.SELECTED, selected)
-            mark(Gate.PAINTED, painted)
-        }
-
-        fun mark(gate: Gate, value: Boolean) {
-            flags[gate.ordinal] = if (value) '1' else '0'
-        }
-
-        fun resetTarget() { reset = true }
-
-        fun detailRead(bound: Boolean, equal: Boolean) {
-            flags[Gate.DETAIL_EPOCH.ordinal] = if (!bound) 'U' else if (equal) 'E' else 'D'
-        }
-
-        // TARGET_EPOCH is derived from the saved read against the post-binding anchor.
-        // ANCHOR_EQUAL records only the original short-circuited comparison.
-        fun targetRelation(bound: Boolean, equal: Boolean) {
-            flags[Gate.TARGET_EPOCH.ordinal] = if (!bound) 'U' else if (equal) 'E' else 'D'
-        }
-
-        fun finish(draw: Boolean, bound: Boolean, steady: Int) {
-            if (connection.state == 'A' &&
-                (flags[Gate.TARGET_EPOCH.ordinal] == 'D' || flags[Gate.DETAIL_EPOCH.ordinal] == 'D')) {
-                connection.state = 'G'
-            }
-            if (steady > 9999) overflow = true
-            if (bound) save(Slot.B, draw, steady)
-            if (reset) save(Slot.R, draw, steady)
-            if (flags[Gate.TARGET_EPOCH.ordinal] == 'D') save(Slot.T, draw, steady)
-            if (flags[Gate.DETAIL_EPOCH.ordinal] == 'D') save(Slot.E, draw, steady)
-            if (flags[Gate.ACCEPTED.ordinal] == '1') save(Slot.A, draw, steady, replace = true)
-            save(if (draw) Slot.D else Slot.P, draw, steady, replace = true)
-        }
-
-        private fun save(slot: Slot, draw: Boolean, steady: Int, replace: Boolean = false) {
-            val index = slot.ordinal
-            if (!replace && sequence[index] != 0) return
-            sequence[index] = count
-            source[index] = if (draw) 'D' else 'P'
-            intervals[index] = minOf(steady, 9999)
-            flags.copyInto(saved[index])
-        }
-
-        fun summary() = buildString {
-            append("X3v4 ").append(if (overflow) '1' else '0')
-            for (slot in Slot.entries) {
-                val index = slot.ordinal
-                append(' ').append(slot.name).append('=')
-                if (sequence[index] == 0) append('-')
-                else append(sequence[index]).append(source[index]).append('/')
-                    .append(intervals[index]).append('/').append(saved[index])
-            }
-            val reason = if (connection.state != 'V') "--" else when (connection.first) {
-                WorkspaceBrowserSafety.EpochTrace.VU -> "VU"
-                WorkspaceBrowserSafety.EpochTrace.VP -> "VP"
-                WorkspaceBrowserSafety.EpochTrace.CT -> "CT"
-                WorkspaceBrowserSafety.EpochTrace.CP -> "CP"
-                WorkspaceBrowserSafety.EpochTrace.CN -> "CN"
-                WorkspaceBrowserSafety.EpochTrace.CU -> "CU"
-                WorkspaceBrowserSafety.EpochTrace.CD -> "CD"
-                WorkspaceBrowserSafety.EpochTrace.PC -> "PC"
-                WorkspaceBrowserSafety.EpochTrace.PT -> "PT"
-                WorkspaceBrowserSafety.EpochTrace.RJ -> "RJ"
-                WorkspaceBrowserSafety.EpochTrace.CL -> "CL"
-                WorkspaceBrowserSafety.EpochTrace.CO -> "CO"
-                else -> "--"
-            }
-            append(" N=").append(connection.state).append('/').append(reason)
-                .append('/').append(connection.laterConnects).append('/').append(connection.laterDisconnects)
-                .append('/').append(if (connection.overflow) '1' else '0')
-        }
-    }
-
     /** A visible card can be from the last draw before the workspace disconnected. Require the
      * same eligible button and document across a new reply from the real workspace observer. */
     internal class CardReadiness(private val activity: MiniBrowserHostInstrumentation.FixtureActivity, private val kit: View,
-                                 private val watchAsk: Boolean = false, private var trace: DockTrace? = null) {
+                                 private val watchAsk: Boolean = false) {
         private val safety = declared(activity.layer, "safety") as WorkspaceBrowserSafety
         private val start = SystemClock.elapsedRealtime()
         private var previous: CardTarget? = null
@@ -651,12 +555,6 @@ object MiniKitInstrumentation {
         private var stale = 0
         private var resets = 0
         private var peak = 0
-        fun releaseTrace() {
-            // A failed listener registration/removal may leave a stale draw callback.
-            val owner = trace ?: return
-            trace = null
-            safety.removeEpochTrace(owner.connection)
-        }
         fun tapFresh() = SystemClock.elapsedRealtime() - lastReply in 0L..250L
         fun history() = "draws=$draws maxGapMs=$maxGap advances=$advances maxAdvanceMs=$maxAdvance " +
             "staleAdvances=$stale targetResets=$resets peakIntervals=$peak"
@@ -669,30 +567,14 @@ object MiniKitInstrumentation {
         fun sample(button: View, eligible: Boolean, forTap: Boolean = false, preDraw: Boolean = false): CardTarget? {
             val reply = declared(safety, "lastReply") as Long
             val ready = safety.ready() && reply > start
-            trace?.mark(Gate.ELIGIBLE, eligible)
-            trace?.mark(Gate.READY, ready)
-            var targetRead = false
-            var targetEpoch = 0L
-            val observed = if (eligible && ready && activity.hasWindowFocus().also { trace?.mark(Gate.FOCUS, it) })
-                cardTarget(activity, kit, button, safety.documentEpoch().also {
-                    targetRead = true
-                    targetEpoch = it
-                }) else null
-            if (targetRead) trace?.mark(Gate.OBSERVED, observed != null)
+            val observed = if (eligible && ready && activity.hasWindowFocus())
+                cardTarget(activity, kit, button, safety.documentEpoch()) else null
             if (watchAsk && preDraw) {
                 // A new channel at the same URL must never replace this Ask target.
-                if (askDocument == null) {
-                    askDocument = observed?.document
-                    trace?.let { owner -> askDocument?.let { safety.armEpochTrace(owner.connection, it) } }
-                }
+                if (askDocument == null) askDocument = observed?.document
                 drawnAsk = observed
             }
-            if (targetRead) trace?.targetRelation(askDocument != null, targetEpoch == askDocument)
-            val target = observed?.takeIf { candidate ->
-                !watchAsk || (candidate == drawnAsk).also { trace?.mark(Gate.DRAWN_EQUAL, it) } &&
-                    (candidate.document == askDocument).also { trace?.mark(Gate.ANCHOR_EQUAL, it) }
-            }
-            trace?.mark(Gate.ACCEPTED, target != null)
+            val target = observed?.takeIf { !watchAsk || it == drawnAsk && it.document == askDocument }
             // A reply can be newer than the last one but already stale when the UI thread
             // handles the sample. Before injecting DOWN, observe two healthy intervals of
             // the existing 250 ms workspace check on the same target. Never re-open a menu.
@@ -703,12 +585,7 @@ object MiniKitInstrumentation {
             maxGap = maxOf(maxGap, now - lastSample)
             lastSample = now
             if (preDraw) draws++
-            if (previous != null && !sameTarget) {
-                resets++
-                trace?.resetTarget()
-            }
-            trace?.mark(Gate.SAME_TARGET, sameTarget)
-            trace?.mark(Gate.ADVANCED, advanced)
+            if (previous != null && !sameTarget) resets++
             if (advanced) {
                 advances++
                 maxAdvance = maxOf(maxAdvance, reply - lastReply)
@@ -720,8 +597,7 @@ object MiniKitInstrumentation {
                 // workspace poll is scheduled on the UI queue, not a frame clock.
                 // Reject a gap beyond the live channel timeout even on a late callback.
                 val limit = if (watchAsk) 2_000L else 500L
-                steadyIntervals = if ((reply - lastReply in 1L..limit).also { trace?.mark(Gate.GAP, it) } &&
-                    (age in 0L..250L).also { trace?.mark(Gate.AGE, it) }) steadyIntervals + 1 else 0
+                steadyIntervals = if (reply - lastReply in 1L..limit && age in 0L..250L) steadyIntervals + 1 else 0
             }
             peak = maxOf(peak, steadyIntervals)
             val settled = sameTarget && advanced && (!forTap || steadyIntervals >= 2)
@@ -736,15 +612,8 @@ object MiniKitInstrumentation {
             lastReply = reply
             detail = "ownerFocus=${activity.hasWindowFocus()} shown=${button.isShown} ready=$ready " +
                 "hit=${target != null} ageMs=$age intervals=$steadyIntervals settled=$settled" +
-                if (watchAsk) " sameAskDocument=${(safety.documentEpoch() == askDocument).also {
-                    trace?.detailRead(askDocument != null, it)
-                }}" else ""
-            val result = target?.takeIf { !preDraw && (settled || confirmed) }
-            trace?.mark(Gate.SETTLED, settled)
-            trace?.mark(Gate.CONFIRMED, confirmed)
-            trace?.mark(Gate.RETURNED, result != null)
-            trace?.finish(preDraw, askDocument != null, steadyIntervals)
-            return result
+                if (watchAsk) " sameAskDocument=${safety.documentEpoch() == askDocument}" else ""
+            return target?.takeIf { !preDraw && (settled || confirmed) }
         }
     }
 
