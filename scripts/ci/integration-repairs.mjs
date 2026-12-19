@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Integration repairs require a verified task prefix; PR prose grants no authority.
 import { CONFIG, dependencyChanges, matchesAny, orderSigned, repoPath, validAgentName } from './lib.mjs';
+import { DOCS_NOTE, docsCheck, docsDelta, docsFile, docsTask } from './docs-only.mjs';
+import { parseFocused } from './focused.mjs';
 import { mergeMessage } from './approve.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -18,7 +20,7 @@ function signed(detail) {
     !/^Co-Authored-By:.*\b(?:GPT|ChatGPT|Claude|Gemini|Astra|Terra|Luna)\b/im.test(message);
 }
 const entryKey = e => e ? e.mode + ' ' + e.type + ' ' + e.sha : '';
-async function treeEntries(sha, read, cache) {
+export async function treeEntries(sha, read, cache) {
   if (!SHA.test(sha || '')) throw new Error('Missing tree identity.');
   if (!cache.has(sha)) {
     const tree = await read('GET', repoPath('/git/trees/' + sha + '?recursive=1'));
@@ -174,34 +176,44 @@ async function mainSync(detail, previous, previousTree, read, cache) {
 
 // The real merge bot uses the owner's account. Its message, the merged PR,
 // the reviewed head and the actual one-parent tree delta must all agree.
-function botMessage(message, id, pr) {
+function botMessage(message, id, pr, docsOnly) {
   const body = String(message || '').replace(/\r\n/g, '\n').trimEnd();
   const approved = body.split('\n')[4]?.match(/^Approved by: (.+)$/)?.[1];
   const approvals = [];
-  if (approved && approved !== 'no review (integration branch: gate and three focused runs passed)') {
+  if (docsOnly && approved !== DOCS_NOTE) return false;
+  if (!docsOnly && approved && approved !== 'no review (integration branch: gate and three focused runs passed)') {
     for (const row of approved.split(', ')) {
       const m = /^(\S+) \(order ([A-Za-z0-9][A-Za-z0-9.-]*)\)$/.exec(row);
       if (!m || !validAgentName(m[1]) || !orderSigned(m[1], m[2]) || approvals.some(a => a.order === m[2])) return false;
       approvals.push({ agent: m[1], order: m[2] });
     }
   }
-  return body === `${pr.title} (#${pr.number})\n\n${mergeMessage({ task: id, approvals }, pr.body)}`;
+  return body === `${pr.title} (#${pr.number})\n\n${mergeMessage({ task: id, approvals, docsOnly }, pr.body)}`;
 }
 
-async function taskSquash(detail, previousTree, { id, pr, files }, read, cache) {
-  if (detail.parents.length !== 1 || detail.commit.tree.sha === previousTree ||
+async function taskSquash(detail, previousTree, { id, pr, files, raw }, read, cache, board) {
+  const docsOnly = docsTask(pr,board,true) === id && docsFile(id,pr,raw) && files === raw;
+  if ((!docsOnly && !parseFocused(pr.body)?.tests) || detail.parents.length !== 1 || detail.commit.tree.sha === previousTree ||
       detail.commit.verification?.verified !== true || detail.commit.committer?.name !== 'GitHub' ||
-      !botMessage(detail.commit.message, id, pr)) return false;
-  const status = await read('GET', repoPath('/commits/' + pr.head.sha + '/status'));
-  const focused = status?.statuses?.filter(s => s.context === FOCUSED);
-  if (status?.sha !== pr.head.sha || focused?.length !== 1 || focused[0].state !== 'success' ||
-      !(Date.parse(focused[0].created_at) <= Date.parse(pr.merged_at)) ||
-      focused[0].description !== '3 of 3 passed' || !await completedRun(focused[0], read)) return false;
+      !botMessage(detail.commit.message, id, pr, docsOnly)) return false;
+  if (docsOnly) {
+    const data = await read('GET',repoPath('/commits/' + pr.head.sha + '/check-runs?filter=all&per_page=100'));
+    if (!Array.isArray(data?.check_runs) || data.total_count !== data.check_runs.length) return false;
+    if (!CONFIG.requiredChecks.every(name =>
+      docsCheck(data.check_runs,name,pr.head.sha,Date.parse(pr.merged_at)))) return false;
+  } else {
+    const status = await read('GET', repoPath('/commits/' + pr.head.sha + '/status'));
+    const focused = status?.statuses?.filter(s => s.context === FOCUSED);
+    if (status?.sha !== pr.head.sha || focused?.length !== 1 || focused[0].state !== 'success' ||
+        !(Date.parse(focused[0].created_at) <= Date.parse(pr.merged_at)) ||
+        focused[0].description !== '3 of 3 passed' || !await completedRun(focused[0], read)) return false;
+  }
   const reviewed = await read('GET', repoPath('/git/commits/' + pr.head.sha));
   if (reviewed?.sha !== pr.head.sha) return false;
   const head = await treeEntries(reviewed.tree?.sha, read, cache);
   const before = await treeEntries(previousTree, read, cache);
   const after = await treeEntries(detail.commit.tree.sha, read, cache);
+  if (docsOnly) return docsDelta(files[0],before,after,head);
   const changed = new Set([...before.keys(), ...after.keys()]);
   for (const path of changed) if (entryKey(before.get(path)) === entryKey(after.get(path))) changed.delete(path);
   const regular = e => !e || e.type === 'blob' && /^(100644|100755)$/.test(e.mode);
@@ -231,7 +243,7 @@ export async function checkRepairSequence({ commits, board, componentIds, anchor
     }
     if (task) {
       try {
-        if (admitted.includes(task.id) || !await taskSquash(detail, previousTree, task, read, cache)) {
+        if (admitted.includes(task.id) || !await taskSquash(detail, previousTree, task, read, cache, board)) {
           return { issue: 'Invalid merged task, focused check or reviewed tree at ' + sha + '.' };
         }
       } catch (e) { return { issue: 'Incomplete merged task evidence at ' + sha + ': ' + e.message }; }

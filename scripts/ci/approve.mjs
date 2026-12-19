@@ -8,9 +8,10 @@
 //      once-per-PR full run has not started for H, the bot dispatches full-e2e.yml for H;
 //   4. the PR has the `ready` label and no `hold` label, is open, not a draft, targets the default branch from this repo
 //      or an integration/* branch (rules/integration-branches: no approval and no full run there; the gate and the three
-//      focused runs must pass on H, and the PR needs a `Focused tests:` line);
+//      focused runs must pass on H unless this is a verified task documentation change);
 //   5. it is a board task's PR, not a rules: PR (the Owner or Control merges those).
 // Runs from the default branch only and never checks out or runs PR code. Without CI_BOT_TOKEN it refuses to merge.
+import { DOCS_NOTE, docsCandidate, docsEvidence, docsCheck, verifiedDocs } from './docs-only.mjs';
 import { experiment } from './a37-experiments.mjs';
 import { readFileSync } from 'node:fs';
 import {
@@ -67,14 +68,14 @@ export function evaluateMerge(ctx, cfg = CONFIG) {
   // once-per-PR full run, only after everything else holds
   let dispatchE2e = false;
   let retryE2e = false;
-  if (intoIntegration) {
-    // rules/integration-branches: no approval and no full run; the three focused runs are the tests here.
+  const docsOnly = intoIntegration && verifiedDocs(ctx);
+  if (intoIntegration && !docsOnly) {
     const list = parseFocused(pr.body);
     const f = ctx.focused;
     const c = f && f.state === 'success' ? parseChain(f.description) : null;
     if (!list || list.problem) reasons.push(`a PR into ${pr.baseRef} needs a valid "Focused tests:" line: its focused runs are its only tests`);
     else if (!(c && c.phase === 'passed' && c.run >= REPEATS)) reasons.push(`${FOCUSED} must read "${REPEATS} of ${REPEATS} passed" on this head (status success)`);
-  } else if (!reasons.length) {
+  } else if (!intoIntegration && !reasons.length) {
     const e = ctx.e2e;
     if (!e) { dispatchE2e = true; reasons.push(`${E2E} has not run on this head: CI starts it now`); }
     else if (e.state === 'pending') {
@@ -83,19 +84,23 @@ export function evaluateMerge(ctx, cfg = CONFIG) {
       else reasons.push(`${E2E} is running on this head`);
     } else if (e.state !== 'success') reasons.push(`${E2E} is ${e.state} on this head: ${e.description || 'see the run'}`);
   }
-  return { merge: reasons.length === 0, dispatchE2e, retryE2e, reasons, approvals, ready: sig.ready, attempted, task: found?.id ?? null };
+  return { merge: reasons.length === 0, docsOnly, dispatchE2e, retryE2e, reasons, approvals, ready: sig.ready, attempted, task: found?.id ?? null };
 }
 
 /** Pure: the squash commit message. */
 export function mergeMessage(res, prBody) {
   const author = parseLine1(prBody)?.agent ?? 'unknown';
-  return `Task: ${res.task}\nAgent: ${author}\nApproved by: ${res.approvals.length ? res.approvals.map((a) => `${a.agent} (order ${a.order})`).join(', ') : 'no review (integration branch: gate and three focused runs passed)'}\nMerged by CI (scripts/ci/approve.mjs).`;
+  return `Task: ${res.task}\nAgent: ${author}\nApproved by: ${res.docsOnly ? DOCS_NOTE : res.approvals.length ? res.approvals.map((a) => `${a.agent} (order ${a.order})`).join(', ') : 'no review (integration branch: gate and three focused runs passed)'}\nMerged by CI (scripts/ci/approve.mjs).`;
 }
 
-async function checkStates(sha) {
-  const runs = await paginate(repoPath(`/commits/${sha}/check-runs`));
+async function checkStates(sha, docs, list) {
+  const runs = await list(repoPath(`/commits/${sha}/check-runs`));
   const out = {};
   for (const name of CONFIG.requiredChecks) {
+    if (docs) {
+      out[name] = docsCheck(runs, name, sha) ? 'success' : 'unconfirmed';
+      continue;
+    }
     const mine = runs.filter((r) => r.name === name).sort((a, b) => new Date(b.started_at) - new Date(a.started_at));
     out[name] = mine[0] ? (mine[0].status === 'completed' ? mine[0].conclusion : 'pending') : 'missing';
   }
@@ -113,7 +118,7 @@ function candidate(pr) {
     labels.has('ready') && !labels.has('hold') && pr.base?.ref === integration &&
     native(pr.base.repo) && native(pr.head?.repo) && /^[a-f0-9]{40}$/.test(pr.base.sha) &&
     isStackedBase(pr.head.ref) && (pr.head.ref.startsWith('task/') || pr.number === 92) &&
-    !!selection(pr, parseFocused(pr.body)?.tests);
+    (!!selection(pr, parseFocused(pr.body)?.tests) || docsCandidate(pr));
 }
 
 function sameCandidate(before, pr) {
@@ -129,23 +134,25 @@ async function recoveryCandidate() {
   return pool.length ? pool[Math.floor(Date.now() / 900000) % pool.length] : null;
 }
 
-async function loadContext(number, expected, read) {
+async function loadContext(number, expected, read, list) {
   const pr = await api('GET', repoPath(`/pulls/${number}`));
   if (expected && !sameCandidate(expected, pr)) throw Error('PR changed before scheduled verification');
   let board = null;
   let boardError = null;
   try { board = await loadBoard(); } catch (e) { boardError = e.message; }
+  const docs = docsCandidate(pr);
   const combined = await api('GET', repoPath(`/commits/${pr.head.sha}/status`));
   const e2e = (combined.statuses || []).find((s) => s.context === E2E) || null; // newest first
   return {
     pr: { number, title: pr.title, body: pr.body || '', draft: pr.draft, state: pr.state, baseRef: pr.base.ref, baseSha: pr.base.sha, headSha: pr.head.sha, headRef: pr.head.ref, headRepo: pr.head.repo?.full_name, labels: pr.labels.map((l) => l.name) },
     defaultBranch: process.env.DEFAULT_BRANCH || (await api('GET', repoPath(''))).default_branch, repo: REPO,
-    comments: await paginate(repoPath(`/issues/${number}/comments`)), checks: await checkStates(pr.head.sha), e2e,
-    focused: isIntegrationBase(pr.base.ref) ?
+    comments: await list(repoPath(`/issues/${number}/comments`)), checks: await checkStates(pr.head.sha, docs, list), e2e,
+    docs: await docsEvidence(pr,board,read),
+    focused: isIntegrationBase(pr.base.ref) && !docs ?
       await confirmed(pr, parseFocused(pr.body)?.tests, await history(pr.head.sha, read), read) : null,
     board, boardError,
     orders: boardTaskFor(number, pr.title, board) ? await reviewerOrderIds() : new Set(),
-    trailers: commitTrailers(await paginate(repoPath(`/pulls/${number}/commits`))),
+    trailers: commitTrailers(await list(repoPath(`/pulls/${number}/commits`))),
     now: Date.now(),
   };
 }
@@ -157,13 +164,26 @@ async function dispatchE2e(ctx, attempt) {
 }
 
 async function handle(number, expected) {
-  // Ordinary helpers cap their pages. Also cap focused proof fan-out across both reads on recovery.
-  let remaining = 48;
+  // The extra documentation evaluation shares the existing 48 proof GETs.
+  // Limit its six paginated lists to 80 pages total, keeping recovery below 180 requests.
+  const scheduledDocs = expected && docsCandidate(expected);
+  let remaining = 48, pages = 80;
+  const list = scheduledDocs ? path => paginate(path, undefined, async (...args) => {
+    if (--pages < 0) throw Error('Scheduled documentation page budget exceeded');
+    return api(...args);
+  }) : paginate;
+  const immutable = new Map();
   const read = expected ? async (method, path) => {
-    if (method !== 'GET' || --remaining < 0) throw Error('Scheduled focused read budget exceeded');
-    return api(method, path);
+    if (method !== 'GET') throw Error('Unexpected scheduled write');
+    // Reuse only immutable objects by full Git SHA. PRs, files, checks and refs are always live.
+    const reuse = scheduledDocs && /\/git\/(?:trees|commits)\/[0-9a-f]{40}(?:\?recursive=1)?$/.test(path);
+    if (reuse && immutable.has(path)) return immutable.get(path);
+    if (--remaining < 0) throw Error('Scheduled focused read budget exceeded');
+    const data = await api(method, path);
+    if (reuse) immutable.set(path,data);
+    return data;
   } : api;
-  const ctx = await loadContext(number, expected, read);
+  const ctx = await loadContext(number, expected, read, list);
   const res = evaluateMerge(ctx);
   console.log(`#${number}: merge=${res.merge} ${JSON.stringify(res.reasons)}`);
   if (expected && !res.merge) return res; // No feedback, status writes or test launches on a blocked task.
@@ -180,7 +200,14 @@ async function handle(number, expected) {
     await upsertFeedback({ pr: number, gate: 'merge', text: renderFeedback({ gate: 'merge', sha: ctx.pr.headSha, ok: false, items: ['CI_BOT_TOKEN is not configured, so CI will not merge. Ask the Owner.'] }) });
     return { ...res, merge: false };
   }
-  if (isIntegrationBase(ctx.pr.baseRef)) {
+  if (res.docsOnly) {
+    const fresh = await loadContext(number, expected, read, list);
+    const result = evaluateMerge(fresh);
+    const latest = await api('GET', repoPath('/pulls/' + number));
+    if (!result.merge || !result.docsOnly || ctx.docs.key !== fresh.docs.key || !sameCandidate(fresh.docs.pr,latest) ||
+        latest.mergeable !== true || latest.merge_commit_sha !== fresh.docs.pr.merge_commit_sha || latest.changed_files !== 1)
+      throw Error('PR changed during documentation verification');
+  } else if (isIntegrationBase(ctx.pr.baseRef)) {
     const fresh = await api('GET', repoPath('/pulls/' + number));
     if (expected && !sameCandidate(expected, fresh)) throw Error('PR changed during scheduled verification');
     const before = selection({ ...ctx.pr, head: { sha: ctx.pr.headSha } }, parseFocused(ctx.pr.body)?.tests);
@@ -194,7 +221,7 @@ async function handle(number, expected) {
     const result = await api('PUT', repoPath(`/pulls/${number}/merge`), { merge_method: 'squash', sha: ctx.pr.headSha, commit_title: `${ctx.pr.title} (#${number})`, commit_message: mergeMessage(res, ctx.pr.body) }, { token });
     if (expected && !result?.merged) throw Error('Scheduled merge was not confirmed');
     console.log(`#${number}: squash-merged`);
-    await upsertFeedback({ pr: number, gate: 'merge', text: renderFeedback({ gate: 'merge', sha: ctx.pr.headSha, ok: true, note: `Merged by CI after ${res.approvals.length ? `the approval by ${res.approvals.map((a) => a.agent).join(', ')}` : 'the gate and three focused runs (integration branch, no review)'}.` }), createIfMissing: false });
+    await upsertFeedback({ pr: number, gate: 'merge', text: renderFeedback({ gate: 'merge', sha: ctx.pr.headSha, ok: true, note: `Merged by CI after ${res.docsOnly ? 'the gate and pr-gate for task documentation only' : res.approvals.length ? `the approval by ${res.approvals.map((a) => a.agent).join(', ')}` : 'the gate and three focused runs (integration branch, no review)'}.` }), createIfMissing: false });
   } catch (e) {
     if (expected) throw e; // A race or refusal must not overwrite normal event feedback.
     const why = e instanceof GhError && [405, 409].includes(e.status) ? `GitHub did not merge yet (${e.message.slice(0, 200)}); the next event retries` : `merge failed: ${e.message.slice(0, 200)}`;

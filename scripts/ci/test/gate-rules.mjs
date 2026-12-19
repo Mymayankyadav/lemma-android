@@ -800,3 +800,54 @@ test('an intervening main sync cannot replace any task, authorize an early repai
   x.commits[2].parents[0].sha=x.commits[0].sha;
   assert.ok((await x.run()).failures.length);
 });
+
+function docsDelivery(afterTask = false) {
+  const x = laterDelivery({ afterRepair: false });
+  const doc = afterTask ? x.task(43) : x;
+  const { id, pr, record, detail, reviewed, actual, file } = doc;
+  const path = 'docs/current/' + id + '.md';
+  x.board[id].scope = [path];
+  pr.body = record.body = pr.body.split('\n')[0];
+  file.filename = detail.files[0].filename = actual.at(-1).path = reviewed.at(-1).path = path;
+  detail.commit.message = detail.commit.message.replace('gate and three focused runs passed',
+    'gate and pr-gate passed for task documentation only');
+  const checks = ['gate','pr-gate'].map(name => ({ name, head_sha: pr.head.sha, app: { slug: 'github-actions' },
+    status: 'completed', conclusion: 'success', started_at: '2026-12-17T19:58:00Z', completed_at: '2026-12-17T19:59:00Z' }));
+  x.responses.delete('/commits/' + pr.head.sha + '/status');
+  x.responses.set('/commits/' + pr.head.sha + '/check-runs?filter=all&per_page=100', { total_count: 2, check_runs: checks });
+  return { ...x, checks };
+}
+
+test('replay verifies documentation at either side of an ordinary later task with its own focused proof', async () => {
+  for (const after of [false,true]) {
+    const x = docsDelivery(after);
+    if (!after) x.task(43);
+    const result = await x.run();
+    assert.deepEqual(result.failures, []);
+    assert.equal(result.tasks.length, 7);
+    assert.ok(x.requests.includes('/commits/' + x.checks[0].head_sha + '/check-runs?filter=all&per_page=100'));
+    assert.equal(x.requests.filter(path => path.endsWith('/status')).length, 1);
+  }
+});
+
+test('replay refuses forged documentation, timing, checks, files, scope or a substituted reviewed tree', async () => {
+  for (const change of [
+    x => x.detail.commit.message = x.detail.commit.message.replace('gate and pr-gate passed for task documentation only',
+      'gate and three focused runs passed'),
+    x => x.checks[0].conclusion = 'failure', x => x.checks[1].status = 'in_progress',
+    x => x.checks[0].app.slug = 'other', x => x.checks[1].head_sha = x.oid(400),
+    x => x.checks[0].completed_at = '2026-12-19T00:00:00Z', x => x.checks.pop(),
+    x => x.actual.at(-1).mode = '120000', x => x.reviewed.at(-1).sha = x.oid(404),
+    x => x.actual[0].sha = x.oid(701), x => x.file.previous_filename = 'old.md',
+    x => x.board.A42.scope = ['A42/**'], x => x.ready.created_at = '2026-12-19T01:00:00Z',
+    x => x.pr.body = x.record.body += '\nFocused tests:',
+  ]) {
+    const x = docsDelivery();
+    change(x);
+    assert.ok((await x.run()).failures.length, String(change));
+  }
+  const ordinary = laterDelivery();
+  ordinary.pr.body = ordinary.record.body = ordinary.pr.body.split('\n')[0];
+  ordinary.board.A42.scope.push('docs/current/A42.md');
+  assert.ok((await ordinary.run()).failures.length); // prior 3/3 cannot replace an omitted selector on code
+});
