@@ -61,7 +61,7 @@ test('run 1 starts only once gate is green, and not after a failed pr-gate', () 
   }
 });
 
-test('the chain runs 1, 2, 3 one after another, then the whole browser-device run', () => {
+test('an already-started serial chain can finish its remaining runs and full run', () => {
   assert.equal(evaluateFocused(ctx({ focused: st('pending', 'run 1 of 3 queued') })).action, 'none');
   assert.equal(evaluateFocused(ctx({ focused: st('pending', 'run 1 of 3 running') })).action, 'none');
   const two = evaluateFocused(ctx({ focused: st('pending', '1 of 3 passed') }));
