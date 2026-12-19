@@ -29,6 +29,7 @@ import org.lemma.browser.approvals.GeckoDriveSeat
 import org.lemma.browser.approvals.LemmaColors
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.core.InstalledRuleEvaluation
+import org.lemma.browser.shell.companion.drive.DriveLiveTab
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Decision
 import org.lemma.browser.rules.Origin
@@ -159,6 +160,22 @@ class GeckoKitSeat(
             reported = live
             if (live != null) task.observe(live.current, live.origin, live.live) else task.unavailable()
         }
+    }
+
+    private val workflowRuleInputs = inputs
+
+    /** A manager-backed file review has no field action. Verify read access to this live origin.
+     * SEND, page edits and command work continue through their dedicated classifiers. */
+    internal fun permitsWorkspaceReview(session: java.util.UUID, tab: DriveLiveTab): Boolean {
+        if (closed || ownerOpening || !activity.hasWindowFocus() || !fence.idle || approvedFiles?.busy == true ||
+            tab.profile.wire != "personal" || tab.field != "page" ||
+            !currentTaskTab(session, tab.ref, tab.profile.wire, tab.version, tab.site)) return false
+        val origin = Origin.parse(tab.site) ?: return false
+        val rules = workflowRuleInputs(origin, ActionClass.READ) ?: return false
+        val request = rules.request
+        if (request.action != ActionClass.READ || request.origin != origin || request.sessionId != session.toString()) return false
+        val result = InstalledRuleEvaluation.evaluate(engine, request, rules.site, rules.session, rules.relaxation)
+        return result == Decision.ALLOW || result == Decision.SESSION_ONLY && rules.approvedInSetup
     }
 
     internal fun currentTaskTab(session: java.util.UUID, ref: String, profile: String, version: Int, site: String): Boolean {

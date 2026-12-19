@@ -35,4 +35,5 @@ internal class DriveCapabilities(private val report: (JSONObject) -> JSONObject)
 /** Worker thread only. Returns the authenticated value, never text from the page or chat. */
 internal fun interface DriveTaskChannel {
     fun invoke(op: String, task: String?, args: JSONObject): Any?
+    fun classifySave(task: String, args: JSONObject, current: () -> Boolean): Boolean = false
 }
