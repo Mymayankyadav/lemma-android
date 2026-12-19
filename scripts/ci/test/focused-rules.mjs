@@ -597,3 +597,190 @@ test('only the clean Kit pack is cached and the overlay preparer remains the sol
   const positions = order.map(x => deviceYaml.indexOf(x));
   assert.ok(positions.every((n, i) => n >= 0 && (!i || n > positions[i - 1])));
 });
+
+// Exercise the dispatch workflow itself, with a temporary checkout and local stand-ins for
+// adb and Gradle. No Android installation, network, live status or emulator is involved.
+const entryPath = 'app/browser/src/androidTest/java/io/github/mymayankyadav/lemma/browser/BrowserEntryInstrumentation.java';
+const trackedEntry = readFileSync(new URL('../../../' + entryPath, import.meta.url), 'utf8');
+const deviceRun = block("name: Run the browser host's device tests");
+const deviceCollect = block('name: Collect device evidence');
+function deviceFixture(t, entry = trackedEntry) {
+  const dir = mkdtempSync(join(tmpdir(), 'device-evidence-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = name => join(dir, name);
+  const read = name => readFileSync(file(name), 'utf8');
+  const write = (name, value) => writeFileSync(file(name), value);
+  for (const path of ['build', 'walk', 'stage/android', 'sdk/platform-tools', entryPath + '/..', 'stage/' + entryPath + '/..'])
+    mkdirSync(file(path), { recursive: true });
+  const env = {
+    HOME: dir, PATH: join(process.execPath, '..') + ':/usr/bin:/bin', TMPDIR: dir, STAGE: file('stage'),
+    ANDROID_HOME: file('sdk'), SUITE: 'true', RUNNERS: 'none', MODE: 'day', JOURNEY: 'none',
+    TESTS: 'MiniKitInstrumentation', SHARD_COUNT: '1', SHARD_INDEX: '0', SHARD_OFFSET: '0',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ALLOW_PROTOCOL: 'file', LC_ALL: 'C',
+  };
+  const execute = (tool, args, extra = {}) => {
+    const result = spawnSync(tool, args, { cwd: dir, env: { ...env, ...extra }, encoding: 'utf8', timeout: 10000 });
+    assert.ifError(result.error);
+    return result;
+  };
+  write(entryPath, entry);
+  write('stage/' + entryPath, entry);
+  const checkout = execute('bash', ['-ec', 'git init -q && git add app && git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture && git rev-parse HEAD']);
+  assert.equal(checkout.status, 0, checkout.stderr);
+  env.SHA = checkout.stdout.trim();
+  const fake = (name, body) => writeFileSync(file(name), '#!/bin/bash\nset -e\n' + body, { mode: 0o755 });
+  fake('sdk/platform-tools/adb', `
+    case " $* " in
+      *" getprop "*) echo 1 ;;
+      *" logcat -d "*) echo 'buffer after interruption' ;;
+      *" logcat "*)
+        if [[ $SUITE != true || $JOURNEY != none ]]; then exit 0; fi
+        echo '12-18 23:57:10.553  2363  2377 W LemmaEntry: start index='"$SHARD_INDEX"' step=MiniKitInstrumentation'
+        echo '12-18 23:57:10.554  2363  2377 W Unrelated: private line'
+        if [[ -z "$HANG" ]]; then
+          if [[ -n "$FAIL" ]]; then
+            echo '12-18 23:57:10.555  2363  2377 E LemmaShard: fail index='"$SHARD_INDEX"' step=MiniKitInstrumentation'
+          else
+            echo '12-18 23:57:10.555  2363  2377 W LemmaShard: pass index='"$SHARD_INDEX"' step=MiniKitInstrumentation ms=2'
+          fi
+        fi ;;
+      *" am instrument "*) echo 'INSTRUMENTATION_CODE: -1'; exit "\${RUNNER_RC:-0}" ;;
+    esac
+  `);
+  fake('stage/android/gradlew', `
+    echo "$*" > "$HOME/args"
+    mkdir -p ../app/browser/build/{outputs/androidTest-results,reports}
+    echo 'partial UTP output' > ../app/browser/build/outputs/androidTest-results/test-results.log
+    echo 'instrument output'
+    if [[ $JOURNEY == siteaccess ]]; then exit 0; fi
+    # Prove the start is visible while this command is still running.
+    for n in {1..100}; do
+      if grep -q 'device test START' "$HOME/build/instrument/device.log"; then break; fi
+      sleep 0.01
+    done
+    grep -q 'device test START' "$HOME/build/instrument/device.log" || exit 96
+    if [[ -n "$HANG" ]]; then exec sleep 30; fi
+    exit "\${FAIL:-0}"
+  `);
+  const run = (extra = {}) => execute('bash', ['-eo', 'pipefail', '-c', deviceRun], extra);
+  const collect = outcome => {
+    const result = execute('bash', ['-eo', 'pipefail', '-c', deviceCollect], { OUTCOME: outcome });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  return { execute, run, read, write, file, collect };
+}
+
+test('device watchdog reserves collection and upload time before cache save, including cancellation', () => {
+  const job = deviceYaml.split('\n  device:\n')[1].split('\n  order-result:')[0];
+  const position = ["Run the browser host's device tests", 'Collect device evidence', 'actions/upload-artifact@', 'Save the Gradle dependency cache']
+    .map(marker => job.indexOf(marker));
+  assert.ok(position.every((v, i) => v >= 0 && (!i || v > position[i - 1])));
+  assert.match(job.slice(0, position[0]), /timeout-minutes: 100\b/);
+  assert.match(job.slice(position[0], position[1]), /timeout-minutes: 65\b/);
+  for (const [i, limit] of [[1, 1], [2, 3]]) {
+    const step = job.slice(position[i], position[i + 1]);
+    assert.ok(step.includes('if: ${{ always() }}'));
+    assert.ok(step.includes('timeout-minutes: ' + limit));
+  }
+  for (const path of ['instrument/', 'logcat.txt', 'results/', 'runners/', 'shard/'])
+    assert.ok(job.slice(position[2], position[3]).includes('build/' + path));
+});
+
+test('selected entry gets exactly one staged start before timing, with original source, arguments and pass intact', t => {
+  const { run, collect, read } = deviceFixture(t);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read(entryPath), trackedEntry);
+  const timer = '                long started = SystemClock.uptimeMillis();';
+  const line = '                Log.w("LemmaEntry", "start index=" + logIndex() + " step=" + step.name());';
+  assert.equal(read('stage/' + entryPath), trackedEntry.replace(timer, line + '\n' + timer));
+  assert.equal(read('build/instrument/entry.diff').split('\n').filter(l => /^\+[^+]/.test(l)).length, 1);
+  assert.match(result.stdout, /tested sha256 [a-f0-9]{64}/);
+  assert.match(result.stdout, /staged sha256 [a-f0-9]{64}/);
+  assert.match(result.stdout, /device test START index=0 step=MiniKitInstrumentation/);
+  assert.match(result.stdout, /device test END index=0 step=MiniKitInstrumentation result=pass ms=2/);
+  assert.doesNotMatch(result.stdout, /private line/);
+  assert.match(read('build/logcat.txt'), /private line/);
+  assert.match(read('args'), /Arguments.tests=MiniKitInstrumentation :browser-host:connectedCanaryDebugAndroidTest/);
+  assert.doesNotMatch(read('args'), /numShards/);
+  collect('success');
+  assert.match(read('build/results/androidTest-results/test-results.log'), /partial UTP/);
+  assert.match(read('build/shard/leg.txt'), /suite_status=0\nexit=0/);
+});
+
+test('device failures keep the real exit, shard arguments, failure marker and partial instrument logs', t => {
+  const { run, collect, read } = deviceFixture(t);
+  const result = run({ TESTS: '', SHARD_COUNT: '3', SHARD_INDEX: '1', SHARD_OFFSET: '2', FAIL: '29' });
+  assert.equal(result.status, 29);
+  assert.match(result.stdout, /device test END index=1 step=MiniKitInstrumentation result=fail/);
+  assert.match(read('args'), /numShards=3 .*shardIndex=1 .*shardOffset=2 /);
+  assert.doesNotMatch(read('args'), /Arguments.tests/);
+  collect('failure');
+  assert.match(read('build/shard/leg.txt'), /suite_status=29\nexit=29/);
+  assert.match(read('build/instrument/status.txt'), /suite_exit=29\nshell_exit=29\ndevice_step=failure/);
+  assert.match(read('build/instrument/device.log'), /instrument output/);
+  assert.match(read('build/instrument/logcat-tail.txt'), /buffer after interruption/);
+  assert.match(read('build/logcat.txt'), /fail index=1/);
+});
+
+test('the collector retains a timed-out command’s evidence without reporting a fabricated end', t => {
+  const { execute, collect, read, file } = deviceFixture(t);
+  const result = execute('timeout', ['--kill-after=2s', '2s', 'bash', '-eo', 'pipefail', '-c', deviceRun], { HANG: '1' });
+  assert.equal(result.status, 124, result.stderr);
+  collect('cancelled');
+  const trace = read('build/instrument/device.log');
+  assert.match(trace, /device test START index=0 step=MiniKitInstrumentation/);
+  assert.match(trace, /instrument output/);
+  assert.doesNotMatch(trace, /device test END/);
+  assert.match(read('build/instrument/status.txt'), /device_step=cancelled/);
+  assert.match(read('build/logcat.txt'), /start index=0/);
+  assert.match(read('build/results/androidTest-results/test-results.log'), /partial UTP/);
+  assert.equal(existsSync(file('build/shard/leg.txt')), false);
+});
+
+test('missing, repeated and mismatched selected-loop anchors fail closed before Gradle', t => {
+  for (const entry of [trackedEntry.replace('step.body().run();', 'changed();'), trackedEntry + trackedEntry, trackedEntry]) {
+    const { run, file, write } = deviceFixture(t, entry);
+    if (entry === trackedEntry) write('stage/' + entryPath, entry + '\n');
+    const result = run();
+    assert.notEqual(result.status, 0);
+    assert.equal(existsSync(file('args')), false);
+  }
+});
+
+test('registered runner output preserves its exit and never replaces an instrument failure with a pass', t => {
+  const { run, read, write, file } = deviceFixture(t);
+  write('walk/device-runners.json', JSON.stringify([{ id: 'sample', component: 'x.y/z.Runner', verifier: 'walk/check.mjs' }]));
+  const apk = 'stage/app/browser/build/outputs/apk/androidTest/canary/debug';
+  mkdirSync(file(apk), { recursive: true });
+  write(apk + '/test.apk', '');
+  const result = run({ RUNNERS: 'all', RUNNER_RC: '17', SUITE: 'false', TESTS: '' });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /device instrument START sample/);
+  assert.match(result.stdout, /device instrument END sample exit=17/);
+  assert.match(read('build/runners/sample/instrument.txt'), /INSTRUMENTATION_CODE: -1/);
+  assert.match(read('build/runners/summary.txt'), /sample 1/);
+  assert.equal(read('stage/' + entryPath), trackedEntry);
+});
+
+test('journey keeps its init script and does not instrument BrowserEntry or add shard arguments', t => {
+  const { run, read, file } = deviceFixture(t);
+  const result = run({ JOURNEY: 'siteaccess', TESTS: '' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('stage/' + entryPath), trackedEntry);
+  assert.equal(existsSync(file('build/instrument/entry.diff')), false);
+  assert.match(read('args'), /--init-script .*siteaccess\/test\/device-fixture.init.gradle :browser-host:connectedCanaryDebugAndroidTest/);
+  assert.doesNotMatch(read('args'), /RunnerArguments/);
+  assert.match(result.stdout, /device journey START siteaccess/);
+  assert.match(result.stdout, /device journey END siteaccess exit=0/);
+  assert.doesNotMatch(result.stdout, /device test START/);
+});
+
+test('an interruption before the test shell starts collects the fallback buffer without inventing a suite result', t => {
+  const { collect, read, file } = deviceFixture(t);
+  collect('skipped');
+  assert.equal(read('build/instrument/status.txt'), 'device_step=skipped\n');
+  assert.equal(existsSync(file('build/shard/leg.txt')), false);
+  assert.equal(read('build/logcat.txt'), 'buffer after interruption\n');
+});
