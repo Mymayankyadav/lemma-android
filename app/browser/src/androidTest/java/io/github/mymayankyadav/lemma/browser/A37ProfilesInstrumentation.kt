@@ -192,19 +192,20 @@ object A37ProfilesInstrumentation {
         private fun lookup(matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
             val automation = test.uiAutomation
             if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
-            fun search(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-                if (node.isVisibleToUser && matches(node)) return node
-                for (i in 0 until node.childCount) {
-                    val child = node.getChild(i) ?: continue
-                    search(child)?.let { return it }
-                }
-                return null
-            }
             // The keyboard can own the active window while a Private editor is visible.
             return automation.windows.asSequence().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
                 .sortedByDescending { it.layer }
                 .mapNotNull { it.root }.filter { it.packageName?.toString() == activity.packageName }
-                .firstNotNullOfOrNull(::search)
+                .firstNotNullOfOrNull { search(it, matches) }
+        }
+
+        private fun search(node: AccessibilityNodeInfo, matches: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+            if (node.isVisibleToUser && matches(node)) return node
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                search(child, matches)?.let { return it }
+            }
+            return null
         }
 
         fun visible(label: String) = when (label) {
@@ -334,8 +335,10 @@ object A37ProfilesInstrumentation {
             }
         }
 
-        private fun press(label: String, long: Boolean = false) {
-            val bounds = Rect().also(visible(label)::getBoundsInScreen)
+        private fun press(label: String, long: Boolean = false) =
+            press(Rect().also(visible(label)::getBoundsInScreen), long)
+
+        private fun press(bounds: Rect, long: Boolean = false) {
             check(!bounds.isEmpty)
             val down = SystemClock.uptimeMillis()
             fun touch(action: Int) {
@@ -348,6 +351,61 @@ object A37ProfilesInstrumentation {
             try {
                 if (long) SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 300L)
             } finally { touch(MotionEvent.ACTION_UP) }
+        }
+
+        private data class SignInTarget(val window: Int, val status: Rect, val link: Rect)
+
+        // The original Private tab and the new child both expose the fixture link. Do not
+        // take its coordinates from a background window during the Personal hand-off.
+        private fun privateRoot(): AccessibilityNodeInfo? {
+            val automation = test.uiAutomation
+            if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
+            val window = automation.windows.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive && it.isFocused
+            } ?: return null
+            val root = window.root?.takeIf { it.packageName?.toString() == activity.packageName } ?: return null
+            val name = activity.resources.getResourceName(KitR.id.b49_profile_switch)
+            return root.takeIf {
+                it.findAccessibilityNodeInfosByViewId(name).any { node ->
+                    node.windowId == window.id && node.isVisibleToUser && node.viewIdResourceName == name &&
+                        node.contentDescription?.toString() == PRIVATE
+                }
+            }
+        }
+
+        private fun signInPrivateChild() {
+            fun marker(root: AccessibilityNodeInfo, label: String) = search(root) {
+                it.windowId == root.windowId && (it.text?.toString() == label || it.contentDescription?.toString() == label)
+            }
+            var previous: SignInTarget? = null
+            var state = ""
+            val target = await("Sign in for this test", { " ($state)" }) {
+                val root = privateRoot()
+                val status = root?.let { marker(it, "A37 signed out") }
+                val link = root?.let { marker(it, "Sign in for this test") }
+                val current = if (root != null && status != null && link != null && link.isEnabled) {
+                    SignInTarget(root.windowId, Rect().also(status::getBoundsInScreen), Rect().also(link::getBoundsInScreen))
+                        .takeUnless { it.status.isEmpty || it.link.isEmpty || Rect.intersects(it.status, it.link) }
+                } else null
+                state = "focusedPrivate=${root != null} signedOut=${status != null} link=${link != null} target=$current"
+                val settled = current?.takeIf { it == previous }
+                previous = current
+                settled
+            }
+            press(target.link)
+            await("A37 signed in on Private child", { " (tap=$target $state)" }) {
+                val root = privateRoot()
+                val same = root?.takeIf { it.windowId == target.window }
+                state = "focusedPrivate=${root != null} sameWindow=${same != null}"
+                same?.let {
+                    marker(it, "A37 signed in") ?: run {
+                        val out = marker(it, "A37 signed out") != null
+                        val inconsistent = marker(it, "A37 inconsistent storage") != null
+                        state += " signedOut=$out inconsistent=$inconsistent"
+                        null
+                    }
+                }
+            }
         }
 
         private fun write(node: AccessibilityNodeInfo, text: String) {
@@ -597,8 +655,7 @@ object A37ProfilesInstrumentation {
             press("Open in private tab, Private")
             visible(PRIVATE)
             visible("A37 signed out")
-            press("Sign in for this test")
-            visible("A37 signed in")
+            signInPrivateChild()
             // A fresh public VIEW gets a new private context even with a signed-in Private child.
             activity.startActivity(outside)
             visible(PRIVATE)
