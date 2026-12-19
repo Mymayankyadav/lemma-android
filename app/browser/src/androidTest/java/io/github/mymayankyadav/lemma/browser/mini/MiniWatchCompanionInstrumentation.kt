@@ -566,11 +566,21 @@ internal object MiniWatchCompanionInstrumentation {
         val unrelated = gateway.pending(session = UUID.randomUUID())
         val stale = gateway.pending(current = false)
         for (rejected in listOf(unrelated, stale)) {
-            ui(instrumentation) { deliver(rejected) }
-            instrumentation.waitForIdleSync()
-            ui(instrumentation) {
-                check(gateway.lastRead == rejected.id() && field(checkNotNull(field(fixture, "delivery")), "pending") == null)
-                check(field(fixture, "review") == null && gateway.approvals == 0)
+            // A global idle wait can outlive the lease before the second rejection.
+            // Send each notice once and observe its own posted completion on the same page.
+            val kind = if (rejected === unrelated) "unrelated" else "stale"
+            var routed = false
+            var observation = ""
+            awaitValue(instrumentation, "The $kind Watch notice did not settle", { observation }) {
+                if (!routed && window.noticeReady(rejected)) {
+                    routed = true
+                    deliver(rejected)
+                }
+                val read = gateway.lastRead == rejected.id()
+                val cleared = field(checkNotNull(field(fixture, "delivery")), "pending") == null
+                check(field(fixture, "review") == null && field(fixture, "reviewed") == null && gateway.approvals == 0)
+                observation = "routed=$routed read=$read cleared=$cleared ${window.state("reject")}"
+                Unit.takeIf { routed && read && cleared && window.ownerReady() }
             }
         }
         val matching = gateway.pending()
