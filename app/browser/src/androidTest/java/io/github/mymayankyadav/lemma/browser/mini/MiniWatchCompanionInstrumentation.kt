@@ -346,15 +346,49 @@ internal object MiniWatchCompanionInstrumentation {
         var state = ""
         // The title can change while the dock is still resizing.
         // Use the existing paint/visibility wait for the real Ask button on this same tab.
-        val target = awaitValue(instrumentation, failure, { state }) {
+        fun sample(preDraw: Boolean): MiniKitInstrumentation.CardTarget? {
             val current = B39.call(controller, "getSelectedTab")
             val selected = current != null && B39.call(current, "getId") == tab
             val page = PersonalBrowserSession.registry(activity).knownPage(tab)
             val painted = page?.title == "Watch fixture passed" && !page.loading
             val ready = selected && painted && visible(activity, controller) && adapter.watchPageVisible()
-            val sample = card.sample(field(kit, "askButton") as View, ready, forTap = true)
+            val sample = card.sample(field(kit, "askButton") as View, ready, forTap = true, preDraw = preDraw)
             state = "selected=$selected painted=$painted ${card.detail}"
-            sample
+            return sample
+        }
+        // Kit publishes page visibility during pre-draw. Observe those existing traversals
+        // as well as the 50 ms polls, without requesting a frame or posting per draw.
+        var drawFailure: Throwable? = null
+        val draw = ViewTreeObserver.OnPreDrawListener {
+            if (drawFailure == null) drawFailure = runCatching { sample(preDraw = true) }.exceptionOrNull()
+            true
+        }
+        var observer: ViewTreeObserver? = null
+        fun detach() {
+            val tree = observer ?: return
+            (if (tree.isAlive) tree else kit.viewTreeObserver).removeOnPreDrawListener(draw)
+            observer = null
+        }
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        val target = try {
+            awaitValue(instrumentation, failure, {
+                ui(instrumentation) {
+                    detach()
+                    drawFailure?.let { throw it }
+                    "$state ${card.history()}"
+                }
+            }) {
+                drawFailure?.let { throw it }
+                if (observer == null && kit.isAttachedToWindow) {
+                    observer = kit.viewTreeObserver.also { it.addOnPreDrawListener(draw) }
+                }
+                sample(preDraw = false)?.also { detach() }
+            }
+        } finally {
+            if (observer != null) ui(instrumentation) { detach() }
+        }
+        check(SystemClock.elapsedRealtime() < deadline && card.tapFresh()) {
+            "$failure before DOWN ($state ${card.history()})"
         }
         // Observe the actual effect of this one physical tap without waiting for unrelated
         // Gecko and WebView work to drain. Do not reopen a dismissed Companion.
