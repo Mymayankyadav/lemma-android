@@ -14,6 +14,11 @@ import java.util.function.UnaryOperator;
 record BrowserIntent(String address) {
     private static final String HEX = "0123456789ABCDEF";
 
+    /** A validated public VIEW is standalone. Internal mini and search transfers use MAIN. */
+    boolean standalone() {
+        return address != null;
+    }
+
     static BrowserIntent parse(String action, String data) {
         return parse(action, data, BrowserIntent::platformAsciiHost);
     }
