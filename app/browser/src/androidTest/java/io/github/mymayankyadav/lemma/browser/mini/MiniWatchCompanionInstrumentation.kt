@@ -342,7 +342,7 @@ internal object MiniWatchCompanionInstrumentation {
     private fun openWatchOnlyPanel(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
                                    adapter: MiniBrowserKit, controller: Any, tab: String, slot: String, failure: String): WatchPanel {
         val kit = adapter.view()
-        val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit) }
+        val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit, watchAsk = true) }
         var state = ""
         // The title can change while the dock is still resizing.
         // Use the existing paint/visibility wait for the real Ask button on this same tab.
@@ -387,12 +387,13 @@ internal object MiniWatchCompanionInstrumentation {
         } finally {
             if (observer != null) ui(instrumentation) { detach() }
         }
-        check(SystemClock.elapsedRealtime() < deadline && card.tapFresh()) {
-            "$failure before DOWN ($state ${card.history()})"
-        }
         // Observe the actual effect of this one physical tap without waiting for unrelated
         // Gecko and WebView work to drain. Do not reopen a dismissed Companion.
-        tap(instrumentation, target.hit, waitForIdle = false)
+        tap(instrumentation, target.hit, waitForIdle = false) {
+            check(SystemClock.elapsedRealtime() < deadline && card.tapFresh()) {
+                "$failure before DOWN ($state ${card.history()})"
+            }
+        }
         var sawPanel = false
         return awaitValue(instrumentation, "The Watch strip did not mount in $slot", { state }) {
             val panel = field(kit, "companionView") as? View
@@ -1180,12 +1181,16 @@ internal object MiniWatchCompanionInstrumentation {
         return Rect(position[0], position[1], position[0] + view.width, position[1] + view.height)
     }
 
-    private fun tap(instrumentation: Instrumentation, rect: Rect, waitForIdle: Boolean = true) {
+    private fun tap(instrumentation: Instrumentation, rect: Rect, waitForIdle: Boolean = true,
+                    beforeDown: (() -> Unit)? = null) {
         val started = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(started, SystemClock.uptimeMillis(), action, rect.exactCenterX(), rect.exactCenterY(), 0)
             event.source = InputDevice.SOURCE_TOUCHSCREEN
-            try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+            try {
+                if (action == MotionEvent.ACTION_DOWN) beforeDown?.invoke()
+                instrumentation.sendPointerSync(event)
+            } finally { event.recycle() }
         }
         if (waitForIdle) BrowserIdle.await(instrumentation, "MiniKit after the Watch gesture")
     }
