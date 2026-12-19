@@ -10,6 +10,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import io.github.mymayankyadav.lemma.MainActivity;
 import io.github.mymayankyadav.lemma.R;
+import io.github.mymayankyadav.lemma.browser.activity.LocalSites;
 import io.github.mymayankyadav.lemma.V12NativePage;
 import io.github.mymayankyadav.lemma.health.HealthSettings;
 import io.github.mymayankyadav.lemma.mail.ImscMailJob;
@@ -49,6 +50,7 @@ public final class CanaryPhoneDataActivity extends Activity {
         LinearLayout sources = column();
         addButton(sources, R.string.phone_data_health, this::openHealth);
         addButton(sources, R.string.phone_data_usage, this::openUsage);
+        if (LocalSites.settingsAvailable()) addButton(sources, R.string.phone_data_websites, this::openSites);
         addButton(sources, R.string.phone_data_mail, this::openMail);
         content.addView(sources);
         this.sources = sources;
@@ -73,6 +75,10 @@ public final class CanaryPhoneDataActivity extends Activity {
         LinearLayout rows = page.rows(page.section(getString(R.string.phone_data_sources)));
         health = page.row(rows, V12NativePage.Glyph.PULSE, true, getString(R.string.phone_data_health), "", this::openHealth);
         usage = page.row(rows, V12NativePage.Glyph.CLOCK, false, getString(R.string.phone_data_usage), "", this::openUsage);
+        if (LocalSites.settingsAvailable()) {
+            page.row(rows, V12NativePage.Glyph.LINK, false, getString(R.string.phone_data_websites),
+                getString(R.string.phone_data_websites_meta), this::openSites);
+        }
         mail = page.row(rows, V12NativePage.Glyph.MAIL, false, getString(R.string.phone_data_mail), "", this::openMail);
         sources = (View) rows.getParent().getParent();
         permissions = page.notice(page.body, V12NativePage.Glyph.SHIELD, V12NativePage.Tone.NEUTRAL,
@@ -111,6 +117,17 @@ public final class CanaryPhoneDataActivity extends Activity {
 
     private void openHealth() {
         openSettings(owner -> HealthSettings.intent(this, owner));
+    }
+
+    @Override protected void onPause() {
+        LocalSites.dismiss(this);
+        super.onPause();
+    }
+
+    private void openSites() {
+        String owner = sessions.ownerId();
+        if (canOpenSettings(displayedOwner, owner)) LocalSites.settings(this, owner);
+        else showForOwner(owner);
     }
 
     private void openUsage() {

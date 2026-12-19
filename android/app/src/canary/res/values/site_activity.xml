@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_data_websites">Website activity</string>
+    <string name="phone_data_websites_meta">Local totals and permissions</string>
+</resources>

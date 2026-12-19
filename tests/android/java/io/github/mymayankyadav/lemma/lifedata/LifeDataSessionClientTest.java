@@ -50,6 +50,24 @@ public final class LifeDataSessionClientTest {
         assertFalse(client.currentIdentity(OWNER, "session-one"));
     }
 
+    @Test public void siteIdentityCarriesOnlyOwnerSessionAndEarlierExpiryWithoutSendingARequest() throws Exception {
+        AtomicReference<SessionStore.Session> active = new AtomicReference<>(session(OWNER, "one"));
+        LifeDataSessionClient client = new LifeDataSessionClient(active::get, () -> NOW, (uri, key, token, body) -> {
+            throw new AssertionError("A local site measure attempted to send an RPC");
+        });
+        assertEquals(new LifeDataSessionClient.SiteIdentity(OWNER, "one", NOW + 3_570_000), client.siteIdentity());
+        active.set(session(claims(OWNER, "two").put("exp", NOW / 1000 + 90), OWNER, CORE_ORIGIN, NOW + 3_600_000));
+        assertEquals(new LifeDataSessionClient.SiteIdentity(OWNER, "two", NOW + 60_000), client.siteIdentity());
+        active.set(session(claims(OTHER, "three"), OTHER, CORE_ORIGIN, NOW + 90_000));
+        assertEquals(new LifeDataSessionClient.SiteIdentity(OTHER, "three", NOW + 60_000), client.siteIdentity());
+        active.set(session(claims(OTHER, "three"), OTHER, CORE_ORIGIN, NOW));
+        assertEquals(new LifeDataSessionClient.SiteIdentity(OTHER, null, 0), client.siteIdentity());
+        active.set(session(claims(OTHER, "three").put("client_id", "external"), OTHER, CORE_ORIGIN, NOW + 90_000));
+        assertNull(client.siteIdentity());
+        active.set(null);
+        assertNull(client.siteIdentity());
+    }
+
     @Test public void sendsOnlyTheRpcBodyAndUsesTheNativeSessionForAuthentication() throws Exception {
         SessionStore.Session session = session(OWNER, "session-one");
         AtomicInteger calls = new AtomicInteger();

@@ -5,6 +5,8 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import io.github.mymayankyadav.lemma.CanaryLifeRuntime;
 import io.github.mymayankyadav.lemma.LemmaApplication;
+import io.github.mymayankyadav.lemma.SessionStore;
+import io.github.mymayankyadav.lemma.browser.activity.LocalSites;
 import io.github.mymayankyadav.lemma.health.HealthHost;
 import io.github.mymayankyadav.lemma.mail.MailHost;
 import io.github.mymayankyadav.lemma.usage.UsageHost;
@@ -23,6 +25,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
     private CanaryUsageHost usage;
     private CanaryMailHost mail;
     private CanaryLifeRuntime life;
+    private LifeDataSessionClient siteSessions;
 
     @Override protected void initializeLifeGateway() {
         life = new CanaryLifeRuntime(this);
@@ -30,6 +33,11 @@ public final class CanaryLemmaApplication extends LemmaApplication
 
     @Override protected void initializeLifeData() {
         LifeDataSessionClient sessions = new LifeDataSessionClient(this);
+        siteSessions = sessions;
+        restore(ignored -> {
+            LocalSites.install(this, SessionStore::version);
+            updateSiteOwner();
+        });
         health = new CanaryHealthHost(sessions);
         usage = new CanaryUsageHost(sessions);
         mail = new CanaryMailHost(sessions);
@@ -46,7 +54,17 @@ public final class CanaryLemmaApplication extends LemmaApplication
         }
     }
 
+    private void updateSiteOwner() {
+        long stamp = SessionStore.version();
+        if (siteSessions == null || (stamp & 1L) != 0) return;
+        LifeDataSessionClient.SiteIdentity identity = siteSessions.siteIdentity();
+        if (SessionStore.version() != stamp) return;
+        if (identity == null) LocalSites.ownerChanged(null, null, 0, stamp);
+        else LocalSites.ownerChanged(identity.owner(), identity.sessionId(), identity.expiresAt(), stamp);
+    }
+
     @Override public void phoneDataSessionChanged() {
+        restore(ignored -> updateSiteOwner());
         if (life != null) life.sessionChanged();
         if (health == null || usage == null || mail == null) return;
         restore(CanaryHealthModule::onSessionChanged);
