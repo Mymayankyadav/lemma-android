@@ -100,6 +100,17 @@ export async function launch(selected, rows, ref, id, request = api) {
   if (attempts.some(a => a.status === 'rejected')) throw Error('incomplete parallel dispatch; check the reserved slots');
 }
 
+// The reservation already records the original coordinator run ID. Keep
+// that identity across main updates. Do not use today's main for an old slot.
+async function trialRevision(b,read) {
+  const run=await read('GET',repoPath('/actions/runs/'+b.id));
+  if(String(run?.id)!==String(b.id) || run.run_attempt!==1 || run.repository?.id!==1479538925 ||
+    run.repository?.full_name!==REPO || run.path!=='.github/workflows/focused-device.yml' ||
+    run.head_branch!=='main' || run.event!=='workflow_dispatch' || run.actor?.login!==BOT ||
+    run.status!=='completed' || !/^[0-9a-f]{40}$/.test(run.head_sha)) return null;
+  return run.head_sha;
+}
+
 // Independently check experiment completion at the native job boundary.
 // A workflow success with a skipped leg must never select a winner.
 async function trialJobs(run,read) {
@@ -173,7 +184,10 @@ async function assess(b, rows, read, pause) {
   if (receipts.some(r => !r.url) || new Set(receipts.map(r => r.url)).size !== SLOTS.length) {
     return pending('waiting for three distinct completed first attempts and matching receipts');
   }
-  if(b.experiment && new Set(receipts.map(r=>r.main)).size!==1) return pending('different experiment controllers');
+  if(b.experiment) {
+    const revision=await trialRevision(b,read);
+    if(!revision || receipts.some(r=>r.main!==revision)) return pending('unverified experiment controller revision');
+  }
   return { context: FOCUSED, state: 'success', description: '3 of 3 passed', target_url: receipts[2].url };
 }
 
@@ -182,16 +196,26 @@ async function assess(b, rows, read, pause) {
 export async function trialFinished(selected,read) {
   const rows=await history(selected.sha,read);
   const b=reservation(rows,selected);
-  if (!b?.experiment || b.blocked || b.changed) return false;
+  if (!b?.experiment || b.blocked || b.changed || rows.filter(s=>s.creator?.login===BOT &&
+      s.context===FOCUSED && s.description?.startsWith('parallel ')).length!==1) return false;
+  const revision=await trialRevision(b,read);
+  if(!revision) return false;
   const ids=new Set();
   for (const n of SLOTS) {
-    const events=rows.filter(s=>s.context===context(b,n) && s.creator?.login===BOT && s.target_url!==source(b.id));
+    const slot=rows.filter(s=>s.context===context(b,n));
+    if(slot.some(s=>s.creator?.login!==BOT || s.id<=b.start)) return false;
+    const claims=slot.filter(s=>s.target_url===source(b.id));
+    const requested=s=>s?.state==='pending' && s.description===requestLine(b);
+    if(!requested(claims[0]) || !(claims.length===1 || (claims.length===3 && requested(claims[2]) &&
+       claims[1].state==='error' && claims[1].description==='dispatch refused'))) return false;
+    const events=slot.filter(s=>s.target_url!==source(b.id));
     if(events.length!==2 || events[1].state!=='pending' || !['failure','success'].includes(events[0].state) ||
-       events.some(s=>s.id<=b.start || s.description!==hash(b.tests) || s.target_url!==events[0].target_url)) return false;
+       events.some(s=>s.id<=claims[0].id || s.description!==hash(b.tests) || s.target_url!==events[0].target_url)) return false;
     const url=events[0].target_url,id=url?.split('/').at(-1);
     if(!validId(id) || url!==source(id)) return false;
     const run=await read('GET',repoPath('/actions/runs/'+id));
-    if(!childOK(run,b,n,url) || run.status!=='completed' || !['failure','success','timed_out'].includes(run.conclusion)) return false;
+    if(!childOK(run,b,n,url) || run.repository.id!==1479538925 || run.head_sha!==revision ||
+       run.status!=='completed' || !['failure','success','timed_out'].includes(run.conclusion)) return false;
     ids.add(id);
   }
   return ids.size===3;

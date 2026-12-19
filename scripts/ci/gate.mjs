@@ -319,10 +319,10 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
 // retargets. A rules: title cannot bypass its source or identity checks.
 export async function experimentGate(pr,ctx,read=api,list=paginate) {
   try {
-    const {previous,openPrs}=await experimentContext(pr,ctx,read,list);
-    const res=evaluateGate({...ctx,number:pr.number,title:pr.title,body:pr.body,author:pr.user.login,openPrs});
+    const {files,earlier,openPrs}=await experimentContext(pr,ctx,read,list);
+    const res=evaluateGate({...ctx,number:pr.number,title:pr.title,body:pr.body,author:pr.user.login,files,openPrs});
     if (res.task!=='A37' || res.warnings.length) throw Error('not an explicit A37 Scope');
-    return {...res,previous};
+    return {...res,earlier};
   } catch {
     return {task:null,warnings:[],failures:[fail('A37-EXPERIMENT','Unverified experiment.',
       'Keep the fixed A37 parent, an authorized trial source, the complete focused list and no Ready or retarget.')]};

@@ -47,6 +47,8 @@ function fixture(n=4,source=files4) {
   const commit={sha:pr.head.sha,tree:{sha:after.sha},parents:[{sha:parent}],message:'A37 Trial\n\nAgent: '+agent};
   const events=[],comments=[],refs={[target]:parent,[pr.head.ref]:pr.head.sha};
   const statuses={},runs={},jobs={},posts=[],commits={[pr.head.sha]:commit},trees={[before.sha]:before,[after.sha]:after};
+  runs[500]={id:500,actor:bot,repository:repo,path:'.github/workflows/focused-device.yml',
+    head_sha:id(90),head_branch:'main',status:'completed',conclusion:'success',event:'workflow_dispatch',run_attempt:1};
   const put=(sha,s)=>{const a=statuses[sha]??=[];a.unshift({...s,id:a.length+1,creator:bot});};
   const path=s=>s.slice(('/repos/'+repo.full_name).length);
   const list=async p=>{
@@ -102,11 +104,11 @@ function fixture(n=4,source=files4) {
     commits[head]={...commit,sha:head,tree:{sha:t.sha},parents:[{sha:pr.head.sha}]};
     pr.head.sha=head;pr.commits++;refs[pr.head.ref]=head;io.controller++;
   };
-  return {open,pr,lower,trial,board,files,commit,before,after,events,comments,refs,statuses,runs,jobs,posts,
+  return {open,pr,lower,trial,board,files,commit,before,after,events,comments,refs,statuses,runs,jobs,posts,commits,trees,
     io,request,ctx,gate,work,finish,next,put};
 }
 test('only an authenticated trial is exempt from the duplicate task rule, with all four open',async()=>{
-  for(const [n,source] of [[2,x2],[4,files4]]){
+  for(const [n,source] of [[1,files4],[2,x2],[3,files3],[4,files4]]){
     const r=fixture(n,source);
     assert.ok(evaluateGate(r.ctx()).failures.some(f=>f.rule==='ONE-PR-PER-TASK'));
     assert.deepEqual((await r.gate()).failures,[]);
@@ -114,11 +116,21 @@ test('only an authenticated trial is exempt from the duplicate task rule, with a
     assert.ok((await r.gate()).failures.some(f=>f.rule==='ONE-PR-PER-TASK'));
   }
 });
-test('the two incompatible baseline trials are disabled even on their original proposed source',async()=>{
-  for(const r of [fixture(1,x2),fixture(3,files3)]) {
-    assert.ok((await r.gate()).failures.length);
-    await assert.rejects(r.work(),/invalid A37 experiment/);
-    assert.equal(r.posts.length,0);
+test('independent trial numbers need no per-variant rules update inside the exact six A37 paths',async()=>{
+  const globs=['app/browser/**','tests/android/**','walk/**',
+    'docs/current/A37.md','docs/current/kit-pin-b47.md','docs/current/kit-pin-b49.md'];
+  for (const [n,path] of globs.entries()) {
+    const r=fixture(n%4+1,[[path.replace('**','demo/Case.kt'),id(600+n)]]);
+    r.board.A37.scope=globs;
+    assert.deepEqual((await r.gate()).failures,[]);
+    await r.work();
+    assert.equal(r.posts.length,3);
+  }
+  for(const f of ['AGENTS.md','NEXT.md','.github/workflows/gate.yml','scripts/ci/gate.mjs',
+    'app/browser/../elsewhere','docs/current/kit-pin-b50.md','docs/current/A37.md/other','android/build.gradle']){
+    const r=fixture(1,[[f,id(88)]]);
+    r.board.A37.scope=['**'];r.board.A37.scope_open=true;
+    assert.ok((await r.gate()).failures.length,f);
   }
 });
 test('ambiguous owners, duplicate or fifth trials, branch moves, retargets and any Ready block the exception',async()=>{
@@ -136,17 +148,17 @@ test('ambiguous owners, duplicate or fifth trials, branch moves, retargets and a
     r=>r.comments.push({body:'Ready · Head: '+r.pr.head.sha+'\nAgent: '+agent}),
   ]){const r=fixture();change(r);assert.ok((await r.gate()).failures.length,String(change));}
 });
-test('the actual tree and every parent, blob, mode and file row must match the chosen trial',async()=>{
+test('the actual tree and every parent, blob, mode and file row must agree',async()=>{
   for(const change of [
     r=>r.files.pop(),r=>r.pr.changed_files++,r=>r.commit.parents.push({sha:parent}),r=>r.commit.parents[0].sha=id(8),
     r=>r.commit.message+='\nAgent: '+agent,r=>r.commit.message='bad',r=>r.commit.tree.sha=id(8),
     r=>r.before.truncated=true,r=>r.after.truncated=true,r=>r.after.tree[0].type='commit',
     r=>r.after.tree[0].mode='100755',r=>r.after.tree[0].mode='120000',r=>r.after.tree.pop(),
     r=>r.after.tree.push(r.after.tree[0]),r=>r.files[0].previous_filename='old',r=>r.files[0].status='renamed',
-    r=>r.files[0].sha=id(88),r=>r.after.tree[0].sha=r.files[0].sha=id(99),
+    r=>r.files[0].sha=id(88),r=>r.after.tree[0].sha=r.files[0].sha=r.before.tree[0].sha,
     r=>r.after.tree[0].path=r.files[0].filename='.github/workflows/gate.yml',
   ]){const r=fixture();change(r);assert.ok((await r.gate()).failures.length,String(change));}
-  const r=fixture(2,x2);r.files[0].sha=r.after.tree[0].sha=id(77);
+  const r=fixture(2,x2);r.after.tree[0].sha=id(77);
   assert.ok((await r.gate()).failures.length);
 });
 test('no Ready, label, order, retarget or set of passing checks can promote an experiment',async()=>{
@@ -233,4 +245,113 @@ test('actual receipt scripts preserve experiment identity, shape and failure wit
   assert.match(yaml('gate'),/startsWith\(github.event.pull_request.head.ref, 'exp\/'\) && github.event.repository.default_branch/);
   for(const name of ['ready-label','e2e-check-label'])assert.ok(yaml(name).includes("!startsWith(github.event.pull_request.head.ref, 'exp/')"));
   assert.ok(yaml('pr-gate').includes('scripts/ci/test/a37-experiments.mjs'));
+});
+
+test('addition, deletion, rename and dependency rows reflect every actual changed blob',async()=>{
+  const old='app/browser/old.kt',name='app/browser/new.kt';
+  const renamed=()=>{
+    const r=fixture(1,[[name,id(9)]]);
+    r.before.tree[0].path=old;
+    r.files[0].status='renamed';r.files[0].previous_filename=old;return r;
+  };
+  const added=fixture(1,[[name,id(9)]]);
+  added.before.tree=[];added.files[0].status='added';
+  const deleted=fixture(3,[[old,id(9)]]);
+  deleted.after.tree=[];deleted.files[0].sha=deleted.before.tree[0].sha;deleted.files[0].status='removed';
+  for(const r of [added,deleted,renamed()])assert.deepEqual((await r.gate()).failures,[]);
+  for(const change of [
+    r=>r.before.tree[0].path=r.files[0].previous_filename='.github/workflows/gate.yml',
+    r=>r.before.tree[0].path=r.files[0].previous_filename='app/browser/build.gradle',
+    r=>r.after.tree[0].path=r.files[0].filename='app/browser/package.json',
+    r=>r.after.tree[0].path=r.files[0].filename='NEXT.md',
+    r=>r.files[0].previous_filename=name,r=>r.files[0].status='added',
+    r=>r.after.tree[0].mode='100755',
+    r=>r.files.push(r.files[0]),r=>r.files[0].sha=id(17),
+  ]){const r=renamed();change(r);assert.ok((await r.gate()).failures.length,String(change));}
+  const gradle=fixture(3,[['app/browser/build.gradle.kts',id(8)]]);
+  assert.ok((await gradle.gate()).failures.length);
+  gradle.files[0].patch='+implementation("org.example:library:1")';
+  assert.ok((await gradle.gate()).failures.length);
+  gradle.files[0].patch='+// a diagnostic note';
+  assert.deepEqual((await gradle.gate()).failures,[]);
+});
+
+test('a later main retains the exact v1 reservation, while mixed controller and child revisions stay uncredited',async()=>{
+  for(const change of [null,r=>r.runs[500].head_sha=id(91),r=>r.runs[500].run_attempt=2,
+      r=>r.runs[500].event='push',r=>r.runs[500].head_branch='other',r=>r.runs[500].actor={login:'owner'},
+      r=>r.runs[500].path='.github/workflows/gate.yml',r=>r.runs[500].id=501,
+      r=>r.runs[500].status='queued',r=>r.runs[500].repository={...repo,id:5}]){
+    const r=fixture(2,x2);await r.work();
+    const v1Selection=createHash('sha256').update(JSON.stringify([122,id(2),focus,tests])).digest('hex');
+    const key=createHash('sha256').update(JSON.stringify(['A37-FIRST-v1','2',parent,v1Selection])).digest('hex');
+    assert.ok(r.statuses[id(2)].some(s=>s.description==='parallel 122 500 '+key));
+    r.refs.main=id(91);r.io.controller=600;
+    if(change)change(r);
+    for(const k of [1,2,3])r.finish(k);
+    await r.work();await r.work();
+    assert.equal(r.posts.length,3);
+    assert.equal(r.statuses[id(2)].some(s=>s.context===FOCUSED && s.state==='success'),!change);
+  }
+});
+
+test('earlier protected paths, modes or unverifiable dependency evidence never disappear in a later delta',async()=>{
+  for(const change of [r=>r.after.tree[0].path='scripts/ci/gate.mjs',r=>r.after.tree[0].mode='100755',
+    r=>r.after.tree[0].path='app/browser/build.gradle',r=>r.after.truncated=true,
+    r=>r.commit.message+='\nAgent: '+agent,r=>r.commit.parents[0].sha=id(55)]) {
+    const r=fixture();r.next();change(r);
+    assert.ok((await r.gate()).failures.length,String(change));
+  }
+  const r=fixture(3,[['app/browser/build.gradle',id(8)]]);
+  r.files[0].patch='+// comment';
+  const prior=structuredClone(r.files);
+  r.next();
+  const read=(method,path,b)=>path.includes('/compare/')?
+    {base_commit:{sha:parent},merge_base_commit:{sha:parent},status:'ahead',behind_by:0,files:prior}:r.request(method,path,b);
+  const check=()=>experimentGate(r.pr,r.ctx(),read,r.io.list);
+  assert.deepEqual((await check()).failures,[]);
+  prior[0].patch='+implementation("test:bad:2")';
+  assert.ok((await check()).failures.length);
+});
+
+test('every earlier generation needs its own terminal slots, including a grandparent',async()=>{
+  const r=fixture(4);
+  await r.work();for(const k of [1,2,3])r.finish(k,k===3);
+  r.next();r.io.controller=600;await r.work();
+  const previous=r.pr.head.sha;
+  r.runs[600]={...r.runs[500],id:600};
+  for(const k of [1,2,3]) {
+    const run=610+k;
+    const event={context:FOCUSED+'/124/600/'+k,target_url:url(run),description:hash};
+    r.put(previous,{...event,state:'pending'});r.put(previous,{...event,state:'failure'});
+    r.runs[run]={...r.runs[502],id:run,conclusion:'failure',display_title:'focus-124-'+previous+'-p'+k+'.600.x'};
+  }
+  const t=structuredClone(r.trees[id(56)]);t.sha=id(65);
+  t.tree[0].sha=id(66);r.files[0].sha=id(66);
+  r.trees[t.sha]=t;
+  r.commits[id(67)]={...r.commit,sha:id(67),tree:{sha:t.sha},parents:[{sha:previous}]};
+  r.pr.head.sha=id(67);r.pr.commits++;r.refs[r.pr.head.ref]=id(67);r.io.controller=700;
+  r.runs[501].status='in_progress';
+  await assert.rejects(r.work(),/earlier experiment/);
+  assert.equal(r.posts.length,6);
+  r.runs[501].status='completed';
+  await r.work();assert.equal(r.posts.length,9);
+  assert.ok(r.posts.slice(6).every(x=>x.inputs.sha===id(67) && x.inputs.chain.endsWith('.700.x')));
+});
+
+
+test('a newly added file may not change its executable bit in a later candidate',async()=>{
+  const r=fixture(1,[['walk/probe.mjs',id(199)]]);
+  r.board.A37.scope=['walk/**'];r.files[0].status='added';r.before.tree=[];r.next();
+  assert.deepEqual((await r.gate()).failures,[]);
+  r.trees[id(56)].tree[0].mode='100755';
+  assert.ok((await r.gate()).failures.length);
+});
+test('a terminal child without a matching trusted launch claim cannot free the next head',async()=>{
+  const r=fixture();
+  await r.work();[1,2,3].forEach(k=>r.finish(k));
+  const prior=trialSelection(r.pr,selection(r.pr,tests));
+  assert.equal(await trialFinished(prior,r.request),true);
+  r.statuses[id(4)]=r.statuses[id(4)].filter(s=>s.context!==FOCUSED+'/124/500/2'||s.target_url!==url(500));
+  assert.equal(await trialFinished(prior,r.request),false);
+  r.next();await assert.rejects(r.work(),/earlier experiment/);
 });

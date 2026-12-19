@@ -2,7 +2,7 @@
 // ORDER A37-FIRST. Read Git data only. Do not check out or execute a candidate.
 // This permission is local to the single frozen parent below and its four trials.
 import { createHash } from 'node:crypto';
-import { CONFIG, boardTaskFor, matchesAny, parseLine1, parseReady, repoPath, validAgentName } from './lib.mjs';
+import { CONFIG, boardTaskFor, dependencyChanges, matchesAny, parseLine1, parseReady, repoPath, validAgentName } from './lib.mjs';
 export const parent='ff4ccbb75be9f15251aa462d988627f9224562c1';
 export const sourceTree='3a513052ddc793f82cbc0190736e07ab556db8f0';
 export const target='task/A37-private-default-r';
@@ -19,17 +19,14 @@ const literal=p=>{
   const lines=String(p.body??'').split(/\r?\n/).filter(l=>/^Focused tests:/i.test(l.trim()));
   return lines.length===1 && lines[0]===focus && !String(p.body).replaceAll('\r\n','\n').includes('\r');
 };
-const prefix='app/browser/src/';
-const mini='java/io/github/mymayankyadav/lemma/browser/mini/';
-const diagnostic=prefix+'androidTest/'+mini;
-const variants={
-  // Trials 1 and 3 await compatible, independently reviewed sources.
-  '2':{'app/browser/kit.sha':'eddee52955dc0da0985695eb85dcf9ef6eb2cbf6'},
-  '4':{
-    [diagnostic+'MiniKitInstrumentation.kt']:'1d16844ba528da2648cf6ca4b0ab4910fccc796a',
-    [diagnostic+'MiniWatchCompanionInstrumentation.kt']:'a5833a6e148eb79bfd551b05aae92df549d56924',
-  },
-};
+// A37's explicit Scope in the board at 0e8b5039. The live board may
+// narrow it, but scope_open, NEXT.md and an unrelated expansion cannot
+// silently widen this temporary permission.
+const approved=[
+  'app/browser/**','tests/android/**','walk/**',
+  'docs/current/A37.md','docs/current/kit-pin-b47.md','docs/current/kit-pin-b49.md',
+];
+const manifests=Object.values(CONFIG.manifests).flat();
 
 function identity(p) {
   const n=/^exp\/A37-([1-4])$/.exec(p?.head?.ref)?.[1];
@@ -53,25 +50,51 @@ function objects(t,id) {
   return map;
 }
 
-function delta(before,after,n,scope,first) {
+function delta(before,after,scope) {
   const paths=new Map();
   for (const path of new Set([...before.keys(),...after.keys()])) {
     const a=before.get(path),b=after.get(path);
     if(a?.sha===b?.sha && a?.mode===b?.mode) continue;
-    const allow=variants[n][path];
-    check(Object.hasOwn(variants[n],path) && matchesAny(path,scope) && !matchesAny(path,CONFIG.protected) &&
-      a?.mode==='100644' && b?.mode==='100644' && ((!first && n==='4') || b.sha===allow),'unexpected source path, mode or blob');
-    paths.set(path,b.sha);
+    const regular=e=>!e || e.mode==='100644' || e.mode==='100755';
+    check(matchesAny(path,approved) && matchesAny(path,scope) && !matchesAny(path,CONFIG.protected) &&
+      regular(a) && regular(b) && (!a || !b || a.mode===b.mode),'unexpected source path or mode');
+    paths.set(path,{sha:(b||a).sha,mode:(b||a).mode,status:!a?'added':!b?'removed':'modified'});
   }
-  check(paths.size>0 && paths.size===Object.keys(variants[n]).length,'incomplete experiment');
+  check(paths.size>0,'empty experiment');
   return paths;
+}
+
+// GitHub counts a rename once. Check the unmodified file count and actual
+// objects first. The ordinary Scope and dependency checker needs both names.
+function checkedFiles(changes,files) {
+  const left=new Map(changes);
+  const take=(path,status,sha)=>{
+    const change=left.get(path);
+    check(change && change.status===status && (!sha || change.sha===sha),'inconsistent path or change');
+    left.delete(path);
+  };
+  const checked=[];
+  for(const f of files) {
+    check(sha(f.sha),'missing source blob');
+    if(f.status==='renamed') {
+      check(left.get(f.previous_filename)?.mode===left.get(f.filename)?.mode,'mode change on rename');
+      take(f.previous_filename,'removed');
+      take(f.filename,'added',f.sha);
+      checked.push({filename:f.previous_filename,status:'removed'},{filename:f.filename,status:'added'});
+    } else {
+      check(!f.previous_filename,'unexpected prior filename');
+      take(f.filename,f.status,f.sha);
+      checked.push(f);
+    }
+  }
+  check(!left.size,'incomplete PR files');
+  return checked;
 }
 
 // Only these verified siblings may be left out of ONE-PR-PER-TASK. All
 // unrelated duplicates, Scope, dependency and protected-file rules still run.
 export async function experimentContext(pr,ctx,read,list) {
-  const n=identity(pr);
-  check(Object.hasOwn(variants,n),'trial is not enabled');
+  identity(pr);
   const scope=ctx.board?.A37?.scope;
   check(Array.isArray(scope) && scope.length && pr.draft===false && Array.isArray(pr.labels) &&
     !pr.labels.some(l=>/^(ready|hold|e2e-check)$/i.test(l.name)) && !pr.auto_merge && !pr.merged,
@@ -103,7 +126,8 @@ export async function experimentContext(pr,ctx,read,list) {
       e.event==='labeled' && /^(ready|e2e-check)$/i.test(e.label?.name)) &&
     !comments.some(c=>parseReady(c.body)),'Ready, force push or retarget');
   const author=parseLine1(pr.body).agent;
-  let head=pr.head.sha,final,previous,depth=0;
+  let head=pr.head.sha,files,nextTree,depth=0;
+  const earlier=[];
   const seen=new Set([sourceTree]);
   // Follow-up commits are fast-forwards within the same lane. Verify every
   // intermediate tree, including modes, instead of trusting a net file list.
@@ -114,15 +138,31 @@ export async function experimentContext(pr,ctx,read,list) {
       commit.message?.trimEnd().endsWith('\nAgent: '+author) && commit.message.match(/^Agent:/gmi)?.length===1 &&
       !/^Co-Authored-By:/mi.test(commit.message),'invalid ancestry, trial tree or Agent');
     seen.add(commit.tree.sha);
-    const paths=delta(base,await tree(commit.tree.sha),n,scope,commit.parents[0].sha===parent);
-    if(!final) { final=paths; previous=commit.parents[0].sha; }
+    const current=await tree(commit.tree.sha);
+    const paths=delta(base,current,scope);
+    // A file can be new relative to ff4 at two consecutive commits but
+    // change mode between them. Check the actual parent transition too.
+    if(nextTree) delta(current,nextTree,scope);
+    nextTree=current;
+    if(!files) {
+      check(Array.isArray(ctx.files) && ctx.files.length===pr.changed_files && ctx.files.length<=3000,
+        'incomplete candidate file count');
+      files=checkedFiles(paths,ctx.files);
+    } else {
+      earlier.push(head);
+      // Prove old manifest changes against the same frozen base rather
+      // than relying on the current patch to describe a prior revision.
+      if ([...paths.keys()].some(path=>matchesAny(path,manifests))) {
+        const c=await get('/compare/'+parent+'...'+head+'?per_page=1');
+        check(c?.base_commit?.sha===parent && c.merge_base_commit?.sha===parent &&
+          c.behind_by===0 && c.status==='ahead' && Array.isArray(c.files) &&
+          !dependencyChanges(checkedFiles(paths,c.files)).length,'unverified prior dependency change');
+      }
+    }
     head=commit.parents[0].sha;
   }
-  check(pr.commits===depth && ctx.files?.length===final.size && pr.changed_files===final.size &&
-    new Set(ctx.files.map(f=>f.filename)).size===final.size &&
-    ctx.files.every(f=>f.status==='modified' && !f.previous_filename && final.has(f.filename) &&
-      f.sha===final.get(f.filename)),'PR file list does not match Git');
-  return { previous,openPrs:open.filter(p=>p!==anchor[0] && !siblings.includes(p)) };
+  check(pr.commits===depth && !dependencyChanges(files).length,'invalid history or dependency change');
+  return { files,earlier,openPrs:open.filter(p=>p!==anchor[0] && !siblings.includes(p)) };
 }
 
 // Separate identity, no stack label or landing promotion. Each new trial
