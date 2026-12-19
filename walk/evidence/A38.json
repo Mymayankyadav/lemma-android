@@ -1,0 +1,352 @@
+{
+  "part": "A38-D",
+  "repository": "lemma-android",
+  "base_sha": "f6679d136f09058b1e61a3583c7ebd8cf259c5e8",
+  "head_sha": "a827c845e70ea326c2733c793dc0790da1d37090",
+  "head_scope": "The AB74-3 merge tested before this evidence update. Each earlier checkpoint retains its own head and results.",
+  "contract_revision": "Drive Revision 7, OS-L64 v2 and OS-L65 v3",
+  "fixture_sha256": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+  "fixture_files": {
+    "walk/fixtures/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+    "app/browser/src/androidTest/assets/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+    "app/browser/session/test/resources/drive-v7/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
+    "app/browser/src/androidTest/assets/a38-journey/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
+    "app/browser/session/test/resources/drive-v7/tab_open_examples.json": "5a1b15bf2e74c62274ddd95d89dbbad1bd02f03ee28ef028a4d227b2c0366f86"
+  },
+  "kit_sha": "30d92f6a446ea353a79174aa1e7bf4fd242f7229",
+  "tested_inputs": {
+    "android_kit_pin_commit": "2e65dc98221569022b2ba622b7fa652899020c51",
+    "merged_android_heads": {
+      "A36": "6edb67e4c18be8b504c8efb43feea8076e6feddc",
+      "A37": "1eeaeb533b26524892c88353e42d7db3480380ef",
+      "AB74": "708a07fac3ef340d503cbf963b5a5c6c275f61e6"
+    },
+    "os_l64_revision": "d1f901e066014006905d1406bc75a157a40a8aea",
+    "os_l65_revision": "f672d0566e3a525bbee29457ef1dc7b864ae7d7a",
+    "core_schema_sha256": {
+      "browser-opening": "7ce43486042ad29cc164b543407d5502ded4fd33ff8e1c0da0faac290ce78bea",
+      "browser-snapshot": "cac341b81b36fe1d7728a36ac412af17929e07685a373296ccfa851d0a177b61",
+      "device-capabilities": "05ea28159935077a11040560d05e6c5ca294348f481c81833aef31f29f388de1"
+    },
+    "common_schema_sha256": "c8da0e22ebed9ea431bdd35f350062787522b273d5a93ca04b749163ff8bc4f3",
+    "workflow_contract": "0b76fef6f2c2c9265baa79260bbad7e07bfd385f",
+    "android_main": "274de1fd6d120a436d3c82a24daaab770f9d8f40",
+    "compile_sdk": 36,
+    "community_release": "web-2026.12.13.2"
+  },
+  "test_results": [
+    {
+      "check": "Phone walk catalogue",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "checks": 50,
+      "screens": 521,
+      "routes_reached": 50,
+      "routes_total": 50
+    },
+    {
+      "check": "Walk, Android bridge and build wiring Node tests",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "count": 70,
+      "skipped": 0,
+      "detail": "The #84 registry parser resolved fingerprint and screen-lock. The verifier used a synthetic endpoint."
+    },
+    {
+      "check": "Merged loopback host and helper against API 35, then a JDK-backed HTTPS probe",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "detail": "The old alias selection failed as expected. The EC probe checked the same leaf, fingerprint, A38 pages and counters, A36 assets and AB74 links. AndroidKeyStore and Gecko remain unverified."
+    },
+    {
+      "check": "Captured ACT results and paired command schemas against OS-L65",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "count": 24,
+      "done": 10,
+      "refused": 12,
+      "paused": 2,
+      "profile_inputs_rejected": 72,
+      "detail": "A controlled seat returned real host results. Public translation reproduced the exact arguments. Fixture envelopes passed live and stored result validation. No server or device was involved."
+    },
+    {
+      "check": "Strict Gradle build with pinned API 36",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "tasks_executed": 207,
+      "lint_errors": 0,
+      "lint_warnings": 30,
+      "detail": "Canary production and AndroidTest Kotlin and Java compiled. Lint, AAR assembly and AndroidTest APK assembly passed."
+    },
+    {
+      "check": "Gradle browser-host testCanaryDebugUnitTest",
+      "result": "NO-SOURCE",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "detail": "The task executed no unit tests."
+    },
+    {
+      "check": "Canary package signature, manifest, classes and assets",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "apk_bytes": 573573804,
+      "apk_sha256": "1c41599538317eb323253af46d7ec04c2c33b661270133d31a380f1e29d83cb9",
+      "detail": "Five self-targeting runners, three Gecko ABIs, 12 DEX class definitions, both A38 fixtures and 22 page-map assets were checked. Test-only classes and assets were absent from the AAR."
+    },
+    {
+      "check": "Full standalone API 35 source compilation",
+      "result": "failed",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "reason": "Gateway javac exited 1 at AndroidApprovalKeys.java line 177. The API 35 platform lacks BiometricManager.BIOMETRIC_ERROR_NOT_ENABLED_FOR_APPS. API 36 provides it. The source matches main, AB74-3 and the original A38 base.",
+      "unchanged_blob": "59ec464c6b0062c164a622ff02d271c656912a15"
+    },
+    {
+      "check": "Separate API 35 affected-source compatibility diagnostic",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "browser_sources": 182,
+      "gateway_sources": 32,
+      "compiler_invocations": 9,
+      "detail": "The only inherited gateway input was the unchanged AndroidApprovalKeys class and four nested classes from the API 36 build. The full API 35 source check remains failed."
+    },
+    {
+      "check": "Community web preparation and locked asset hashes",
+      "result": "pass",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "hashes_matched": 4,
+      "detail": "The locked install and Android web build passed. The four asset hashes alone do not establish signed provenance."
+    },
+    {
+      "check": "Hosted Community APK and release verification",
+      "result": "unverified",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "reason": "The local attestation request returned HTTP 403. Control assigned the unchanged provenance and Community checks to hosted PR and phone-walk gates."
+    },
+    {
+      "check": "Classified A36 dispatch and final Android bases and integrated Kit pin",
+      "result": "unverified",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "reason": "This checkpoint includes AB74-3, A36 through 6edb67e, A37 through 1eeaeb5 and Kit 30d92f6. Recheck after the remaining merges."
+    },
+    {
+      "check": "API 35 phone and tablet, day and night",
+      "result": "unverified",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "reason": "No local emulator or connected device. Settings enrollment, nine signed prompts, Gecko, upload reconciliation, Personal handoff, unlinked opening and interruption with a new process need the Control workflow."
+    },
+    {
+      "check": "Live Core service and picker integration",
+      "result": "unverified",
+      "tested_head": "a827c845e70ea326c2733c793dc0790da1d37090",
+      "reason": "The installed journey uses a local peer, temporary picker input and synthetic file delivery. Live enrollment, grants and staging require separate checks."
+    }
+  ],
+  "state": "done, unverified",
+  "previous_checkpoint": {
+    "recorded_at": "93d9713b8f42927e8cd19659befea8d1ed612232",
+    "description": "Complete earlier checkpoint with its own inputs and nested historical record.",
+    "evidence": {
+      "part": "A38-D",
+      "repository": "lemma-android",
+      "base_sha": "f6679d136f09058b1e61a3583c7ebd8cf259c5e8",
+      "head_sha": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+      "head_scope": "Tested implementation immediately before this evidence-only checkpoint. Pending dependent merges are outside these results.",
+      "contract_revision": "Drive Revision 7, OS-L64 v2 and OS-L65 v3",
+      "fixture_sha256": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+      "fixture_files": {
+        "walk/fixtures/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+        "app/browser/src/androidTest/assets/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+        "app/browser/session/test/resources/drive-v7/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
+        "app/browser/src/androidTest/assets/a38-journey/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
+        "app/browser/session/test/resources/drive-v7/tab_open_examples.json": "5a1b15bf2e74c62274ddd95d89dbbad1bd02f03ee28ef028a4d227b2c0366f86"
+      },
+      "kit_sha": "30d92f6a446ea353a79174aa1e7bf4fd242f7229",
+      "tested_inputs": {
+        "android_kit_pin_commit": "2e65dc98221569022b2ba622b7fa652899020c51",
+        "merged_android_heads": {
+          "A36": "6edb67e4c18be8b504c8efb43feea8076e6feddc",
+          "A37": "1eeaeb533b26524892c88353e42d7db3480380ef",
+          "AB74": "90d02ff5795db5677319c98d92c4a1d59742b996"
+        },
+        "os_l64_revision": "d1f901e066014006905d1406bc75a157a40a8aea",
+        "os_l65_revision": "f672d0566e3a525bbee29457ef1dc7b864ae7d7a",
+        "core_schema_sha256": {
+          "browser-opening": "7ce43486042ad29cc164b543407d5502ded4fd33ff8e1c0da0faac290ce78bea",
+          "browser-snapshot": "cac341b81b36fe1d7728a36ac412af17929e07685a373296ccfa851d0a177b61",
+          "device-capabilities": "05ea28159935077a11040560d05e6c5ca294348f481c81833aef31f29f388de1"
+        },
+        "common_schema_sha256": "c8da0e22ebed9ea431bdd35f350062787522b273d5a93ca04b749163ff8bc4f3",
+        "workflow_contract": "0b76fef6f2c2c9265baa79260bbad7e07bfd385f"
+      },
+      "test_results": [
+        {
+          "check": "Drive task host, Security, case release, decisions, Inbox and file execution",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 6
+        },
+        {
+          "check": "Installed lifecycle and host observer with controlled window events",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 9,
+          "detail": "The prior Site Access prompt control also passed. No Android UI or signing is simulated as a device result."
+        },
+        {
+          "check": "Broader host suites with Drive enabled",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 18,
+          "detail": "18 pass markers plus OwnerPaymentSignalsTest. These use the recorded Kit before the A36 classified dispatch merge."
+        },
+        {
+          "check": "Personal session handoff host test",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413"
+        },
+        {
+          "check": "Opening, snapshot and capability output against OS-L65 v3",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 3
+        },
+        {
+          "check": "Canonical thread and opening fixture byte comparisons",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 2
+        },
+        {
+          "check": "Browser intent host test",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413"
+        },
+        {
+          "check": "Source manifest tests",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 9
+        },
+        {
+          "check": "Packaged manifest tests",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 11
+        },
+        {
+          "check": "Walk, Android bridge and build wiring Node tests",
+          "result": "pass",
+          "tested_head": "ee7aed96e378e26bf6d179c446c78eda2d9af413",
+          "count": 70,
+          "skipped": 0,
+          "detail": "Includes a synthetic process endpoint for the three verifier invocations. No installed device was used."
+        },
+        {
+          "check": "A36 rework, updated dependent Android heads and integrated B52 Kit pin",
+          "result": "unverified",
+          "reason": "These updates are absent from the recorded implementation and require a fresh integrated gate."
+        },
+        {
+          "check": "Full AndroidTest compilation, Gradle unit tests, lint, APK assembly and community checks",
+          "result": "unverified",
+          "reason": "Full gates for this implementation have not completed at this evidence checkpoint."
+        },
+        {
+          "check": "API 35 phone and tablet, day and night, real screen lock and fingerprint",
+          "result": "unverified",
+          "reason": "No local emulator or connected device. Control must verify Settings enrollment, nine native prompts, upload reconciliation, unlinked opening, Personal handoff and interruption with a fresh process."
+        }
+      ],
+      "state": "done, unverified",
+      "previous_checkpoint": {
+        "recorded_at": "e4061697341e22d1ab505cbb58a4a06d8cea704d",
+        "description": "Original evidence preserved with its own head and per-result overrides. These are historical results only.",
+        "evidence": {
+          "part": "A38-D",
+          "repository": "lemma-android",
+          "base_sha": "f6679d136f09058b1e61a3583c7ebd8cf259c5e8",
+          "head_sha": "18a0d436e89282153a6a1856b406ae2f714c6898",
+          "head_scope": "Last implementation commit before this evidence record.",
+          "contract_revision": "Drive Revision 7, OS-L64 v2 and OS-L65 v3",
+          "fixture_sha256": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+          "fixture_files": {
+            "walk/fixtures/a38-journey/index.html": "1f9ed8452253ea0cb5e83d8ba8651e5b9cdb0fc98d1ca6b4b2bd890f16af6bcb",
+            "app/browser/session/test/resources/drive-v7/thread_and_case_examples.json": "4e222b7dd2d05e816034fae85f25c0f42e5696253a4857d86747b60b8cb29011",
+            "app/browser/session/test/resources/drive-v7/tab_open_examples.json": "5a1b15bf2e74c62274ddd95d89dbbad1bd02f03ee28ef028a4d227b2c0366f86"
+          },
+          "kit_sha": "30d92f6a446ea353a79174aa1e7bf4fd242f7229",
+          "tested_inputs": {
+            "android_kit_pin_commit": "2e65dc98221569022b2ba622b7fa652899020c51",
+            "os_l65_revision": "94e827d8aa3eb2c26b537caa884b5a14971c2cbd",
+            "core_schema_sha256": {
+              "browser-opening": "7ce43486042ad29cc164b543407d5502ded4fd33ff8e1c0da0faac290ce78bea",
+              "browser-snapshot": "cac341b81b36fe1d7728a36ac412af17929e07685a373296ccfa851d0a177b61",
+              "device-capabilities": "05ea28159935077a11040560d05e6c5ca294348f481c81833aef31f29f388de1"
+            }
+          },
+          "test_results": [
+            {
+              "check": "Broader host suites with Drive enabled",
+              "result": "pass",
+              "count": 18,
+              "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+            },
+            {
+              "check": "Canary AndroidTest Kotlin and Java compilation",
+              "result": "pass",
+              "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+            },
+            {
+              "check": "Gradle browser-host testCanaryDebugUnitTest",
+              "result": "NO-SOURCE",
+              "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+            },
+            {
+              "check": "Manifest tests",
+              "result": "pass",
+              "count": 9
+            },
+            {
+              "check": "Opening, snapshot and capability host output against OS-L65 v3",
+              "result": "pass",
+              "count": 3,
+              "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+            },
+            {
+              "check": "Owner statement interoperability with software P-256 and a local authority lookup",
+              "result": "pass",
+              "accepted": 7,
+              "altered_rejected": 58,
+              "tested_head": "3308ea7d775838904836afa4fae9f32d338c4ce4"
+            },
+            {
+              "check": "Local peer with software keys and a simulated file port",
+              "result": "pass",
+              "count": 2
+            },
+            {
+              "check": "Initial Canary lint",
+              "result": "incomplete",
+              "reason": "The 768 MiB JVM heap was exhausted during browser-shell lint analysis."
+            },
+            {
+              "check": "JVM task host, Security operations, per-preview case release, decisions, Inbox, file execution",
+              "result": "pass",
+              "count": 6
+            },
+            {
+              "check": "Node walk, Android build wiring and Android bridge",
+              "result": "pass",
+              "count": 67
+            },
+            {
+              "check": "Registered screen-lock journey and process death",
+              "result": "unverified",
+              "reason": "No API 35 emulator or connected device. Requires actual enrolled screen lock on both phone and tablet."
+            }
+          ],
+          "state": "done, unverified"
+        }
+      }
+    }
+  }
+}

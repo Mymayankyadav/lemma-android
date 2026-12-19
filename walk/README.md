@@ -269,3 +269,21 @@ Filled in from the walk runs on this branch; see the last run named in the hand-
   the JPEG alike, so it is not the format. App bug, lemma-android #59.
 - Blank screens: after the example workspace opens, at night and after a relaunch or a PDF or CSV share, the screen is
   still one colour 3 s later while the UI dump has the page. App bug, lemma-android #58 (AB58).
+
+### A36 guarded Drive check
+
+The browser-device workflow runs the `a36-hard-sites` component from `walk/device-runners.json`
+with the Canary browser-host test APK installed. Run the same verification with
+`INSTRUMENT_OUTPUT=build/runners/a36-hard-sites/instrument.txt node walk/drive/hard-sites.mjs build/runners/a36-hard-sites`.
+The result file `a36-hard-sites.json` names each catalogue check and its guarded evidence.
+The verifier reads the raw instrument result without running another session. The test starts a disposable Gecko profile, two HTTPS origins, an Owner-approved Drive and
+a scripted client using the installed v3 adapter. For each scene the client checks for a ready page
+without its effect, sends guarded actions, then reads the changed page. Every receipt must be applied.
+The booking scene also checks a heading from the readable second origin. A final read checks
+a table, captions, ordinary and wrapping labels, plus a password field. The command fails if
+an ordered effect, the subsequent semantic checks or the overall Android pass is missing.
+
+Each `check.nativeEvidence` and matching screen’s `nativeEvidence` name the registered runner and both ordered markers. Only the
+browser-device result for the same head, device and mode settles the nine `a36-<scene>` checks.
+The verifier compares every ID, passed status and marker pair with the catalogue. The generic
+phone walk may identify the native runner. An HTTP response or a fresh VIEW cannot prove an effect.

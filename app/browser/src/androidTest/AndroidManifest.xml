@@ -1,9 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:usesCleartextTraffic="true">
+    <application
+        android:name="io.github.mymayankyadav.lemma.browser.A37PrivateFixtureApplication"
+        android:usesCleartextTraffic="true">
+        <!-- Test APK only: one exact synthetic HTTPS document in the real isolated Private window. -->
+        <receiver
+            android:name="io.github.mymayankyadav.lemma.browser.A37PrivateFixtureReceiver"
+            android:exported="false"
+            android:process=":lemma_private" />
         <activity
             android:name="io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation$FixtureActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:exported="false"
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
@@ -24,6 +32,14 @@
                 <action android:name="android.service.autofill.AutofillService" />
             </intent-filter>
         </service>
+        <activity
+            android:name="io.github.mymayankyadav.lemma.browser.session.A36HardSitesInstrumentation$FixtureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity
+            android:name="io.github.mymayankyadav.lemma.browser.A38JourneyInstrumentation$JourneyActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
     </application>
     <!-- Keep the Gradle testInstrumentationRunner first for the manifest merger's name override. -->
     <instrumentation
@@ -31,5 +47,14 @@
         android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
     <instrumentation
         android:name="io.github.mymayankyadav.lemma.browser.session.fixture.PasswordFillInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
+    <instrumentation
+        android:name="io.github.mymayankyadav.lemma.browser.session.A36HardSitesInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
+    <instrumentation
+        android:name="io.github.mymayankyadav.lemma.browser.A37ProfilesRunner"
+        android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
+    <instrumentation
+        android:name="io.github.mymayankyadav.lemma.browser.A38JourneyInstrumentation"
         android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
 </manifest>

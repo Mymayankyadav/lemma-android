@@ -58,8 +58,15 @@ internal class CompanionRequest {
         return response(kind, status, body)
     }
 
+    fun drive(core: CoreAccess, owner: UUID, auth: UUID, envelope: JSONObject,
+              allowed: () -> Boolean): JSONObject {
+        val (status, body) = post(core, owner, auth, "/functions/v1/mcp/life/device-result", envelope, allowed, 512 * 1024)
+        check(status == 200)
+        return JSONObject(body)
+    }
+
     private fun post(core: CoreAccess, owner: UUID, auth: UUID, path: String, json: JSONObject,
-                     allowed: () -> Boolean): Pair<Int, String> {
+                     allowed: () -> Boolean, maxReply: Int = 64 * 1024): Pair<Int, String> {
         check(current && allowed())
         val credentials = core.current(owner, auth) ?: throw IOException("The app session has changed")
         val bytes = json.toString().toByteArray(Charsets.UTF_8)
@@ -96,7 +103,7 @@ internal class CompanionRequest {
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
-                    check(current && result.size() + count <= 64 * 1024)
+                    check(current && result.size() + count <= maxReply)
                     result.write(buffer, 0, count)
                 }
                 result.toString("UTF-8")

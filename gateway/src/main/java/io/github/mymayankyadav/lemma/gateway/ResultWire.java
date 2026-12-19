@@ -21,6 +21,11 @@ final class ResultWire {
         put(result, "command_id", command.id().toString());
         // Core's wire format uses whole UTC seconds.
         put(result, "completed_at", now.truncatedTo(ChronoUnit.SECONDS).toString());
+        if (outcome.imageBase64() != null) {
+            if (command.protocol() != 3 || command.kind() != CommandGateway.Kind.SCREENSHOT
+                    || !"done".equals(outcome.status())) throw new IllegalArgumentException("Unexpected image");
+            put(result, "image_base64", outcome.imageBase64());
+        }
         if (command.protocol() == 2) {
             JSONObject payload = outcome.payload();
             if (command.kind() == CommandGateway.Kind.TAB && "refused".equals(outcome.status())) {
@@ -88,6 +93,30 @@ final class ResultWire {
             var payload = result.getJSONObject("payload");
             var rows = payload.getJSONArray("results");
             var steps = claim.args().getJSONArray("steps");
+            if (claim.protocol() == 3) {
+                if (claim.kind() != CommandGateway.Kind.ACT || result.length() != 5 ||
+                        WireValues.integer(result, "protocol_version") != 3 ||
+                        !claim.id().toString().equals(result.opt("command_id")) || !result.has("completed_at") ||
+                        !"paused".equals(result.opt("outcome")) || payload.length() != 2 ||
+                        !"steps".equals(payload.opt("kind")) || steps.length() < 1 || steps.length() > 5 ||
+                        rows.length() < 1 || rows.length() > steps.length()) return false;
+                for (int i = 0; i < rows.length(); i++) {
+                    var row = rows.getJSONObject(i);
+                    var changed = row.getJSONObject("changed");
+                    if (WireValues.integer(row, "step_index") != i || !(row.opt("settled") instanceof Boolean) ||
+                            changed.length() != 3 || !(changed.opt("url") instanceof Boolean) ||
+                            !(changed.opt("title") instanceof Boolean) || !(changed.opt("content") instanceof Boolean) ||
+                            "secure_fill".equals(steps.getJSONObject(i).opt("kind"))) return false;
+                    if ("applied".equals(row.opt("outcome"))) {
+                        // The guarded page read may fail after the final effect, too.
+                        if (row.length() != 4) return false;
+                    } else if (row.length() != 5 || i != rows.length() - 1 || !"paused".equals(row.opt("outcome")) ||
+                            !("owner_required".equals(row.opt("code")) || "human_check".equals(row.opt("code")))) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             boolean payment = "handed_over".equals(result.opt("outcome")) && "steps".equals(payload.opt("kind"))
                     && payload.has("payment");
             if (payload.length() != (payment ? 3 : 2) || steps.length() < 1 || steps.length() > 5 || rows.length() > steps.length()) {

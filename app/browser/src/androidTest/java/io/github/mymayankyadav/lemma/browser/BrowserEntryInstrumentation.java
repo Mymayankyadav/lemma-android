@@ -15,6 +15,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.mini.A35MiniV12Instrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBlankPanelInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniKitInstrumentation;
@@ -110,8 +111,10 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                         this::unavailableNativeGatewayCompletesWithoutMounting),
                 new Step("A32PaneLookInstrumentation", () -> A32PaneLookInstrumentation.run(this)),
                 new Step("A32BrowserLookInstrumentation", () -> A32BrowserLookInstrumentation.run(this)),
+                new Step("A37ProfilesInstrumentation", () -> A37ProfilesInstrumentation.run(this)),
                 new Step("MiniBrowserHostInstrumentation", () -> miniHostRan = MiniBrowserHostInstrumentation.run(this)),
                 new Step("MiniKitInstrumentation", () -> MiniKitInstrumentation.run(this)),
+                new Step("A35MiniV12Instrumentation", () -> A35MiniV12Instrumentation.run(this)),
                 // Last, so that a kit regression here cannot hide the results above.
                 new Step("MiniBlankPanelInstrumentation",
                         () -> blankPanelRan = MiniBlankPanelInstrumentation.run(this)));
@@ -137,6 +140,9 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             // step left open is closed before the next step, so a later failure is that step's own.
             List<BrowserEntryShards.Failure> failures = new ArrayList<>();
             for (Step step : steps) {
+                // After a failure, record what Gecko state the next selected step inherits (classes and counts
+                // only). Kept above the selection guard: CI's device run adds its START/END lines at that guard.
+                if (!failures.isEmpty() && selected.contains(step.name())) BrowserIdle.census("before " + step.name());
                 if (!selected.contains(step.name())) continue;
                 long started = SystemClock.uptimeMillis();
                 try {
@@ -151,7 +157,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                         Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + step.name());
                         Log.e(BrowserEntryShards.TAG, BrowserEntryShards.reasonLine(logIndex(), step.name(), failure));
                     }
-                    String leftOpen = closeLeftoverActivities();
+                    String leftOpen = closeLeftoverActivities(step.name());
+                    BrowserIdle.census("after failed " + step.name());
                     if (leftOpen != null) {
                         // The device is in an unknown state: running more steps would only report this step again.
                         failures.add(new BrowserEntryShards.Failure("cleanup-after-" + step.name(), leftOpen));
@@ -182,6 +189,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
                     + "A26_FEATURES_PASS Personal media, menu hooks and Companion host\n"
                     + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection\n"
+                    + "A35_V12_PASS no options button in the v12 look, the app rows at the end of the kit menu and the Owner gate\n"
                     + "A32_V12_PASS Menu rows for Picture-in-picture, Watch and Drive, the v12 session pane and the look switch\n"
                     + (blankPanelRan ? "AB58_PASS nothing native over the workspace on a cold start or after closing a restored "
                     + "tab, and only the restored bubble on a relaunch\n" : "")
@@ -233,14 +241,19 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
      * After a failed step: finish every activity it left open and wait until Android has destroyed them, within the
      * same 20 seconds that the suite's UI waits use. Returns null when nothing is left, or what is still open.
      */
-    private String closeLeftoverActivities() {
+    private String closeLeftoverActivities(String failedStep) {
         List<Activity> open;
         synchronized (liveActivities) { open = new ArrayList<>(liveActivities); }
         if (open.isEmpty()) return null;
         runOnMainSync(() -> { for (Activity activity : open) if (!activity.isFinishing()) activity.finish(); });
         long deadline = SystemClock.uptimeMillis() + 20_000;
+        boolean busy = false;
         while (SystemClock.uptimeMillis() < deadline) {
-            waitForIdleSync();
+            // Bounded: a main thread that never goes idle must not hold the suite until the job limit.
+            // Once it has missed the deadline (and been reported), keep checking without waiting for idle.
+            if (!busy) {
+                busy = !BrowserIdle.tryAwait(this, "cleanup after " + failedStep, deadline - SystemClock.uptimeMillis());
+            }
             synchronized (liveActivities) { if (liveActivities.isEmpty()) return null; }
             SystemClock.sleep(100);
         }
@@ -447,7 +460,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             awaitAddress(initial, original);
         } finally {
             runOnMainSync(initial::finish);
-            waitForIdleSync();
+            BrowserIdle.await(this, "Personal links after first launch");
         }
 
         BrowserActivity restored = (BrowserActivity) startActivitySync(linkIntent(cold));
@@ -467,7 +480,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 "The browser persisted a query or fragment from the external URL");
         } finally {
             runOnMainSync(restored::finish);
-            waitForIdleSync();
+            BrowserIdle.await(this, "Personal links after cold and warm launches");
         }
     }
 
@@ -501,7 +514,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             require(rows.equals(saved.subList(1, saved.size())), "The browser changed other tabs at capacity");
         } finally {
             runOnMainSync(activity::finish);
-            waitForIdleSync();
+            BrowserIdle.await(this, "Personal links after launch at capacity");
         }
     }
 
