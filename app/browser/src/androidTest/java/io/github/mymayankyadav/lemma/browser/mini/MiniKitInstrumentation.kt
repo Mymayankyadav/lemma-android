@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.app.Instrumentation
@@ -7,6 +8,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.graphics.Rect
@@ -65,6 +67,31 @@ object MiniKitInstrumentation {
         } catch (_: ClassNotFoundException) {
             return // The Control-approved main Kit pin predates B39.
         }
+        withAdapter(instrumentation) { activity, adapter, controller, sample ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ui(instrumentation) { sample.mark("before Drive") }
+                letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+                ui(instrumentation) { sample.mark("after Drive") }
+            }
+            personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
+            searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
+            closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
+            opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
+        }
+    }
+
+    internal fun runWatchDiagnostic(instrumentation: Instrumentation) {
+        // A diagnostic without the pinned Mini implementation must never report success.
+        Class.forName("org.lemma.browser.shell.mini.MiniBrowserView")
+        withAdapter(instrumentation) { activity, adapter, controller, _ ->
+            MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
+        }
+    }
+
+    private fun withAdapter(
+        instrumentation: Instrumentation,
+        body: (MiniBrowserHostInstrumentation.FixtureActivity, MiniBrowserKit, Any, BrowserIdle.DrawSample) -> Unit,
+    ) {
         val context = instrumentation.targetContext
         val activity = instrumentation.startActivitySync(Intent(context, MiniBrowserHostInstrumentation.FixtureActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MiniBrowserHostInstrumentation.FixtureActivity
@@ -79,18 +106,7 @@ object MiniKitInstrumentation {
             }
             draws = sample
             MiniAdapterContractInstrumentation.run(instrumentation, activity, adapter, controller)
-            // Exercise Watch before starting the guarded process. Keep both owner flows
-            // ahead of the six-tab eviction test and the shared omnibox's IME transition.
-            MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ui(instrumentation) { sample.mark("before Drive") }
-                letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
-                ui(instrumentation) { sample.mark("after Drive") }
-            }
-            personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
-            searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
-            closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
-            opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
+            body(activity, adapter, controller, sample)
         } finally {
             try {
                 ui(instrumentation, activity::finish)
@@ -834,5 +850,29 @@ object MiniKitInstrumentation {
         val result = AtomicReference<Result<T>>()
         instrumentation.runOnMainSync { result.set(runCatching(action)) }
         return result.get().getOrThrow()
+    }
+}
+
+/** Explicit, non-gating Watch diagnostic. Never a BrowserEntry suite step. */
+class MiniWatchDiagnosticRunner : Instrumentation() {
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        start()
+    }
+
+    override fun onStart() {
+        val result = Bundle()
+        val code = try {
+            check(targetContext.packageName == "io.github.mymayankyadav.lemma.browser.test")
+            MiniKitInstrumentation.runWatchDiagnostic(this)
+            result.putString(REPORT_KEY_STREAMRESULT, "MINI_WATCH_DIAGNOSTIC_PASS (non-gating)\n")
+            Activity.RESULT_OK
+        } catch (failure: Throwable) {
+            if (failure !is Exception && failure !is AssertionError) throw failure
+            result.putString(REPORT_KEY_STREAMRESULT,
+                "MINI_WATCH_DIAGNOSTIC_FAIL (non-gating) ${failure.javaClass.name} at ${failure.stackTrace.firstOrNull()}\n")
+            Activity.RESULT_CANCELED
+        }
+        finish(code, result)
     }
 }
