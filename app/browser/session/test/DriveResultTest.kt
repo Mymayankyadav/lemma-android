@@ -2,15 +2,20 @@ package io.github.mymayankyadav.lemma.browser.session
 
 import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.MappedPage
+import org.lemma.browser.agent.PageRead
 import org.lemma.browser.agent.ScreenPoint
 import org.lemma.browser.agent.ScreenshotRef
 import org.lemma.browser.agent.StepChanges
 import org.lemma.browser.agent.StepOutcome
 import org.lemma.browser.agent.StepResult
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 
 object DriveResultTest {
     @JvmStatic
@@ -54,8 +59,54 @@ object DriveResultTest {
         val paused = receipt(3, StepOutcome.YOUR_TURN, "human_check")
         check(paused.status() == "paused")
         check(paused.payload().getJSONArray("results").getJSONObject(0).opt("code") == "human_check")
+        for (failure in ReadFailure.entries) completedEffectSurvivesMissingPage(failure)
         fixture.active = false
         check(fixture.execute(Kind.SCREENSHOT, JSONObject().put("marks", true)).payload().opt("code") == "owner_required")
         println("A36_DRIVE_RESULT_PASS")
+    }
+
+    private enum class ReadFailure { ASYNC, SYNC, INVALID, PAUSED }
+
+    private fun completedEffectSurvivesMissingPage(failure: ReadFailure) {
+        val fixture = DriveCommandFixture(JSONObject())
+        val batch = JSONObject().put("steps", JSONArray().put(JSONObject().put("kind", "back")))
+        var dispatches = 0
+        var reads = 0
+        val seat = object : GeckoKitCommands.Seat by fixture {
+            override fun run(work: Work, steps: List<DriveStep>): CompletableFuture<Outcome> {
+                dispatches++
+                val step = steps.single()
+                check(step == DriveStep.Back)
+                val result = StepResult(step.kind, StepOutcome.APPLIED,
+                    changed = StepChanges(true, false, true), settled = true)
+                val receipt = BrowserActReceipt(work, steps).outcome(listOf(result))
+                if (failure == ReadFailure.PAUSED) fixture.active = false
+                return CompletableFuture.completedFuture(receipt)
+            }
+
+            override fun read(work: Work, request: PageRead): CompletableFuture<MappedPage> {
+                reads++
+                check(dispatches == 1 && !request.publish)
+                return when (failure) {
+                    ReadFailure.ASYNC -> CompletableFuture<MappedPage>().apply {
+                        completeExceptionally(IllegalStateException("Map no longer available"))
+                    }
+                    ReadFailure.SYNC -> error("Seat unavailable")
+                    ReadFailure.INVALID -> CompletableFuture.completedFuture(MappedPage(
+                        JSONObject().put("untrusted", true).put("url", "https://example.invalid/")))
+                    ReadFailure.PAUSED -> error("A parked seat must never be read")
+                }
+            }
+        }
+        val commands = GeckoKitCommands({ seat }, {}, null) { false }
+        val reply = commands.execute(fixture.work(Kind.ACT, batch)).join()
+        check(dispatches == 1 && reads == if (failure == ReadFailure.PAUSED) 0 else 1)
+        check(reply.status() == "paused" && !reply.payload().has("page"))
+        val rows = reply.payload().getJSONArray("results")
+        val row = rows.getJSONObject(0)
+        check(rows.length() == 1 && row.getInt("step_index") == 0 && row.getString("outcome") == "applied")
+        check(row.getBoolean("settled") && !row.has("code"))
+        val changed = row.getJSONObject("changed")
+        check(changed.getBoolean("url") && !changed.getBoolean("title") && changed.getBoolean("content"))
     }
 }

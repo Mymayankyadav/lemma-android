@@ -84,6 +84,7 @@ import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
+import org.mozilla.geckoview.GeckoSession
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
@@ -133,6 +134,7 @@ class BrowserActivity : Activity() {
     private var incomingAddress: String? = null
     private var incomingPersonal: PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? = null
     private var personalTabs: SharedPersonalTabs? = null
+    private val releasedPersonal = linkedMapOf<GeckoSession, String?>()
     private var incomingPersonalTab: String? = null
     private var fromMini = false
     private var miniBack: AutoCloseable? = null
@@ -233,7 +235,7 @@ class BrowserActivity : Activity() {
             addView(page, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(whatItSaw, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(pane, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            setOnApplyWindowInsetsListener(::bottomBarInsets)
+            setOnApplyWindowInsetsListener(::browserInsets)
         }
         pane.setNotificationsAvailable(AndroidLifeGateway.instance()?.notificationsConfigured() == true)
         pane.setOnLaunchChanged { syncSessionRows() }
@@ -429,6 +431,7 @@ class BrowserActivity : Activity() {
         destroyed = true
         workflow?.close()
         workflow = null
+        discardReleasedPersonal()
         incomingPersonal?.cancel()
         incomingPersonal = null
         if (activeBrowser.get() === this) activeBrowser.clear()
@@ -474,7 +477,8 @@ class BrowserActivity : Activity() {
             incomingPersonal?.let { transfer ->
                 incomingPersonal = null
                 val opened = transfer.select(SystemClock.elapsedRealtime()) { request ->
-                    PersonalHandoffReceiver.enabled(this) && shell.openPersonalAddress(request.url, request.origin)
+                    // The Kit checks the original deadline and coordinates both trays for a switch.
+                    PersonalHandoffReceiver.enabled(this) && request.openIn(shell)
                 }
                 if (!opened) PersonalHandoffReceiver.rejected()
             }
@@ -484,6 +488,32 @@ class BrowserActivity : Activity() {
             hostRequests.remove(id)
             BrowserSearch.deliver(id, shell)
         }
+    }
+
+    // Kit can release a tab during close or after secure-delivery teardown. Never attach
+    // an ordinary view before the guard has been disabled and the manual shell resumed.
+    private fun receivePersonalTab(session: GeckoSession, location: URI?) {
+        if (destroyed || isFinishing) {
+            if (session.isOpen) session.close()
+            return
+        }
+        releasedPersonal[session] = location?.toASCIIString()
+        browser?.let(::attachReleasedPersonal)
+    }
+
+    private fun attachReleasedPersonal(shell: ManualTabView) {
+        val registry = personalTabs ?: return
+        if (guarded != null || !registry.canDisplay || browser !== shell) return
+        for ((session, location) in releasedPersonal.toMap()) {
+            releasedPersonal.remove(session)
+            val attached = runCatching { registry.adoptPersonal(session, location, shell) }.getOrDefault(false)
+            if (!attached && session.isOpen) session.close()
+        }
+    }
+
+    private fun discardReleasedPersonal() {
+        releasedPersonal.keys.forEach { if (it.isOpen) it.close() }
+        releasedPersonal.clear()
     }
 
     private fun restoreBrowser() {
@@ -496,6 +526,7 @@ class BrowserActivity : Activity() {
                 restoringManual = false
                 if (destroyed || isFinishing) return@post
                 if (failure != null) {
+                    discardReleasedPersonal()
                     page.addView(TextView(this).apply { text = "The browser could not open" })
                     hostRequests.forEach(BrowserSearch::abandon)
                     hostRequests.clear()
@@ -518,6 +549,7 @@ class BrowserActivity : Activity() {
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 attachFeatures(shell)
                 shell.onPictureInPictureModeChanged(isInPictureInPictureMode)
+                attachReleasedPersonal(shell)
                 openIncomingTab()
                 openIncomingAddress()
                 deliverHostRequests()
@@ -877,6 +909,7 @@ class BrowserActivity : Activity() {
             !state.activeDevice || state.selectedCount != 1 || state.binding != target ||
             state.programDigest != program.digest || System.currentTimeMillis() >= target.expiresAt) return null
         workflow = host
+        host.observeSchedule()
         return host.runner
     }
 
@@ -984,6 +1017,9 @@ class BrowserActivity : Activity() {
         val colors = V12DriveColors.forLook(v12Look, night)
         val setup = binding.setup
         val task = driveController?.binding(setup, binding.permit.session())
+        val privateTabs = driveController?.takeIf {
+            task == null && setup.mode() == Mode.DRIVE && it.tabProfilesAvailable()
+        }
         val seat = GeckoKitSeat(this, runtime.runtime, runtime.pageMap, address, colors, policy.engine,
             { site, action -> policies.get()?.inputs(site, action) }, { target -> policies.get()?.classify(target) },
             runtime.driveGuard, policy.audit, { SessionPage.origin(it) == origin }, { false }, { _, _ -> },
@@ -994,7 +1030,17 @@ class BrowserActivity : Activity() {
                 }
             }, onOwnerOpen = if (setup.mode() == Mode.DRIVE && policy.siteAccess != null) {
                 { offer -> showOwnerLink(runtime, offer) }
-            } else null, driveTask = task)
+            } else null, driveTask = task, privateProfiles = privateTabs?.let { it::tabProfilesAvailable },
+            personalHandoff = if (task != null && personalTabs != null) {
+                { _, session, location -> receivePersonalTab(session, location) }
+            } else null,
+            verifyPersonalScreenLock = if (task != null && personalTabs != null) {
+                { site, grant ->
+                    driveController?.verifyPersonalRead(task, site) {
+                        if (guarded?.runtime === runtime && !gateway.siteAccessObscuresPage()) grant()
+                    }
+                }
+            } else null)
         val retained = RetainedSessionSeat(seat, { currentSeat ->
             policies.set(null)
             currentSeat.pauseRetainingPage()
@@ -1087,15 +1133,18 @@ class BrowserActivity : Activity() {
     }
 
     /**
-     * lemma-android #50: Android draws this screen edge to edge, and the shell pads only itself for the gesture bar,
-     * so the session pane below it sat under the bar. The root takes the bottom inset; the shell gets the rest.
+     * The Personal toolbar can arrive after the first inset dispatch or move into a Companion wrapper.
+     * Reserve the visible top bar here, alongside the navigation bar below the session pane (#50).
+     * Decor may already have inset this host. Pass only the remaining space to the shell and wrapper.
      */
-    private fun bottomBarInsets(view: View, insets: WindowInsets): WindowInsets {
+    private fun browserInsets(view: View, insets: WindowInsets): WindowInsets {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return insets
-        val nav = insets.getInsets(WindowInsets.Type.navigationBars())
-        val ime = insets.getInsets(WindowInsets.Type.ime())
-        view.setPadding(nav.left, 0, nav.right, nav.bottom)
-        return WindowInsets.Builder(insets)
+        val top = if (isInPictureInPictureMode) 0 else insets.getInsets(WindowInsets.Type.systemBars()).top
+        val remaining = insets.inset(0, top, 0, 0)
+        val nav = remaining.getInsets(WindowInsets.Type.navigationBars())
+        val ime = remaining.getInsets(WindowInsets.Type.ime())
+        view.setPadding(nav.left, top, nav.right, nav.bottom)
+        return WindowInsets.Builder(remaining)
             .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, nav.top, 0, 0))
             .setInsets(WindowInsets.Type.ime(), Insets.of(ime.left, ime.top, ime.right, (ime.bottom - nav.bottom).coerceAtLeast(0)))
             .build()

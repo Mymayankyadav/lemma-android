@@ -7,9 +7,12 @@ import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import io.github.mymayankyadav.lemma.browser.PersonalHandoffPayload.SOURCE
+import io.github.mymayankyadav.lemma.browser.PersonalHandoffPayload.TICKET
 import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
@@ -29,13 +32,7 @@ class PersonalHandoffReceiver : Activity() {
     private fun forward(launch: Intent) {
         try {
             val now = SystemClock.elapsedRealtime()
-            val valid = enabled(this) && runCatching {
-                val extras = launch.extras ?: return@runCatching false
-                val key = extras.keySet().singleOrNull() ?: return@runCatching false
-                launch.action == PersonalHandoff.ACTION && launch.data == null && launch.clipData == null &&
-                    launch.selector == null && extras.getBinder(key) != null
-            }.getOrDefault(false)
-            if (!valid) {
+            if (!enabled(this) || !isSourceRequest(launch)) {
                 rejected()
                 return
             }
@@ -55,7 +52,7 @@ class PersonalHandoffReceiver : Activity() {
             try {
                 startActivity(Intent(this, BrowserActivity::class.java).setAction(PersonalHandoff.ACTION)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    .putExtras(Bundle().apply { putBinder(TICKET, key) }))
+                    .putExtras(Bundle().apply { putBinder(TICKET.key, key) }))
             } catch (_: RuntimeException) {
                 pending.remove(key)
                 transfer.cancel()
@@ -67,7 +64,6 @@ class PersonalHandoffReceiver : Activity() {
     }
 
     companion object {
-        private const val TICKET = "io.github.mymayankyadav.lemma.browser.PERSONAL_TICKET"
         private val pending = mutableMapOf<Binder, PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>>()
 
         internal fun component(activity: Activity) = ComponentName(activity, PersonalHandoffReceiver::class.java)
@@ -79,12 +75,18 @@ class PersonalHandoffReceiver : Activity() {
             PrivateTabsActivity.open(activity, url, personalHost = component(activity))
         }
 
+        private fun onlyBinder(intent: Intent, payload: PersonalHandoffPayload): IBinder? = runCatching {
+            if (intent.action != PersonalHandoff.ACTION || intent.data != null || intent.type != null ||
+                intent.clipData != null || intent.selector != null) return@runCatching null
+            val extras = intent.extras ?: return@runCatching null
+            if (!payload.accepts(extras.keySet())) return@runCatching null
+            extras.getBinder(payload.key)
+        }.getOrNull()
+
+        internal fun isSourceRequest(intent: Intent): Boolean = onlyBinder(intent, SOURCE) != null
+
         internal fun take(intent: Intent): PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? {
-            val key = runCatching {
-                if (intent.action != PersonalHandoff.ACTION || intent.data != null || intent.clipData != null ||
-                    intent.selector != null || intent.extras?.keySet() != setOf(TICKET)) return@runCatching null
-                intent.extras?.getBinder(TICKET) as? Binder
-            }.getOrNull()
+            val key = onlyBinder(intent, TICKET) as? Binder
             val transfer = key?.let(pending::remove)
             if (transfer == null || !transfer.valid(SystemClock.elapsedRealtime())) {
                 transfer?.cancel()

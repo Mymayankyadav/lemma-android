@@ -108,7 +108,8 @@ final class ResultWire {
                             !(changed.opt("title") instanceof Boolean) || !(changed.opt("content") instanceof Boolean) ||
                             "secure_fill".equals(steps.getJSONObject(i).opt("kind"))) return false;
                     if ("applied".equals(row.opt("outcome"))) {
-                        if (row.length() != 4 || i == steps.length() - 1) return false;
+                        // The guarded page read may fail after the final effect, too.
+                        if (row.length() != 4) return false;
                     } else if (row.length() != 5 || i != rows.length() - 1 || !"paused".equals(row.opt("outcome")) ||
                             !("owner_required".equals(row.opt("code")) || "human_check".equals(row.opt("code")))) {
                         return false;

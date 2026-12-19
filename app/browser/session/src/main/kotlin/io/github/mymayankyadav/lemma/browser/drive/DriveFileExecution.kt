@@ -41,6 +41,8 @@ internal data class DriveFileResult(
 )
 
 internal interface DriveFilePort {
+    /** True only while the Kit is driving and no other command or native file operation is active. */
+    val ready: Boolean
     fun read(target: DriveFileTarget): DriveFileRead?
     fun assign(target: DriveFileTarget, artifact: DriveArtifact, bytes: ByteArray, claim: UUID): DriveFileResult
     /** Only the kit can verify its ephemeral node, file, document and route proof. Loss is terminal. */
@@ -56,13 +58,13 @@ internal class DriveFileExecution(
     private val fetch: (URI, ByteArray, () -> Boolean) -> Unit = ::download,
 ) {
     fun classify(target: DriveFileTarget): Boolean {
-        if (!live(target) || Instant.now() >= target.expiresAt) return false
+        if (!live(target) || Instant.now() >= target.expiresAt || !port.ready) return false
         val evidence = port.read(target) ?: return false
         val tab = target.tab
         val snapshot = JSONObject().put("profile", tab.profile.wire).put("tab_version", tab.version)
             .put("site", tab.site).put("frame", target.frame).put("field", target.field).put("recipient", target.recipient)
             .put("policy_request", target.revisionJson()).put("policy_facts", JSONArray(evidence.facts))
-        if (!live(target) || Instant.now() >= target.expiresAt) return false
+        if (!live(target) || Instant.now() >= target.expiresAt || !port.ready) return false
         return channel.invoke("tab", target.task, JSONObject().put("generation", target.generation)
             .put("tab_ref", tab.ref).put("snapshot", snapshot)) == true
     }
@@ -75,7 +77,7 @@ internal class DriveFileExecution(
         val artifact = DriveArtifact(approval.getString("file"), approval.getLong("size"),
             approval.getString("sha256"), approval.getString("mime"))
         if (artifact != target.artifact || Instant.parse(approval.getString("expires_at")) != target.expiresAt) return false
-        fun current() = live(target) && Instant.now() < target.expiresAt
+        fun current() = live(target) && Instant.now() < target.expiresAt && port.ready
         if (!current()) return false
         val state = approval.getString("state")
         if (state == "claimed" || state == "uncertain") {
@@ -90,7 +92,9 @@ internal class DriveFileExecution(
             if (!current() || proof.status != DriveFileStatus.CONFIRMED || proof.facts?.isEmpty() != true) return false
             return receipt(target, claim, "reconcile", "confirmed", proof)
         }
-        if (state != "approved") return false
+        // A status poll can run during takeover or another command. Leave the
+        // approval unclaimed until a later poll can recheck the original deadline.
+        if (state != "approved" || !current()) return false
         val claim = UUID.fromString((channel.invoke("claim", target.task, target.claimJson()) as JSONObject).getString("claim"))
         var result = "failed"
         var proof: DriveFileResult? = null

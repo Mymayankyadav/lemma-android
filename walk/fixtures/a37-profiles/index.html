@@ -11,7 +11,7 @@
  @media(prefers-color-scheme:dark){body{background:#1d2521;color:#faf5e9}a{color:#91e0bf}}
 </style>
 <h1 id="name">Field notebook</h1>
-<p id="session"></p><p id="source"></p>
+<p id="session"></p><p id="source"></p><p id="opener"></p><p id="edited"></p>
 <a href="?read">Read my notebook</a>
 <a href="?seed">Sign in for this test</a>
 <button onclick="window.open('?popup','','popup,width=420,height=560')">Open field map</button>
@@ -29,5 +29,13 @@
  document.getElementById('session').textContent = cookie && stored ? 'A37 signed in' :
    !cookie && !stored ? 'A37 signed out' : 'A37 inconsistent storage';
  document.getElementById('source').textContent = document.referrer ? 'A37 navigation' : 'A37 no referrer';
+ document.getElementById('opener').textContent = query.has('popup') && window.opener ? 'A37 popup opener' : '';
+ const notes = document.getElementById('notes');
+ notes.addEventListener('input', event => {
+   if (event.isTrusted && notes.value) document.getElementById('edited').textContent = 'A37 note edited';
+ });
+ addEventListener('beforeunload', event => {
+   if (notes.value) { event.preventDefault(); event.returnValue = ''; }
+ });
 </script>
 </html>

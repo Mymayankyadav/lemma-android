@@ -27,6 +27,7 @@ import io.github.mymayankyadav.lemma.browser.session.InstalledBrowserGateway;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
 import io.github.mymayankyadav.lemma.gateway.CommandGateway;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
@@ -45,18 +46,78 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import org.lemma.browser.core.InstalledDriveRuntime;
 import org.lemma.browser.shell.ManualTabView;
 import org.lemma.browser.shell.tabs.TabDatabase;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSessionSettings;
 
 /** Exercises Android's real filters and the Kit instance that receives each launch. */
 public final class BrowserEntryInstrumentation extends Instrumentation {
     private static final String FIXTURE_PACKAGE = "io.github.mymayankyadav.lemma.browser.test";
     private static final int MAX_TABS = 24;
 
+    private BrowserEntryShards.Plan shard;
+    private String shardProblem;
+    /** browser-device's tests input: only these steps, in suite order; null runs the suite or the shard as before. */
+    private List<String> tests;
+    private String testsProblem;
+    private boolean miniHostRan;
+    private boolean blankPanelRan;
+
+    /** A40: one named step of the suite. browser-device can run the steps as shards. */
+    private interface Body {
+        void run() throws Exception;
+    }
+
+    private record Step(String name, Body body) {}
+
     @Override
     public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        try {
+            shard = BrowserEntryShards.parse(argument(arguments, "numShards"), argument(arguments, "shardIndex"),
+                    argument(arguments, "shardOffset"));
+        } catch (IllegalArgumentException invalid) {
+            shardProblem = invalid.getMessage();
+        }
+        try {
+            tests = BrowserEntryShards.parseTests(argument(arguments, "tests"));
+        } catch (IllegalArgumentException invalid) {
+            testsProblem = invalid.getMessage();
+        }
         start();
+    }
+
+    private static String argument(Bundle arguments, String name) {
+        return arguments == null ? null : arguments.getString(name);
+    }
+
+    /** The whole suite, in the order it has always run. A new fixture adds one step here. */
+    private List<Step> suite() {
+        return List.of(
+                new Step("filtersResolveToTheBrowser", this::filtersResolveToTheBrowser),
+                new Step("internationalLinksPreserveTheirOrigin",
+                        BrowserEntryInstrumentation::internationalLinksPreserveTheirOrigin),
+                new Step("missingLifeContractKeepsTheMountedBrowserManual",
+                        this::missingLifeContractKeepsTheMountedBrowserManual),
+                new Step("linksPreservePersonalTabs", this::linksPreservePersonalTabs),
+                new Step("BrowserStateInstrumentation", () -> BrowserStateInstrumentation.run(this)),
+                new Step("A26MediaInstrumentation", () -> A26MediaInstrumentation.run(this)),
+                new Step("A26MenuHooksInstrumentation", () -> A26MenuHooksInstrumentation.run(this)),
+                new Step("CompanionHostInstrumentation", () -> CompanionHostInstrumentation.run(this)),
+                new Step("A23SearchInstrumentation", () -> A23SearchInstrumentation.run(this)),
+                new Step("unavailableNativeGatewayCompletesWithoutMounting",
+                        this::unavailableNativeGatewayCompletesWithoutMounting),
+                new Step("A32PaneLookInstrumentation", () -> A32PaneLookInstrumentation.run(this)),
+                new Step("A32BrowserLookInstrumentation", () -> A32BrowserLookInstrumentation.run(this)),
+                new Step("A37ProfilesInstrumentation", () -> A37ProfilesInstrumentation.run(this)),
+                new Step("MiniBrowserHostInstrumentation", () -> miniHostRan = MiniBrowserHostInstrumentation.run(this)),
+                new Step("MiniKitInstrumentation", () -> MiniKitInstrumentation.run(this)),
+                new Step("A35MiniV12Instrumentation", () -> A35MiniV12Instrumentation.run(this)),
+                // Last, so that a kit regression here cannot hide the results above.
+                new Step("MiniBlankPanelInstrumentation",
+                        () -> blankPanelRan = MiniBlankPanelInstrumentation.run(this)));
     }
 
     @Override
@@ -64,24 +125,66 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         Bundle result = new Bundle();
         try {
             require(FIXTURE_PACKAGE.equals(getTargetContext().getPackageName()), "Expected the dedicated test package");
-            filtersResolveToTheBrowser();
-            internationalLinksPreserveTheirOrigin();
-            missingLifeContractKeepsTheMountedBrowserManual();
-            linksPreservePersonalTabs();
-            BrowserStateInstrumentation.run(this);
-            A26MediaInstrumentation.run(this);
-            A26MenuHooksInstrumentation.run(this);
-            CompanionHostInstrumentation.run(this);
-            A23SearchInstrumentation.run(this);
-            unavailableNativeGatewayCompletesWithoutMounting();
-            A32PaneLookInstrumentation.run(this);
-            A32BrowserLookInstrumentation.run(this);
-            A37ProfilesInstrumentation.run(this);
-            boolean miniHostRan = MiniBrowserHostInstrumentation.run(this);
-            MiniKitInstrumentation.run(this);
-            A35MiniV12Instrumentation.run(this);
-            // Last, so that a kit regression here cannot hide the results above.
-            boolean blankPanelRan = MiniBlankPanelInstrumentation.run(this);
+            if (shardProblem != null) throw new IllegalArgumentException("Invalid shard arguments: " + shardProblem);
+            if (testsProblem != null) throw new IllegalArgumentException("Invalid tests argument: " + testsProblem);
+            if (tests != null && shard != null) throw new IllegalArgumentException("tests cannot be sharded");
+            List<Step> steps = suite();
+            List<String> names = new ArrayList<>();
+            for (Step step : steps) names.add(step.name());
+            List<String> selected = tests != null ? BrowserEntryShards.focus(names, tests)
+                    : shard == null ? names : BrowserEntryShards.select(names, shard.count, shard.index, shard.offset);
+            if (shard != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.planLine(shard, names, selected));
+            if (tests != null) Log.w(BrowserEntryShards.TAG, BrowserEntryShards.focusLine(names, selected));
+            // Keep going (Mayank, 16 Dec 2026): a failed step no longer hides the steps after it. Every selected step runs,
+            // each failure is recorded with its reason, and the run fails at the end with all of them. Whatever a failed
+            // step left open is closed before the next step, so a later failure is that step's own.
+            List<BrowserEntryShards.Failure> failures = new ArrayList<>();
+            for (Step step : steps) {
+                // After a failure, record what Gecko state the next selected step inherits (classes and counts
+                // only). Kept above the selection guard: CI's device run adds its START/END lines at that guard.
+                if (!failures.isEmpty() && selected.contains(step.name())) BrowserIdle.census("before " + step.name());
+                if (!selected.contains(step.name())) continue;
+                long started = SystemClock.uptimeMillis();
+                try {
+                    step.body().run();
+                    if (logsSteps()) {
+                        Log.w(BrowserEntryShards.TAG, "pass index=" + logIndex() + " step=" + step.name() + " ms="
+                                + (SystemClock.uptimeMillis() - started));
+                    }
+                } catch (Exception | AssertionError failure) {
+                    failures.add(new BrowserEntryShards.Failure(step.name(), Log.getStackTraceString(failure)));
+                    if (logsSteps()) {
+                        Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + step.name());
+                        Log.e(BrowserEntryShards.TAG, BrowserEntryShards.reasonLine(logIndex(), step.name(), failure));
+                    }
+                    String leftOpen = closeLeftoverActivities(step.name());
+                    BrowserIdle.census("after failed " + step.name());
+                    if (leftOpen != null) {
+                        // The device is in an unknown state: running more steps would only report this step again.
+                        failures.add(new BrowserEntryShards.Failure("cleanup-after-" + step.name(), leftOpen));
+                        if (logsSteps()) {
+                            Log.e(BrowserEntryShards.TAG, "stop index=" + logIndex() + " after=" + step.name() + " " + leftOpen);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!failures.isEmpty()) {
+                result.putString(REPORT_KEY_STREAMRESULT, BrowserEntryShards.failureReport(failures));
+                finish(Activity.RESULT_CANCELED, result);
+                return;
+            }
+            if (tests != null) {
+                result.putString(REPORT_KEY_STREAMRESULT, "A40_TESTS_PASS " + String.join(", ", selected));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
+            if (shard != null) {
+                result.putString(REPORT_KEY_STREAMRESULT, "A40_SHARD_PASS shard " + shard.index + " of " + shard.count
+                        + " (offset " + shard.offset + "): " + String.join(", ", selected));
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             result.putString(REPORT_KEY_STREAMRESULT, "A7_PASS browser filters, cold links, warm links and tab capacity\n"
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
                     + "A26_FEATURES_PASS Personal media, menu hooks and Companion host\n"
@@ -94,9 +197,69 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     : "A24_HOST_B39_ABSENT the pinned build has no MiniBrowserView"));
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError failure) {
+            // Setup failures only: a failed step is recorded above, with the others.
+            if (logsSteps()) {
+                Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=-");
+            }
             result.putString(REPORT_KEY_STREAMRESULT, "A7_FAIL " + Log.getStackTraceString(failure));
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    /** A shard and a tests run write LemmaShard pass and fail lines for browser-device; a plain run writes none. */
+    private boolean logsSteps() {
+        return shard != null || tests != null || testsProblem != null;
+    }
+
+    /** A tests run is one leg, so its lines carry index 0. */
+    private int logIndex() {
+        return shard != null ? shard.index : 0;
+    }
+
+    /** Activities of the test package that are created and not yet destroyed, in creation order. */
+    private final List<Activity> liveActivities = new ArrayList<>();
+
+    @Override
+    public void callActivityOnCreate(Activity activity, Bundle icicle) {
+        synchronized (liveActivities) { liveActivities.add(activity); }
+        super.callActivityOnCreate(activity, icicle);
+    }
+
+    @Override
+    public void callActivityOnCreate(Activity activity, Bundle icicle, android.os.PersistableBundle persistentState) {
+        synchronized (liveActivities) { liveActivities.add(activity); }
+        super.callActivityOnCreate(activity, icicle, persistentState);
+    }
+
+    @Override
+    public void callActivityOnDestroy(Activity activity) {
+        super.callActivityOnDestroy(activity);
+        synchronized (liveActivities) { liveActivities.remove(activity); }
+    }
+
+    /**
+     * After a failed step: finish every activity it left open and wait until Android has destroyed them, within the
+     * same 20 seconds that the suite's UI waits use. Returns null when nothing is left, or what is still open.
+     */
+    private String closeLeftoverActivities(String failedStep) {
+        List<Activity> open;
+        synchronized (liveActivities) { open = new ArrayList<>(liveActivities); }
+        if (open.isEmpty()) return null;
+        runOnMainSync(() -> { for (Activity activity : open) if (!activity.isFinishing()) activity.finish(); });
+        long deadline = SystemClock.uptimeMillis() + 20_000;
+        boolean busy = false;
+        while (SystemClock.uptimeMillis() < deadline) {
+            // Bounded: a main thread that never goes idle must not hold the suite until the job limit.
+            // Once it has missed the deadline (and been reported), keep checking without waiting for idle.
+            if (!busy) {
+                busy = !BrowserIdle.tryAwait(this, "cleanup after " + failedStep, deadline - SystemClock.uptimeMillis());
+            }
+            synchronized (liveActivities) { if (liveActivities.isEmpty()) return null; }
+            SystemClock.sleep(100);
+        }
+        List<String> left = new ArrayList<>();
+        synchronized (liveActivities) { for (Activity activity : liveActivities) left.add(activity.getClass().getName()); }
+        return "activities still open after the failed step: " + String.join(", ", left);
     }
 
     /** Run this fixture on API 26/30 as well as current Android: failedFuture is only API 31+. */
@@ -165,8 +328,13 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         resetFixturePersonalTabs(getTargetContext());
         var launcher = new Intent(getTargetContext(), BrowserActivity.class).setAction(Intent.ACTION_MAIN)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        var video = new ByteArrayOutputStream();
+        try (var input = getContext().getAssets().open("a26/lecture.mp4")) {
+            byte[] buffer = new byte[4096];
+            for (int n; (n = input.read(buffer)) != -1;) video.write(buffer, 0, n);
+        }
         var activity = (BrowserActivity) startActivitySync(launcher);
-        try {
+        try (var fixture = new A26MediaLoopback(video.toByteArray())) {
             awaitUi(() -> find(activity.findViewById(android.R.id.content), ManualTabView.class,
                     shell -> shell.isShown()) != null, "The cold browser did not mount its manual shell");
             awaitUi(() -> {
@@ -189,9 +357,33 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                                 && label(content, "Watch and Drive need a Lemma update") == null,
                         "Blank-page Start reached Core or discarded the setup");
             });
-            String selected = "https://example.invalid/session-start";
-            getTargetContext().startActivity(linkIntent(selected));
-            awaitAddress(activity, selected);
+            // A failed DNS load has no actionable tab address. Learn the existing fixture's exact
+            // ephemeral leaf in a detached session. Only ACTION_VIEW can change the selected tab.
+            String selected = fixture.getAddress();
+            var probe = new AtomicReference<GeckoSession>();
+            try {
+                runOnMainSync(() -> {
+                    var session = new GeckoSession(new GeckoSessionSettings.Builder().contextId("personal").build());
+                    probe.set(session);
+                    session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {});
+                    session.setContentDelegate(new GeckoSession.ContentDelegate() {
+                        @Override public void onTitleChange(GeckoSession source, String title) {
+                            if (!"A26 media ready".equals(title) || source != probe.get()) return;
+                            source.setContentDelegate(null);
+                            getTargetContext().startActivity(linkIntent(selected));
+                        }
+                    });
+                    session.open(InstalledDriveRuntime.INSTANCE.personalRuntime(activity));
+                    session.setActive(true);
+                    fixture.load(session);
+                });
+                awaitAddress(activity, selected);
+            } finally {
+                runOnMainSync(() -> {
+                    var session = probe.getAndSet(null);
+                    if (session != null && session.isOpen()) session.close();
+                });
+            }
             awaitUi(() -> {
                 View content = activity.findViewById(android.R.id.content);
                 var pane = find(content, BrowserSessionPane.class, view -> true);

@@ -1,5 +1,5 @@
 diff --git a/browser-core/build.gradle b/browser-core/build.gradle
-index 66af683..52d3b5e 100644
+index 66af6836..52d3b5e4 100644
 --- a/browser-core/build.gradle
 +++ b/browser-core/build.gradle
 @@ -20,8 +20,12 @@ kotlin {
@@ -17,7 +17,7 @@ index 66af683..52d3b5e 100644
 +apply from: new File(projectDir.parentFile, 'guard-extension/guard/browser-host.gradle')
 +apply from: new File(projectDir.parentFile, 'secure-fill/build.gradle')
 diff --git a/browser-core/lookup-profiles.gradle b/browser-core/lookup-profiles.gradle
-index d30cef2..aedb850 100644
+index d30cef29..aedb8504 100644
 --- a/browser-core/lookup-profiles.gradle
 +++ b/browser-core/lookup-profiles.gradle
 @@ -108,9 +108,9 @@ def lintLookupProfiles = tasks.register('lintLookupProfiles') {
@@ -33,7 +33,7 @@ index d30cef2..aedb850 100644
          if (missingAdapters) {
              throw new GradleException("Lookup adapters missing from production scan: ${missingAdapters.join(', ')}")
 diff --git a/browser-shell/build.gradle b/browser-shell/build.gradle
-index 4816df4..b762ef8 100644
+index ac3eb925..9a74b202 100644
 --- a/browser-shell/build.gradle
 +++ b/browser-shell/build.gradle
 @@ -24,8 +24,8 @@ android {
@@ -48,7 +48,7 @@ index 4816df4..b762ef8 100644
          }
      }
 diff --git a/guard-extension/guard/browser-host.gradle b/guard-extension/guard/browser-host.gradle
-index 16a2eb3..b08bcb8 100644
+index 16a2eb33..b08bcb8d 100644
 --- a/guard-extension/guard/browser-host.gradle
 +++ b/guard-extension/guard/browser-host.gradle
 @@ -1,7 +1,7 @@
@@ -87,7 +87,7 @@ index 16a2eb3..b08bcb8 100644
 +    }
  }
 diff --git a/secure-fill/build.gradle b/secure-fill/build.gradle
-index a1adb38..1c8880b 100644
+index a1adb38c..1c8880bf 100644
 --- a/secure-fill/build.gradle
 +++ b/secure-fill/build.gradle
 @@ -50,25 +50,32 @@ abstract class SecureFillPageMapAssets extends DefaultTask {
