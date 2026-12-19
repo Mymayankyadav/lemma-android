@@ -11,6 +11,7 @@ import android.widget.TextView;
 import io.github.mymayankyadav.lemma.MainActivity;
 import io.github.mymayankyadav.lemma.R;
 import io.github.mymayankyadav.lemma.browser.activity.LocalSites;
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess;
 import io.github.mymayankyadav.lemma.V12NativePage;
 import io.github.mymayankyadav.lemma.health.HealthSettings;
 import io.github.mymayankyadav.lemma.mail.ImscMailJob;
@@ -21,6 +22,8 @@ import java.util.function.Function;
 /** Opens native phone data settings for the active Lemma owner. */
 public final class CanaryPhoneDataActivity extends Activity {
     private LifeDataSessionClient sessions;
+    private boolean showSites;
+    private AutoCloseable journeySubscription;
     private View sources;
     private View signIn;
     private String displayedOwner;
@@ -34,6 +37,7 @@ public final class CanaryPhoneDataActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         sessions = new LifeDataSessionClient(this);
+        showSites = LocalSites.settingsAvailable();
         if (V12NativePage.enabled(this)) showV12();
         else show();
     }
@@ -50,7 +54,7 @@ public final class CanaryPhoneDataActivity extends Activity {
         LinearLayout sources = column();
         addButton(sources, R.string.phone_data_health, this::openHealth);
         addButton(sources, R.string.phone_data_usage, this::openUsage);
-        if (LocalSites.settingsAvailable()) addButton(sources, R.string.phone_data_websites, this::openSites);
+        if (showSites) addButton(sources, R.string.phone_data_websites, this::openSites);
         addButton(sources, R.string.phone_data_mail, this::openMail);
         content.addView(sources);
         this.sources = sources;
@@ -75,7 +79,7 @@ public final class CanaryPhoneDataActivity extends Activity {
         LinearLayout rows = page.rows(page.section(getString(R.string.phone_data_sources)));
         health = page.row(rows, V12NativePage.Glyph.PULSE, true, getString(R.string.phone_data_health), "", this::openHealth);
         usage = page.row(rows, V12NativePage.Glyph.CLOCK, false, getString(R.string.phone_data_usage), "", this::openUsage);
-        if (LocalSites.settingsAvailable()) {
+        if (showSites) {
             page.row(rows, V12NativePage.Glyph.LINK, false, getString(R.string.phone_data_websites),
                 getString(R.string.phone_data_websites_meta), this::openSites);
         }
@@ -90,9 +94,24 @@ public final class CanaryPhoneDataActivity extends Activity {
         setContentView(page.scroll);
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        journeySubscription = JourneyAccess.observe(() -> runOnUiThread(() -> {
+            if (journeySubscription != null && !isFinishing() && !isDestroyed() &&
+                    showSites != LocalSites.settingsAvailable()) recreate();
+        }));
+    }
+
+    @Override protected void onStop() {
+        try { if (journeySubscription != null) journeySubscription.close(); }
+        catch (Exception ignored) { /* No credentials or content are retained by the listener. */ }
+        journeySubscription = null;
+        super.onStop();
+    }
+
     @Override protected void onResume() {
         super.onResume();
-        if ((page != null) != V12NativePage.enabled(this)) {
+        if ((page != null) != V12NativePage.enabled(this) || showSites != LocalSites.settingsAvailable()) {
             recreate();
             return;
         }

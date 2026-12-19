@@ -40,6 +40,33 @@ kotlin {
 
 def browserCore = project(':browser-core')
 def browserShell = project(':browser-shell')
+// A47 selects a source adapter only. An installed editor must still attest to the
+// current approved Kit, its own live authority and each individual resource grant.
+def journeyKit = gradle.ext.lemmaBrowserKit
+def journeySources = [
+    'approvals-ui/GeckoDriveSeat.kt': 'fun bindWorkflowObservations(',
+    'approvals-ui/DriveChrome.kt': 'fun mountWorkflowBar(',
+    'agent/tabs/DriveObservation.kt': 'interface DriveObservationHost',
+    'agent/tabs/DriveObservations.kt': 'class DriveObservations',
+    'browser-core/src/main/java/org/lemma/browser/core/resources/LocalResourceTabs.kt': 'class LocalResourceTabs',
+    'browser-shell/src/main/java/org/lemma/browser/shell/resources/ResourceTabSwitcher.kt': 'class ResourceTabSwitcher',
+    'browser-shell/src/main/java/org/lemma/browser/shell/activity/SiteActivity.kt': 'interface SiteActivityHost',
+    'browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt': 'fun bindSiteActivity(',
+    'browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveWorkflowBar.kt': 'class DriveWorkflowBar(',
+    'browser-shell/history/src/main/java/org/lemma/browser/shell/history/HistoryPrivacy.kt': 'object HistoryPrivacy',
+    'browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveWorkflowLink.kt': 'interface DriveWorkflowHost',
+    'browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveTaskCompanionHost.kt': 'fun bindWorkflows(',
+]
+def supportsJourneys = journeySources.every { path, signature ->
+    def source = new File(journeyKit, path)
+    if (!source.isFile()) return false
+    def declarations = source.getText('UTF-8')
+    declarations.contains(signature) &&
+        (!path.endsWith('/DriveTaskCompanionHost.kt') || declarations.contains('fun mountWorkflowBar('))
+}
+android.sourceSets.canary.java.srcDir(supportsJourneys ? 'session/kit-b56' : 'session/kit-b52')
+if (supportsJourneys) android.sourceSets.canary.java.srcDirs 'session/kit-b54', 'session/kit-b55'
+
 def androidShellSources = file('kit-host/src/main')
 browserShell.plugins.withId('com.android.library') {
     browserShell.android.sourceSets.main {

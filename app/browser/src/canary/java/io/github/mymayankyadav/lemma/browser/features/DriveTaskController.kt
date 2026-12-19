@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -13,6 +14,9 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.drive.*
+import io.github.mymayankyadav.lemma.browser.drive.wake.NativeSchedule
+import io.github.mymayankyadav.lemma.browser.drive.wake.ScheduleView
+import io.github.mymayankyadav.lemma.browser.journey.ActiveJourney
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowChoice
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDeviceSession
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDiscovery
@@ -72,6 +76,7 @@ internal class DriveTaskController private constructor(
         }, { host.refresh() })
     private var panel: LinearLayout? = null
     private var session: NativeWorkflowSession? = null
+    private var schedule: NativeSchedule? = null
     private var refreshControls: AutoCloseable? = null
     private var visibilityKey: List<DriveLiveTab> = emptyList()
     private var thread: NativeDriveThread? = null
@@ -168,21 +173,27 @@ internal class DriveTaskController private constructor(
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
 
-    fun companion() = if (!enabled()) null else DriveTaskCompanionHost(host, ::snapshot, { task ->
-        if (host.live(task)) {
-            val stopSeat = seat()?.driveTask?.task == task.value
-            host.stop(task)
-            if (stopSeat) pane.stopSession()
-        }
-    }, { done ->
-        activity.pickTaskFile { uri ->
-            if (uri == null || !enabled()) done(null)
-            else worker.execute {
-                val file = runCatching { staging.describe(uri) }.getOrNull()
-                main.execute { done(file?.takeIf { enabled() }) }
+    internal val controls = io.github.mymayankyadav.lemma.browser.journey.InstalledWorkflowKit()
+    fun companion() = if (!enabled()) null else companionBinding
+
+    // Companion, the native thread and the active seat must observe the same link.
+    private val companionBinding by lazy(LazyThreadSafetyMode.NONE) {
+        DriveTaskCompanionHost(host, ::snapshot, { task ->
+            if (host.live(task)) {
+                val stopSeat = seat()?.driveTask?.task == task.value
+                host.stop(task)
+                if (stopSeat) pane.stopSession()
             }
-        }
-    }, ::settings, enabled = true)
+        }, { done ->
+            activity.pickTaskFile { uri ->
+                if (uri == null || !enabled()) done(null)
+                else worker.execute {
+                    val file = runCatching { staging.describe(uri) }.getOrNull()
+                    main.execute { done(file?.takeIf { enabled() }) }
+                }
+            }
+        }, ::settings, enabled = true).also(controls::prepare)
+    }
 
     private fun choice(): BrowserSessionPane.TaskChoice? {
         val current = snapshot()?.takeIf { it.sessionRef == null } ?: return null
@@ -246,6 +257,7 @@ internal class DriveTaskController private constructor(
     private fun changed(state: DriveTaskSnapshot?) {
         if (closed) return
         val current = snapshot()
+        if (current == null || schedule?.seat?.task?.let { it != current.task.value } == true) clearSchedule()
         header.visibility = if (current == null) View.GONE else View.VISIBLE
         header.text = if (current == null) "" else current.title + if (host.needsMain()) " · Add Main" else " · Open task"
         if (current == null || state == null || current.task != displayed) dismiss() else {
@@ -344,6 +356,7 @@ internal class DriveTaskController private constructor(
     private fun workflowControls(view: DriveTaskSnapshot, area: LinearLayout) {
         val bound = session?.takeIf { it.current() }
         if (bound != null) {
+            schedule?.takeIf { it.optedIn() }?.let { showAlerts(it, area) }
             val controls = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
             area.addView(controls)
             fun render() {
@@ -370,14 +383,31 @@ internal class DriveTaskController private constructor(
             return
         }
         val target = selected(view) ?: return
+        val admission = ActiveJourney.workflows(target.owner) ?: return
         fun valid(participant: String?) = onOwnerThread {
+            if (ActiveJourney.workflows(target.owner) !== admission) return@onOwnerThread false
             val fresh = snapshot() ?: return@onOwnerThread false
             selected(fresh) == target && (participant == null || fresh.participants.singleOrNull {
                 it.ref.value == participant && it.role == ParticipantRole.MAIN && it.live(Instant.now())
             } != null)
         }
-        val discovery = WorkflowDiscovery(target, channel.workflowPort(target), ::valid)
+        val port = channel.workflowPort(target)
+        val discovery = WorkflowDiscovery(target, port, ::valid)
+        val source = schedule?.takeIf { it.seat == target && it.enabled() } ?: run {
+            clearSchedule()
+            NativeSchedule(target, port, ::valid, SystemClock::elapsedRealtime).also { schedule = it }
+        }
+        val scheduleRow = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        area.addView(scheduleRow)
         worker.execute {
+            val status = source.discover()
+            main.execute {
+                if (schedule === source && valid(null)) {
+                    // Install the entire signed batch before reconciling any missed or overlapping slots.
+                    WorkflowAlarms.schedules(source, status?.tickets.orEmpty())
+                    if (panel === area) showSchedule(source, scheduleRow, status)
+                }
+            }
             val runs = runCatching { discovery.list() }.getOrDefault(emptyList())
             main.execute render@{
                 if (runs.isEmpty() || panel !== area || !valid(null)) return@render
@@ -434,6 +464,43 @@ internal class DriveTaskController private constructor(
                 }
             }
         }
+    }
+
+    private fun clearSchedule() {
+        schedule?.let { it.close(); WorkflowAlarms.withdraw(it) }
+        schedule = null
+    }
+
+    private fun showSchedule(source: NativeSchedule, area: LinearLayout, status: ScheduleView?) {
+        if (status == null) {
+            area.addView(TextView(activity).apply { text = "Schedules unavailable. Reopen this task to recheck." })
+            return
+        }
+        if (status.needsInput > 0 || status.unsupported > 0 || status.tickets.isNotEmpty()) {
+            area.addView(TextView(activity).apply {
+                text = buildList {
+                    if (status.needsInput > 0) add("Needs input · " + status.needsInput)
+                    if (status.unsupported > 0) add("Unsupported on this phone · " + status.unsupported)
+                    if (status.tickets.isNotEmpty()) add("Scheduled windows · " + status.tickets.size)
+                    add("Reopen the task for missed windows and Inbox updates.")
+                }.joinToString("\n")
+            })
+        }
+        if (status.notifications || source.optedIn()) showAlerts(source, area)
+    }
+
+    private fun showAlerts(source: NativeSchedule, area: LinearLayout) {
+        area.addView(CheckBox(activity).apply {
+            isSaveEnabled = false
+            filterTouchesWhenObscured = true
+            text = "Allow workflow alerts for this Drive session when Android permits. Quiet hours still apply."
+            isChecked = source.optedIn()
+            setOnClickListener {
+                if (!isChecked || schedule === source && source.enabled()) source.optIn(isChecked)
+                isChecked = source.optedIn()
+                WorkflowAlarms.refresh()
+            }
+        })
     }
 
     private fun mountRun(device: WorkflowDeviceSession) {
@@ -543,11 +610,13 @@ internal class DriveTaskController private constructor(
     }
 
     override fun close() {
+        clearSchedule()
         session?.let { it.cancel(it.device.run) }
         session = null
         closed = true
         pause()
         dismiss()
+        controls.close()
         decisions.close()
         host.close()
         worker.execute { channel.close() }
