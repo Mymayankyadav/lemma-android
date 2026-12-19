@@ -57,4 +57,7 @@
     <instrumentation
         android:name="io.github.mymayankyadav.lemma.browser.A38JourneyInstrumentation"
         android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
+    <instrumentation
+        android:name="io.github.mymayankyadav.lemma.browser.mini.MiniWatchDiagnosticRunner"
+        android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
 </manifest>
