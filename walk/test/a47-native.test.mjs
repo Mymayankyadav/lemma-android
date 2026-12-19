@@ -70,3 +70,23 @@ test('native run selection mounts the exact executor and signed schedule before 
   assert.match(participant,/authority\.quietUntil\(\)/)
   assert.match(participant,/Manifest\.permission\.POST_NOTIFICATIONS/)
 })
+
+test('native workflow Stop retires local measure reads before the asynchronous stop receipt', () => {
+  const pkg = 'io/github/mymayankyadav/lemma/browser/'
+  const drive = 'app/browser/session/src/main/kotlin/'+pkg+'drive/'
+  const host = source(drive+'AndroidWorkflowHost.kt')
+  const browser = source('app/browser/src/canary/java/'+pkg+'BrowserActivity.kt')
+  const panel = source('app/browser/src/canary/java/'+pkg+'features/DriveTaskController.kt')
+  const kit = source('app/browser/session/kit-b56/InstalledWorkflowKit.kt')
+  const manager = source(android+'lifedata/CanaryLocalMeasures.java')
+  assert.match(panel, /button\("Stop run"\)[\s\S]*?activity\.releaseWorkflow\(bound\.device\.run, true\)/)
+  assert.match(browser, /if \(stop\) active\.stop\(\) else active\.close\(\)/)
+  assert.match(kit, /controls\.attach\([\s\S]*?owner::stop\)/)
+  assert.match(host, /fun stop\(\) \{\s*closed = true\s*runner\.retire\(\)\s*JourneyAccess\.stopWorkflow\(binding\.owner\)[\s\S]*?CompletableFuture\.runAsync \{\s*runner\.stop\(\)\s*runner\.syncStop\(\)/)
+  assert.equal(host.match(/JourneyAccess\.stopWorkflow\(/g)?.length, 1)
+  assert.match(manager, /current = \(\) -> call\.current\(reads\) &&/)
+  assert.match(manager, /done = result -> host\.runOnUiThread\(\(\) -> \{\s*if \(!current\.getAsBoolean\(\)\)/)
+  assert.match(manager, /siteGrants\.put\(call, scope,[\s\S]*?window, System\.currentTimeMillis\(\), reads\)/)
+  assert.ok(manager.includes('MeasureSources.site(reading, reads, done);'))
+  assert.ok(manager.includes('sources.put(token, source, reads, host::runOnUiThread);'))
+})

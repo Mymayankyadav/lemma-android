@@ -15,8 +15,7 @@ import io.github.mymayankyadav.lemma.SessionStore;
 import io.github.mymayankyadav.lemma.browser.activity.SiteMeasures;
 import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess;
 import io.github.mymayankyadav.lemma.usage.UsageSettings;
-import java.util.HashMap;
-import java.util.Map;
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess.WorkflowReads;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.json.JSONArray;
@@ -26,11 +25,12 @@ import org.json.JSONObject;
 final class CanaryLocalMeasures {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final SiteGrantBindings siteGrants = new SiteGrantBindings();
-    private final Map<String, DeviceMeasures> sources = new HashMap<>();
+    private final MeasureSources sources = new MeasureSources();
     private final CanaryLemmaApplication app;
     private final LifeDataSessionClient sessions;
     private DeviceSelection selection;
     private DeviceMeasures approving;
+    private Runnable pendingStop;
     private long generation;
 
     CanaryLocalMeasures(CanaryLemmaApplication app, LifeDataSessionClient sessions) {
@@ -49,7 +49,7 @@ final class CanaryLocalMeasures {
         selection = null;
         if (approving != null) approving.close();
         approving = null;
-        for (DeviceMeasures source : sources.values()) source.close();
+        stopListening();
         sources.clear();
     }
 
@@ -74,7 +74,8 @@ final class CanaryLocalMeasures {
                 Looper.myLooper() != Looper.getMainLooper()) { send.accept(call.failure(false)); return; }
         long stamp = SessionStore.version(), window = generation;
         Identity user = call.identity();
-        BooleanSupplier current = () -> (stamp & 1L) == 0 && workspace.getAsBoolean() &&
+        WorkflowReads reads = call.reads(SystemClock.elapsedRealtime());
+        BooleanSupplier current = () -> call.current(reads) && (stamp & 1L) == 0 && workspace.getAsBoolean() &&
                 sessions.currentIdentity(user.owner(), user.sessionId()) && stamp == SessionStore.version() &&
                 ("remove".equals(call.action()) || window == generation && enabled(call));
         if (!current.getAsBoolean()) { send.accept(call.failure(false)); return; }
@@ -102,7 +103,7 @@ final class CanaryLocalMeasures {
                         consent.whenComplete((token, failure) -> host.runOnUiThread(() -> {
                             if (failure != null || token == null) { done.accept(null); return; }
                             if (!current.getAsBoolean() || !siteGrants.put(call, scope, (String) local.opt("alias"),
-                                    token, window, System.currentTimeMillis())) {
+                                    token, window, System.currentTimeMillis(), reads)) {
                                 SiteMeasures.remove(user.owner(), user.sessionId(), local, token, false);
                                 done.accept(null);
                             } else done.accept(token);
@@ -116,14 +117,14 @@ final class CanaryLocalMeasures {
                 var reading = call.sharing()
                     ? SiteMeasures.readShare(host, user.owner(), user.sessionId(), local, call.grant())
                     : SiteMeasures.read(host, user.owner(), user.sessionId(), local, call.grant());
-                reading.whenComplete((value, error) -> done.accept(error == null ? value : null));
+                MeasureSources.site(reading, reads, done);
             } else {
                 SiteMeasures.remove(user.owner(), user.sessionId(), local, call.grant(), call.erase())
                     .whenComplete((removed, error) -> done.accept(error == null && Boolean.TRUE.equals(removed)));
             }
         } else {
             if ("approve".equals(call.action())) {
-                choose(host, call, scope, current, done);
+                choose(host, call, scope, reads, current, done);
                 return;
             }
             DeviceMeasures source = sources.get(call.grant());
@@ -154,11 +155,15 @@ final class CanaryLocalMeasures {
     }
 
     private void release(String token) {
-        DeviceMeasures source = sources.remove(token);
-        if (source != null) source.close();
+        sources.release(token);
     }
 
-    private void choose(ComponentActivity host, LocalMeasureRequest call, Scope scope,
+    private void stopListening() {
+        if (pendingStop != null) pendingStop.run();
+        pendingStop = null;
+    }
+
+    private void choose(ComponentActivity host, LocalMeasureRequest call, Scope scope, WorkflowReads reads,
             BooleanSupplier current, Consumer<Object> done) {
         if (selection != null || approving != null || sources.size() >= 32 ||
                 !scope.valid(System.currentTimeMillis()) || !host.hasWindowFocus()) {
@@ -167,19 +172,24 @@ final class CanaryLocalMeasures {
         }
         selection = new DeviceSelection(host, call, scope, current, picked -> {
             selection = null;
+            stopListening();
             if (picked == null || !current.getAsBoolean()) { done.accept(null); return; }
             try {
                 DeviceMeasures source = app.deviceMeasures(host, call.identity(), scope, picked.app(), picked.area(),
                         () -> enabled(call), current);
                 approving = source;
+                if (reads != null) pendingStop = reads.onStop(() -> host.runOnUiThread(source::close));
                 source.approve(call.identity(), scope, call.expiresAt(), token -> {
-                    if (approving == source) approving = null;
+                    if (approving == source) {
+                        approving = null;
+                        stopListening();
+                    }
                     if (token == null || !current.getAsBoolean()) {
                         source.close();
                         done.accept(null);
                         return;
                     }
-                    sources.put(token, source);
+                    sources.put(token, source, reads, host::runOnUiThread);
                     var lifecycle = host.getLifecycle();
                     var observer = new LifecycleEventObserver() {
                         @Override public void onStateChanged(androidx.lifecycle.LifecycleOwner owner, Lifecycle.Event event) {
@@ -196,11 +206,16 @@ final class CanaryLocalMeasures {
                     done.accept(token);
                 });
             } catch (RuntimeException unavailable) {
+                stopListening();
                 if (approving != null) approving.close();
                 approving = null;
                 done.accept(null);
             }
         });
-        selection.show();
+        if (reads != null) {
+            DeviceSelection dialog = selection;
+            pendingStop = reads.onStop(() -> host.runOnUiThread(dialog::close));
+        }
+        if (selection != null) selection.show();
     }
 }

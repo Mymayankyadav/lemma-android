@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.lifedata;
 
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
@@ -83,6 +84,17 @@ record LocalMeasureRequest(DeviceMeasures.Identity identity, String action, JSON
     }
 
     boolean site() { return VISITS.equals(id) || ACTIVE.equals(id); }
+
+    boolean workflow() { return scope != null && "workflow".equals(scope.opt("purpose")); }
+
+    JourneyAccess.WorkflowReads reads(long elapsed) {
+        return workflow() && !"remove".equals(action)
+            ? JourneyAccess.workflowReads(identity.owner(), identity.sessionId(), elapsed) : null;
+    }
+
+    boolean current(JourneyAccess.WorkflowReads reads) {
+        return !workflow() || "remove".equals(action) || reads != null && reads.current();
+    }
 
     boolean sharing() { return site() && "widget".equals(scope.opt("purpose")); }
 

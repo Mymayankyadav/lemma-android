@@ -17,9 +17,29 @@ interface JourneyAuthority {
 
 /** Only one installation is valid at a time. A stale cancellation cannot unlink its replacement. */
 object JourneyAccess {
+    /** A revocation boundary only. It never grants access or supplies identities to a page. */
+    class WorkflowReads internal constructor() {
+        private val pending = java.util.concurrent.CopyOnWriteArraySet<Runnable>()
+
+        fun current() = live?.reads === this
+
+        /** The returned action releases a finished observation without cancelling it. */
+        fun onStop(cancel: Runnable): Runnable {
+            pending.add(cancel)
+            if (!current() && pending.remove(cancel)) cancel.run()
+            return Runnable { pending.remove(cancel) }
+        }
+
+        internal fun stop() {
+            pending.forEach { if (pending.remove(it)) runCatching { it.run() } }
+        }
+    }
+
     internal class Grant(
         val source: JourneyAuthority, val owner: String, val session: String, val until: Long,
     ) {
+        @Volatile var reads = WorkflowReads()
+
         fun current(elapsed: Long) = runCatching {
             elapsed in 0 until until && source.expiresAtElapsed() == until &&
                 source.approvedKit() && source.current(owner, session) && live === this
@@ -51,6 +71,20 @@ object JourneyAccess {
     @JvmStatic fun workflows(owner: String, session: String, elapsed: Long) = runCatching {
         active(owner, session, elapsed)?.source?.workflows() == true
     }.getOrDefault(false)
+
+    @JvmStatic fun workflowReads(owner: String, session: String, elapsed: Long): WorkflowReads? =
+        active(owner, session, elapsed)?.reads
+
+    /** Drive and the workspace have different session IDs. The authenticated owner is shared.
+     * The measure wire carries a revision digest, not a run ID, so fence all of this owner's
+     * workflow grants. Stop does not require a live feature flag, network or fresh lease. */
+    @JvmStatic fun stopWorkflow(owner: String) {
+        val previous = synchronized(this) {
+            val grant = live?.takeIf { it.owner == owner } ?: return
+            grant.reads.also { grant.reads = WorkflowReads() }
+        }
+        previous.stop()
+    }
 
     @JvmStatic fun sharing(owner: String, session: String, elapsed: Long, placement: String) = runCatching {
         val grant = active(owner, session, elapsed) ?: return@runCatching false

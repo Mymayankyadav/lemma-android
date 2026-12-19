@@ -6,6 +6,7 @@ import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import io.github.mymayankyadav.lemma.browser.drive.workflow.*
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitCommands
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
@@ -176,6 +177,7 @@ internal class AndroidWorkflowHost(
     fun stop() {
         closed = true
         runner.retire()
+        JourneyAccess.stopWorkflow(binding.owner)
         runtime?.cancel(run)
         releaseControls()
         WorkflowAlarms.release(this)
