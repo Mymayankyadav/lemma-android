@@ -103,7 +103,7 @@ internal object MiniWatchCompanionInstrumentation {
                 checkSecondaryWindow(instrumentation, activity, fixture, gateway, live)
                 val tab = ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
                 val dock = openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "dockCompanion",
-                    "The loopback Watch results did not paint")
+                    "The loopback Watch results did not paint", trace = MiniKitInstrumentation.DockTrace())
                 // The live page can keep the main queue busy beyond the original attachment.
                 // Observe this one Close tap before changing modes, without draining unrelated work.
                 val closeAt = SystemClock.elapsedRealtime()
@@ -340,9 +340,10 @@ internal object MiniWatchCompanionInstrumentation {
     private class WatchPanel(val view: View, val document: Long)
 
     private fun openWatchOnlyPanel(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                   adapter: MiniBrowserKit, controller: Any, tab: String, slot: String, failure: String): WatchPanel {
+                                   adapter: MiniBrowserKit, controller: Any, tab: String, slot: String, failure: String,
+                                   trace: MiniKitInstrumentation.DockTrace? = null): WatchPanel {
         val kit = adapter.view()
-        val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit, watchAsk = true) }
+        val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit, watchAsk = true, trace = trace) }
         var state = ""
         // The title can change while the dock is still resizing.
         // Use the existing paint/visibility wait for the real Ask button on this same tab.
@@ -351,7 +352,10 @@ internal object MiniWatchCompanionInstrumentation {
             val selected = current != null && B39.call(current, "getId") == tab
             val page = PersonalBrowserSession.registry(activity).knownPage(tab)
             val painted = page?.title == "Watch fixture passed" && !page.loading
-            val ready = selected && painted && visible(activity, controller) && adapter.watchPageVisible()
+            trace?.begin(selected, painted)
+            val ready = selected && painted &&
+                visible(activity, controller).also { trace?.mark(MiniKitInstrumentation.Gate.VISIBLE, it) } &&
+                adapter.watchPageVisible().also { trace?.mark(MiniKitInstrumentation.Gate.WATCH_VISIBLE, it) }
             val sample = card.sample(field(kit, "askButton") as View, ready, forTap = true, preDraw = preDraw)
             state = "selected=$selected painted=$painted ${card.detail}"
             return sample
@@ -366,8 +370,12 @@ internal object MiniWatchCompanionInstrumentation {
         var observer: ViewTreeObserver? = null
         fun detach() {
             val tree = observer ?: return
-            (if (tree.isAlive) tree else kit.viewTreeObserver).removeOnPreDrawListener(draw)
-            observer = null
+            try {
+                (if (tree.isAlive) tree else kit.viewTreeObserver).removeOnPreDrawListener(draw)
+                observer = null
+            } finally {
+                if (trace != null) card.releaseTrace()
+            }
         }
         val deadline = SystemClock.elapsedRealtime() + 10_000
         val target = try {
@@ -375,12 +383,22 @@ internal object MiniWatchCompanionInstrumentation {
                 ui(instrumentation) {
                     detach()
                     drawFailure?.let { throw it }
-                    "$state ${card.history()}"
+                    "$state ${card.history()}".also {
+                        if (trace != null) runCatching { Log.w(BrowserIdle.TAG, trace.summary()) }
+                    }
                 }
             }) {
                 drawFailure?.let { throw it }
                 if (observer == null && kit.isAttachedToWindow) {
-                    observer = kit.viewTreeObserver.also { it.addOnPreDrawListener(draw) }
+                    observer = kit.viewTreeObserver.also {
+                        try {
+                            it.addOnPreDrawListener(draw)
+                        } catch (failure: Throwable) {
+                            // Registration may have invoked the listener before returning.
+                            if (trace != null) card.releaseTrace()
+                            throw failure
+                        }
+                    }
                 }
                 sample(preDraw = false)?.also { detach() }
             }

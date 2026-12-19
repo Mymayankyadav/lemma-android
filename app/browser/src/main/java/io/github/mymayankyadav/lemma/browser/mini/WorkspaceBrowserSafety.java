@@ -105,6 +105,57 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
     private WebMessagePort channel;
     private String address;
     private long epoch;
+
+    // X3 test observation only. A recorder belongs to one safety instance and one acquired target.
+    // Arming, the existing transitions and removal all run on the WebView's UI thread.
+    static final class EpochTrace {
+        static final int VU = 1, VP = 2, CT = 3, CP = 4, CN = 5, CU = 6, CD = 7,
+                PC = 8, PT = 9, RJ = 10, CL = 11, CO = 12;
+        char state = 'U'; // Unbound, Armed, Valid first transition, Gap, or X (slot occupied)
+        private long expected;
+        int first, laterConnects, laterDisconnects;
+        boolean overflow;
+
+        private void advance(long before, int reason) {
+            if (state == 'G') return;
+            if (before != expected || before == Long.MAX_VALUE) {
+                state = 'G';
+                return;
+            }
+            expected = before + 1;
+            if (state == 'A') {
+                first = reason;
+                state = 'V';
+            } else if (reason == CO) {
+                if (laterConnects < 9999) laterConnects++;
+                else overflow = true;
+            } else {
+                if (laterDisconnects < 9999) laterDisconnects++;
+                else overflow = true;
+            }
+        }
+    }
+
+    private EpochTrace epochTrace;
+
+    void armEpochTrace(EpochTrace trace, long anchor) {
+        if (trace.state != 'U') return;
+        if (epochTrace != null) {
+            trace.state = 'X';
+            return;
+        }
+        trace.expected = anchor;
+        trace.state = 'A';
+        epochTrace = trace;
+    }
+
+    void removeEpochTrace(EpochTrace trace) {
+        if (epochTrace == trace) {
+            epochTrace = null;
+            trace.expected = 0;
+        }
+    }
+
     private long lastReply;
     private boolean active;
     private boolean connecting;
@@ -140,7 +191,10 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
     long documentEpoch() { return epoch; }
 
     void verifyDocument() {
-        if (address != null && (!address.equals(webView.getUrl()) || webView.getProgress() != 100)) disconnect();
+        if (address != null) {
+            if (!address.equals(webView.getUrl())) disconnect(EpochTrace.VU);
+            else if (webView.getProgress() != 100) disconnect(EpochTrace.VP);
+        }
     }
 
     boolean ready() {
@@ -157,16 +211,20 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
     private void check() {
         if (!active) return;
         String current = webView.getUrl();
-        if (!trusted.test(current) || webView.getProgress() != 100) {
-            if (address != null) disconnect();
+        boolean allowed = trusted.test(current);
+        if (!allowed || webView.getProgress() != 100) {
+            if (address != null) disconnect(allowed ? EpochTrace.CP : EpochTrace.CT);
         } else {
             long now = SystemClock.elapsedRealtime();
-            if (!current.equals(address) || now - lastReply > RESPONSE_TIMEOUT_MS) disconnect();
+            String previous = address;
+            if (!current.equals(previous)) {
+                disconnect(epochTrace != null && previous == null ? EpochTrace.CN : EpochTrace.CU);
+            } else if (now - lastReply > RESPONSE_TIMEOUT_MS) disconnect(EpochTrace.CD);
             if (channel != null) {
                 try {
                     channel.postMessage(new WebMessage("check"));
                 } catch (IllegalStateException channelClosed) {
-                    disconnect();
+                    disconnect(EpochTrace.PC);
                 }
             } else if (!connecting) {
                 connect(current, now);
@@ -178,6 +236,7 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
     private void connect(String current, long now) {
         String token = UUID.randomUUID().toString();
         long session = ++epoch;
+        if (epochTrace != null) epochTrace.advance(session - 1, EpochTrace.CO);
         address = current;
         lastReply = now;
         connecting = true;
@@ -199,7 +258,7 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
                 webView.postWebMessage(new WebMessage(token, new WebMessagePort[]{ports[1]}), ORIGIN);
             } catch (IllegalStateException unavailable) {
                 ports[1].close();
-                disconnect();
+                disconnect(EpochTrace.PT);
             }
         });
     }
@@ -221,7 +280,7 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
             lastReply = SystemClock.elapsedRealtime();
             setStatus(new Status(obscured, capture));
         } catch (JSONException invalid) {
-            disconnect();
+            disconnect(EpochTrace.RJ);
         }
     }
 
@@ -235,8 +294,9 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
         listener.accept(status);
     }
 
-    private void disconnect() {
-        epoch++;
+    private void disconnect(int reason) {
+        long before = epoch++;
+        if (epochTrace != null) epochTrace.advance(before, reason);
         address = null;
         connecting = false;
         if (channel != null) {
@@ -255,6 +315,6 @@ final class WorkspaceBrowserSafety implements AutoCloseable {
     public void close() {
         active = false;
         webView.removeCallbacks(periodic);
-        disconnect();
+        disconnect(EpochTrace.CL);
     }
 }
