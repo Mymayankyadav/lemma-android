@@ -330,6 +330,7 @@ internal class DriveTaskController private constructor(
     private fun workflowControls(view: DriveTaskSnapshot, area: LinearLayout) {
         val bound = session?.takeIf { it.current() }
         if (bound != null) {
+            schedule?.takeIf { it.optedIn() }?.let { showAlerts(it, area) }
             val controls = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
             area.addView(controls)
             fun render() {
@@ -459,13 +460,17 @@ internal class DriveTaskController private constructor(
                 }.joinToString("\n")
             })
         }
-        if (status.notifications) area.addView(CheckBox(activity).apply {
+        if (status.notifications || source.optedIn()) showAlerts(source, area)
+    }
+
+    private fun showAlerts(source: NativeSchedule, area: LinearLayout) {
+        area.addView(CheckBox(activity).apply {
             isSaveEnabled = false
             filterTouchesWhenObscured = true
             text = "Allow workflow alerts for this Drive session when Android permits. Quiet hours still apply."
             isChecked = source.optedIn()
             setOnClickListener {
-                if (schedule === source && source.enabled()) source.optIn(isChecked)
+                if (!isChecked || schedule === source && source.enabled()) source.optIn(isChecked)
                 isChecked = source.optedIn()
                 WorkflowAlarms.refresh()
             }

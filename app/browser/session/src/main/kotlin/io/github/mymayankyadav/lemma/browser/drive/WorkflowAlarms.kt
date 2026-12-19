@@ -203,11 +203,12 @@ private class PhoneAlarms(
         val activity = app.getSystemService(ActivityManager::class.java)
         val current = source?.takeIf { currentOwner() && it.owner == owner }
         val enabled = current?.enabled() == true
-        val notifications = enabled && current?.alertsAllowed() == true && manager?.areNotificationsEnabled() == true &&
+        val online = enabled && current?.online() == true
+        val notifications = online && current?.alertsAllowed() == true && manager?.areNotificationsEnabled() == true &&
             manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
         val now = WakeClock(System.currentTimeMillis(), SystemClock.elapsedRealtime(),
             Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT).toLong())
-        return DeviceState(now, enabled, current != null, current?.online() == true,
+        return DeviceState(now, enabled, current != null, online,
             power?.isInteractive == true && lock?.isDeviceLocked == false && !lock.isKeyguardLocked,
             power?.isDeviceIdleMode != false, Build.VERSION.SDK_INT >= 28 && activity?.isBackgroundRestricted != false,
             notifications, current?.quietUntil(), foreground)
