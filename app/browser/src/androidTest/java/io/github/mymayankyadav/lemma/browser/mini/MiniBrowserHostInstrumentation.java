@@ -7,6 +7,7 @@ import android.content.res.Resources;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -20,6 +21,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 import io.github.mymayankyadav.lemma.browser.BrowserActivity;
 import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation;
@@ -132,7 +134,7 @@ public final class MiniBrowserHostInstrumentation {
             assertRealWebViewDocking(instrumentation, fixture, state, tabId);
             require(tabId.equals(state.get().optString("tabId")), "The workspace layout changed the active Personal tab");
         } finally {
-            instrumentation.runOnMainSync(fixture::finish);
+            instrumentation.runOnMainSync(fixture::finishWithTrace);
             instrumentation.waitForIdleSync();
         }
     }
@@ -148,8 +150,7 @@ public final class MiniBrowserHostInstrumentation {
         require(!state.get().has("selection"), "The browser state event delivered selected text");
         var destination = new AtomicReference<String>();
         instrumentation.runOnMainSync(() -> fixture.layer.setContextReadyListener(destination::set));
-        openOwnerOptions(instrumentation, fixture);
-        Rect send = awaitMenuItem(instrumentation, "Send to tutor");
+        Rect send = sendRow(instrumentation, fixture, "Send to tutor", new SendTrace("floatTutor"));
         require(destination.get() == null && "consent_required".equals(context(instrumentation, fixture).optString("error")),
                 "Opening the Options menu granted consent without the Send tap");
         tap(instrumentation, send.centerX(), send.centerY());
@@ -166,14 +167,14 @@ public final class MiniBrowserHostInstrumentation {
                 "The explicit Send tap authorized more than one context call");
 
         selectGeckoText(instrumentation, gecko);
-        sendContext(instrumentation, fixture, destination, "Send to notes", "notes");
+        sendContext(instrumentation, fixture, destination, "Send to notes", "notes", null);
         String nextPage = pageUrl + "?after-selection";
         instrumentation.runOnMainSync(() -> gecko.getSession().loadUri(nextPage));
         await(instrumentation, () -> nextPage.equals(state.get().optString("url")) && !state.get().optBoolean("loading"),
                 "The browser did not load the next document in the same tab");
         require("consent_required".equals(context(instrumentation, fixture).optString("error")),
                 "A grant for selected text survived browser navigation");
-        sendContext(instrumentation, fixture, destination, "Send to tutor", "tutor");
+        sendContext(instrumentation, fixture, destination, "Send to tutor", "tutor", null);
         JSONObject navigated = context(instrumentation, fixture);
         require(navigated.optBoolean("ok") && nextPage.equals(navigated.optString("url")) && !navigated.has("selection"),
                 "An earlier Gecko selection followed a new document under a fresh Send tap");
@@ -217,18 +218,37 @@ public final class MiniBrowserHostInstrumentation {
     }
 
     private static void openOwnerOptions(Instrumentation instrumentation, FixtureActivity fixture) {
-        Rect options = ui(instrumentation, () -> screenBounds(((MiniBrowserWorkspace) fixture.web.getParent()).options()));
+        openOwnerOptions(instrumentation, fixture, null);
+    }
+
+    private static void openOwnerOptions(Instrumentation instrumentation, FixtureActivity fixture, SendTrace trace) {
+        Rect options = ui(instrumentation, () -> {
+            var anchor = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
+            Rect bounds = screenBounds(anchor);
+            if (trace != null) {
+                fixture.pendingSend = trace;
+                trace.arm(fixture, anchor, bounds);
+            }
+            return bounds;
+        });
         require(!options.isEmpty(), "The mini browser owner menu was not placed");
         tap(instrumentation, options.centerX(), options.centerY());
     }
 
     private static void sendContext(Instrumentation instrumentation, FixtureActivity fixture,
-                                    AtomicReference<String> destination, String label, String expected) {
+                                    AtomicReference<String> destination, String label, String expected, SendTrace trace) {
         destination.set(null);
-        openOwnerOptions(instrumentation, fixture);
-        Rect send = awaitMenuItem(instrumentation, label);
+        Rect send = sendRow(instrumentation, fixture, label, trace);
         tap(instrumentation, send.centerX(), send.centerY());
         await(instrumentation, () -> expected.equals(destination.get()), "The native " + label + " did not authorize context");
+    }
+
+    private static Rect sendRow(Instrumentation instrumentation, FixtureActivity fixture, String label, SendTrace trace) {
+        openOwnerOptions(instrumentation, fixture, trace);
+        if (trace != null) trace.tapping = false;
+        Rect row = awaitMenuItem(instrumentation, label, null, trace);
+        if (trace != null) fixture.pendingSend = null;
+        return row;
     }
 
     private static JSONObject context(Instrumentation instrumentation, FixtureActivity fixture) {
@@ -336,7 +356,8 @@ public final class MiniBrowserHostInstrumentation {
         var destination = new AtomicReference<String>();
         instrumentation.runOnMainSync(() -> fixture.layer.setContextReadyListener(destination::set));
         for (String target : new String[]{"tutor", "notes"}) {
-            sendContext(instrumentation, fixture, destination, "Send to " + target, target);
+            sendContext(instrumentation, fixture, destination, "Send to " + target, target,
+                    "notes".equals(target) ? new SendTrace("dockNotes") : null);
             JSONObject shared = context(instrumentation, fixture);
             require(shared.optBoolean("ok") && pageUrl.equals(shared.optString("url")), "Docked Send to " + target + " lost the active page");
             require(ui(instrumentation, () -> layout.equals(fixture.layer.workspaceLayout()) && allocation.equals(screenBounds(fixture.web))),
@@ -465,6 +486,10 @@ public final class MiniBrowserHostInstrumentation {
     }
 
     private static Rect awaitMenuItem(Instrumentation instrumentation, String label, String companion) {
+        return awaitMenuItem(instrumentation, label, companion, null);
+    }
+
+    private static Rect awaitMenuItem(Instrumentation instrumentation, String label, String companion, SendTrace trace) {
         var automation = instrumentation.getUiAutomation();
         long deadline = SystemClock.uptimeMillis() + 5_000;
         // A popup can publish accessibility nodes before its rows finish moving. Require
@@ -473,30 +498,174 @@ public final class MiniBrowserHostInstrumentation {
         int window = -1;
         String missing = label;
         while (SystemClock.uptimeMillis() < deadline) {
+            if (trace != null) trace.poll();
             var root = automation.getRootInActiveWindow();
             if (root != null && root.refresh()) {
-                boolean paired = companion == null || menuBounds(root, companion) != null;
+                boolean paired = companion == null || menuBounds(root, companion, null) != null;
                 missing = paired ? label : companion;
-                Rect bounds = paired ? menuBounds(root, label) : null;
-                if (bounds != null && window == root.getWindowId() && bounds.equals(previous)) return bounds;
+                Rect bounds = paired ? menuBounds(root, label, trace) : null;
+                if (bounds != null) {
+                    boolean sameWindow = window == root.getWindowId();
+                    if (sameWindow && bounds.equals(previous)) {
+                        if (trace != null) trace.outcome = "";
+                        return bounds;
+                    }
+                    if (trace != null) trace.valid(previous == null, sameWindow);
+                }
                 previous = bounds;
                 window = root.getWindowId();
-            } else previous = null;
+            } else {
+                if (trace != null) trace.reason = root == null ? "NO_ROOT" : "ROOT_STALE";
+                previous = null;
+            }
             SystemClock.sleep(50);
         }
+        if (trace != null) trace.timeout();
         throw new AssertionError("Could not find the native owner menu item " + missing);
     }
 
-    private static Rect menuBounds(AccessibilityNodeInfo root, String label) {
+    private static Rect menuBounds(AccessibilityNodeInfo root, String label, SendTrace trace) {
         for (var node : root.findAccessibilityNodeInfosByText(label)) {
-            if (node.refresh() && node.isVisibleToUser() && node.isEnabled()
-                    && label.contentEquals(node.getText() == null ? "" : node.getText())) {
+            // Keep the original short circuit, including the second read for non-null text.
+            if (!node.refresh()) {
+                if (trace != null) trace.reject(0);
+            } else if (!node.isVisibleToUser()) {
+                if (trace != null) trace.reject(1);
+            } else if (!node.isEnabled()) {
+                if (trace != null) trace.reject(2);
+            } else if (!label.contentEquals(node.getText() == null ? "" : node.getText())) {
+                if (trace != null) trace.reject(3);
+            } else {
                 var bounds = new Rect();
                 node.getBoundsInScreen(bounds);
                 if (!bounds.isEmpty()) return bounds;
+                if (trace != null) trace.reject(4);
             }
         }
         return null;
+    }
+
+    // A41: observe only the first floating Tutor and the later docked Notes attempt.
+    // The instrumentation thread counts existing lookup results. Only the fixture UI
+    // thread samples host state. A volatile outcome carries the timeout through unwind.
+    private static final class SendTrace {
+        private final String phase;
+        private int polls;
+        private String reason = "NO_POLL";
+        private final int[] rejects = new int[5]; // refresh, hidden, disabled, text, empty
+        private int lastReject = -1;
+        private int starts, windows, moves;
+        private volatile String outcome;
+        private volatile boolean tapping;
+
+        SendTrace(String phase) { this.phase = phase; }
+
+        void poll() {
+            if (polls < 999) polls++;
+            reason = "EMPTY";
+            lastReject = -1;
+        }
+
+        void reject(int index) {
+            if (rejects[index] < 999) rejects[index]++;
+            lastReject = index;
+            reason = "REJECTED";
+        }
+
+        void valid(boolean start, boolean sameWindow) {
+            lastReject = -1;
+            if (start) {
+                reason = "START";
+                if (starts < 999) starts++;
+            } else if (!sameWindow) {
+                reason = "WINDOW";
+                if (windows < 999) windows++;
+            } else {
+                reason = "MOVED";
+                if (moves < 999) moves++;
+            }
+        }
+
+        void timeout() {
+            outcome = phase + " polls=" + polls + " final=" + reason + " last="
+                    + (lastReject < 0 ? "NONE" : "RHDTE".substring(lastReject, lastReject + 1))
+                    + " RHDTE=" + java.util.Arrays.toString(rejects)
+                    + " start/window/move=" + starts + "/" + windows + "/" + moves;
+        }
+
+        private String anchor = "?", initial = "?", popup = "?", items = "?";
+        private char down = '-', up = '-';
+        private boolean lost, regained, cleared, replaced;
+        private PopupMenu seen;
+
+        private static char flag(boolean value) { return value ? '1' : '0'; }
+
+        void arm(FixtureActivity fixture, View view, Rect bounds) {
+            tapping = true;
+            try {
+                anchor = "" + flag(fixture.hasWindowFocus()) + flag(view.isAttachedToWindow())
+                        + flag(view.isShown()) + flag(view.isEnabled()) + flag(view.isClickable())
+                        + flag(!bounds.isEmpty());
+            } catch (RuntimeException ignored) { /* Keep unknown. */ }
+            sample(fixture);
+            initial = popup;
+        }
+
+        void dispatch(FixtureActivity fixture, MotionEvent event, boolean handled) {
+            try {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) down = flag(handled);
+                else if (action == MotionEvent.ACTION_UP) up = flag(handled);
+                else return;
+                sample(fixture);
+            } catch (RuntimeException ignored) { /* Never affect dispatch. */ }
+        }
+
+        void focus(FixtureActivity fixture, boolean focused) {
+            if (!focused) lost = true;
+            else if (lost) regained = true;
+            sample(fixture);
+        }
+
+        // Last observed menu items (Tutor, Notes). Uppercase means visible,
+        // E/e enabled and D/d disabled. '-' means missing, '?' unknown.
+        // The model can outlive a popup. These flags do not imply rendered rows.
+        private static char item(PopupMenu menu, int id) {
+            var row = menu.getMenu().findItem(id);
+            if (row == null) return '-';
+            boolean visible = row.isVisible();
+            return row.isEnabled() ? (visible ? 'E' : 'e') : (visible ? 'D' : 'd');
+        }
+
+        private void sample(FixtureActivity fixture) {
+            try {
+                var field = MiniBrowserLayer.class.getDeclaredField("options");
+                field.setAccessible(true);
+                var current = (PopupMenu) field.get(fixture.layer);
+                popup = current == null ? "0" : "1";
+                if (current == null) {
+                    if (seen != null) cleared = true;
+                    return;
+                }
+                if (seen != null && seen != current) replaced = true;
+                seen = current;
+                items = "" + item(current, R.string.mini_host_send_tutor) + item(current, R.string.mini_host_send_notes);
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                popup = "?";
+                items = "?";
+            }
+        }
+
+        void report(FixtureActivity fixture) {
+            String result = outcome;
+            if (result == null || result.isEmpty()) return;
+            try {
+                sample(fixture);
+                Log.w("A41Send", result + " anchor=" + anchor + " down/up=" + down + up
+                        + " focus=" + flag(lost) + flag(regained) + " popup=" + initial + popup
+                        + flag(seen != null) + flag(cleared) + flag(replaced) + " items=" + items);
+            } catch (RuntimeException ignored) { /* Keep the original failure and cleanup. */ }
+        }
     }
 
     private static void tap(Instrumentation instrumentation, float x, float y) {
@@ -569,6 +738,22 @@ public final class MiniBrowserHostInstrumentation {
         MiniBrowserLayer layer;
         Intent browserLaunch;
         boolean resumed;
+        private volatile SendTrace pendingSend;
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            boolean handled = super.dispatchTouchEvent(event);
+            SendTrace trace = pendingSend;
+            if (trace != null && trace.tapping) trace.dispatch(this, event, handled);
+            return handled;
+        }
+
+        private void finishWithTrace() {
+            SendTrace trace = pendingSend;
+            if (trace != null) trace.report(this);
+            pendingSend = null;
+            finish();
+        }
 
         @Override
         @SuppressWarnings("deprecation")
@@ -623,6 +808,8 @@ public final class MiniBrowserHostInstrumentation {
         public void onWindowFocusChanged(boolean focused) {
             super.onWindowFocusChanged(focused);
             if (layer != null) layer.onWindowFocusChanged(focused);
+            SendTrace trace = pendingSend;
+            if (trace != null && trace.outcome == null) trace.focus(this, focused);
         }
 
         @Override
