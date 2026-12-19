@@ -19,8 +19,8 @@ package=io/github/mymayankyadav/lemma/browser
 sed -n '1,/^)/p' "$drive/DriveTaskCompanionHost.kt" > "$out/Snapshot.kt"
 kotlinc -jvm-target 17 -cp "${LEMMA_JSON_JAR:?}" -d "$out/tests.jar" "$out/"*.kt \
   "$drive/"{DriveEvents,DecisionBinding}.kt "$kit/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/TabProfiles.kt" \
-  "$here/../src/main/kotlin/$package/drive/workflow/"*.kt "$here/"A42*.kt \
+  "$here/../src/main/kotlin/$package/drive/workflow/"*.kt "$here/../src/main/kotlin/$package/drive/NativeWorkflowSession.kt" "$here/"A42*.kt \
   "$root/app/browser/src/canary/java/$package/features/DriveInboxRoute.kt" "$here/A38InboxRouteTest.kt"
-for test in workflow.A42VectorTest workflow.A42RunnerTest workflow.A42DriveGateTest A38InboxRouteTest; do
+for test in workflow.A42VectorTest workflow.A42RunnerTest workflow.A42DriveGateTest workflow.A42NativeSessionTest A38InboxRouteTest; do
   kotlin -cp "$out/tests.jar:$LEMMA_JSON_JAR" "io.github.mymayankyadav.lemma.browser.drive.$test"
 done

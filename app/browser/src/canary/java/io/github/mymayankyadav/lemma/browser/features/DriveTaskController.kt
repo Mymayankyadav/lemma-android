@@ -13,6 +13,10 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.drive.*
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowChoice
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDeviceSession
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDiscovery
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowSeat
 import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
@@ -65,6 +69,8 @@ internal class DriveTaskController private constructor(
             }
         }, { host.refresh() })
     private var panel: LinearLayout? = null
+    private var session: NativeWorkflowSession? = null
+    private var refreshControls: AutoCloseable? = null
     private var visibilityKey: List<DriveLiveTab> = emptyList()
     private var thread: NativeDriveThread? = null
     private var displayed: DriveTaskRef? = null
@@ -251,10 +257,145 @@ internal class DriveTaskController private constructor(
         val binding = companion() ?: return
         val area = surface(view) ?: return
         area.addView(button("Access and invitations", ::settings))
+        workflowControls(view, area)
         val group = NativeDriveThread(activity, binding, ::available)
         thread = group
         area.addView(group, LinearLayout.LayoutParams(-1, 0, 1f))
         group.render(view)
+    }
+
+    private fun selected(view: DriveTaskSnapshot): WorkflowSeat? {
+        if (!available() || !activity.hasWindowFocus()) return null
+        val active = seat() ?: return null
+        val task = active.driveTask ?: return null
+        if (active.ownerOpening || !task.current() || task.task != view.task.value ||
+            view.sessionRef != task.session.toString() || view.generation != task.generation.toLong()) return null
+        val tab = view.liveTabs.singleOrNull { it.ref == active.activeTab() } ?: return null
+        if (tab.profile.wire != "personal" ||
+            !active.currentTaskTab(task.session, tab.ref, tab.profile.wire, tab.version, tab.site)) return null
+        val phone = channel.connection.phone()
+        return runCatching {
+            WorkflowSeat(phone.owner().toString(), phone.device().toString(), task.task, task.session.toString(),
+                task.generation.toLong(), tab.ref, tab.profile.wire, tab.version.toLong())
+        }.getOrNull()
+    }
+
+    private fun workflowStatus(message: String) {
+        if (available()) Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun workflowControls(view: DriveTaskSnapshot, area: LinearLayout) {
+        val bound = session?.takeIf { it.current() }
+        if (bound != null) {
+            val controls = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            area.addView(controls)
+            fun render() {
+                if (panel !== area || session !== bound) return
+                controls.removeAllViews()
+                val state = bound.device.projection() ?: return
+                controls.addView(TextView(activity).apply {
+                    text = "Run " + bound.device.run.take(8) + " · " + state.node + " · " + state.state.replace('_', ' ')
+                })
+                controls.addView(button(if (state.ownerPaused) "Resume run" else "Pause run") {
+                    if (bound.device.projection() === state) bound.pause(!state.ownerPaused)
+                })
+                controls.addView(button("Stop run") {
+                    if (session === bound) {
+                        session = null
+                        activity.releaseWorkflow(bound.device.run, true)
+                        workflowStatus("Stopped locally. Check the run for remote confirmation.")
+                        dismiss()
+                    }
+                })
+            }
+            refreshControls = bound.invalidated(::render)
+            render()
+            return
+        }
+        val target = selected(view) ?: return
+        fun valid(participant: String?) = onOwnerThread {
+            val fresh = snapshot() ?: return@onOwnerThread false
+            selected(fresh) == target && (participant == null || fresh.participants.singleOrNull {
+                it.ref.value == participant && it.role == ParticipantRole.MAIN && it.live(Instant.now())
+            } != null)
+        }
+        val discovery = WorkflowDiscovery(target, channel.workflowPort(target), ::valid)
+        worker.execute {
+            val runs = runCatching { discovery.list() }.getOrDefault(emptyList())
+            main.execute {
+                if (runs.isEmpty() || panel !== area || !valid(null)) return@execute
+                val show = button("Workflow runs (" + runs.size + ")") {
+                    val fresh = snapshot() ?: return@button unavailable()
+                    if (!valid(null)) return@button unavailable()
+                    val actions = surface(fresh) ?: return@button
+                    val items = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                    actions.addView(ScrollView(activity).apply { addView(items) })
+                    for (run in runs) {
+                        val title = run.plan + " r" + run.revision + " · " + run.run.take(8) + " · " + run.state.replace('_', ' ')
+                        val action = when {
+                            run.canResume -> "Resume"
+                            run.state == "paused" || run.state == "needs_reconciliation" -> "Review in Workflows"
+                            else -> "Run here"
+                        }
+                        items.addView(button(action + " · " + title) {
+                            if (run.state == "needs_reconciliation" || run.state == "paused" && !run.canResume) {
+                                workflowStatus("Open Workflows to review the original checkpoint.")
+                            } else selectRun(actions, target, discovery, run)
+                        })
+                    }
+                }
+                area.addView(show, 2)
+            }
+        }
+    }
+
+    private fun selectRun(area: LinearLayout, target: WorkflowSeat, discovery: WorkflowDiscovery, run: WorkflowChoice) {
+        if (panel !== area || session?.current() == true) return
+        val busy = TextView(activity).apply { text = "Checking current run and permissions…" }
+        area.removeViews(1, area.childCount - 1)
+        area.addView(busy)
+        worker.execute {
+            if (!onOwnerThread { panel === area }) return@execute
+            if (run.canResume) {
+                val resumed = runCatching { discovery.resume(run) }.getOrDefault(false)
+                main.execute {
+                    if (panel === area) {
+                        workflowStatus(if (resumed) "Resumed. Select the run again to attach." else "Resume unavailable.")
+                        openThread()
+                    }
+                }
+            } else {
+                val device = runCatching {
+                    discovery.select(run) { androidWorkflowJournal(activity, target.owner, target.device, run.run).read() }
+                }.getOrNull()
+                main.execute {
+                    if (panel !== area || device == null || !device.current()) {
+                        device?.retire()
+                        if (panel === area) busy.text = "Unavailable. Check inputs, permissions and the selected tab."
+                    } else mountRun(device)
+                }
+            }
+        }
+    }
+
+    private fun mountRun(device: WorkflowDeviceSession) {
+        dismiss()
+        lateinit var runtime: NativeWorkflowSession
+        runtime = NativeWorkflowSession(device, worker, main, { delay, task -> handler.postDelayed(task, delay) },
+            SystemClock::elapsedRealtime, ::workflowStatus, {
+                if (session === runtime) {
+                    session = null
+                    activity.releaseWorkflow(device.run, false)
+                }
+            })
+        val runner = activity.bindWorkflow(device.run, device.binding, device.program, device, runtime)
+        if (runner == null) {
+            runtime.cancel(device.run)
+            workflowStatus("A live Drive window and a current tab are required.")
+            return
+        }
+        session = runtime
+        runtime.attach(runner)
     }
 
     private fun settings() {
@@ -331,6 +472,8 @@ internal class DriveTaskController private constructor(
 
     fun dismiss(): Boolean {
         val area = panel ?: return false
+        refreshControls?.close()
+        refreshControls = null
         approval.cancel()
         thread?.clear()
         thread = null
@@ -342,6 +485,8 @@ internal class DriveTaskController private constructor(
     }
 
     override fun close() {
+        session?.let { it.cancel(it.device.run) }
+        session = null
         closed = true
         pause()
         dismiss()

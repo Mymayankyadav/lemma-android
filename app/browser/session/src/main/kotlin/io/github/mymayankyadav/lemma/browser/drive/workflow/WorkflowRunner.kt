@@ -39,6 +39,10 @@ internal data class WorkflowStatus(
     val stopPending: Boolean, val deliveries: Set<String>,
 )
 
+internal data class ActiveWait(
+    val stamp: RunStamp, val alias: String?, val signal: String, val deadlineMillis: Long, val readBudget: Int,
+)
+
 internal class WorkflowRunner(
     private val program: WorkflowProgram,
     private val binding: WorkflowBinding,
@@ -68,6 +72,18 @@ internal class WorkflowRunner(
         return WorkflowStatus(cp.stamp, if (row.optBoolean("suspended") && cp.status !in terminal) "paused" else cp.status,
             cp.reason, row.has("outbox"), row.optBoolean("stop_pending"),
             pending.keys().asSequence().map { pending.text(it) }.toSet())
+    }
+
+    /** Return only the active wait, never argument values, input handles or planned later steps. */
+    @Synchronized fun activeWait(): ActiveWait? {
+        val row = read() ?: return null
+        val cp = cursor(row)
+        if (row.has("outbox") || row.optBoolean("suspended") || cp.status != "waiting" || !live(cp)) return null
+        val wait = cp.wire.getJSONObject("wait")
+        val deadline = minOf(cp.deadline, wait.number("until_ms"), binding.expiresAt,
+            cp.frames.minOfOrNull { it.number("deadline_ms") } ?: cp.deadline)
+        val remaining = program.budgets.number("reads") - cp.wire.getJSONObject("spent").number("reads")
+        return ActiveWait(cp.stamp, wait.value("alias") as? String, wait.text("signal"), deadline, remaining.toInt())
     }
 
     private fun live(
@@ -103,6 +119,7 @@ internal class WorkflowRunner(
         if (claimed.pending.isNotEmpty()) return false
         cp.wire.put("deadline_ms", minOf(cp.deadline, claimed.deadline, binding.expiresAt))
         val row = JSONObject().put("binding", binding.pin()).put("program", program.digest)
+            .put("native_input_ref", binding.inputRef)
             .put("cursor", cp.wire).put("deliveries", JSONObject()).put("issued", JSONObject())
             .put("reviews", JSONObject())
         return !stopped && !retired && journal.replace(0, row)
