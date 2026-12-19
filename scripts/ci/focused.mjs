@@ -200,6 +200,38 @@ async function checkStates(sha) {
   return out;
 }
 
+// A stale stack can fail before the first reservation. Keep this diagnostic out of
+// the device and stack proof contexts. A reporting error must never change dispatch.
+async function reportPlan({ pr, number, controller, request, statuses, defaultBranch }, mismatch) {
+  const native = repo => repo?.id === 1479538925 && repo.full_name === REPO;
+  const context = 'stack-plan/' + number;
+  const previous = statuses.find(s => s.context === context && s.creator?.login === 'github-actions[bot]');
+  if (!mismatch && previous?.state !== 'error') return;
+  if (REPO !== 'Mymayankyadav/lemma-android' || defaultBranch !== 'main' ||
+      !/^[1-9]\d{0,16}$/.test(String(controller)) || !Number.isSafeInteger(Number(controller)) ||
+      !selection(pr, parseFocused(pr.body)?.tests) || pr.number !== number ||
+      !native(pr.head.repo) || !native(pr.base.repo) || !isStackedBase(pr.head.ref) ||
+      (pr.head.ref === A41_BRANCH && number !== 92)) return;
+  if (mismatch) {
+    if (previous?.state === 'error' || statuses.some(s => s.context === FOCUSED || s.context === E2E ||
+        s.context === PREVIEW || s.context?.startsWith(FOCUSED + '/') ||
+        s.context?.startsWith('stacked-focused/'))) return;
+  }
+
+  const latest = await request('GET', repoPath('/pulls/' + number));
+  if (latest.number !== number || latest.state !== 'open' || latest.draft ||
+      latest.labels.some(l => l.name === 'hold') || latest.body !== pr.body ||
+      !['head', 'base'].every(side => native(latest[side].repo) &&
+        latest[side].ref === pr[side].ref && latest[side].sha === pr[side].sha)) return;
+  await request('POST', repoPath('/statuses/' + pr.head.sha), {
+    context, state: mismatch ? 'error' : 'success',
+    description: mismatch
+      ? `Stack changed between #${mismatch.child} and #${mismatch.parent}. This planner started no device tests.`
+      : 'Stack planning recovered. Device results are reported separately.',
+    target_url: `https://github.com/${REPO}/actions/runs/${controller}`,
+  });
+}
+
 export async function handle(number, io = {}) {
   // Dependency injection lets local tests exercise the entire coordinator without credentials.
   const request = io.request ?? api, list = io.list ?? paginate;
@@ -216,6 +248,8 @@ export async function handle(number, io = {}) {
   };
   const trial=experiment(pr.head.ref);
   const stacked = isStackedBase(pr.base.ref);
+  const report = mismatch => reportPlan({ pr, number, controller, request, statuses, defaultBranch }, mismatch)
+    .catch(() => console.warn('Could not publish the stack planning diagnostic'));
   if(trial && (!stacked || defaultBranch!=='main' || REPO!=='Mymayankyadav/lemma-android')) {
     return {action:'none',reasons:['ineligible experiment base']};
   }
@@ -240,7 +274,12 @@ export async function handle(number, io = {}) {
     for (const n of [...ctx.stack.levels].reverse()) {
       const parent = live.find(p => p.number === n);
       if (parent?.state !== 'open' || parent.head.repo?.full_name !== REPO ||
-          parent.base.repo?.full_name !== REPO || parent.head.sha !== child.base.sha) {
+          parent.base.repo?.full_name !== REPO) throw Error('stack changed during planning');
+      if (parent.head.sha !== child.base.sha) {
+        if (!trial && ctx.checks.gate === 'success' && ctx.checks['pr-gate'] !== 'failure' &&
+            [parent.head.sha, child.base.sha].every(sha => /^[0-9a-f]{40}$/.test(sha))) {
+          await report({ child: child.number, parent: n });
+        }
         throw Error('stack changed during planning');
       }
       child = parent;
@@ -330,6 +369,7 @@ export async function handle(number, io = {}) {
   }
   if (res.action === 'focused' && res.slots) {
     await launch(selected, statuses, defaultBranch, controller, request);
+    if (!trial) await report(null);
   } else if (res.action === 'focused') {
     const again = res.again ? ' again' : '';
     await request('POST', repoPath(`/statuses/${sha}`), { state: 'pending', context: FOCUSED, description: `run ${res.run} of ${REPEATS} queued${again}` });
