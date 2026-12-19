@@ -686,3 +686,103 @@ test('authenticate a stacked fixed component again in a full repair sequence',as
   x.statuses.length=0;
   assert.ok((await x.run()).failures.some(f=>f.rule==='TASK-SCOPE'));
 });
+
+const biometricPath='android/app/src/test/java/io/github/mymayankyadav/lemma/A23EntryResourcesTest.java';
+const main116='70cc08a4942abd5f552d189041a49ece4b61d381';
+function prefixDelivery(count,{full=false,biometric=true}={}) {
+  const x=androidDelivery({a38:108});
+  const {oid,pr,commits,open,responses}=x;
+  const suffix=commits.splice(count), anchor=commits.at(-1);
+  const original={type:'blob',mode:'100644',path:biometricPath,sha:'56e7c14dea2c6ee99e0674aebd0c1f5b50cf4d3d'};
+  const actual={...original,sha:'79e7aa248c29111f0074c09388d0694ad4c7b571'};
+  const before=[
+    {type:'blob',mode:'100644',path:'A35/code.kt',sha:oid(306)},
+    {type:'blob',mode:'100644',path:'scripts/ci/gate.mjs',sha:oid(201)},
+  ];
+  if (biometric) before.push({...original});
+  x.tree(anchor.commit.tree.sha,before);
+  pr.commits=commits.length;
+  const merged=x.sync(), sync=commits.at(-1);
+  const data=h=>responses.get('/git/trees/'+h+'?recursive=1');
+  const base=data(oid(42)).tree, incoming=data(oid(43)).tree;
+  const proof={base_commit:{sha:main116},merge_base_commit:{sha:main116},behind_by:0,ahead_by:2,status:'ahead'};
+  if (biometric) {
+    base.push({...original});
+    incoming.push({...actual});
+    Object.assign(merged[2],actual);
+    responses.set('/compare/'+main116+'...'+pr.base.sha,proof);
+  }
+  if (full) {
+    suffix[0].parents[0].sha=sync.sha;
+    commits.push(...suffix);
+    pr.head.sha=commits.at(-1).sha;
+    pr.commits=commits.length;
+    open[0]=structuredClone(pr);
+  }
+  return {...x,merged,before,base,incoming,proof,sync,data};
+}
+
+test('a verified main sync preserves the next original component in every partial Android draft',async()=>{
+  for(const count of [1,2,3,4]) {
+    for(const biometric of [true,false]) {
+      const x=prefixDelivery(count,{biometric});
+      const result=await x.run();
+      assert.deepEqual(result.failures,[]);
+      assert.equal(result.tasks.length,count);
+      assert.deepEqual(result.syncs,[x.sync.sha]);
+      assert.deepEqual(result.repairs,[]);
+      assert.ok(!x.requests.some(p=>p.includes('/actions/runs/')));
+    }
+    const y=prefixDelivery(count,{full:true});
+    const result=await y.run();
+    assert.deepEqual(result.failures,[]);
+    assert.equal(result.tasks.length,5);
+    assert.deepEqual(result.syncs,[y.sync.sha]);
+    assert.deepEqual(result.repairs,[y.repair.sha]);
+    y.status.state='pending';
+    assert.ok((await y.run()).failures.length,'a sync cannot supply cycle credit');
+  }
+});
+
+test('only #116’s exact assertion transition and approved ancestry can accompany the CI sync',async()=>{
+  for (const mutate of [
+    x=>x.proof.behind_by=1,x=>x.proof.status='diverged',x=>x.proof.ahead_by=0,
+    x=>x.proof.base_commit.sha=x.oid(99),x=>x.proof.merge_base_commit.sha=x.oid(99),
+    x=>x.responses.delete('/compare/'+main116+'...'+x.pr.base.sha),
+    x=>x.before[2].sha=x.oid(20),x=>x.base[1].sha=x.oid(20),
+    x=>x.incoming[1].sha=x.merged[2].sha=x.oid(75),
+    x=>x.merged[2].sha=x.base[1].sha,x=>x.before[2].mode='100755',
+    x=>x.incoming[1].mode=x.merged[2].mode='100755',
+    x=>x.before[2].path=x.base[1].path=x.incoming[1].path=x.merged[2].path='android/app/src/test/java/OtherTest.java',
+    x=>x.incoming.push({...x.incoming[1],path:'app/browser/src/main/AndroidManifest.xml'}),
+    x=>x.merged.push({...x.merged[2],path:'app/browser/kit.sha'}),
+    x=>x.incoming.splice(1), x=>x.merged.splice(2), x=>x.before.splice(2),
+    x=>x.data(x.sync.commit.tree.sha).truncated=true, x=>delete x.data(x.oid(43)).truncated,
+    x=>x.merged[0].sha=x.oid(44), x=>x.before[1].sha=x.oid(82),x=>x.merged[1].mode='100755',
+  ]) {
+    const x=prefixDelivery(1);
+    mutate(x);
+    assert.ok((await x.run()).failures.length,String(mutate));
+  }
+});
+
+test('an intervening main sync cannot replace any task, authorize an early repair or bypass Ready',async()=>{
+  for(const mutate of [
+    x=>x.sync.parents.reverse(), x=>x.sync.parents.pop(),x=>x.sync.parents.push({sha:x.oid(80)}),
+    x=>x.sync.commit.message='missing trailer', x=>x.sync.commit.message+='\nAgent: chat-912454#wnmf',
+    x=>x.open[0].head.sha=x.oid(80),x=>x.open.splice(0),
+    x=>x.files[68][0].filename='outside.txt', x=>x.comments[68].splice(0),
+    x=>x.records[0].head.sha=x.oid(97), x=>x.closed[0].merged_at=null,
+    x=>x.responses.delete('/git/ref/heads/main'),
+    x=>x.responses.set('/commits/'+x.sync.sha,{...x.sync,parents:[x.sync.parents[0],{sha:x.oid(46)}]}),
+    x=>{x.repair.parents[0].sha=x.sync.sha;x.commits.push(x.repair);x.pr.head.sha=x.repair.sha;
+      x.pr.commits++;x.open[0]=structuredClone(x.pr);},
+  ]) {
+    const x=prefixDelivery(1);
+    mutate(x);
+    assert.ok((await x.run()).failures.length,String(mutate));
+  }
+  const x=prefixDelivery(1,{full:true});
+  x.commits[2].parents[0].sha=x.commits[0].sha;
+  assert.ok((await x.run()).failures.length);
+});
