@@ -92,12 +92,16 @@ object DriveProjectionTest {
             .put(element(8, "clickable").put("text_kind", "label"))
             .put(element(9, "textbox").put("text_kind", "label"))
             .put(element(10, "textbox").put("text_kind", "label").put("value", "Do not read"))
+            .put(element(11, "text").put("text_kind", "li"))
+            .put(element(12, "text").put("text_kind", "alert"))
+            .put(element(13, "text").put("text_kind", "dialog"))
         val doc = DriveCommandFixture(map(entries = entries)).execute(Kind.SNAPSHOT,
             JSONObject().put("scope", "viewport").put("from", 0)).payload().getJSONObject("document")
         val text = doc.getJSONArray("text")
         check(List(text.length()) { text.getJSONObject(it).getString("t") } ==
-            listOf("h2", "td", "label", "caption", "p", "label", "label"))
-        check(List(text.length()) { text.getJSONObject(it).getString("s") } == listOf(1, 2, 3, 4, 5, 8, 9).map { "Item $it" })
+            listOf("h2", "td", "label", "caption", "p", "label", "label", "li", "alert", "dialog"))
+        check(List(text.length()) { text.getJSONObject(it).getString("s") } ==
+            listOf(1, 2, 3, 4, 5, 8, 9, 11, 12, 13).map { "Item $it" })
         check(!doc.getJSONArray("targets").getJSONObject(0).has("value"))
         val old = DriveProjection.v1("session", "public", map(entries = entries)).document
         val ordinary = JSONArray(entries.toString())

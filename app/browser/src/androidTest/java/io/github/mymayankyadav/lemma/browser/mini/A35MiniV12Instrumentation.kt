@@ -12,6 +12,7 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import org.json.JSONObject
@@ -89,9 +90,11 @@ object A35MiniV12Instrumentation {
                     assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE)
 
                     val sends = AtomicInteger()
+                    var firstSend: ContextRead? = null
                     ui(instrumentation) {
                         layer.setContextReadyListener { destination ->
                             check(destination == "tutor")
+                            if (sends.get() == 0) firstSend = readContext(layer)
                             sends.incrementAndGet()
                         }
                         val rows = layer.menuRows(tab)
@@ -112,14 +115,10 @@ object A35MiniV12Instrumentation {
                     await(instrumentation, "The owner action did not run after menu close") {
                         true.takeIf { sends.get() == 1 }
                     }
-                    instrumentation.waitForIdleSync()
+                    BrowserIdle.await(instrumentation, "A35MiniV12 after the first owner send")
                     ui(instrumentation) {
-                        check(sends.get() == 1)
-                        var reply: JSONObject? = null
-                        layer.context { reply = it }
-                        check(checkNotNull(reply).optBoolean("ok"))
-                        layer.context { reply = it }
-                        check(checkNotNull(reply).optString("error") == "consent_required")
+                        check(sends.get() == 1) { "The menu-close action ran more than once" }
+                        checkNotNull(firstSend).verify(url)
 
                         // The shipped kit calls closed before running the selected row.
                         val rows = layer.menuRows(tab)
@@ -132,7 +131,7 @@ object A35MiniV12Instrumentation {
                     await(instrumentation, "The close-before-run row lost its captured page") {
                         true.takeIf { sends.get() == 2 }
                     }
-                    instrumentation.waitForIdleSync()
+                    BrowserIdle.await(instrumentation, "A35MiniV12 after the close-before-run rows")
                     check(sends.get() == 2) { "A selected row ran more than once" }
                 } finally {
                     ui(instrumentation) { activity.finish() }
@@ -148,6 +147,30 @@ object A35MiniV12Instrumentation {
         }
     }
 
+    // The host gives the owner a one-use, expiring grant. Read it when the owner is notified.
+    // Gecko can keep the main queue busy beyond the grant's lifetime. Keep the idle barrier
+    // for the duplicate-delivery checks, and report any failure on the instrumentation thread.
+    private data class ContextRead(val sent: JSONObject?, val replay: JSONObject?) {
+        fun verify(url: String) {
+            val result = checkNotNull(sent)
+            check(result.getBoolean("ok")) { "The notified owner could not consume context" }
+            check(result.getString("url") == url && result.getString("title") == "A35 page") {
+                "The owner received a different page"
+            }
+            check(checkNotNull(replay).optString("error") == "consent_required") {
+                "The same owner grant was usable twice"
+            }
+        }
+    }
+
+    private fun readContext(layer: MiniBrowserLayer): ContextRead {
+        var sent: JSONObject? = null
+        var replay: JSONObject? = null
+        layer.context { sent = it }
+        layer.context { replay = it }
+        return ContextRead(sent, replay)
+    }
+
     /** A kit view built in legacy must serve the actual menu for this tab after the live switch. */
     private fun liveSwitch(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
                            layer: MiniBrowserLayer, workspace: MiniBrowserWorkspace, adapter: MiniBrowserKit,
@@ -161,38 +184,56 @@ object A35MiniV12Instrumentation {
         }
 
         assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.VISIBLE)
-        await(instrumentation, "Legacy fixture has no shareable page") {
-            true.takeIf { samePage() && activity.hasWindowFocus() && (field(layer, "safety") as WorkspaceBrowserSafety).ready() }
+        val document = await(instrumentation, "Legacy fixture has no shareable page") {
+            val safety = field(layer, "safety") as WorkspaceBrowserSafety
+            safety.documentEpoch().takeIf { samePage() && activity.hasWindowFocus() && safety.ready() }
         }
         ui(instrumentation) { prefs.edit().putBoolean(MiniLook.KEY, true).apply() }
-        // The preference listener can hide Options before the switched mini has a visible page.
-        assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE) {
-            val menu = field(kit, "menu") as View
-            samePage() && activity.hasWindowFocus() && adapter.watchPageVisible() &&
-                (field(layer, "safety") as WorkspaceBrowserSafety).ready() &&
-                menu.isLaidOut && !menu.isLayoutRequested && menu.getGlobalVisibleRect(Rect())
-        }
-
-        // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.
         val sends = mutableListOf<Pair<String, Boolean>>()
-        val sheet = ui(instrumentation) {
-            check(samePage())
-            layer.setContextReadyListener { destination ->
-                sends.add(destination to (activity.hasWindowFocus() && field(layer, "kitMenuOpen") == false))
-            }
-            val menu = field(kit, "menu") as View
-            check(menu.isShown && menu.isEnabled && menu.performClick())
-            field(checkNotNull(field(kit, "menus")), "sheet") as Dialog
-        }
+        var firstSend: ContextRead? = null
         var state = ""
+        val (card, history) = ui(instrumentation) {
+            MiniKitInstrumentation.CardReadiness(activity, kit) to MiniKitInstrumentation.WorkspaceHistory(activity, document)
+        }
+        fun originalPage() = card.sameDocument(document) && card.workspaceReady() && samePage()
+        val sheet = MiniKitInstrumentation.withMenuMotion(instrumentation, kit) {
+            // Options can hide before this same page and the switched menu are ready.
+            assertMode(instrumentation, layer, workspace, Mode.FLOAT, View.GONE, { state }) {
+                val menu = field(kit, "menu") as View
+                val eligible = originalPage() && activity.hasWindowFocus() && adapter.watchPageVisible() &&
+                    menu.isLaidOut && !menu.isLayoutRequested && menu.getGlobalVisibleRect(Rect())
+                val target = card.sample(menu, eligible, forTap = true)
+                state = "${card.detail} ${history.sample("switch")}"
+                target?.document == document
+            }
+            // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.
+            ui(instrumentation) {
+                check(originalPage() && activity.hasWindowFocus() && adapter.watchPageVisible())
+                layer.setContextReadyListener { destination ->
+                    if (sends.isEmpty()) firstSend = readContext(layer)
+                    sends.add(destination to (activity.hasWindowFocus() && field(layer, "kitMenuOpen") == false))
+                }
+                val menu = field(kit, "menu") as View
+                check(menu.isShown && menu.isEnabled && menu.performClick())
+                val dialog = field(checkNotNull(field(kit, "menus")), "sheet") as Dialog
+                check(dialog.window?.attributes?.windowAnimations == 0) {
+                    "The shipped v12 sheet did not use the Kit's reduced motion setting"
+                }
+                dialog
+            }
+        }
         val scroll = await(instrumentation, "The kit did not open the v12 menu", { state }) {
             val root = sheet.window?.decorView
             val content = root?.let(::findScroll)
+            val original = originalPage()
+            val hostOpen = field(layer, "kitMenuOpen") == true
             state = "showing=${sheet.isShowing} focused=${root?.hasWindowFocus() == true} scroll=${content != null} " +
-                "hostOpen=${field(layer, "kitMenuOpen") == true} ownerFocus=${activity.hasWindowFocus()}"
-            content?.takeIf { sheet.isShowing && root?.hasWindowFocus() == true && it.isShown && it.height > 0 }
+                "hostOpen=$hostOpen ownerFocus=${activity.hasWindowFocus()} originalPage=$original ${history.sample("sheet")}"
+            content?.takeIf { original && hostOpen && activity.resumed && sheet.isShowing &&
+                root?.hasWindowFocus() == true && it.isShown && it.height > 0 }
         }
         ui(instrumentation) {
+            check(originalPage() && activity.resumed && sheet.isShowing && scroll.hasWindowFocus())
             check(field(layer, "kitMenuOpen") == true && sends.isEmpty())
             val content = scroll.getChildAt(0) as ViewGroup
             scroll.scrollTo(0, content.height)
@@ -208,15 +249,10 @@ object A35MiniV12Instrumentation {
         await(instrumentation, "Send to Tutor did not run after the real menu closed") {
             true.takeIf { !sheet.isShowing && activity.hasWindowFocus() && sends.isNotEmpty() }
         }
-        instrumentation.waitForIdleSync()
+        BrowserIdle.await(instrumentation, "A35MiniV12 after Send to Tutor")
         ui(instrumentation) {
             check(samePage() && sends == listOf("tutor" to true))
-            var reply: JSONObject? = null
-            layer.context { reply = it }
-            val sent = checkNotNull(reply)
-            check(sent.getBoolean("ok") && sent.getString("url") == url && sent.getString("title") == "A35 page")
-            layer.context { reply = it }
-            check(checkNotNull(reply).optString("error") == "consent_required")
+            checkNotNull(firstSend).verify(url)
             prefs.edit().putBoolean(MiniLook.KEY, false).apply()
         }
 
@@ -241,8 +277,8 @@ object A35MiniV12Instrumentation {
 
     private fun assertMode(instrumentation: Instrumentation, layer: MiniBrowserLayer,
                            workspace: MiniBrowserWorkspace, mode: Mode, visibility: Int,
-                           ready: () -> Boolean = { true }) {
-        await(instrumentation, "Options did not become visibility $visibility in $mode") {
+                           detail: (() -> String)? = null, ready: () -> Boolean = { true }) {
+        await(instrumentation, "Options did not become visibility $visibility in $mode", detail) {
             val snapshot = field(layer, "snapshot") as? MiniBrowserKit.Snapshot
             true.takeIf { snapshot?.mode() == mode && snapshot.layout()?.browser() != null &&
                 workspace.options().visibility == visibility && !workspace.isLayoutRequested && ready() }
