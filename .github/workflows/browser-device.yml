@@ -154,7 +154,7 @@ jobs:
         run: |
           [[ $SHARD_OFFSET =~ ^([0-9]|1[0-5])$ ]] || { echo "::error::shard_offset must be 0 to 15"; exit 1; }
           if [[ -n $TESTS ]]; then
-            [[ $TESTS =~ ^[A-Za-z0-9_.#,]{1,500}$ ]] || { echo "::error::tests may hold only step names, dots, # and commas"; exit 1; }
+            [[ $TESTS =~ ^[A-Za-z0-9_.#,]{1,2000}$ ]] || { echo "::error::tests may hold only step names, dots, # and commas (at most 2000 characters: a stacked preview joins its stack's lists)"; exit 1; }
             [[ $JOURNEY == none ]] || { echo "::error::tests names BrowserEntry steps; a focus journey has its own runner"; exit 1; }
             [[ $SUITE == true ]] || { echo "::error::tests needs suite on: the named steps are BrowserEntry suite steps"; exit 1; }
           fi

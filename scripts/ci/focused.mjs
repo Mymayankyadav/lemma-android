@@ -13,11 +13,25 @@
 //     its full-e2e smoke are unchanged.
 // One chain per head. Editing the line after the chain started changes nothing on that head.
 // Runs from the default branch only and never checks out or runs PR code.
-import { api, appendSummary, repoPath, REPO } from './lib.mjs';
+// Stacked previews (Mayank, 19 Dec 2026: "a37 failing test could have been [found] while a35 was being fixed ... the test
+// that didn't fail in a37 but fail in a38 are of a38 to fix ... This might be right way to approach failing test like
+// pretest"): a PR whose base is another task's branch, itself in a stack that ends at an open PR into integration/<name>,
+// gets one preview run per head: the union of its own `Focused tests:` steps and those of every PR below it, lowest
+// first, as the commit status `browser-device-check`. A test belongs to the lowest level of the stack where it fails.
+// A preview never counts as a focused run, never starts a whole run, and the merge bot (approve.mjs) still merges only
+// PRs into main or integration/*: a stacked PR lands only after it is retargeted there and passes its own three runs.
+import { api, appendSummary, CONFIG, matchesAny, paginate, repoPath, REPO } from './lib.mjs';
 
 export const FOCUSED = 'browser-device-focused';
 export const E2E = 'browser-device';
 export const REPEATS = 3;
+export const PREVIEW = 'browser-device-check';
+export const STACK_MAX = 12;
+export const UNION_MAX = 2000;
+/** Pure. A PR whose base is a task branch is a stacked PR (one preview run per head, never merged from there). */
+export function isStackedBase(baseRef) {
+  return /^task\/[A-Za-z0-9._\/-]+$/.test(String(baseRef ?? ''));
+}
 /** Pure. A PR into integration/<name> (rules/integration-branches) gets the same three focused runs and no full run. */
 export function isIntegrationBase(baseRef) {
   return /^integration\//.test(String(baseRef ?? ''));
@@ -38,6 +52,56 @@ export function parseFocused(body) {
   const tests = raw.split(',').filter(Boolean);
   if (!tests.length) return null;
   return { tests: tests.join(','), count: tests.length };
+}
+
+/**
+ * Pure. self = {number, baseRef, headRepo, body}; open = the repository's open PRs as {number, headRef, headRepo, baseRef,
+ * body}. Walks base branches down to the PR into integration/<name> -> { levels: [numbers, lowest first], tests, count }
+ * or { problem }. tests = the union of every level's Focused tests steps, lowest level first, then this PR's own.
+ */
+export function stackFor(self, open, repo) {
+  const below = [];
+  const seen = new Set([self.number]);
+  let base = self.baseRef;
+  for (;;) {
+    if (below.length >= STACK_MAX) return { problem: `the stack below is deeper than ${STACK_MAX} PRs` };
+    const owners = open.filter((p) => p.headRef === base && p.headRepo === repo);
+    if (owners.length !== 1) return { problem: `${owners.length ? 'more than one' : 'no'} open PR has ${base} as its head branch` };
+    const p = owners[0];
+    if (seen.has(p.number)) return { problem: `the stack loops back to #${p.number}` };
+    seen.add(p.number);
+    below.push(p);
+    if (isIntegrationBase(p.baseRef)) break;
+    if (!isStackedBase(p.baseRef)) return { problem: `#${p.number} is into ${p.baseRef}: a stack must end at a PR into integration/*` };
+    base = p.baseRef;
+  }
+  const tests = [];
+  for (const p of [...below].reverse().concat([self])) {
+    const list = parseFocused(p.body);
+    if (list?.problem) return { problem: `#${p.number || self.number}: ${list.problem}` };
+    for (const t of list ? list.tests.split(',') : []) if (!tests.includes(t)) tests.push(t);
+  }
+  if (!tests.length) return { problem: 'no level of the stack has a "Focused tests:" line' };
+  const joined = tests.join(',');
+  if (joined.length > UNION_MAX) return { problem: `the stack's tests together exceed ${UNION_MAX} characters` };
+  return { levels: below.reverse().map((p) => p.number), tests: joined, count: tests.length };
+}
+
+/**
+ * Pure. The stacked-PR half of evaluateFocused. ctx adds stack (stackFor's result), protectedHit (protected paths this PR
+ * changes, from main's ci/gate.json) and preview ({state, description, updated_at} of browser-device-check) | null.
+ */
+export function evaluatePreview(ctx) {
+  const none = (...reasons) => ({ action: 'none', run: 0, again: false, tests: '', reasons });
+  const s = ctx.stack;
+  if (!s) return none('the stack below this PR could not be read');
+  if (s.problem) return none(`no stacked preview: ${s.problem}`);
+  if ((ctx.protectedHit || []).length) return none(`no stacked preview: this PR changes protected path(s) ${ctx.protectedHit.join(', ')}`);
+  if (ctx.checks?.gate !== 'success') return none(`gate is ${ctx.checks?.gate ?? 'missing'} on this head: the stacked preview starts once it is green`);
+  if (ctx.checks?.['pr-gate'] === 'failure') return none('pr-gate failed on this head: push a fix');
+  if (ctx.preview) return none(`a stacked preview is already ${ctx.preview.state} on this head: a new head (a fix or a carry) starts the next`);
+  return { action: 'preview', run: 0, again: false, tests: s.tests, levels: s.levels,
+    reasons: [`stacked on ${s.levels.map((n) => '#' + n).join(' <- ')}: one preview run of ${s.count} test(s), lowest level first`] };
 }
 
 /** Pure. A status description written by this bot or by browser-device.yml for the chain -> { run, phase } or null. */
@@ -64,6 +128,10 @@ export function evaluateFocused(ctx) {
   if (pr.state !== 'open') return none('the PR is not open');
   if (pr.draft) return none('the PR is a draft');
   if (pr.headRepo && pr.headRepo !== ctx.repo) return none('the head branch is in another repository');
+  if (isStackedBase(pr.baseRef)) {
+    if ((pr.labels || []).includes('hold')) return none('the hold label is on');
+    return evaluatePreview(ctx);
+  }
   const integration = isIntegrationBase(pr.baseRef);
   if (pr.baseRef !== ctx.defaultBranch && !integration) return none(`the base branch is ${pr.baseRef}, not ${ctx.defaultBranch}`);
   if ((pr.labels || []).includes('hold')) return none('the hold label is on');
@@ -127,6 +195,15 @@ async function handle(number) {
     focused: statuses.find((s) => s.context === FOCUSED) || null, e2e: statuses.find((s) => s.context === E2E) || null,
     now: Date.now(),
   };
+  if (isStackedBase(pr.base.ref)) {
+    const open = (await paginate(repoPath('/pulls?state=open'))).map((p) => ({
+      number: p.number, headRef: p.head.ref, headRepo: p.head.repo?.full_name, baseRef: p.base.ref, body: p.body || '' }));
+    ctx.stack = stackFor({ number, baseRef: pr.base.ref, headRepo: pr.head.repo?.full_name, body: pr.body || '' }, open, REPO);
+    const files = await paginate(repoPath(`/pulls/${number}/files`));
+    ctx.protectedHit = [...new Set(files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean))
+      .filter((p) => matchesAny(p, CONFIG.protected)))];
+    ctx.preview = statuses.find((s) => s.context === PREVIEW) || null;
+  }
   const res = evaluateFocused(ctx);
   console.log(`#${number} ${sha}: ${res.action} ${JSON.stringify(res.reasons)}`);
   if (res.action === 'focused') {
@@ -135,6 +212,13 @@ async function handle(number) {
     await api('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), {
       ref: defaultBranch,
       inputs: { sha, pr: String(number), tests: res.tests, chain: `${res.run}${again}`, runners: 'none', devices: 'both', modes: 'both' },
+    });
+  } else if (res.action === 'preview') {
+    // No chain input: browser-device posts browser-device-check on the head and wakes nothing.
+    await api('POST', repoPath(`/statuses/${sha}`), { state: 'pending', context: PREVIEW,
+      description: `stacked preview queued: ${res.levels.length} level(s) below, ${res.tests.split(',').length} test(s)` });
+    await api('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), {
+      ref: defaultBranch, inputs: { sha, pr: String(number), tests: res.tests, runners: 'none', devices: 'both', modes: 'both' },
     });
   } else if (res.action === 'full') {
     // The whole suite and every registered runner, both devices and modes: the run Control starts by hand today.

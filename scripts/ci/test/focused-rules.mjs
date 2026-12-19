@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { parseFocused, parseChain, evaluateFocused } from '../focused.mjs';
+import { parseFocused, parseChain, evaluateFocused, evaluatePreview, isStackedBase, stackFor, UNION_MAX } from '../focused.mjs';
 import { HEAD, eligible, samples, artifact, evidence, compare } from '../a35-order.mjs';
 
 const H = 'f'.repeat(40);
@@ -783,4 +783,83 @@ test('an interruption before the test shell starts collects the fallback buffer 
   assert.equal(read('build/instrument/status.txt'), 'device_step=skipped\n');
   assert.equal(existsSync(file('build/shard/leg.txt')), false);
   assert.equal(read('build/logcat.txt'), 'buffer after interruption\n');
+});
+
+// ---- stacked previews (Mayank, 19 Dec 2026) ----
+const R = 'o/r';
+const body = (tests) => `Task: T · Agent: chat-2#k7q3\n\nFocused tests: ${tests}\n`;
+const open = [
+  { number: 82, headRef: 'task/A37', headRepo: R, baseRef: 'integration/lemma-android', body: body('A37Profiles, MiniKit') },
+  { number: 81, headRef: 'task/A36', headRepo: R, baseRef: 'task/A37', body: body('A36Drive, MiniKit') },
+  { number: 92, headRef: 'task/A41', headRepo: R, baseRef: 'task/A36', body: body('A41Walk') },
+];
+const self = (over = {}) => ({ number: 99, baseRef: 'task/A41', headRepo: R, body: body('A38Tasks, A37Profiles'), ...over });
+const sctx = (over = {}) => ctx({
+  pr: { number: 99, body: body('A38Tasks'), draft: false, state: 'open', baseRef: 'task/A41', headSha: H, headRepo: R, labels: [] },
+  stack: stackFor(self(), open, R), protectedHit: [], preview: null, ...over });
+
+test('isStackedBase is true only for task branches', () => {
+  assert.equal(isStackedBase('task/A37-private-default-r'), true);
+  for (const b of ['main', 'integration/lemma-android', 'rules/x', 'task', '', null, 'task/a b']) assert.equal(isStackedBase(b), false, b);
+});
+
+test('stackFor walks down to the PR into integration and joins the tests lowest first', () => {
+  const s = stackFor(self(), open, R);
+  assert.deepEqual(s.levels, [82, 81, 92]);
+  assert.equal(s.tests, 'A37Profiles,MiniKit,A36Drive,A41Walk,A38Tasks');
+  assert.equal(s.count, 5);
+  assert.deepEqual(stackFor(self({ baseRef: 'task/A37' }), open, R).levels, [82]);
+});
+
+test('stackFor refuses a broken, ambiguous, looping, too deep, foreign or oversized stack', () => {
+  assert.match(stackFor(self({ baseRef: 'task/none' }), open, R).problem, /no open PR/);
+  assert.match(stackFor(self(), [...open, { ...open[2], number: 93 }], R).problem, /more than one/);
+  assert.match(stackFor(self(), open.map((p) => p.number === 82 ? { ...p, baseRef: 'main' } : p), R).problem, /must end at a PR into integration/);
+  assert.match(stackFor(self(), open.map((p) => p.number === 82 ? { ...p, baseRef: 'task/A41' } : p), R).problem, /loops back/);
+  assert.match(stackFor(self(), open.map((p) => ({ ...p, headRepo: 'fork/r' })), R).problem, /no open PR/);
+  const deep = Array.from({ length: 14 }, (_, i) => ({ number: 200 + i, headRef: `task/D${i}`, headRepo: R,
+    baseRef: i === 13 ? 'integration/x' : `task/D${i + 1}`, body: body('X') }));
+  assert.match(stackFor(self({ baseRef: 'task/D0' }), deep, R).problem, /deeper than/);
+  assert.match(stackFor(self({ body: body('A; rm') }), open, R).problem, /#99/);
+  const long = Array.from({ length: 3 }, (_, i) => 'T' + String(i).repeat(480)).join(',');
+  const big = open.map((p) => ({ ...p, body: body(long.replace(/T/g, 'T' + p.number)) }));
+  assert.ok(UNION_MAX < 3 * 3 * 480);
+  assert.ok(stackFor(self(), big, R).problem);
+  assert.match(stackFor(self({ body: 'none' }), open.map((p) => ({ ...p, body: 'none' })), R).problem, /no level/);
+});
+
+test('a stacked PR gets exactly one preview per head, never the focused chain or a whole run', () => {
+  const r = evaluateFocused(sctx());
+  assert.equal(r.action, 'preview');
+  assert.equal(r.tests, 'A37Profiles,MiniKit,A36Drive,A41Walk,A38Tasks,A37Profiles'.split(',').filter((t, i, a) => a.indexOf(t) === i).join(','));
+  assert.deepEqual(r.levels, [82, 81, 92]);
+  assert.equal(evaluateFocused(sctx({ preview: { state: 'pending', description: 'running' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ preview: { state: 'success', description: 'passed' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ preview: { state: 'failure', description: 'failed' } })).action, 'none');
+  // whatever the chain statuses say, a stacked head never starts a focused run or the whole run
+  for (const focused of [null, st('success', '3 of 3 passed'), st('pending', '1 of 3 passed')]) {
+    assert.notEqual(evaluateFocused(sctx({ focused, preview: { state: 'success' } })).action, 'focused');
+    assert.notEqual(evaluateFocused(sctx({ focused, preview: { state: 'success' } })).action, 'full');
+  }
+});
+
+test('a stacked preview waits for gate and refuses holds, drafts, forks, protected paths and broken stacks', () => {
+  assert.equal(evaluateFocused(sctx({ checks: { gate: 'pending' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ checks: { gate: 'failure' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ checks: { gate: 'success', 'pr-gate': 'failure' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ protectedHit: ['scripts/ci/focused.mjs'] })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ stack: { problem: 'x' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ stack: null })).action, 'none');
+  const pr = sctx().pr;
+  assert.equal(evaluateFocused(sctx({ pr: { ...pr, labels: ['hold'] } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ pr: { ...pr, draft: true } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ pr: { ...pr, headRepo: 'fork/r' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ pr: { ...pr, state: 'closed' } })).action, 'none');
+  assert.equal(evaluatePreview({ ...sctx(), stack: undefined }).action, 'none');
+});
+
+test('PRs into main or integration keep the focused chain unchanged', () => {
+  assert.equal(evaluateFocused(ctx()).action, 'focused');
+  assert.equal(evaluateFocused(ctx({ pr: { ...ctx().pr, baseRef: 'integration/lemma-android' } })).action, 'focused');
+  assert.equal(evaluateFocused(ctx({ pr: { ...ctx().pr, baseRef: 'rules/x' } })).action, 'none');
 });
