@@ -5,6 +5,7 @@ import android.app.Instrumentation
 import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
+import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -16,8 +17,11 @@ import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import org.json.JSONObject
+import org.mozilla.geckoview.GeckoView
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -42,12 +46,18 @@ object A35MiniV12Instrumentation {
                     Intent(instrumentation.targetContext, MiniBrowserHostInstrumentation.FixtureActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 ) as MiniBrowserHostInstrumentation.FixtureActivity
+                var draws: BrowserIdle.DrawSample? = null
                 try {
                     val layer = await(instrumentation, "The mini host did not install") {
                         activity.layer?.takeIf { activity.hasWindowFocus() }
                     }
                     val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
                     val adapter = ui(instrumentation) { field(layer, "kit") as MiniBrowserKit }
+                    val sample = ui(instrumentation) {
+                        BrowserIdle.DrawSample(activity, B39.call(adapter.view(), "getGeckoView") as GeckoView,
+                            "A35MiniV12 startV12=$startV12")
+                    }
+                    draws = sample
                     val url = "http://127.0.0.1:${server.localPort}/a35"
                     val tab = ui(instrumentation) {
                         var reply: JSONObject? = null
@@ -115,8 +125,9 @@ object A35MiniV12Instrumentation {
                     await(instrumentation, "The owner action did not run after menu close") {
                         true.takeIf { sends.get() == 1 }
                     }
-                    BrowserIdle.await(instrumentation, "A35MiniV12 after the first owner send")
+                    awaitOwnerDispatch(workspace, layer, "first owner send")
                     ui(instrumentation) {
+                        sample.mark("first owner send")
                         check(sends.get() == 1) { "The menu-close action ran more than once" }
                         checkNotNull(firstSend).verify(url)
 
@@ -131,11 +142,15 @@ object A35MiniV12Instrumentation {
                     await(instrumentation, "The close-before-run row lost its captured page") {
                         true.takeIf { sends.get() == 2 }
                     }
-                    BrowserIdle.await(instrumentation, "A35MiniV12 after the close-before-run rows")
+                    awaitOwnerDispatch(workspace, layer, "close-before-run rows")
                     check(sends.get() == 2) { "A selected row ran more than once" }
                 } finally {
-                    ui(instrumentation) { activity.finish() }
-                    await(instrumentation, "The mini fixture did not close") { true.takeIf { activity.isDestroyed } }
+                    try {
+                        ui(instrumentation) { activity.finish() }
+                        await(instrumentation, "The mini fixture did not close") { true.takeIf { activity.isDestroyed } }
+                    } finally {
+                        ui(instrumentation) { draws?.close() }
+                    }
                 }
             }
         } finally {
@@ -147,9 +162,38 @@ object A35MiniV12Instrumentation {
         }
     }
 
+    // The layer posts dispatch and expiry on the workspace. After seeing the send, queue a
+    // marker behind the row's UI work and prove the action was consumed before counting sends.
+    // A live Gecko texture can keep producing frames long after that work has completed.
+    private fun awaitOwnerDispatch(workspace: MiniBrowserWorkspace, layer: MiniBrowserLayer, stage: String) {
+        val reached = CountDownLatch(1)
+        val result = AtomicReference<Result<Unit>>()
+        val marker = Runnable {
+            result.set(runCatching {
+                check(workspace.isAttachedToWindow && field(layer, "kitMenuOpen") == false) {
+                    "$stage: workspace detached or menu still open"
+                }
+                check(field(layer, "pendingAction") == null && field(checkNotNull(field(layer, "ownerAction")), "target") == null) {
+                    "$stage: owner action still armed"
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val handler = checkNotNull(workspace.handler)
+                    for (name in listOf("dispatchPendingAction", "expirePendingAction")) {
+                        check(!handler.hasCallbacks(field(layer, name) as Runnable)) { "$stage: $name still queued" }
+                    }
+                }
+            })
+            reached.countDown()
+        }
+        check(workspace.post(marker)) { "$stage: workspace rejected the dispatch marker" }
+        if (!reached.await(20, TimeUnit.SECONDS)) {
+            workspace.removeCallbacks(marker)
+            error("$stage: workspace dispatch marker did not run within 20000 ms")
+        }
+        result.get().getOrThrow()
+    }
+
     // The host gives the owner a one-use, expiring grant. Read it when the owner is notified.
-    // Gecko can keep the main queue busy beyond the grant's lifetime. Keep the idle barrier
-    // for the duplicate-delivery checks, and report any failure on the instrumentation thread.
     private data class ContextRead(val sent: JSONObject?, val replay: JSONObject?) {
         fun verify(url: String) {
             val result = checkNotNull(sent)
@@ -249,7 +293,7 @@ object A35MiniV12Instrumentation {
         await(instrumentation, "Send to Tutor did not run after the real menu closed") {
             true.takeIf { !sheet.isShowing && activity.hasWindowFocus() && sends.isNotEmpty() }
         }
-        BrowserIdle.await(instrumentation, "A35MiniV12 after Send to Tutor")
+        awaitOwnerDispatch(workspace, layer, "Send to Tutor")
         ui(instrumentation) {
             check(samePage() && sends == listOf("tutor" to true))
             checkNotNull(firstSend).verify(url)
