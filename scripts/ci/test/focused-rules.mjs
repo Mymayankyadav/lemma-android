@@ -798,9 +798,44 @@ const sctx = (over = {}) => ctx({
   pr: { number: 99, body: body('A38Tasks'), draft: false, state: 'open', baseRef: 'task/A41', headSha: H, headRepo: R, labels: [] },
   stack: stackFor(self(), open, R), protectedHit: [], preview: null, ...over });
 
-test('isStackedBase is true only for task branches', () => {
+const a41 = 'claude/project-thread-d78gi6';
+const throughA41 = [...open.slice(0, 2), { ...open[2], headRef: a41 }];
+
+test('only task branches and the exact A41 branch are preview candidates', () => {
   assert.equal(isStackedBase('task/A37-private-default-r'), true);
-  for (const b of ['main', 'integration/lemma-android', 'rules/x', 'task', '', null, 'task/a b']) assert.equal(isStackedBase(b), false, b);
+  assert.equal(isStackedBase(a41), true);
+  for (const b of ['main', 'integration/lemma-android', 'rules/x', 'task', '', null, 'task/a b',
+    'claude/other', a41 + '-copy', a41 + '/child', a41.toUpperCase()]) assert.equal(isStackedBase(b), false, b);
+});
+
+test('A38 directly on #92 and A42 above A38 get one lowest-first preview through A41', () => {
+  const pr = { ...sctx().pr, baseRef: a41, headRef: 'task/A38', body: self().body };
+  const stack = stackFor(pr, throughA41, R);
+  const preview = evaluateFocused(sctx({ pr, stack }));
+  assert.equal(preview.action, 'preview');
+  assert.deepEqual(preview.levels, [82, 81, 92]);
+  assert.equal(preview.tests, 'A37Profiles,MiniKit,A36Drive,A41Walk,A38Tasks');
+  assert.equal(evaluateFocused(sctx({ pr, stack, preview: { state: 'success' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ pr, stack, protectedHit: ['scripts/ci/gate.mjs'] })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ pr, stack, checks: { gate: 'pending' } })).action, 'none');
+  const next = { ...pr, number: 100, headRef: 'task/A42', baseRef: pr.headRef, body: body('A42Walk, MiniKit') };
+  const upper = evaluateFocused(sctx({ pr: next, stack: stackFor(next, [...throughA41, pr], R) }));
+  assert.equal(upper.action, 'preview');
+  assert.deepEqual(upper.levels, [82, 81, 92, 99]);
+  assert.equal(upper.tests, preview.tests + ',A42Walk');
+});
+
+test('the A41 branch requires the unique open same-repo #92 at every depth', () => {
+  const pr = { ...sctx().pr, baseRef: a41, headRef: 'task/A38' };
+  const parent = throughA41[2];
+  for (const parents of [[], [{ ...parent, headRepo: 'fork/r' }], [{ ...parent, number: 93 }],
+    [parent, { ...parent, number: 93 }], [{ ...parent, baseRef: 'rules/x' }]]) {
+    const list = [...throughA41.slice(0, 2), ...parents];
+    const stack = stackFor(pr, list, R);
+    assert.ok(stack.problem);
+    assert.equal(evaluateFocused(sctx({ pr, stack })).action, 'none');
+    assert.ok(stackFor(self({ number: 100, baseRef: pr.headRef }), [...list, pr], R).problem);
+  }
 });
 
 test('stackFor walks down to the PR into integration and joins the tests lowest first', () => {

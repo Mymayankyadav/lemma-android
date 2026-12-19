@@ -28,9 +28,11 @@ export const REPEATS = 3;
 export const PREVIEW = 'browser-device-check';
 export const STACK_MAX = 12;
 export const UNION_MAX = 2000;
-/** Pure. A PR whose base is a task branch is a stacked PR (one preview run per head, never merged from there). */
+// D-16: A41 is the only task outside task/*. Match gate.mjs's A41 component even after a retarget.
+const A41_BRANCH = 'claude/project-thread-d78gi6';
+/** Pure. A candidate still needs a unique open parent in this repository at each level (stackFor). */
 export function isStackedBase(baseRef) {
-  return /^task\/[A-Za-z0-9._\/-]+$/.test(String(baseRef ?? ''));
+  return baseRef === A41_BRANCH || /^task\/[A-Za-z0-9._\/-]+$/.test(String(baseRef ?? ''));
 }
 /** Pure. A PR into integration/<name> (rules/integration-branches) gets the same three focused runs and no full run. */
 export function isIntegrationBase(baseRef) {
@@ -68,6 +70,7 @@ export function stackFor(self, open, repo) {
     const owners = open.filter((p) => p.headRef === base && p.headRepo === repo);
     if (owners.length !== 1) return { problem: `${owners.length ? 'more than one' : 'no'} open PR has ${base} as its head branch` };
     const p = owners[0];
+    if (base === A41_BRANCH && p.number !== 92) return { problem: `${base} must belong to A41 PR #92` };
     if (seen.has(p.number)) return { problem: `the stack loops back to #${p.number}` };
     seen.add(p.number);
     below.push(p);
