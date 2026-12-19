@@ -10,6 +10,8 @@ internal interface WorkflowAuthority {
     fun claim(run: String, epoch: Long): JSONObject?
     fun advance(batch: JSONObject): JSONObject?
     fun stop(run: String, epoch: Long): Boolean
+    /** Only a verified, already selected initial lease can be withdrawn before its first disk write. */
+    fun withdrawInitial(run: String): Boolean = false
     /** The first-party owner endpoint supplies only a contiguous, checkpoint-preserving control history. */
     fun controlReceipt(run: String, fromVersion: Long): JSONObject? = null
 }

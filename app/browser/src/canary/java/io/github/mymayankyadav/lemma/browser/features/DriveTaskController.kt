@@ -94,6 +94,13 @@ internal class DriveTaskController private constructor(
                 seat()?.currentTaskTab(session, tab.ref, tab.profile.wire, tab.version, tab.site) == true
             }
         }
+        host.workflowSaveAllowed = { id, tab, ref, revision, digest, document ->
+            onOwnerThread {
+                val active = session
+                present && activity.hasWindowFocus() && active != null &&
+                    active.classifying(ref, revision, digest, document) && seat()?.permitsWorkspaceReview(id, tab) == true
+            }
+        }
         (page.parent as LinearLayout).addView(header, 1)
         pane.taskHost(::choice) { approval.promptShowing && !closed }
     }
@@ -218,7 +225,7 @@ internal class DriveTaskController private constructor(
         val decision = current.events.filterIsInstance<DriveTaskEvent.Decision>().singleOrNull {
             it.request.ref.value == card.ref && it.request.digest == card.digest
         }?.request
-        if (decision != null) return listOfNotNull(decision.site, decision.field,
+        if (decision != null) return listOfNotNull(card.candidate?.summary, decision.site, decision.field,
             decision.file?.let { it + " v" + decision.fileVersion }).joinToString(" · ")
         return if (card.domain == APPOINTMENT) "Security appointment · " + current.title
             else "Security case · " + current.title
@@ -375,8 +382,8 @@ internal class DriveTaskController private constructor(
                 }
             }
             val runs = runCatching { discovery.list() }.getOrDefault(emptyList())
-            main.execute {
-                if (runs.isEmpty() || panel !== area || !valid(null)) return@execute
+            main.execute render@{
+                if (runs.isEmpty() || panel !== area || !valid(null)) return@render
                 val show = button("Workflow runs (" + runs.size + ")") {
                     val fresh = snapshot() ?: return@button unavailable()
                     if (!valid(null)) return@button unavailable()
@@ -387,11 +394,12 @@ internal class DriveTaskController private constructor(
                         val title = run.plan + " r" + run.revision + " · " + run.run.take(8) + " · " + run.state.replace('_', ' ')
                         val action = when {
                             run.canResume -> "Resume"
-                            run.state == "paused" || run.state == "needs_reconciliation" -> "Review in Workflows"
+                            run.state == "paused" -> "Review in Workflows"
+                            run.state == "needs_reconciliation" -> "Check receipt"
                             else -> "Run here"
                         }
                         items.addView(button(action + " · " + title) {
-                            if (run.state == "needs_reconciliation" || run.state == "paused" && !run.canResume) {
+                            if (run.state == "paused" && !run.canResume) {
                                 workflowStatus("Open Workflows to review the original checkpoint.")
                             } else selectRun(actions, target, discovery, run)
                         })

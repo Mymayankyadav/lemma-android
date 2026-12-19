@@ -397,6 +397,32 @@ internal class WorkflowRunner(
         return count
     }
 
+    /** Reconnect only to a previously claimed delivery, with no dispatch capability. An authenticated
+     * result is still required even if the app died between claim and marking the delivery issued. */
+    @Synchronized fun recoverable(): DriveDispatch? {
+        val row = read() ?: return null
+        val cp = cursor(row)
+        if (row.has("outbox") || row.optBoolean("suspended") ||
+            cp.status !in setOf("pending", "needs_owner", "needs_reconciliation")) return null
+        val ticket = cp.pending.singleOrNull() ?: return null
+        val op = program.ops[checkNotNull(cp.pc)]
+        if (op.text("kind") !in setOf("stage", "request_approval", "write")) return null
+        val key = ticket.text("key")
+        val delivery = row.getJSONObject("deliveries").value(key) as? String ?: return null
+        val held = claim(cp) ?: return null
+        // A still queued delivery belongs to normal dispatch. It has no prior outcome to recover.
+        if (held.pending.any { it.text("delivery_id") == delivery } &&
+            !row.getJSONObject("issued").has(delivery)) return null
+        val fence = row.optLong("fence")
+        return DriveDispatch(delivery, key, ticket.number("attempt"), op.copyObject(),
+            ticket.getJSONObject("inputs").copyObject(), ticket.text("result_id")) {
+                val latest = read()
+                latest != null && latest.optLong("fence") == fence && cursor(latest).stamp == cp.stamp &&
+                    !latest.optBoolean("suspended") && !latest.has("outbox") && live(cp) &&
+                    latest.getJSONObject("deliveries").value(key) == delivery && clock() < held.until
+            }
+    }
+
     /** Stop is independent of the feature gate, connectivity, an in-flight RPC and the writer monitor. */
     fun stop(): Boolean {
         stopped = true
@@ -418,7 +444,9 @@ internal class WorkflowRunner(
     }
 
     @Synchronized fun syncStop(): Boolean {
-        val row = read() ?: return false
+        // A tap can retire a freshly selected device after its initial claim but before start()
+        // wins the journal lock. Do not leave that authenticated service lease running.
+        val row = read() ?: return stopped && runCatching { core.withdrawInitial(run) }.getOrDefault(false)
         val cp = cursor(row)
         if (!row.optBoolean("stop_pending") || cp.status != "stopped") return false
         if (!runCatching { core.stop(run, cp.stamp.epoch - 1) }.getOrDefault(false)) return false

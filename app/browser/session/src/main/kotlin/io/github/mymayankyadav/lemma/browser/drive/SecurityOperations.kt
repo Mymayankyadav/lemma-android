@@ -37,6 +37,7 @@ internal data class OwnerOperationCard(
     val expiresAt: Instant,
     val appointmentRef: String? = null,
     val scope: String? = null,
+    val candidate: WorkflowSave? = null,
 )
 
 /** Session memory only. All entry points can run on either side of a
@@ -62,6 +63,7 @@ internal class OwnerOperationGate(private val now: () -> Instant = Instant::now)
     private fun valid(card: OwnerOperationCard, action: String): Boolean {
         if (card.revision < 1 || card.generation < 0 || !reference.matches(card.task) ||
             !reference.matches(card.ref) || !digest.matches(card.digest) || now() >= card.expiresAt) return false
+        if (card.candidate != null && card.domain != "drive-decision-v1") return false
         if ((action == "grant_scope") != (card.scope != null)) return false
         return when (card.domain) {
             CASE_RELEASE -> card.appointmentRef?.matches(reference) == true &&

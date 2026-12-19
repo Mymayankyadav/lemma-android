@@ -1,0 +1,61 @@
+{
+  "context": {
+    "browser_session_ref": "75cd0533-1b3d-46a4-8a3a-94f16511bf84",
+    "generation": 1,
+    "tab_ref": "t1",
+    "profile": "personal",
+    "tab_version": 1,
+    "run_id": "60c0b59f-c18d-434b-9b95-fc03f1300d81",
+    "epoch": 0,
+    "version": 0,
+    "plan_id": "phone-plan",
+    "revision": 1,
+    "state": "running",
+    "owner_paused": false,
+    "can_resume": false,
+    "input_ref": "snapshot-phone",
+    "binding_id": "75cd0533-1b3d-46a4-8a3a-94f16511bf84",
+    "participant_ref": "6982ac814a534003963471ab9093d8fa",
+    "grant_expires": "2026-12-19T03:31:01.558+00:00",
+    "deadline": "2026-12-19T04:27:01.558+00:00",
+    "checkpoint": {
+      "state": "running",
+      "steps": 0,
+      "node_id": "start",
+      "loop_path": [],
+      "value_ref": "snapshot-phone"
+    },
+    "program": "{\"budgets\":{\"reads\":10,\"steps\":100,\"writes\":1,\"captures\":3,\"approvals\":1,\"agent_calls\":4,\"deadline_ms\":3600000,\"loop_passes\":12,\"read_retries\":2,\"notifications\":3,\"repairs_per_failure\":1},\"plan_id\":\"phone-plan\",\"trigger\":{\"kind\":\"manual\"},\"revision\":1,\"resources\":[],\"on_failure\":\"fail\",\"on_missing\":\"pause\",\"input_schema\":[{\"name\":\"again\",\"unit\":\"none\",\"value_type\":\"boolean\"},{\"name\":\"limit\",\"unit\":\"seconds\",\"value_type\":\"number\"}],\"plan_version\":1,\"output_schema\":[],\"protocol_version\":3,\"permitted_operations\":[],\"instruction_version\":1,\"instructions\":[{\"kind\":\"start\",\"effect\":\"none\",\"node_id\":\"start\",\"next\":1},{\"kind\":\"end\",\"effect\":\"none\",\"node_id\":\"finish\",\"outputs\":[],\"next\":null}],\"maximum\":{\"steps\":2,\"loop_passes\":0,\"agent_calls\":0,\"read_retries\":0,\"reads\":0,\"captures\":0,\"approvals\":0,\"writes\":0,\"notifications\":0}}",
+    "program_digest": "6aa6eb4895e22cea1afceb3396cf140c541fcc75867a7fdbc96c1e144076db9f",
+    "versions": {},
+    "capabilities": [],
+    "stages": []
+  },
+  "claim": {
+    "inputs": {
+      "again": false,
+      "limit": 12
+    },
+    "run_id": "60c0b59f-c18d-434b-9b95-fc03f1300d81",
+    "plan_id": "phone-plan",
+    "binding_id": "75cd0533-1b3d-46a4-8a3a-94f16511bf84",
+    "revision": 1,
+    "version": 0,
+    "epoch": 0,
+    "lease_id": "02cedd27-5487-4ae9-992c-f7150b014bcd",
+    "lease_until": "2026-12-19T03:28:01.639+00:00",
+    "deadline": "2026-12-19T04:27:01.558+00:00",
+    "checkpoint": {
+      "state": "running",
+      "steps": 0,
+      "node_id": "start",
+      "loop_path": [],
+      "value_ref": "snapshot-phone"
+    },
+    "pending": []
+  },
+  "now_ms": 1797650821640,
+  "owner": "1c23a80b-43b8-445a-b35b-08ebe4ffe77d",
+  "device": "4a9ddc92-d073-4695-96c1-b564e024a092",
+  "task": "05cdf18a1e844b62826685e60ac359fb"
+}

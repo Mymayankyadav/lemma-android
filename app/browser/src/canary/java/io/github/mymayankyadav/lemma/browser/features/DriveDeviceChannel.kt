@@ -53,12 +53,22 @@ internal class DriveDeviceChannel(
         return send(Channel.TASK, id, body).get("value")
     }
 
+    override fun classifySave(task: String, args: JSONObject, current: () -> Boolean): Boolean {
+        if (!enabled() || !current()) return false
+        val id = UUID.randomUUID()
+        val body = JSONObject().put("device_id", connection.keys().device().toString()).put("statement_id", id.toString())
+            .put("expires_at", Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(60).toString())
+            .put("task", task).put("op", "tab").put("args", args)
+        return send(Channel.TASK, id, body) { enabled() && current() }.opt("value") == true
+    }
+
     fun workflowPort(seat: WorkflowSeat): WorkflowDevicePort {
         check(identity.first.toString() == seat.owner && connection.keys().device().toString() == seat.device)
         return object : WorkflowDevicePort {
             override fun signed(operation: String, args: JSONObject, current: () -> Boolean): JSONObject? {
-                require(operation in setOf("workflow_list", "workflow_context", "workflow_claim", "workflow_advance",
-                    "workflow_stop", "workflow_control_receipt", "workflow_effect") && seat.matches(args))
+                require(operation in setOf("workflow_list", "workflow_due", "workflow_schedule_start",
+                    "workflow_context", "workflow_claim", "workflow_advance",
+                    "workflow_stop", "workflow_control_receipt", "workflow_effect", "workflow_reconcile") && seat.matches(args))
                 fun permitted() = enabled() && connection.keys().device().toString() == seat.device && current()
                 if (!permitted()) return null
                 val id = UUID.randomUUID()
