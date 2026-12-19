@@ -47,7 +47,7 @@ jobs:
           import { readFileSync } from 'node:fs';
           import { execFileSync } from 'node:child_process';
           const { changes, pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
-          const lines = body => JSON.stringify(String(body || '').replace(/\r/g, '').split('\n').filter(l => l.startsWith('Focused tests:')));
+          const lines = body => JSON.stringify(String(body || '').split(/\r?\n/).filter(l => l.startsWith('Focused tests:')));
           if (!changes?.body || lines(changes.body.from) === lines(pr.body)) process.exit(0);
           const { PR, SHA, BASE, GITHUB_REPOSITORY: repo } = process.env;
           const post = (path, ...args) => execFileSync('gh', ['api', '-X', 'POST', 'repos/' + repo + path, ...args]);

@@ -283,7 +283,8 @@ test('actual edit trigger signals only focused-line changes and always invalidat
     return readFileSync(join(dir, 'calls'), 'utf8').trim();
   };
   assert.equal(run(pr.body, pr.body + '\nnew evidence'), '');
-  for (const next of [pr.body.replace(', ', ','), 'Focused tests: Other', 'Task: A37']) {
+  assert.equal(run(pr.body + '\n', (pr.body + '\n').replace(/\n/g, '\r\n')), '');
+  for (const next of [pr.body.replace(', ', ','), pr.body.replace(', ', '\r, '), 'Focused tests: Other', 'Task: A37']) {
     const calls = run(pr.body, next).split('\n');
     assert.equal(calls.length, 2);
     assert.ok(calls[0].includes('statuses/' + sha) && calls[0].includes('focused-line-changed/82'));
@@ -412,4 +413,20 @@ test('legacy green needs three real ordered completed runs and cannot erase an e
       assert.equal((await legacyStatus(r.rows, partial)).state, 'failure');
     }
   }
+});
+
+
+test('literal selection keeps interior carriage returns while normal CRLF lines keep their proof', async () => {
+  const r = rig(); await r.start();
+  for (const n of [1,2,3]) r.finish(n);
+  r.put(await r.evidence());
+  const lf = { ...pr, body: pr.body + '\nMore evidence\n' };
+  const crlf = { ...lf, body: lf.body.replace(/\n/g, '\r\n') };
+  const changed = { ...lf, body: lf.body.replace('Draft,', 'Draft\r,') };
+  assert.deepEqual(parseFocused(changed.body), parseFocused(lf.body));
+  assert.equal(select(crlf).key, select(lf).key);
+  assert(await confirmed(crlf, tests, r.rows, r.read));
+  assert.equal(await confirmed(changed, tests, r.rows, r.read), null);
+  assert.notEqual(select(changed).key, select(lf).key);
+  assert.equal(reservation(r.rows, select(changed)).changed, true);
 });

@@ -20,7 +20,7 @@ const current = (s, aggregate) => s?.state === aggregate.state && s.description 
   s.target_url === aggregate.target_url && s.creator?.login === BOT;
 
 export function selection(pr, tests) {
-  const lines = String(pr.body || '').replace(/\r/g, '').split('\n').filter(l => l.startsWith('Focused tests:'));
+  const lines = String(pr.body || '').split(/\r?\n/).filter(l => l.startsWith('Focused tests:'));
   if (lines.length !== 1 || !tests || !/^[a-f0-9]{40}$/.test(pr.head.sha) || !/^[1-9]\d{0,6}$/.test(pr.number)) return null;
   return { pr: pr.number, sha: pr.head.sha, tests, key: hash(JSON.stringify([pr.number, pr.head.sha, lines[0], tests])) };
 }
