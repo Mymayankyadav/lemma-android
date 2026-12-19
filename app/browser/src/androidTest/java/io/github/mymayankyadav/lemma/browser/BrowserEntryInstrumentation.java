@@ -140,9 +140,10 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             // step left open is closed before the next step, so a later failure is that step's own.
             List<BrowserEntryShards.Failure> failures = new ArrayList<>();
             for (Step step : steps) {
+                // After a failure, record what Gecko state the next selected step inherits (classes and counts
+                // only). Kept above the selection guard: CI's device run adds its START/END lines at that guard.
+                if (!failures.isEmpty() && selected.contains(step.name())) BrowserIdle.census("before " + step.name());
                 if (!selected.contains(step.name())) continue;
-                // After a failure, record what Gecko state the next step inherits (classes and counts only).
-                if (!failures.isEmpty()) BrowserIdle.census("before " + step.name());
                 long started = SystemClock.uptimeMillis();
                 try {
                     step.body().run();
