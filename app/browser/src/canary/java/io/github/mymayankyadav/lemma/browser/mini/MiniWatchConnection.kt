@@ -60,6 +60,7 @@ internal class MiniWatchConnection(
     private val pauseKit: () -> Unit,
     private val detachKit: () -> Unit,
     gatewayOverride: WatchGateway? = null,
+    private val observeReport: ((Int, Toast) -> Unit)? = null,
 ) : BrowserSessionHost.Surface, AutoCloseable {
     data class Binding(val extension: WebExtension, val audit: WatchAudit, val policy: WatchPolicy)
 
@@ -290,7 +291,10 @@ internal class MiniWatchConnection(
     }
 
     private fun report(message: Int) {
-        if (!closed && workspacePresent()) Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        if (closed || !workspacePresent()) return
+        val toast = Toast.makeText(activity, message, Toast.LENGTH_SHORT)
+        observeReport?.invoke(message, toast)
+        toast.show()
     }
 
     private fun mayMountWatch(id: String, current: () -> Boolean) =
