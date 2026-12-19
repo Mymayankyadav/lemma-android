@@ -20,6 +20,7 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.PopupWindow
 import android.widget.TextView
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.A26MediaLoopback
 import io.github.mymayankyadav.lemma.browser.BrowserSearch
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
@@ -83,7 +84,7 @@ object MiniKitInstrumentation {
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
         } finally {
             ui(instrumentation, activity::finish)
-            instrumentation.waitForIdleSync()
+            BrowserIdle.await(instrumentation, "MiniKit fixture cleanup")
         }
     }
 
@@ -698,7 +699,7 @@ object MiniKitInstrumentation {
                 screen[1] + (fractions.getDouble(1) * activity.web.height).toFloat())
         }
         tapDrivePoint(instrumentation, point)
-        instrumentation.waitForIdleSync()
+        BrowserIdle.await(instrumentation, "MiniKit after the workspace approval tap")
         await(instrumentation, "The real approval button did not receive input after the mini prompt yielded") {
             true.takeIf { activity.web.title == "Approval tapped" }
         }
@@ -721,7 +722,7 @@ object MiniKitInstrumentation {
 
     private fun tapDriveView(instrumentation: Instrumentation, view: View) {
         tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(view) })
-        instrumentation.waitForIdleSync()
+        BrowserIdle.await(instrumentation, "MiniKit after the Drive prompt tap")
     }
 
     private fun drivePoint(view: View): FloatArray {
