@@ -65,6 +65,21 @@ internal class CompanionRequest {
         return JSONObject(body)
     }
 
+    fun pauseWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID,
+                      epoch: Long, version: Long, paused: Boolean, allowed: () -> Boolean): Boolean {
+        val input = JSONObject().put("p_task", task).put("p_run", run.toString())
+            .put("p_epoch", epoch).put("p_version", version).put("p_paused", paused)
+        val (status, body) = post(core, owner, auth, "/rest/v1/rpc/workflow_set_paused", input, allowed)
+        return status == 200 && body.trim() == "true"
+    }
+
+    fun stopWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID, epoch: Long): Boolean {
+        val input = JSONObject().put("p_task", task).put("p_run", run.toString())
+        val (status, body) = post(core, owner, auth, "/rest/v1/rpc/workflow_stop", input,
+            { core.current(owner, auth) != null })
+        return status == 200 && body.trim().toLongOrNull() == epoch + 1
+    }
+
     private fun post(core: CoreAccess, owner: UUID, auth: UUID, path: String, json: JSONObject,
                      allowed: () -> Boolean, maxReply: Int = 64 * 1024): Pair<Int, String> {
         check(current && allowed())

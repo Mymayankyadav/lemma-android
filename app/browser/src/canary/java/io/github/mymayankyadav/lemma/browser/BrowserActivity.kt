@@ -902,6 +902,12 @@ class BrowserActivity : Activity() {
             relaxation = { policy.inputs(origin, it).relaxation })
     }
 
+    internal fun releaseWorkflow(run: String, stop: Boolean) {
+        val active = workflow?.takeIf { it.run == run } ?: return
+        workflow = null
+        if (stop) active.stop() else active.close()
+    }
+
     /** A42 is available only through a live, authenticated task. Never restore it on focus alone. */
     internal fun bindWorkflow(
         run: String, target: WorkflowBinding, program: WorkflowProgram,

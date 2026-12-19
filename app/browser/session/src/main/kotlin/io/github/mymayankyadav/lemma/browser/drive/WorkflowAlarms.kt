@@ -52,6 +52,7 @@ object WorkflowAlarms {
 
     @JvmStatic fun sessionChanged() { installed?.sessionChanged() }
 
+    internal fun sourceFor(owner: String) = installed?.sourceFor(owner)
     internal fun source(source: ScheduleSource) { installed?.supply(source) }
     internal fun enqueue(source: ScheduleSource, ticket: WakeTicket) { installed?.submit(source, ticket) }
     internal fun cancel(owner: String, key: String) { installed?.cancel(owner, key) }
@@ -162,6 +163,8 @@ private class PhoneAlarms(
         views = emptyList()
         refresh()
     }
+
+    fun sourceFor(owner: String) = source?.takeIf { it.owner == owner && currentOwner() }
 
     fun supply(next: ScheduleSource) = update {
         if (owner == next.owner) source = next
