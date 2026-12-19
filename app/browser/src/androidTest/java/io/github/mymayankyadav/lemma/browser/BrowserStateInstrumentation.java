@@ -286,7 +286,13 @@ public final class BrowserStateInstrumentation {
             if (!view.isAttachedToWindow() || !view.isShown() || !view.getLocalVisibleRect(visible)) return null;
             int[] screen = new int[2];
             view.getLocationOnScreen(screen);
-            return new PointF(screen[0] + visible.exactCenterX(), screen[1] + visible.exactCenterY());
+            var tap = new PointF(screen[0] + visible.exactCenterX(), screen[1] + visible.exactCenterY());
+            var frame = new Rect();
+            view.getWindowVisibleDisplayFrame(frame);
+            Log.i("BrowserState", "Tapping the draft at " + tap + "; view at " + screen[0] + "," + screen[1]
+                    + " visible " + visible.toShortString() + "; window frame without system bars "
+                    + frame.toShortString());
+            return tap;
         });
         require(position != null, "The Gecko view left the window before the fixture could tap its editor");
         long down = SystemClock.uptimeMillis();

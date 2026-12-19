@@ -256,10 +256,15 @@ final class MiniBrowserWorkspace extends ViewGroup {
         }
         options.setVisibility(VISIBLE);
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) options.getLayoutParams();
-        params.width = size;
-        params.height = size;
-        params.leftMargin = placement.left();
-        params.topMargin = placement.top();
+        if (params.width != size || params.height != size
+                || params.leftMargin != placement.left() || params.topMargin != placement.top()) {
+            params.width = size;
+            params.height = size;
+            params.leftMargin = placement.left();
+            params.topMargin = placement.top();
+            // Capture can move while the overlay keeps the same size. Relayout its child only on a change.
+            options.setLayoutParams(params);
+        }
     }
 
     @Override
