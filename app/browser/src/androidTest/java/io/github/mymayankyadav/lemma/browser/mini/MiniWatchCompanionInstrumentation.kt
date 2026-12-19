@@ -19,6 +19,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.PopupMenu
+import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
@@ -81,7 +82,7 @@ internal object MiniWatchCompanionInstrumentation {
                     attachLoopbackWatch(controller, adapter.view(), binding, loopback.address) { visible(activity, controller) }
                         .also(live::set)
                 }, { B39.call(controller, "resumeWatchFromOwner") == true }, { B39.call(controller, "pauseWatch") },
-                { B39.call(controller, "detachWatch") }, gateway)
+                { B39.call(controller, "detachWatch") }, gateway, observeReport = gateway::observeReport)
             gateway.mount = { current ->
                 val tab = checkNotNull(B39.call(controller, "getSelectedTab"))
                 val binding = MiniWatchConnection.Binding(extension, { event ->
@@ -271,28 +272,55 @@ internal object MiniWatchCompanionInstrumentation {
 
     // A dismissed View can retain its local bounds but return the screen origin. Only use
     // geometry collected in the same UI turn as the secure dialog and focus checks.
-    private fun dialogTarget(dialog: AlertDialog, which: Int): DialogTarget? {
-        val window = dialog.window ?: return null
+    private fun dialogTarget(dialog: AlertDialog, which: Int, onMiss: ((String) -> Unit)? = null): DialogTarget? {
+        fun miss(reason: String): Nothing? {
+            onMiss?.invoke(reason)
+            return null
+        }
+        val window = dialog.window ?: return miss("window")
         val decor = window.decorView
-        val button = dialog.getButton(which) ?: return null
-        if (!dialog.isShowing || window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0 ||
-            !decor.isAttachedToWindow || button.rootView !== decor || !button.isAttachedToWindow ||
-            !button.hasWindowFocus() || !button.isShown || !button.isEnabled || !button.isClickable ||
-            !button.hasOnClickListeners() || button.width <= 0 || button.height <= 0 ||
-            generateSequence<View>(button) { it.parent as? View }.any { !it.isLaidOut || it.isLayoutRequested }) return null
+        val button = dialog.getButton(which) ?: return miss("button")
+        when {
+            !dialog.isShowing -> return miss("notShowing")
+            window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0 -> return miss("notSecure")
+            !decor.isAttachedToWindow -> return miss("decorDetached")
+            button.rootView !== decor -> return miss("wrongRoot")
+            !button.isAttachedToWindow -> return miss("buttonDetached")
+            !button.hasWindowFocus() -> return miss("focus")
+            !button.isShown -> return miss("hidden")
+            !button.isEnabled -> return miss("disabled")
+            !button.isClickable -> return miss("notClickable")
+            !button.hasOnClickListeners() -> return miss("noListener")
+            button.width <= 0 || button.height <= 0 -> return miss("size")
+            generateSequence<View>(button) { it.parent as? View }.any { !it.isLaidOut || it.isLayoutRequested } ->
+                return miss("layout")
+        }
         val bounds = screenBounds(decor)
         val frame = Rect().also(button::getWindowVisibleDisplayFrame)
         if (Build.VERSION.SDK_INT >= 30) {
             val insets = decor.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars() or
-                WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()) ?: return null
+                WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()) ?: return miss("insets")
             bounds.inset(insets.left, insets.top, insets.right, insets.bottom)
         }
         val hit = Rect()
-        if (!button.getLocalVisibleRect(hit) || hit.isEmpty) return null
+        if (!button.getLocalVisibleRect(hit) || hit.isEmpty) return miss("localRect")
         val location = IntArray(2).also(button::getLocationOnScreen)
         hit.offset(location[0], location[1])
-        if (!bounds.contains(hit) || !frame.contains(hit)) return null
+        if (!bounds.contains(hit)) return miss("outsideDecor")
+        if (!frame.contains(hit)) return miss("outsideFrame")
         return DialogTarget(button, hit, bounds, frame)
+    }
+
+    // Capture only the first miss while the original review exists. Later dismissal
+    // loses these bounds. This snapshot never participates in hit testing.
+    private fun reviewGeometry(dialog: AlertDialog, button: Button?): String = try {
+        val decor = dialog.window?.decorView
+        val frame = decor?.let { Rect().also(it::getWindowVisibleDisplayFrame) }
+        val insets = if (Build.VERSION.SDK_INT >= 30) decor?.rootWindowInsets?.getInsets(
+            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()) else null
+        "decor=${decor?.let(::screenBounds)} button=${button?.let(::screenBounds)} frame=$frame insets=$insets"
+    } catch (_: RuntimeException) {
+        "geometry=unavailable"
     }
 
     private class WatchPanel(val view: View, val document: Long)
@@ -544,6 +572,45 @@ internal object MiniWatchCompanionInstrumentation {
         }
     }
 
+    // Delivery clears pending before the system displays the rejection. Observe this
+    // toast's own lifetime on the main thread without draining unrelated UI work.
+    private class RejectionReport(private val start: Long) {
+        private var count = 0
+        private var shownMs: Long? = null
+        private var hiddenMs: Long? = null
+        val complete get() = count == 1 && shownMs != null && hiddenMs != null
+
+        fun observe(toast: Toast) {
+            count++
+            if (count != 1) return
+            fun shown() { shownMs = SystemClock.elapsedRealtime() - start }
+            fun hidden() {
+                if (shownMs != null) hiddenMs = SystemClock.elapsedRealtime() - start
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                toast.addCallback(object : Toast.Callback() {
+                    override fun onToastShown() = shown()
+                    override fun onToastHidden() {
+                        toast.removeCallback(this)
+                        hidden()
+                    }
+                })
+            } else {
+                @Suppress("DEPRECATION")
+                val view = toast.view ?: return
+                view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) = shown()
+                    override fun onViewDetachedFromWindow(v: View) {
+                        v.removeOnAttachStateChangeListener(this)
+                        hidden()
+                    }
+                })
+            }
+        }
+
+        override fun toString() = "count=$count shownMs=$shownMs hiddenMs=$hiddenMs"
+    }
+
     private fun assertNotificationAndApproval(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
                                               adapter: MiniBrowserKit, gateway: FixtureGateway, fixture: MiniWatchConnection,
                                               window: WatchWindow) {
@@ -565,33 +632,44 @@ internal object MiniWatchCompanionInstrumentation {
         }
         val unrelated = gateway.pending(session = UUID.randomUUID())
         val stale = gateway.pending(current = false)
+        val start = SystemClock.elapsedRealtime()
+        val reports = mutableListOf<String>()
         for (rejected in listOf(unrelated, stale)) {
-            // A global idle wait can outlive the lease before the second rejection.
-            // Send each notice once and observe its own posted completion on the same page.
+            val report = RejectionReport(start)
             val kind = if (rejected === unrelated) "unrelated" else "stale"
             var routed = false
             var observation = ""
             awaitValue(instrumentation, "The $kind Watch notice did not settle", { observation }) {
                 if (!routed && window.noticeReady(rejected)) {
                     routed = true
+                    gateway.rejectionReports[rejected.id()] = report
                     deliver(rejected)
                 }
                 val read = gateway.lastRead == rejected.id()
                 val cleared = field(checkNotNull(field(fixture, "delivery")), "pending") == null
                 check(field(fixture, "review") == null && field(fixture, "reviewed") == null && gateway.approvals == 0)
-                observation = "routed=$routed read=$read cleared=$cleared ${window.state("reject")}"
-                Unit.takeIf { routed && read && cleared && window.ownerReady() }
+                observation = "routed=$routed read=$read cleared=$cleared $report ${window.state("reject")}"
+                Unit.takeIf { routed && read && cleared && report.complete && window.ownerReady() }
             }
+            reports += "$kind $report"
         }
         val matching = gateway.pending()
+        var routedMs: Long? = null
+        var reviewMs: Long? = null
+        var measuredMs: Long? = null
+        var settledMs: Long? = null
+        var firstMiss: String? = null
         var delivered = false
         var presented: AlertDialog? = null
         var original: PendingRequest? = null
         var state = ""
-        val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog", { state }) {
+        fun detail() = "routedMs=$routedMs reviewMs=$reviewMs measuredMs=$measuredMs settledMs=$settledMs " +
+            "firstMiss=$firstMiss $state rejections=$reports"
+        val allow = awaitValue(instrumentation, "The matching Watch notice did not open the approval dialog", ::detail) {
             // Route once from the focused page. The secure review window then owns focus.
             if (!delivered && window.noticeReady(matching)) {
                 delivered = true
+                routedMs = SystemClock.elapsedRealtime() - start
                 deliver(matching)
             }
             val dialog = field(fixture, "review") as? AlertDialog
@@ -599,14 +677,22 @@ internal object MiniWatchCompanionInstrumentation {
             if (delivered && dialog != null && presented == null) {
                 presented = dialog
                 original = reviewed
+                reviewMs = SystemClock.elapsedRealtime() - start
             }
             val current = reviewed != null && reviewed === original && reviewed.access == matching && reviewed.current()
             val button = dialog?.getButton(AlertDialog.BUTTON_POSITIVE)
             val secure = dialog?.window?.attributes?.flags?.let { it and WindowManager.LayoutParams.FLAG_SECURE != 0 } == true
             check(gateway.approvals == 0)
+            var miss: String? = null
             val target = if (delivered && current && dialog != null && dialog === presented && fixture.visibleAndUnlocked())
-                dialogTarget(dialog, AlertDialog.BUTTON_POSITIVE) else null
+                dialogTarget(dialog, AlertDialog.BUTTON_POSITIVE) { miss = it } else null
             val settled = window.approvalReady(target)
+            if (target != null && measuredMs == null) measuredMs = SystemClock.elapsedRealtime() - start
+            if (settled && settledMs == null) settledMs = SystemClock.elapsedRealtime() - start
+            if (target == null && firstMiss == null && dialog != null && dialog === presented) {
+                val reason = miss ?: if (current) "ownerUnavailable" else "requestChanged"
+                firstMiss = "$reason atMs=${SystemClock.elapsedRealtime() - start} ${reviewGeometry(dialog, button)}"
+            }
             state = "${window.state("notice")} delivered=$delivered current=$current dialog=${dialog?.isShowing == true} " +
                 "secure=$secure focus=${button?.hasWindowFocus() == true} attachedButton=${button?.isAttachedToWindow == true} " +
                 "measured=${target != null} settled=$settled"
@@ -615,7 +701,7 @@ internal object MiniWatchCompanionInstrumentation {
         // Send one UID-targeted gesture to the measured screen rectangle. Observe the grant
         // immediately, without another UI lookup or draining unrelated work first.
         tap(instrumentation, allow, waitForIdle = false)
-        awaitValue(instrumentation, "The owner's Allow tap did not approve the matching Core request", { state }) {
+        awaitValue(instrumentation, "The owner's Allow tap did not approve the matching Core request", ::detail) {
             val focused = activity.hasWindowFocus()
             val ready = window.ownerReady()
             state = "${window.state("approval")} approvals=${gateway.approvals} ownerReady=$ready " +
@@ -676,6 +762,13 @@ internal object MiniWatchCompanionInstrumentation {
         override fun hasStartPage() = true
         var lastRead: UUID? = null
             private set
+        val rejectionReports = mutableMapOf<UUID, RejectionReport>()
+        fun observeReport(message: Int, toast: Toast) {
+            if (message != R.string.mini_watch_request_unavailable) return
+            val id = lastRead ?: return
+            rejectionReports[id]?.observe(toast)
+        }
+
         override fun pendingRequest(id: UUID): CompletableFuture<PendingRequest?> {
             lastRead = id
             return CompletableFuture.completedFuture(pending[id])
