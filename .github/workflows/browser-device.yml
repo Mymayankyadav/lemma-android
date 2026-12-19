@@ -19,7 +19,7 @@ on:
   # The rules merge adds this file once. The read-only plan verifies the addition, PR and exact failed head.
   push:
     branches: [main]
-    paths: [scripts/ci/a35-order.mjs, scripts/ci/a37-draw.mjs]
+    paths: [scripts/ci/a35-order.mjs, scripts/ci/a37-draw.mjs, scripts/ci/a37-window.mjs]
   workflow_dispatch:
     inputs:
       sha:
@@ -108,7 +108,11 @@ jobs:
           # Editing or removing this diagnostic later must not start another trial.
           change=$(git diff --no-renames --name-status "$BEFORE" "$GITHUB_SHA" -- scripts/ci/a35-order.mjs)
           draw=$(git diff --no-renames --name-status "$BEFORE" "$GITHUB_SHA" -- scripts/ci/a37-draw.mjs)
-          if [[ $draw == $'A\tscripts/ci/a37-draw.mjs' ]]; then
+          window=$(git diff --no-renames --name-status "$BEFORE" "$GITHUB_SHA" -- scripts/ci/a37-window.mjs)
+          if [[ $window == $'A\tscripts/ci/a37-window.mjs' ]]; then
+            [[ -z $change && $draw == $'M\tscripts/ci/a37-draw.mjs' ]]
+            node scripts/ci/a37-window.mjs plan
+          elif [[ $draw == $'A\tscripts/ci/a37-draw.mjs' ]]; then
             [[ -z $change ]]
             node scripts/ci/a37-draw.mjs plan
           elif [[ $change == $'A\tscripts/ci/a35-order.mjs' ]]; then
