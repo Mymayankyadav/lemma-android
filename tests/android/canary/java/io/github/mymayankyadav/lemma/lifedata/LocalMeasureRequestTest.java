@@ -52,19 +52,19 @@ public class LocalMeasureRequestTest {
                 .put("version", "s_7").put("as_of", NOW).put("accuracy_m", 1000).put("age_ms", 13)
                 .put("alias", "site_7").put("other", "sensitive");
         var result = read.result(details, NOW);
-        assertEquals(Set.of("protocol_version","owner","sessionId","ok","reading"), result.keySet());
+        assertEquals(Set.of("protocol_version","owner","sessionId","ok","reading"), JsonKeys.of(result));
         assertEquals(OWNER, result.get("owner"));
         assertEquals(SESSION, result.get("sessionId"));
         assertEquals(1, result.get("protocol_version"));
         assertTrue(result.getBoolean("ok"));
         var projection = result.getJSONObject("reading");
-        assertEquals(Set.of("coverage","unit","value","version","as_of"), projection.keySet());
+        assertEquals(Set.of("coverage","unit","value","version","as_of"), JsonKeys.of(projection));
         assertEquals(0L, projection.getLong("value"));
         assertEquals("stale", read.result(details, NOW + 60_000).getJSONObject("reading").get("coverage"));
         assertFalse(read.result(details.put("value", 0.1), NOW).getBoolean("ok"));
         for (String reason : new String[]{"partial", "denied", "stale", "hidden", "unavailable"}) {
             JSONObject blocked = read.result(details.put("coverage", reason), NOW).getJSONObject("reading");
-            assertEquals(Set.of("coverage"), blocked.keySet());
+            assertEquals(Set.of("coverage"), JsonKeys.of(blocked));
             assertEquals(reason, blocked.get("coverage"));
         }
     }
@@ -73,7 +73,7 @@ public class LocalMeasureRequestTest {
         var discovery = parse(request("availability"));
         assertFalse(discovery.allowed(false, true, true));
         assertEquals(Set.of("protocol_version","owner","sessionId","ok","measures"),
-                discovery.result(new JSONArray().put("site.visits"), NOW).keySet());
+                JsonKeys.of(discovery.result(new JSONArray().put("site.visits"), NOW)));
         assertFalse(parse(request("approve")).result(null, NOW).getBoolean("ok"));
         assertEquals("issued", parse(request("approve")).result("issued", NOW).get("grant"));
         var remove = parse(request("remove").put("erase", true));

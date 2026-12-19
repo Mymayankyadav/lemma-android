@@ -89,7 +89,7 @@ public final class WorkflowMeasureStopTest {
             workflows = false;
             var command = LocalMeasureRequest.parse(stopRequest(), NOW);
             var reply = command.stopWorkflow(user -> nativeHost.current(user.owner(), user.sessionId()));
-            assertEquals(java.util.Set.of("protocol_version", "owner", "sessionId", "ok", "stopped"), reply.keySet());
+            assertEquals(java.util.Set.of("protocol_version", "owner", "sessionId", "ok", "stopped"), JsonKeys.of(reply));
             assertEquals(1, reply.get("protocol_version"));
             assertEquals(OWNER, reply.get("owner"));
             assertEquals(SESSION, reply.get("sessionId"));
