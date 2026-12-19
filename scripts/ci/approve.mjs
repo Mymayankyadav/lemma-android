@@ -11,6 +11,7 @@
 //      focused runs must pass on H, and the PR needs a `Focused tests:` line);
 //   5. it is a board task's PR, not a rules: PR (the Owner or Control merges those).
 // Runs from the default branch only and never checks out or runs PR code. Without CI_BOT_TOKEN it refuses to merge.
+import { experiment } from './a37-experiments.mjs';
 import { readFileSync } from 'node:fs';
 import {
   CONFIG, api, paginate, repoPath, appendSummary, REPO, GhError, parseLine1, validAgentName, signalsFor, orderApprovals,
@@ -29,6 +30,10 @@ const STALE_E2E_MS = 2 * 3600e3; // a full run still pending after 2 hours lost 
  */
 export function evaluateMerge(ctx, cfg = CONFIG) {
   const { pr } = ctx;
+  if (experiment(pr.headRef)) return {
+    merge:false,dispatchE2e:false,retryE2e:false,ready:null,approvals:[],attempted:false,task:null,
+    reasons:['Experiment branches can never be Ready, retargeted or merged.'],
+  };
   const reasons = [];
   const labels = new Set(pr.labels || []);
   if (pr.state !== 'open') reasons.push('the PR is not open');

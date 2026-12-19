@@ -1,6 +1,7 @@
 // Required check `gate` (gate.yml, lemma-control gate/SPEC.md). Runs from the BASE branch on pull_request_target and
 // reads the PR only through the API, so a PR can never change the code that judges it. On failure it writes one PR
 // comment (edited in place) naming each failing rule and how to comply.
+import { experiment, experimentContext } from './a37-experiments.mjs';
 import { readFileSync } from 'node:fs';
 import {
   CONFIG, CONTROL_REPO, OWNER, api, paginate, repoPath, appendSummary, matchesAny, validAgentName, NAME_FORMATS,
@@ -314,6 +315,19 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
   return { failures, warnings, tasks };
 }
 
+// This path runs on the default branch for exp/*, including attempted
+// retargets. A rules: title cannot bypass its source or identity checks.
+export async function experimentGate(pr,ctx,read=api,list=paginate) {
+  try {
+    const {previous,openPrs}=await experimentContext(pr,ctx,read,list);
+    const res=evaluateGate({...ctx,number:pr.number,title:pr.title,body:pr.body,author:pr.user.login,openPrs});
+    if (res.task!=='A37' || res.warnings.length) throw Error('not an explicit A37 Scope');
+    return {...res,previous};
+  } catch {
+    return {task:null,warnings:[],failures:[fail('A37-EXPERIMENT','Unverified experiment.',
+      'Keep the fixed A37 parent, an authorized trial source, the complete focused list and no Ready or retarget.')]};
+  }
+}
 async function main() {
   const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')) : {};
   const number = Number(process.env.PR_NUMBER || event.pull_request?.number);
@@ -325,10 +339,15 @@ async function main() {
   const ctx = {
     number, title: pr.title, body: pr.body || '', author: pr.user?.login, board, boardError,
     files: await paginate(repoPath(`/pulls/${number}/files`)),
-    openPrs: (await paginate(repoPath('/pulls?state=open'))).map((p) => ({ number: p.number, title: p.title, body: p.body || '' })),
+    openPrs: await paginate(repoPath('/pulls?state=open')),
   };
-  let res = board && isIntegrationPR(pr) ? await integrationGate(pr, ctx) : evaluateGate(ctx);
-  if (board && pr.base.ref === ANDROID_BRANCH && !/^rules:/.test(pr.title.trim())) {
+  const trial=experiment(pr.head.ref);
+  if (trial && (event.pull_request?.head?.sha!==pr.head.sha || event.pull_request.head.ref!==pr.head.ref ||
+      event.pull_request.base.ref!==pr.base.ref || event.pull_request.base.sha!==pr.base.sha ||
+      event.repository?.default_branch!=='main')) throw Error('Experiment event is stale');
+  let res = trial ? await experimentGate(pr,ctx) :
+    board && isIntegrationPR(pr) ? await integrationGate(pr, ctx) : evaluateGate(ctx);
+  if (!trial && board && pr.base.ref === ANDROID_BRANCH && !/^rules:/.test(pr.title.trim())) {
     const effective = await effectiveFiles(pr,ctx.files,await history(pr.head.sha));
     if (effective) res = evaluateGate({ ...ctx,effective });
   }
