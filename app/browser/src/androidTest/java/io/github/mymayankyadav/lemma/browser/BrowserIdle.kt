@@ -80,7 +80,7 @@ object BrowserIdle {
         return lines
     }
 
-    private val payload = Regex("""\s(obj|data)=.*?(?=\s(target|callback|barrier)=|\s}|$)""")
+    private val payload = Regex("""\s(obj|data)=.*?(?=\s(target|callback|barrier)=|\s\}|$)""")
     private fun redact(line: String) = payload.replace(line, " $1=<omitted>")
 
     private val callback = Regex("""callback=(\S+)""")
