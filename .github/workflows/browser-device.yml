@@ -61,7 +61,7 @@ on:
         required: false
         default: ''
       chain:
-        description: Set by focused-device.yml only. Parallel slot pN.controllerRunID, or a previously started serial chain
+        description: Set by focused-device.yml only. Parallel slot pN.controllerRunID (suffix .x for A37 trials), or a previously started serial chain
         required: false
         default: ''
 permissions:
@@ -146,7 +146,7 @@ jobs:
         run: |
           [[ $PR =~ ^[1-9][0-9]{0,6}$ ]] || { echo "::error::pr must be a PR number"; exit 1; }
           description=running
-          if [[ $CHAIN =~ ^p([123])\.([1-9][0-9]{0,16})$ ]]; then
+          if [[ $CHAIN =~ ^p([123])\.([1-9][0-9]{0,16})(\.x)?$ ]]; then
             STATUS_CONTEXT="$STATUS_CONTEXT/$PR/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
             [[ -n $TESTS && ${SHAPE,,} == both/both/none/none/true/0 && $GITHUB_REF == refs/heads/main && $GITHUB_RUN_ATTEMPT == 1 ]]
             description=$(printf %s "$TESTS" | sha256sum | cut -d' ' -f1)
@@ -194,8 +194,9 @@ jobs:
       SHA: ${{ inputs.sha || needs.order-plan.outputs.sha }}
     strategy:
       fail-fast: false
-      # Read-only diagnostics use the usual four-leg concurrency. Other matrices are unchanged.
-      max-parallel: ${{ github.event_name == 'push' && 4 || 256 }}
+      # Each trial runs three slots with all four legs. Limit simultaneous
+      # device jobs to 2+1+1 per trial. Queued legs still run to completion.
+      max-parallel: ${{ github.event_name == 'push' && 4 || endsWith(inputs.chain, '.x') && (startsWith(inputs.chain, 'p1.') && 2 || 1) || 256 }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix || needs.order-plan.outputs.matrix) }}
     steps:
       - name: Bound extra Git attempts for this checkout and the pinned public fetch
@@ -1073,7 +1074,7 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ && $PR =~ ^[1-9][0-9]{0,6}$ ]]
           status() { gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$1" -f context="$STATUS_CONTEXT" -f description="${2:0:140}" -f target_url="$URL"; }
           run=${CHAIN%% *}
-          if [[ $CHAIN =~ ^p([123])\.([1-9][0-9]{0,16})$ ]]; then
+          if [[ $CHAIN =~ ^p([123])\.([1-9][0-9]{0,16})(\.x)?$ ]]; then
             STATUS_CONTEXT="$STATUS_CONTEXT/$PR/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
             description=$(printf %s "$TESTS" | sha256sum | cut -d' ' -f1)
             if [[ $GITHUB_RUN_ATTEMPT == 1 && $PLAN == success && $DEVICE == success && $RESULT == success ]]; then

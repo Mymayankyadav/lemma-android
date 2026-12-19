@@ -15,10 +15,11 @@
 // Runs from the default branch only and never checks out or runs PR code.
 // Each eligible stack level runs its own three tests on its exact head. A union preview
 // cannot earn focused credit. A stacked head never starts full e2e or merges into its parent.
+import { experiment, trialSelection } from './a37-experiments.mjs';
 import { stackSelection, landingSelection } from './stack-count.mjs';
-import { api, appendSummary, CONFIG, matchesAny, paginate, repoPath, REPO } from './lib.mjs';
+import { api, loadBoard, appendSummary, CONFIG, matchesAny, paginate, repoPath, REPO } from './lib.mjs';
 
-import { FOCUSED, SLOTS, history, selection, reservation, inspect, launch, confirmed, legacyStatus } from './parallel-focused.mjs';
+import { FOCUSED, SLOTS, history, selection, trialFinished, reservation, inspect, launch, confirmed, legacyStatus } from './parallel-focused.mjs';
 export { FOCUSED };
 export const E2E = 'browser-device';
 export const REPEATS = 3;
@@ -213,7 +214,11 @@ export async function handle(number, io = {}) {
     focused: statuses.find((s) => s.context === FOCUSED && s.creator?.login === 'github-actions[bot]') || null, e2e: statuses.find((s) => s.context === E2E) || null,
     now: Date.now(),
   };
+  const trial=experiment(pr.head.ref);
   const stacked = isStackedBase(pr.base.ref);
+  if(trial && (!stacked || defaultBranch!=='main' || REPO!=='Mymayankyadav/lemma-android')) {
+    return {action:'none',reasons:['ineligible experiment base']};
+  }
   let lower;
   if (stacked) {
     const live = await list(repoPath('/pulls?state=open'));
@@ -243,6 +248,23 @@ export async function handle(number, io = {}) {
   }
   const selectedFor = async (p, parent) => {
     const plain = selection(p, parseFocused(p.body)?.tests);
+    if(trial) {
+      const {experimentGate}=await import('./gate.mjs');
+      const result=await experimentGate(p,{
+        board:await (io.board??loadBoard)(), files:await list(repoPath('/pulls/'+number+'/files')),
+        openPrs:await list(repoPath('/pulls?state=open')),
+      },request,list);
+      if(result.failures.length || p.number!==number || parent?.number!==82) throw Error('invalid A37 experiment');
+      const current=trialSelection(p,plain);
+      if (result.previous!==p.base.sha) {
+        const prior={...p,head:{...p.head,sha:result.previous}};
+        if (!await trialFinished(trialSelection(prior,selection(prior,plain.tests)),request)) {
+          throw Error('earlier experiment slots are not complete');
+        }
+      }
+      return current;
+    }
+    if(experiment(p.head.ref)) throw Error('unexpected experiment branch');
     return stacked ? stackSelection(p, plain, parent) : landingSelection(p, plain, statuses, request);
   };
   const selected = await selectedFor(pr, lower);
@@ -250,6 +272,10 @@ export async function handle(number, io = {}) {
     request('GET', repoPath('/pulls/' + lower.number)).then(parent => selectedFor(p,parent)) :
     selectedFor(p,null);
   const batch = reservation(statuses, selected);
+  if(trial && (batch?.changed || (!batch && ctx.focused) ||
+      statuses.filter(s=>s.context===FOCUSED && s.description?.startsWith('parallel ')).length>1)) {
+    throw Error('experiment head or focused line already used');
+  }
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   if (stacked && !batch) ctx.focused = null;
   if (!batch && !stacked && ctx.focused) {

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MPL-2.0
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+const repo={id:1479538925,full_name:'Mymayankyadav/lemma-android'};
+process.env.GITHUB_REPOSITORY=repo.full_name;
+const { parent,sourceTree,target,focus,tests,trialSelection }=await import('../a37-experiments.mjs');
+const { evaluateGate,experimentGate }=await import('../gate.mjs');
+const { evaluateMerge }=await import('../approve.mjs');
+const { handle }=await import('../focused.mjs');
+const { FOCUSED,confirmed,selection,trialFinished }=await import('../parallel-focused.mjs');
+const hash=createHash('sha256').update(tests).digest('hex');
+const url=n=>'https://github.com/'+repo.full_name+'/actions/runs/'+n;
+const id=n=>String(n).padStart(40,'0');
+const user={login:'Mymayankyadav',id:69465219};
+const bot={login:'github-actions[bot]'};
+const agent='chat-912454#wnmf';
+const body='Task: A37 · Agent: '+agent+'\n\n'+focus;
+const integration='integration/lemma-android';
+const x4='app/browser/src/androidTest/java/io/github/mymayankyadav/lemma/browser/mini/';
+const files4=[
+  [x4+'MiniKitInstrumentation.kt','1d16844ba528da2648cf6ca4b0ab4910fccc796a'],
+  [x4+'MiniWatchCompanionInstrumentation.kt','a5833a6e148eb79bfd551b05aae92df549d56924'],
+];
+const pin='app/browser/kit.sha';
+const x2=[[pin,'eddee52955dc0da0985695eb85dcf9ef6eb2cbf6']];
+const x3='app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser/mini/';
+const files3=[
+  [x3+'MiniBrowserKitAdapter.kt','974a434af033c43324144c8f0e21bfba274787e3'],
+  [x3+'MiniWatchConnection.kt','487981f459b382aa1271c1738c4e31cf666032d4'],
+];
+function fixture(n=4,source=files4) {
+  const common={user,state:'open',draft:false,labels:[],body};
+  const lower={...common,number:82,title:'A37 Private by default',head:{repo,ref:target,sha:parent},
+    base:{repo,ref:integration,sha:id(0)}};
+  const trial=i=>({...common,number:120+i,title:'A37 Experiment '+i+' Example',head:{repo,ref:'exp/A37-'+i,sha:id(i)},
+    base:{...lower.head},changed_files:source.length,commits:1,merged:false});
+  const open=[lower,...[1,2,3,4].map(trial)],pr=open[n];
+  const board={A37:{repo:'lemma-android',scope:['app/browser/**'],dependencies:[],lane:'roadmap'}};
+  const files=source.map(([filename,sha])=>({filename,sha,status:'modified'}));
+  const entry=(path,sha)=>({type:'blob',mode:'100644',path,sha});
+  const tree=(sha,tree)=>({sha,tree,truncated:false});
+  const before=tree(sourceTree,source.map(([name],i)=>entry(name,id(300+i))));
+  const after=tree(id(80),source.map(([name,sha])=>entry(name,sha)));
+  const commit={sha:pr.head.sha,tree:{sha:after.sha},parents:[{sha:parent}],message:'A37 Trial\n\nAgent: '+agent};
+  const events=[],comments=[],refs={[target]:parent,[pr.head.ref]:pr.head.sha};
+  const statuses={},runs={},jobs={},posts=[],commits={[pr.head.sha]:commit},trees={[before.sha]:before,[after.sha]:after};
+  const put=(sha,s)=>{const a=statuses[sha]??=[];a.unshift({...s,id:a.length+1,creator:bot});};
+  const path=s=>s.slice(('/repos/'+repo.full_name).length);
+  const list=async p=>{
+    const k=path(p);
+    if(k==='/pulls?state=open')return open;
+    if(k==='/pulls/'+pr.number+'/files')return files;
+    if(k==='/issues/'+pr.number+'/comments')return comments;
+    if(k==='/issues/'+pr.number+'/events')return events;
+    throw Error('unexpected list '+p);
+  };
+  const request=async(method,p,b)=>{
+    const k=path(p);
+    if(method==='POST'){
+      if(k.startsWith('/statuses/'))put(k.slice(-40),b);
+      else{assert.equal(k,'/actions/workflows/browser-device.yml/dispatches');posts.push(b);}
+      return;
+    }
+    assert.equal(method,'GET');
+    if(!k)return {default_branch:'main'};
+    if(k==='/pulls/'+pr.number)return pr;
+    if(k==='/pulls/82')return lower;
+    if(k.startsWith('/git/commits/'))return commits[k.slice(-40)];
+    if(k.startsWith('/git/trees/'))return trees[k.split('/').at(-1).split('?')[0]];
+    if(k.startsWith('/git/ref/heads/'))return {ref:'refs/heads/'+k.slice(15),object:{type:'commit',sha:refs[k.slice(15)]}};
+    if(k.startsWith('/actions/runs/'))return (k.includes('/jobs?')?jobs:runs)[k.split('/')[3]];
+    if(k.startsWith('/commits/'))return [...(statuses[k.split('/')[2]]||[])];
+    throw Error('unexpected read '+k);
+  };
+  const io={request,list,controller:500,board:async()=>board,states:async()=>({gate:'success','pr-gate':'skipped'})};
+  const ctx=()=>({...pr,openPrs:open,board,files,author:user.login});
+  const gate=()=>experimentGate(pr,ctx(),request,list);
+  const work=()=>handle(pr.number,io);
+  const finish=(slot,bad=false)=>{
+    const run=500+slot,sha=pr.head.sha;
+    const status=bad?'failure':'success';
+    const event={context:FOCUSED+'/'+pr.number+'/500/'+slot,target_url:url(run),description:hash};
+    put(sha,{...event,state:'pending'});put(sha,{...event,state:status});
+    runs[run]={id:run,repository:repo,actor:bot,workflow_id:455331072,path:'.github/workflows/browser-device.yml',
+      status:'completed',conclusion:status,head_sha:id(90),head_branch:'main',event:'workflow_dispatch',run_attempt:1,
+      display_title:'focus-'+pr.number+'-'+sha+'-p'+slot+'.500.x'};
+    const all=[];
+    const add=(name,steps=[])=>all.push({name,steps,id:700+all.length,run_id:run,run_attempt:1,
+      status:'completed',conclusion:'success'});
+    for(const name of ['plan','browser device','report'])add(name);
+    for(const device of ['phone','tablet'])for(const mode of ['day','night'])
+      add('browser device ('+device+', '+mode+', shard 0)',[{name:"Run the browser host's device tests",conclusion:'success'}]);
+    jobs[run]={jobs:all,total_count:all.length};
+  };
+  const next=()=>{
+    const head=id(55), t=structuredClone(after);
+    t.sha=id(56);t.tree[0].sha=id(57);files[0].sha=id(57);
+    trees[t.sha]=t;
+    commits[head]={...commit,sha:head,tree:{sha:t.sha},parents:[{sha:pr.head.sha}]};
+    pr.head.sha=head;pr.commits++;refs[pr.head.ref]=head;io.controller++;
+  };
+  return {open,pr,lower,trial,board,files,commit,before,after,events,comments,refs,statuses,runs,jobs,posts,
+    io,request,ctx,gate,work,finish,next,put};
+}
+test('only an authenticated trial is exempt from the duplicate task rule, with all four open',async()=>{
+  for(const [n,source] of [[2,x2],[4,files4]]){
+    const r=fixture(n,source);
+    assert.ok(evaluateGate(r.ctx()).failures.some(f=>f.rule==='ONE-PR-PER-TASK'));
+    assert.deepEqual((await r.gate()).failures,[]);
+    r.open.push({...r.trial(5),head:{...r.pr.head,ref:'task/A37-other'}});
+    assert.ok((await r.gate()).failures.some(f=>f.rule==='ONE-PR-PER-TASK'));
+  }
+});
+test('the two incompatible baseline trials are disabled even on their original proposed source',async()=>{
+  for(const r of [fixture(1,x2),fixture(3,files3)]) {
+    assert.ok((await r.gate()).failures.length);
+    await assert.rejects(r.work(),/invalid A37 experiment/);
+    assert.equal(r.posts.length,0);
+  }
+});
+test('ambiguous owners, duplicate or fifth trials, branch moves, retargets and any Ready block the exception',async()=>{
+  for(const change of [
+    r=>r.open.push(r.trial(5)),r=>r.open.pop(),r=>r.open.push(r.lower),r=>r.open[2].head.sha=r.pr.head.sha,
+    r=>r.pr.number=82,r=>r.pr.title='rules: evade gate',r=>r.pr.title='A37 Experiment 2 wrong slot',
+    r=>r.lower.head.sha=id(0),r=>r.refs[target]=id(0),r=>r.refs[r.pr.head.ref]=parent,r=>r.lower.state='closed',
+    r=>r.pr.base.ref='main',r=>r.pr.base.ref=integration,r=>r.pr.base.sha=id(5),r=>r.pr.draft=true,
+    r=>r.pr.user={...user,id:3},r=>r.pr.head.repo={...repo,id:1},r=>r.pr.head.ref='exp/A37-04',
+    r=>r.pr.body+=' ',r=>r.pr.body+='\n'+focus,r=>r.pr.body=body.replace('MiniKitInstrumentation, ',''),
+    r=>r.lower.body=body.replace('MiniKitInstrumentation, ',''),r=>r.board.A37.done=true,r=>r.board.A37.scope=['docs/**'],
+    r=>r.events.push({event:'base_ref_changed'}),r=>r.events.push({event:'head_ref_force_pushed'}),
+    r=>r.events.push({event:'labeled',label:{name:'ready'}}),r=>r.pr.labels=[{name:'Ready'}],
+    r=>r.pr.labels=[{name:'e2e-check'}],r=>r.pr.labels=[{name:'hold'}],r=>r.pr.auto_merge={},
+    r=>r.comments.push({body:'Ready · Head: '+r.pr.head.sha+'\nAgent: '+agent}),
+  ]){const r=fixture();change(r);assert.ok((await r.gate()).failures.length,String(change));}
+});
+test('the actual tree and every parent, blob, mode and file row must match the chosen trial',async()=>{
+  for(const change of [
+    r=>r.files.pop(),r=>r.pr.changed_files++,r=>r.commit.parents.push({sha:parent}),r=>r.commit.parents[0].sha=id(8),
+    r=>r.commit.message+='\nAgent: '+agent,r=>r.commit.message='bad',r=>r.commit.tree.sha=id(8),
+    r=>r.before.truncated=true,r=>r.after.truncated=true,r=>r.after.tree[0].type='commit',
+    r=>r.after.tree[0].mode='100755',r=>r.after.tree[0].mode='120000',r=>r.after.tree.pop(),
+    r=>r.after.tree.push(r.after.tree[0]),r=>r.files[0].previous_filename='old',r=>r.files[0].status='renamed',
+    r=>r.files[0].sha=id(88),r=>r.after.tree[0].sha=r.files[0].sha=id(99),
+    r=>r.after.tree[0].path=r.files[0].filename='.github/workflows/gate.yml',
+  ]){const r=fixture();change(r);assert.ok((await r.gate()).failures.length,String(change));}
+  const r=fixture(2,x2);r.files[0].sha=r.after.tree[0].sha=id(77);
+  assert.ok((await r.gate()).failures.length);
+});
+test('no Ready, label, order, retarget or set of passing checks can promote an experiment',async()=>{
+  const r=fixture();
+  for(const baseRef of [integration,'main',target]){
+    const pr={...r.pr,baseRef,headRef:r.pr.head.ref,headSha:r.pr.head.sha,labels:['ready']};
+    const ctx={pr,comments:[{body:'Ready · Head: '+pr.headSha+'\nAgent: '+agent,author_association:'OWNER'}],
+      checks:{gate:'success','pr-gate':'success'},board:r.board,focused:{state:'success',description:'3 of 3 passed'},
+      e2e:{state:'success'},defaultBranch:'main',orders:new Set(),trailers:new Set()};
+    const res=evaluateMerge(ctx);
+    assert.equal(res.merge,false);assert.equal(res.dispatchE2e,false);assert.equal(res.ready,null);
+    if(baseRef!==target) {r.pr.base.ref=baseRef;assert.equal((await r.work()).action,'none');}
+  }
+  assert.equal(r.posts.length,0);
+});
+test('exact A37 trial launches three independent slots and needs twelve real device legs at one head',async()=>{
+  const r=fixture();
+  await r.work();await r.work();
+  assert.equal(r.posts.length,3);
+  for(const [i,p] of r.posts.entries())assert.deepEqual(p,{ref:'main',inputs:{sha:id(4),pr:'124',tests,
+    chain:'p'+(i+1)+'.500.x',runners:'none',devices:'both',modes:'both',suite:true,journey:'none',shard_offset:'0'}});
+  for(const i of [3,1,2])r.finish(i);
+  await r.work();await r.work();
+  assert.equal(r.posts.length,3);
+  assert.equal(r.statuses[id(4)][0].description,'3 of 3 passed');
+  assert.equal(r.statuses[id(4)][0].state,'success');
+  assert.ok(!r.statuses[id(4)].some(s=>s.context.startsWith('stacked-focused/')));
+  r.pr.base.ref=integration;
+  assert.equal(await confirmed(r.pr,tests,r.statuses[id(4)],r.request),null);
+});
+test('a stale selector, base, draft or Ready between planning and launch starts nothing',async()=>{
+  for (const mutate of [r=>r.refs[target]=id(0),r=>r.open.push(r.trial(5)),r=>r.pr.body+=' ',
+    r=>r.comments.push({body:'Ready · Head: '+id(4)+'\nAgent: '+agent})]) {
+    const r=fixture();let count=0;
+    r.io.board=async()=>{if(++count===2)mutate(r);return r.board;};
+    await assert.rejects(r.work());assert.equal(r.posts.length,0);
+  }
+});
+test('incomplete, skipped, mixed, duplicated or repeated native jobs cannot produce a winner',async()=>{
+  for(const change of [r=>r.jobs[501].jobs.pop(),r=>r.jobs[501].jobs[3].steps[0].conclusion='skipped',
+    r=>r.runs[502].head_sha=id(1),r=>r.runs[501].run_attempt=2,r=>r.jobs[501].jobs[3].run_id=502,
+    r=>r.jobs[501].jobs[3].run_attempt=2,r=>r.jobs[501].jobs[2].conclusion='cancelled',
+    r=>r.jobs[501].jobs[3].name=r.jobs[501].jobs[4].name,r=>r.runs[502].display_title='browser-device',
+    r=>r.runs[502].repository={...repo,id:1},r=>r.runs[503].actor={login:'other'}]) {
+    const r=fixture();await r.work();[1,2,3].forEach(i=>r.finish(i));change(r);await r.work();
+    assert.ok(!r.statuses[id(4)].some(s=>s.context===FOCUSED && s.state==='success'),String(change));
+    assert.equal(r.posts.length,3);
+  }
+});
+test('early red is preserved, a follow-up waits for all old slots and needs three fresh attempts',async()=>{
+  const r=fixture(),selected=trialSelection(r.pr,selection(r.pr,tests));
+  await r.work();r.finish(2,true);await r.work();
+  assert.equal(r.statuses[id(4)][0].state,'failure');
+  assert.equal(await trialFinished(selected,r.request),false);
+  r.finish(3);r.next();await assert.rejects(r.work(),/earlier experiment/);
+  assert.equal(r.posts.length,3);
+  r.pr.head.sha=id(4);r.finish(1);r.pr.head.sha=id(55);
+  assert.equal(await trialFinished(selected,r.request),true);
+  await r.work();assert.equal(r.posts.length,6);
+  assert.ok(r.posts.slice(3).every(p=>p.inputs.sha===id(55) && p.inputs.chain.endsWith('.501.x')));
+  assert.equal(r.statuses[id(4)].find(s=>s.context===FOCUSED).state,'failure');
+});
+const yaml=name=>readFileSync(new URL('../../../.github/workflows/'+name+'.yml',import.meta.url),'utf8');
+test('actual receipt scripts preserve experiment identity, shape and failure with four device jobs per trial',()=>{
+  const text=yaml('browser-device');
+  const execute=(label,extra={})=>{
+    const source=text.split(label)[1].split('        run: |\n')[1].split('\n');
+    const script=source.slice(0,source.findIndex(l=>l && !l.startsWith('          '))).map(l=>l.slice(10)).join('\n');
+    return spawnSync('bash',['-eo','pipefail','-c','gh() { printf "%s\\n" "$*"; }\n'+script],{encoding:'utf8',env:{
+      ...process.env,PR:'124',SHA:id(4),URL:url(501),CHAIN:'p1.500.x',TESTS:tests,STATUS_CONTEXT:FOCUSED,
+      SHAPE:'both/both/none/none/true/0',GITHUB_REF:'refs/heads/main',GITHUB_RUN_ATTEMPT:'1',
+      PLAN:'success',DEVICE:'success',RESULT:'success',...extra}});
+  };
+  const start='Mark the run as started',end='Post the result on the PR';
+  for(const label of [start,end]){
+    const s=execute(label);assert.equal(s.status,0,s.stderr);
+    assert.ok(s.stdout.includes('context='+FOCUSED+'/124/500/1') && s.stdout.includes('description='+hash));
+  }
+  assert.match(execute(end,{DEVICE:'failure'}).stdout,/state=failure/);
+  assert.notEqual(execute(start,{SHAPE:'phone/day/none/none/true/0'}).status,0);
+  assert.notEqual(execute(start,{CHAIN:'p2.500.xx'}).status,0);
+  assert.match(text,/max-parallel: .*endsWith\(inputs.chain, '\.x'\).*startsWith\(inputs.chain, 'p1\.'\) && 2 \|\| 1/);
+  assert.match(text,/fail-fast: false/);
+  assert.match(yaml('gate'),/startsWith\(github.event.pull_request.head.ref, 'exp\/'\) && github.event.repository.default_branch/);
+  for(const name of ['ready-label','e2e-check-label'])assert.ok(yaml(name).includes("!startsWith(github.event.pull_request.head.ref, 'exp/')"));
+  assert.ok(yaml('pr-gate').includes('scripts/ci/test/a37-experiments.mjs'));
+});

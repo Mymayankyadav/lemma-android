@@ -13,7 +13,7 @@ const MARK = /^parallel ([1-9]\d{0,6}) ([1-9]\d{0,16}) ([a-f0-9]{64})$/;
 const hash = text => createHash('sha256').update(text).digest('hex');
 const source = id => `https://github.com/${REPO}/actions/runs/${id}`;
 const context = (b, n) => `${FOCUSED}/${b.pr}/${b.id}/${n}`;
-const chain = (b, n) => `p${n}.${b.id}`;
+const chain = (b, n) => `p${n}.${b.id}` + (b.experiment ? '.x' : '');
 const requestLine = b => 'requested ' + (b.testDigest || hash(b.tests));
 const marker = b => `parallel ${b.pr} ${b.id} ${b.key}`;
 const validId = id => /^[1-9]\d{0,16}$/.test(String(id)) && Number.isSafeInteger(Number(id));
@@ -100,6 +100,29 @@ export async function launch(selected, rows, ref, id, request = api) {
   if (attempts.some(a => a.status === 'rejected')) throw Error('incomplete parallel dispatch; check the reserved slots');
 }
 
+// Independently check experiment completion at the native job boundary.
+// A workflow success with a skipped leg must never select a winner.
+async function trialJobs(run,read) {
+  const reply=await read('GET',repoPath('/actions/runs/'+run.id+'/jobs?filter=latest&per_page=100'));
+  const jobs=reply?.jobs;
+  const ok=j=>j.status==='completed' && j.conclusion==='success' && j.run_id===run.id && j.run_attempt===1;
+  const unique=name=>jobs.filter(j=>j.name===name);
+  if (!Array.isArray(jobs) || reply.total_count!==jobs.length ||
+      new Set(jobs.map(j=>j.id)).size!==jobs.length || jobs.some(j=>!validId(j.id)) ||
+      jobs.filter(j=>j.name.startsWith('browser device (')).length!==4) return false;
+  for(const name of ['plan','report','browser device']) {
+    const found=unique(name);
+    if(found.length!==1 || !ok(found[0])) return false;
+  }
+  for (const device of ['phone','tablet']) for(const mode of ['day','night']) {
+    const found=unique('browser device ('+device+', '+mode+', shard 0)');
+    if(found.length!==1 || !ok(found[0])) return false;
+    const steps=found[0].steps?.filter(s=>s.name==="Run the browser host's device tests");
+    if(steps?.length!==1 || steps[0].conclusion!=='success') return false;
+  }
+  return true;
+}
+
 async function assess(b, rows, read, pause) {
   const pending = reason => ({ state: 'pending', reason });
   if (!b || b.blocked || b.changed) return pending('no matching generation');
@@ -136,7 +159,9 @@ async function assess(b, rows, read, pause) {
         description: `run ${n} of 3 failed: browser device ${run.conclusion}` } };
     }
     if (events.length !== 2 || events[0].state !== 'pending' || terminal !== 'success') return {};
-    return { url };
+    if (b.experiment && (!/^[0-9a-f]{40}$/.test(run.head_sha) || run.repository?.id!==1479538925 ||
+        !await trialJobs(run,read))) return {};
+    return { url,main:run.head_sha };
   }));
   // An outage reading one sibling must not hide an independently confirmed failure.
   const receipts = checked.filter(r => r.status === 'fulfilled').map(r => r.value);
@@ -148,7 +173,28 @@ async function assess(b, rows, read, pause) {
   if (receipts.some(r => !r.url) || new Set(receipts.map(r => r.url)).size !== SLOTS.length) {
     return pending('waiting for three distinct completed first attempts and matching receipts');
   }
+  if(b.experiment && new Set(receipts.map(r=>r.main)).size!==1) return pending('different experiment controllers');
   return { context: FOCUSED, state: 'success', description: '3 of 3 passed', target_url: receipts[2].url };
+}
+
+// The aggregate can turn red before its siblings finish. A later trial
+// head may launch only after all three old first attempts have stopped.
+export async function trialFinished(selected,read) {
+  const rows=await history(selected.sha,read);
+  const b=reservation(rows,selected);
+  if (!b?.experiment || b.blocked || b.changed) return false;
+  const ids=new Set();
+  for (const n of SLOTS) {
+    const events=rows.filter(s=>s.context===context(b,n) && s.creator?.login===BOT && s.target_url!==source(b.id));
+    if(events.length!==2 || events[1].state!=='pending' || !['failure','success'].includes(events[0].state) ||
+       events.some(s=>s.id<=b.start || s.description!==hash(b.tests) || s.target_url!==events[0].target_url)) return false;
+    const url=events[0].target_url,id=url?.split('/').at(-1);
+    if(!validId(id) || url!==source(id)) return false;
+    const run=await read('GET',repoPath('/actions/runs/'+id));
+    if(!childOK(run,b,n,url) || run.status!=='completed' || !['failure','success','timed_out'].includes(run.conclusion)) return false;
+    ids.add(id);
+  }
+  return ids.size===3;
 }
 
 // Serial status writes predate reservations. A queued/running slot must finish, but a later
