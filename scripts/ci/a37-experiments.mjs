@@ -1,40 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
-// ORDER A37-FIRST. Read Git data only. Do not check out or execute a candidate.
-// This permission is local to the single frozen parent below and its four trials.
+// Experiment PRs for any board task (first ordered for A37 by A37-FIRST). Read Git data only. Never check out or
+// execute a candidate. A trial is exp/<TASK>-<n> (n = 1..4) into the task's own branch at its current head. It keeps the
+// task PR's exact Focused line, stays inside the task's explicit Scope, and can never be Ready, merged or retargeted.
+// The file keeps its A37 name because CI wiring and receipts refer to it.
 import { createHash } from 'node:crypto';
 import { CONFIG, boardTaskFor, dependencyChanges, matchesAny, parseLine1, parseReady, repoPath, validAgentName } from './lib.mjs';
-export const parent='ff4ccbb75be9f15251aa462d988627f9224562c1';
-export const sourceTree='3a513052ddc793f82cbc0190736e07ab556db8f0';
-export const target='task/A37-private-default-r';
-export const focus='Focused tests: BrowserEntryInstrumentation#linksPreservePersonalTabs, A37ProfilesInstrumentation, MiniKitInstrumentation, A35MiniV12Instrumentation';
-export const tests=focus.slice(15).replaceAll(' ','');
+export const PER_TASK=4;
+export const PER_REPO=8; // 8 trials x 4 simultaneous device jobs stay inside the account's 40 runners with rules CI.
 export const experiment=ref=>/^exp\//i.test(String(ref || ''));
 const repo='Mymayankyadav/lemma-android';
+const integration='integration/lemma-android';
 const native=r=>r?.id===1479538925 && r.full_name===repo;
 const sha=s=>typeof s==='string' && /^[0-9a-f]{40}$/.test(s);
 const owner=p=>p?.user?.login==='Mymayankyadav' && p.user.id===69465219 && p.state==='open' &&
   Number.isSafeInteger(p.number) && p.number>0 && native(p.head?.repo) && native(p.base?.repo);
-const check=(ok,why)=>{ if (!ok) throw Error('A37 experiment: '+why); };
-const literal=p=>{
-  const lines=String(p.body??'').split(/\r?\n/).filter(l=>/^Focused tests:/i.test(l.trim()));
+const check=(ok,why)=>{ if (!ok) throw Error('experiment: '+why); };
+const name=ref=>/^exp\/([A-Za-z0-9][A-Za-z0-9.-]*)-([1-4])$/.exec(String(ref||''));
+const focusLines=p=>String(p?.body??'').split(/\r?\n/).filter(l=>/^Focused tests:/i.test(l.trim()));
+const literal=(p,focus)=>{
+  const lines=focusLines(p);
   return lines.length===1 && lines[0]===focus && !String(p.body).replaceAll('\r\n','\n').includes('\r');
 };
-// A37's explicit Scope in the board at 0e8b5039. The live board may
-// narrow it, but scope_open, NEXT.md and an unrelated expansion cannot
-// silently widen this temporary permission.
-const approved=[
-  'app/browser/**','tests/android/**','walk/**',
-  'docs/current/A37.md','docs/current/kit-pin-b47.md','docs/current/kit-pin-b49.md',
-];
 const manifests=Object.values(CONFIG.manifests).flat();
 
-function identity(p) {
-  const n=/^exp\/A37-([1-4])$/.exec(p?.head?.ref)?.[1];
-  const line=parseLine1(p.body);
-  check(n && owner(p) && p.number!==82 && p.base.ref===target && p.base.sha===parent &&
-    sha(p.head.sha) && p.head.sha!==parent && p.title?.startsWith('A37 Experiment '+n+' ') &&
-    p.title.slice(17).trim() && line?.task==='A37' && !line.legacy && validAgentName(line.agent) &&
-    p.body.split(/\r?\n/)[0]==='Task: A37 · Agent: '+line.agent && literal(p), 'wrong trial identity or selection');
+function identity(p,task,focus) {
+  const m=name(p?.head?.ref), n=m?.[2], prefix=task+' Experiment '+n+' ';
+  const line=parseLine1(p?.body);
+  check(m && m[1]===task && owner(p) && sha(p.head.sha) && p.head.sha!==p.base?.sha && p.title?.startsWith(prefix) &&
+    p.title.slice(prefix.length).trim() && line?.task===task && !line.legacy && validAgentName(line.agent) &&
+    p.body.split(/\r?\n/)[0]==='Task: '+task+' · Agent: '+line.agent && literal(p,focus), 'wrong trial identity or selection');
   return n;
 }
 
@@ -56,7 +50,7 @@ function delta(before,after,scope) {
     const a=before.get(path),b=after.get(path);
     if(a?.sha===b?.sha && a?.mode===b?.mode) continue;
     const regular=e=>!e || e.mode==='100644' || e.mode==='100755';
-    check(matchesAny(path,approved) && matchesAny(path,scope) && !matchesAny(path,CONFIG.protected) &&
+    check(matchesAny(path,scope) && !matchesAny(path,CONFIG.protected) &&
       regular(a) && regular(b) && (!a || !b || a.mode===b.mode),'unexpected source path or mode');
     paths.set(path,{sha:(b||a).sha,mode:(b||a).mode,status:!a?'added':!b?'removed':'modified'});
   }
@@ -94,32 +88,49 @@ function checkedFiles(changes,files) {
 // Only these verified siblings may be left out of ONE-PR-PER-TASK. All
 // unrelated duplicates, Scope, dependency and protected-file rules still run.
 export async function experimentContext(pr,ctx,read,list) {
-  identity(pr);
-  const scope=ctx.board?.A37?.scope;
-  check(Array.isArray(scope) && scope.length && pr.draft===false && Array.isArray(pr.labels) &&
+  const task=name(pr?.head?.ref)?.[1];
+  const spec=ctx.board?.[task];
+  check(task && spec?.repo==='lemma-android' && !spec.done && spec.lane!=='control','not an open board task');
+  const scope=spec.scope;
+  // An explicit Scope only: scope_open or a bare wildcard never becomes a trial permission.
+  check(Array.isArray(scope) && scope.length && !spec.scope_open &&
+    scope.every(g=>typeof g==='string' && g.trim() && !/^\**$/.test(g.replaceAll('/','').trim())) &&
+    pr.draft===false && Array.isArray(pr.labels) &&
     !pr.labels.some(l=>/^(ready|hold|e2e-check)$/i.test(l.name)) && !pr.auto_merge && !pr.merged,
-    'draft, Ready, hold, e2e or missing board');
+    'draft, Ready, hold, e2e, open Scope or missing board');
   const open=ctx.openPrs;
-  check(open.length<3000,'incomplete open PR inventory');
-  const siblings=open.filter(p=>experiment(p.head?.ref) && native(p.head.repo));
-  const anchor=open.filter(p=>p.number===82 || (p.head.ref===target && native(p.head.repo)));
-  check(anchor.length===1 && owner(anchor[0]) && anchor[0].number===82 && anchor[0].head.ref===target &&
-    anchor[0].head.sha===parent && anchor[0].base.ref==='integration/lemma-android' &&
-    boardTaskFor(82,anchor[0].title,ctx.board)?.id==='A37' && literal(anchor[0]) &&
-    parseLine1(anchor[0].body)?.task==='A37','official A37 changed');
-  check(siblings.length>0 && siblings.length<=4 && new Set(siblings.map(identity)).size===siblings.length &&
+  check(Array.isArray(open) && open.length<3000,'incomplete open PR inventory');
+  const all=open.filter(p=>experiment(p.head?.ref));
+  // The task PR: the one open PR on the trial's base branch, and it must be this task's. Any other open PR of the
+  // task stays in openPrs, so the ordinary ONE-PR-PER-TASK rule still reports it.
+  const mine=open.filter(p=>!experiment(p.head?.ref) && p.head?.ref===pr.base.ref && native(p.head?.repo));
+  const anchor=mine[0], parent=anchor?.head?.sha, focus=focusLines(anchor)[0];
+  const stacked=anchor && open.some(q=>q!==anchor && !experiment(q.head?.ref) && q.head?.ref===anchor.base?.ref &&
+    native(q.head?.repo));
+  check(mine.length===1 && owner(anchor) && boardTaskFor(anchor.number,anchor.title,ctx.board)?.id===task &&
+    sha(parent) && pr.base.sha===parent && open.filter(p=>p.head?.ref===pr.base.ref).length===1 &&
+    (anchor.base.ref===integration || stacked) && pr.number!==anchor.number &&
+    typeof focus==='string' && /^Focused tests: \S/.test(focus) && literal(anchor,focus) &&
+    parseLine1(anchor.body)?.task===task,'task PR missing, ambiguous or changed');
+  const siblings=all.filter(p=>name(p.head?.ref)?.[1]===task);
+  check(all.length<=PER_REPO && all.every(p=>name(p.head?.ref) && native(p.head?.repo)) &&
+    siblings.length>0 && siblings.length<=PER_TASK && new Set(siblings.map(s=>identity(s,task,focus))).size===siblings.length &&
     new Set(siblings.map(s=>s.number)).size===siblings.length && new Set(siblings.map(s=>s.head.sha)).size===siblings.length &&
+    siblings.every(s=>s.base?.ref===pr.base.ref && s.base?.sha===parent) &&
     siblings.some(s=>s.number===pr.number && s.head.ref===pr.head.ref && s.head.sha===pr.head.sha &&
-      s.body===pr.body && s.title===pr.title),'invalid or duplicate experiment');
+      s.body===pr.body && s.title===pr.title),'invalid, duplicate or too many experiments');
   const get=path=>read('GET',repoPath(path));
   const live=async(ref,head)=>{
     const row=await get('/git/ref/heads/'+ref);
     check(row?.ref==='refs/heads/'+ref && row.object?.type==='commit' && row.object.sha===head,'branch moved');
   };
   const tree=async id=>objects(await get('/git/trees/'+id+'?recursive=1'),id);
+  const source=await get('/git/commits/'+parent);
+  check(source?.sha===parent && sha(source.tree?.sha),'unreadable task head');
+  const sourceTree=source.tree.sha;
   const [events,comments,base]=await Promise.all([
     list(repoPath('/issues/'+pr.number+'/events')),list(repoPath('/issues/'+pr.number+'/comments')),
-    tree(sourceTree),live(pr.head.ref,pr.head.sha),live(target,parent),
+    tree(sourceTree),live(pr.head.ref,pr.head.sha),live(pr.base.ref,parent),
   ]);
   check(events.length<3000 && comments.length<3000 &&
     !events.some(e=>['base_ref_changed','head_ref_force_pushed'].includes(e.event) ||
@@ -162,13 +173,18 @@ export async function experimentContext(pr,ctx,read,list) {
     head=commit.parents[0].sha;
   }
   check(pr.commits===depth && !dependencyChanges(files).length,'invalid history or dependency change');
-  return { files,earlier,openPrs:open.filter(p=>p!==anchor[0] && !siblings.includes(p)) };
+  const tests=focus.slice(15).replaceAll(' ','');
+  return { files,earlier,spec:{task,anchor:anchor.number,parent,focus,tests},
+    openPrs:open.filter(p=>p!==anchor && !siblings.includes(p)) };
 }
 
 // Separate identity, no stack label or landing promotion. Each new trial
 // head needs all three independent first attempts, regardless of prior results.
-export function trialSelection(pr,plain) {
-  check(plain?.tests===tests && plain.pr===pr.number && plain.sha===pr.head.sha,'invalid focused selection');
-  const key=createHash('sha256').update(JSON.stringify(['A37-FIRST-v1',identity(pr),parent,plain.key])).digest('hex');
+// A37's tag stays 'A37-FIRST-v1' so its trials keep their original reservations.
+export function trialSelection(pr,plain,spec) {
+  check(spec?.task && sha(spec.parent) && plain?.tests===spec.tests && plain.pr===pr.number && plain.sha===pr.head.sha,
+    'invalid focused selection');
+  const tag=spec.task==='A37' ? 'A37-FIRST-v1' : 'EXPERIMENT-v1/'+spec.task;
+  const key=createHash('sha256').update(JSON.stringify([tag,identity(pr,spec.task,spec.focus),spec.parent,plain.key])).digest('hex');
   return {...plain,experiment:true,key};
 }

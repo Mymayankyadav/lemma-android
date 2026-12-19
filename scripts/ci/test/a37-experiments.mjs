@@ -6,7 +6,14 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 const repo={id:1479538925,full_name:'Mymayankyadav/lemma-android'};
 process.env.GITHUB_REPOSITORY=repo.full_name;
-const { parent,sourceTree,target,focus,tests,trialSelection }=await import('../a37-experiments.mjs');
+const { trialSelection,PER_TASK,PER_REPO }=await import('../a37-experiments.mjs');
+// A37's frozen task head and Focused line: the general route must keep its v1 reservations byte-identical.
+const parent='ff4ccbb75be9f15251aa462d988627f9224562c1';
+const sourceTree='3a513052ddc793f82cbc0190736e07ab556db8f0';
+const target='task/A37-private-default-r';
+const focus='Focused tests: BrowserEntryInstrumentation#linksPreservePersonalTabs, A37ProfilesInstrumentation, MiniKitInstrumentation, A35MiniV12Instrumentation';
+const tests=focus.slice(15).replaceAll(' ','');
+const spec37={task:'A37',anchor:82,parent,focus,tests};
 const { evaluateGate,experimentGate }=await import('../gate.mjs');
 const { evaluateMerge }=await import('../approve.mjs');
 const { handle }=await import('../focused.mjs');
@@ -31,22 +38,24 @@ const files3=[
   [x3+'MiniBrowserKitAdapter.kt','974a434af033c43324144c8f0e21bfba274787e3'],
   [x3+'MiniWatchConnection.kt','487981f459b382aa1271c1738c4e31cf666032d4'],
 ];
-function fixture(n=4,source=files4) {
-  const common={user,state:'open',draft:false,labels:[],body};
-  const lower={...common,number:82,title:'A37 Private by default',head:{repo,ref:target,sha:parent},
+function fixture(n=4,source=files4,task='A37') {
+  const tbody=body.replace('Task: A37','Task: '+task), tref=task==='A37'?target:'task/'+task+'-demo';
+  const common={user,state:'open',draft:false,labels:[],body:tbody};
+  const lower={...common,number:82,title:task+' Private by default',head:{repo,ref:tref,sha:parent},
     base:{repo,ref:integration,sha:id(0)}};
-  const trial=i=>({...common,number:120+i,title:'A37 Experiment '+i+' Example',head:{repo,ref:'exp/A37-'+i,sha:id(i)},
+  const trial=i=>({...common,number:120+i,title:task+' Experiment '+i+' Example',head:{repo,ref:'exp/'+task+'-'+i,sha:id(i)},
     base:{...lower.head},changed_files:source.length,commits:1,merged:false});
   const open=[lower,...[1,2,3,4].map(trial)],pr=open[n];
-  const board={A37:{repo:'lemma-android',scope:['app/browser/**'],dependencies:[],lane:'roadmap'}};
+  const board={[task]:{repo:'lemma-android',scope:['app/browser/**'],dependencies:[],lane:'roadmap'}};
+  if(task!=='A37')board.A37=board[task];
   const files=source.map(([filename,sha])=>({filename,sha,status:'modified'}));
   const entry=(path,sha)=>({type:'blob',mode:'100644',path,sha});
   const tree=(sha,tree)=>({sha,tree,truncated:false});
   const before=tree(sourceTree,source.map(([name],i)=>entry(name,id(300+i))));
   const after=tree(id(80),source.map(([name,sha])=>entry(name,sha)));
-  const commit={sha:pr.head.sha,tree:{sha:after.sha},parents:[{sha:parent}],message:'A37 Trial\n\nAgent: '+agent};
-  const events=[],comments=[],refs={[target]:parent,[pr.head.ref]:pr.head.sha};
-  const statuses={},runs={},jobs={},posts=[],commits={[pr.head.sha]:commit},trees={[before.sha]:before,[after.sha]:after};
+  const commit={sha:pr.head.sha,tree:{sha:after.sha},parents:[{sha:parent}],message:task+' Trial\n\nAgent: '+agent};
+  const events=[],comments=[],refs={[tref]:parent,[pr.head.ref]:pr.head.sha};
+  const statuses={},runs={},jobs={},posts=[],commits={[pr.head.sha]:commit,[parent]:{sha:parent,tree:{sha:sourceTree},parents:[{sha:id(1)}]}},trees={[before.sha]:before,[after.sha]:after};
   runs[500]={id:500,actor:bot,repository:repo,path:'.github/workflows/focused-device.yml',
     head_sha:id(90),head_branch:'main',status:'completed',conclusion:'success',event:'workflow_dispatch',run_attempt:1};
   const put=(sha,s)=>{const a=statuses[sha]??=[];a.unshift({...s,id:a.length+1,creator:bot});};
@@ -209,7 +218,7 @@ test('incomplete, skipped, mixed, duplicated or repeated native jobs cannot prod
   }
 });
 test('early red is preserved, a follow-up waits for all old slots and needs three fresh attempts',async()=>{
-  const r=fixture(),selected=trialSelection(r.pr,selection(r.pr,tests));
+  const r=fixture(),selected=trialSelection(r.pr,selection(r.pr,tests),spec37);
   await r.work();r.finish(2,true);await r.work();
   assert.equal(r.statuses[id(4)][0].state,'failure');
   assert.equal(await trialFinished(selected,r.request),false);
@@ -349,9 +358,56 @@ test('a newly added file may not change its executable bit in a later candidate'
 test('a terminal child without a matching trusted launch claim cannot free the next head',async()=>{
   const r=fixture();
   await r.work();[1,2,3].forEach(k=>r.finish(k));
-  const prior=trialSelection(r.pr,selection(r.pr,tests));
+  const prior=trialSelection(r.pr,selection(r.pr,tests),spec37);
   assert.equal(await trialFinished(prior,r.request),true);
   r.statuses[id(4)]=r.statuses[id(4)].filter(s=>s.context!==FOCUSED+'/124/500/2'||s.target_url!==url(500));
   assert.equal(await trialFinished(prior,r.request),false);
   r.next();await assert.rejects(r.work(),/earlier experiment/);
+});
+test('any open board task gets the same trial route, with its own reservation tag',async()=>{
+  const r=fixture(2,files4,'A40');
+  assert.deepEqual((await r.gate()).failures,[]);
+  await r.work();
+  assert.equal(r.posts.length,3);
+  const v1Selection=createHash('sha256').update(JSON.stringify([122,id(2),focus,tests])).digest('hex');
+  const key=createHash('sha256').update(JSON.stringify(['EXPERIMENT-v1/A40','2',parent,v1Selection])).digest('hex');
+  assert.ok(r.statuses[id(2)].some(s=>s.description==='parallel 122 500 '+key));
+  const same=createHash('sha256').update(JSON.stringify(['A37-FIRST-v1','2',parent,v1Selection])).digest('hex');
+  assert.ok(!r.statuses[id(2)].some(s=>s.description==='parallel 122 500 '+same));
+});
+test('a task PR stacked on another task PR may host trials too',async()=>{
+  const r=fixture(2,files4,'A40');
+  r.lower.base={repo,ref:'task/A39-demo',sha:id(9)};
+  r.open.push({user,state:'open',draft:false,labels:[],body,number:81,title:'A39 Lower',
+    head:{repo,ref:'task/A39-demo',sha:id(9)},base:{repo,ref:integration,sha:id(0)}});
+  assert.deepEqual((await r.gate()).failures,[]);
+  r.open.pop();
+  assert.ok((await r.gate()).failures.length);
+});
+test('at most four trials per task and eight in the repository',async()=>{
+  const r=fixture(1);
+  for(const i of [1,2,3,4])r.open.push({...r.trial(i),number:200+i,title:'A40 Experiment '+i+' Example',
+    head:{repo,ref:'exp/A40-'+i,sha:id(40+i)}});
+  assert.equal(PER_TASK,4);assert.equal(PER_REPO,8);
+  assert.deepEqual((await r.gate()).failures,[]);
+  r.open.push({...r.trial(1),number:301,title:'A41 Experiment 1 Example',head:{repo,ref:'exp/A41-1',sha:id(61)}});
+  assert.ok((await r.gate()).failures.length);
+  const q=fixture(1);
+  q.open.push({...q.trial(1),number:302,title:'A40 Experiment 1 Example',head:{repo,ref:'exp/A40-01',sha:id(62)}});
+  assert.ok((await q.gate()).failures.length);
+});
+test('a bare wildcard Scope, another task\'s base or a mismatched task line never admits a trial',async()=>{
+  for(const scope of [['**'],['/**/'],['*'],[' ']]){
+    const r=fixture();r.board.A37.scope=scope;
+    assert.ok((await r.gate()).failures.length,JSON.stringify(scope));
+  }
+  const ok=fixture();ok.board.A37.scope=['app/**'];
+  assert.deepEqual((await ok.gate()).failures,[]);
+  const r=fixture(2);
+  r.board.A40={repo:'lemma-android',scope:['app/browser/**'],dependencies:[],lane:'roadmap'};
+  r.pr.head.ref='exp/A40-2';r.pr.title='A40 Experiment 2 Example';r.pr.body=body.replace('Task: A37','Task: A40');
+  r.refs['exp/A40-2']=r.pr.head.sha;
+  assert.ok((await r.gate()).failures.length);
+  const m=fixture(2,files4,'A40');m.pr.body=body;
+  assert.ok((await m.gate()).failures.length);
 });
