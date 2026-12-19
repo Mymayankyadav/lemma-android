@@ -27,6 +27,9 @@ final class UsageSync {
         LocalDate firstDay();
         List<UsageHost.Row> rows(LocalDate day) throws IOException;
         boolean save(LocalDate day, List<UsageHost.Row> rows, String historyFingerprint);
+        default boolean save(LocalDate day, List<UsageHost.Row> rows, String historyFingerprint, ZoneId zone) {
+            return save(day, rows, historyFingerprint);
+        }
         boolean acknowledge(LocalDate expected, LocalDate day, List<UsageHost.Row> written);
         boolean pruneBefore(LocalDate oldest);
         boolean discard(LocalDate today);
@@ -72,7 +75,7 @@ final class UsageSync {
                     historyUnavailable = true;
                     continue;
                 }
-                if (!pending.save(day, captured.rows(), captured.historyFingerprint())) return Result.RETRY;
+                if (!pending.save(day, captured.rows(), captured.historyFingerprint(), now.getZone())) return Result.RETRY;
             }
             Result uploaded = upload(owner, now, listed, pending, next, uploadStart);
             return uploaded == Result.SYNCED && historyUnavailable ? Result.RETRY : uploaded;

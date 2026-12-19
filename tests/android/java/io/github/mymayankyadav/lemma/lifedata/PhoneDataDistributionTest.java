@@ -11,6 +11,8 @@ public final class PhoneDataDistributionTest {
             "io.github.mymayankyadav.lemma.health.HealthHost",
             "io.github.mymayankyadav.lemma.usage.UsageHost",
             "io.github.mymayankyadav.lemma.mail.MailHost",
+            "io.github.mymayankyadav.lemma.lifedata.DeviceMeasures",
+            "io.github.mymayankyadav.lemma.lifedata.CanaryDeviceMeasures",
             "io.github.mymayankyadav.lemma.lifedata.CanaryLemmaApplication"};
         for (String name : classes) {
             if ("canary".equals(BuildConfig.FLAVOR)) assertNotNull(Class.forName(name));
