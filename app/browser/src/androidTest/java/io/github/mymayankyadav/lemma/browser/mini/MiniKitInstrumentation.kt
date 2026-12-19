@@ -469,22 +469,25 @@ object MiniKitInstrumentation {
         override fun close() = binding.close()
     }
 
-    /** Observe one timely workspace reply with the same eligible target on both sides.
+    /** Observe timely workspace replies with the same eligible target on both sides.
      * Never adopt a replacement document or send an extra check to the workspace. */
     internal class WorkspaceReply<T : Any>(activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                           private val document: Long) {
+                                           private val document: Long, private val intervals: Int = 1) {
         private val safety = declared(activity.layer, "safety") as WorkspaceBrowserSafety
         private var previous: T? = null
         private var lastReply = 0L
+
+        private var steadyIntervals = 0
 
         fun observed(target: T?): Boolean {
             val current = target?.takeIf { safety.documentEpoch() == document && safety.ready() }
             val reply = declared(safety, "lastReply") as Long
             val timely = reply - lastReply in 1L..500L && SystemClock.elapsedRealtime() - reply in 0L..250L
-            val settled = current != null && current == previous && timely
+            if (current == null || current != previous) steadyIntervals = 0
+            else if (reply != lastReply) steadyIntervals = if (timely) steadyIntervals + 1 else 0
             previous = current
             lastReply = reply
-            return settled
+            return timely && steadyIntervals >= intervals
         }
     }
 
