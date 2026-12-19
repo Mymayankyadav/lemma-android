@@ -101,7 +101,19 @@ internal object MiniWatchCompanionInstrumentation {
                 val tab = ui(instrumentation) { checkNotNull(adapter.open(loopback.address.toString(), Mode.DOCK_BOTTOM)) }
                 val dock = openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "dockCompanion",
                     "The loopback Watch results did not paint")
-                tapButton(instrumentation, dock.view, "×")
+                // The live page can keep the main queue busy beyond the original attachment.
+                // Observe this one Close tap before changing modes, without draining unrelated work.
+                val closeAt = SystemClock.elapsedRealtime()
+                var closeState = ""
+                tapButton(instrumentation, dock.view, "×", waitForIdle = false)
+                awaitValue(instrumentation, "The docked Watch strip did not close", {
+                    "stage=close ageMs=${SystemClock.elapsedRealtime() - closeAt} $closeState"
+                }) {
+                    val cleared = field(adapter.view(), "companionView") == null
+                    val detached = dock.view.parent == null && !dock.view.isAttachedToWindow
+                    closeState = "cleared=$cleared detached=$detached"
+                    Unit.takeIf { cleared && detached }
+                }
                 ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
                 val floating = openWatchOnlyPanel(instrumentation, activity, adapter, controller, tab, "floatCompanion",
                     "The floating Watch page did not regain visibility")
@@ -109,9 +121,19 @@ internal object MiniWatchCompanionInstrumentation {
                     "Opening the Companion strip started Watch before the Owner chose Start Watch"
                 }
                 fun startWatch(panel: WatchPanel): WatchWindow {
-                    tapButton(instrumentation, panel.view, activity.getString(R.string.mini_watch_start))
-                    await(instrumentation, "The fixture's authorized Watch window did not start") {
-                        fixture.ownsSession(gateway.permit.session()) && MiniBrowserKitAdapter.ownsWatchSession(gateway.permit.session())
+                    val startAt = SystemClock.elapsedRealtime()
+                    var state = ""
+                    tapButton(instrumentation, panel.view, activity.getString(R.string.mini_watch_start), waitForIdle = false)
+                    awaitValue(instrumentation, "The fixture's authorized Watch window did not start", {
+                        "stage=start ageMs=${SystemClock.elapsedRealtime() - startAt} $state"
+                    }) {
+                        val route = fixture.ownsSession(gateway.permit.session())
+                        val registered = route && MiniBrowserKitAdapter.ownsWatchSession(gateway.permit.session())
+                        val now = Instant.now()
+                        state = "route=$route registered=$registered recipient=${gateway.recipient != null} " +
+                            "ownerFocus=${activity.hasWindowFocus()} attachFresh=${now.isBefore(gateway.attach.expires())} " +
+                            "permitFresh=${now.isBefore(gateway.permit.ends())}"
+                        Unit.takeIf { route && registered }
                     }
                     await(instrumentation, "Stop Watch did not have a full touch target alongside the attach code") {
                         panel.view.hasWatchTouchTarget(activity.getString(R.string.mini_watch_stop_button))
@@ -762,11 +784,11 @@ internal object MiniWatchCompanionInstrumentation {
     private fun visible(activity: MiniBrowserHostInstrumentation.FixtureActivity, controller: Any) =
         activity.hasWindowFocus() && B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == true
 
-    private fun tapButton(instrumentation: Instrumentation, root: View, label: String) {
+    private fun tapButton(instrumentation: Instrumentation, root: View, label: String, waitForIdle: Boolean = true) {
         val button = awaitValue(instrumentation, "The Companion button $label was absent") {
             root.findButtons(label).firstOrNull { it.isShown && it.isEnabled && it.height > 0 }
         }
-        tap(instrumentation, button)
+        tap(instrumentation, button, waitForIdle)
     }
 
     private fun shareTarget(instrumentation: Instrumentation, root: View, label: String,
