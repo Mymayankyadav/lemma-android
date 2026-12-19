@@ -7,6 +7,9 @@ import io.github.mymayankyadav.lemma.CanaryLifeRuntime;
 import io.github.mymayankyadav.lemma.LemmaApplication;
 import io.github.mymayankyadav.lemma.SessionStore;
 import io.github.mymayankyadav.lemma.browser.activity.LocalSites;
+import io.github.mymayankyadav.lemma.browser.journey.InstalledJourneySources;
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess;
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAuthority;
 import io.github.mymayankyadav.lemma.health.HealthHost;
 import io.github.mymayankyadav.lemma.mail.MailHost;
 import io.github.mymayankyadav.lemma.usage.UsageHost;
@@ -36,6 +39,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
         siteSessions = sessions;
         restore(ignored -> {
             LocalSites.install(this, SessionStore::version);
+            InstalledJourneySources.install();
             updateSiteOwner();
         });
         health = new CanaryHealthHost(sessions);
@@ -63,7 +67,21 @@ public final class CanaryLemmaApplication extends LemmaApplication
         else LocalSites.ownerChanged(identity.owner(), identity.sessionId(), identity.expiresAt(), stamp);
     }
 
+    /** The first-party native feature client owns this registration. No page-supplied identity or flags. */
+    @androidx.annotation.MainThread
+    public AutoCloseable bindJourneySources(JourneyAuthority authority) {
+        long stamp = SessionStore.version();
+        LifeDataSessionClient.SiteIdentity identity = siteSessions == null ? null : siteSessions.siteIdentity();
+        if ((stamp & 1L) != 0 || identity == null || identity.sessionId() == null ||
+            identity.expiresAt() <= System.currentTimeMillis() || !authority.approvedKit() ||
+            !authority.current(identity.owner(), identity.sessionId()) || stamp != SessionStore.version()) {
+            throw new IllegalStateException("Canary owner capability unavailable");
+        }
+        return JourneyAccess.bind(authority, identity.owner(), identity.sessionId());
+    }
+
     @Override public void phoneDataSessionChanged() {
+        JourneyAccess.revoke();
         restore(ignored -> updateSiteOwner());
         if (life != null) life.sessionChanged();
         if (health == null || usage == null || mail == null) return;

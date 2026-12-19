@@ -137,3 +137,30 @@ test('Canary selects at most one adapter and the old Kit keeps Drive without wor
     assert.ok(mounted.includes(hook))
   }
 })
+
+test('the owner hook registers history erasure before enabling measurement and retires every session', () => {
+  const pkg = 'io/github/mymayankyadav/lemma/'
+  const app = readFileSync('android/app/src/canary/java/'+pkg+'lifedata/CanaryLemmaApplication.java','utf8')
+  const sources = readFileSync('app/browser/session/kit-b56/InstalledJourneySources.kt','utf8')
+  const baseline = readFileSync('app/browser/session/kit-b52/InstalledJourneySources.kt','utf8')
+  assert.match(app,/LocalSites\.install\(this, SessionStore::version\);\s*InstalledJourneySources\.install\(\);\s*updateSiteOwner\(\);/)
+  assert.match(app,/void phoneDataSessionChanged\(\) \{\s*JourneyAccess\.revoke\(\);/)
+  assert.match(app,/!authority\.current\(identity\.owner\(\), identity\.sessionId\(\)\)/)
+  assert.match(sources,/fun install\(\) = installSiteActivityKit \{\s*active\(\)\?\.sites/)
+  assert.match(baseline,/fun install\(\) = Unit/)
+  assert.doesNotMatch(baseline,/installSiteActivityKit|bindLocalFiles|LocalTabAdapter/)
+  assert.doesNotMatch(app+sources,/@JavascriptInterface/)
+})
+
+test('Personal viewing goes through the picker, closes on grant loss and prevents covered page access', () => {
+  const activity = readFileSync('app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser/BrowserActivity.kt','utf8')
+  const sources = readFileSync('app/browser/session/kit-b56/InstalledJourneySources.kt','utf8')
+  assert.match(activity,/selected = selected != null && !localTabVisible/)
+  assert.match(activity,/fun companionPage[^{]*\{\s*if \(localTabVisible \|\|/)
+  assert.match(activity,/fun provenanceTab[^{]*\{\s*if \(localTabVisible \|\|/)
+  for (const hook of ['activity.bindLocalFiles','host.choose','host.capture','grant.files','active() === grant',
+    'if (!admitted()) return close()', 'original != selectedTabRef()', 'worker.shutdown()', 'retired()']) {
+    assert.ok(sources.includes(hook))
+  }
+  assert.doesNotMatch(sources,/pickTaskFile|\.putExtra\(|\.takePersistableUriPermission\(|\.loadUri\(/)
+})

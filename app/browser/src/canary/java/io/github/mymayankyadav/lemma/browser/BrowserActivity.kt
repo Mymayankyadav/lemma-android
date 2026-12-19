@@ -43,6 +43,7 @@ import io.github.mymayankyadav.lemma.browser.features.DriveTaskController
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
+import io.github.mymayankyadav.lemma.browser.journey.InstalledJourneySources
 import io.github.mymayankyadav.lemma.browser.local.AndroidLocalFiles
 import io.github.mymayankyadav.lemma.browser.local.resource.LocalTabPort
 import io.github.mymayankyadav.lemma.browser.local.resource.MediaKind
@@ -122,6 +123,8 @@ class BrowserActivity : Activity() {
     private var menuRowWhenFocused: Runnable? = null
     private lateinit var fileRequests: BrowserFileRequests
     private var localFiles: AndroidLocalFiles? = null
+    private var journeySources: AutoCloseable? = null
+    private var localTabVisible = false
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
     private var workflow: AndroidWorkflowHost? = null
@@ -342,6 +345,7 @@ class BrowserActivity : Activity() {
         }
         if (::pane.isInitialized) {
             pane.setResumed(true)
+            attachJourneySources()
             localFiles?.foreground(hasWindowFocus() && pane.visibleAndUnlocked())
             siteWindow?.refresh()
             driveController?.resume()
@@ -382,6 +386,7 @@ class BrowserActivity : Activity() {
         if (!hasFocus) workflow?.close()
         siteWindow?.refresh()
         if (hasFocus && ::pane.isInitialized) main.post {
+            attachJourneySources()
             deliverAccessRequest()
             deliverHostRequests()
             val pending = menuRowWhenFocused
@@ -546,18 +551,35 @@ class BrowserActivity : Activity() {
                     !openingGuard && guarded == null && mounting == null && companionWatch == null &&
                     personalTabs?.canDisplay != false && !gateway.siteAccessObscuresPage(),
                 // Kit additionally checks the profile and attended page. No address leaves the shell.
-                selected = selected != null,
+                selected = selected != null && !localTabVisible,
                 visible = started && !isInPictureInPictureMode && shell.isShown,
                 focused = hasWindowFocus(),
                 unlocked = ::pane.isInitialized && pane.visibleAndUnlocked(),
             )
         }
         context.mediaForeground?.invoke(started)
+        attachJourneySources()
         syncSessionRows()
     }
 
+    private fun attachJourneySources() {
+        val context = featureContext ?: return
+        if (!started || !hasWindowFocus() || journeySources != null || !::pane.isInitialized) return
+        val root = pane.parent as? LinearLayout ?: return
+        journeySources = InstalledJourneySources.mount(this, context, root, page, {
+            if (featureContext === context) {
+                journeySources = null
+                localFiles = null
+            }
+        }) { visible ->
+            localTabVisible = visible
+            if (visible) context.stopProvenance?.invoke()
+            siteWindow?.refresh()
+        }
+    }
+
     internal fun startCompanionWatch(watch: CompanionPersonalWatch): Boolean {
-        if (companionWatch != null || featureContext == null) return false
+        if (localTabVisible || companionWatch != null || featureContext == null) return false
         companionWatch = watch
         siteWindow?.refresh()
         val started = pane.startCompanionWatch(companionSetup) {
@@ -580,7 +602,7 @@ class BrowserActivity : Activity() {
 
     /** Synchronous Personal-page check shared by Send admission, cancellation and reply delivery. */
     internal fun companionPage(context: BrowserFeatureContext): Pair<String, String>? {
-        if (destroyed || isFinishing || !started || openingGuard || guarded != null || mounting != null ||
+        if (localTabVisible || destroyed || isFinishing || !started || openingGuard || guarded != null || mounting != null ||
             context !== featureContext || browser !== context.shell || features == null ||
             personalTabs?.canDisplay == false || !pane.visibleAndUnlocked() || gateway.siteAccessObscuresPage()) return null
         val selected = context.shell.selectedPersonalTab() ?: return null
@@ -590,13 +612,15 @@ class BrowserActivity : Activity() {
 
     /** Kit's own consent/progress dialog can hold focus. The underlying Personal seat must stay visible and unlocked. */
     internal fun provenanceTab(context: BrowserFeatureContext): ManualTabView.SelectedTab? {
-        if (context !== featureContext || !started || destroyed || openingGuard || guarded != null ||
+        if (localTabVisible || context !== featureContext || !started || destroyed || openingGuard || guarded != null ||
             mounting != null || browser !== context.shell || personalTabs?.canDisplay == false ||
             !pane.foregroundForPicker() || gateway.siteAccessObscuresPage()) return null
         return context.shell.selectedPersonalTab()?.takeIf { it.id == context.shell.selectedOrdinaryTabId() }
     }
 
     internal fun closeFeatures() {
+        journeySources?.close()
+        journeySources = null
         localFiles?.close()
         localFiles = null
         siteWindow?.close()
