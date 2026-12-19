@@ -83,7 +83,7 @@ internal class WorkflowDiscovery(
         val selected = offered.singleOrNull { it === choice }
         offered = emptyList()
         if (selected == null || !nativeCurrent(null) || choice.ownerPaused ||
-            choice.state in setOf("paused", "needs_reconciliation")) return null
+            choice.state == "paused") return null
         val request = seat.arguments().put("run_id", choice.run).put("epoch", choice.epoch).put("version", choice.version)
         val row = port.signed("workflow_context", request) { nativeCurrent(null) } ?: return null
         require(seat.matches(row) && WorkflowChoice.read(row) == choice)
@@ -108,6 +108,8 @@ internal class WorkflowDiscovery(
         val stages = row.rows("stages").map(::readStage)
         require(stages.size <= program.budgets.number("writes") + 1 &&
             stages.distinctBy { it.stageRef }.size == stages.size)
+        val reconcileOnly = "reconcile" in operations
+        if (reconcileOnly && stages.none { it.decisionRef != null && versions[it.alias] == it.expectedVersion + 1 }) return null
         if (!program.admitted(operations, versions, seat)) return null
         val inputRef = row.text("input_ref")
         val bindingId = row.text("binding_id")
@@ -117,7 +119,7 @@ internal class WorkflowDiscovery(
         val saved = journal()
         var first: JSONObject? = null
         val inputs = if (saved == null) {
-            require(choice.version == 0L && choice.epoch == 0L && choice.state == "running" &&
+            require(!reconcileOnly && choice.version == 0L && choice.epoch == 0L && choice.state == "running" &&
                 checkpoint.text("state") == "running" && node == program.ops.first().text("node_id") &&
                 checkpoint.number("steps") == 0L && checkpoint.getJSONArray("loop_path").length() == 0 &&
                 checkpoint.text("value_ref") == inputRef)
@@ -134,11 +136,19 @@ internal class WorkflowDiscovery(
         }
         val schema = program.header.rows("input_schema")
         require(sampleProblem(schema, inputs) == null && schema.none { inputs.isNull(it.text("name")) })
+        val candidateRefs = program.ops.filter { it.text("kind") == "stage" }.associate { op ->
+            val target = op.getJSONObject("document")
+            require(target.text("kind") == "input" && schema.single { it.text("name") == target.text("port") }
+                .text("value_type") == "document")
+            val proposed = inputs.text(target.text("port"))
+            require(proposed.matches(handle))
+            op.text("alias") to proposed
+        }
         val binding = WorkflowBinding(seat.owner, seat.device, seat.task, seat.session, bindingId,
             seat.generation, seat.tab, seat.profile, seat.tabVersion, expires, inputRef, fingerprint(inputs.toString().toByteArray()))
         require(saved == null || saved.text("binding") == binding.pin())
         return WorkflowDeviceSession(seat, port, binding, choice, program, node, participant, now,
-            versions, stages, first, inputs) { nativeCurrent(participant) }.takeIf { it.current() }
+            versions, stages, first, inputs, reconcileOnly, candidateRefs) { nativeCurrent(participant) }.takeIf { it.current() }
     }
 }
 
@@ -153,14 +163,25 @@ internal class WorkflowDeviceSession(
     val binding: WorkflowBinding, choice: WorkflowChoice, val program: WorkflowProgram,
     node: String, val participant: String, private val now: () -> Long, val versions: Map<String, Long>,
     stages: List<DriveRevision>, private var first: JSONObject?, private var initial: JSONObject?,
-    private val nativeCurrent: () -> Boolean,
+    val reconcileOnly: Boolean, private val candidateRefs: Map<String, String>, private val nativeCurrent: () -> Boolean,
 ) : WorkflowAuthority {
     val run = choice.run
     private val retired = AtomicBoolean()
     private val epoch = choice.epoch
     private var priorState: String? = null
     private val revisions = stages.associateBy { it.stageRef }.toMutableMap()
-    private var activeLease: JSONObject? = null
+    @Volatile private var activeLease: JSONObject? = null
+    @Volatile private var candidate: DriveRevision? = null
+
+    fun classifying(ref: String, revision: Int, digest: String, document: String): Boolean {
+        val proposal = candidate ?: return false
+        val lease = activeLease ?: return false
+        val state = projection() ?: return false
+        return !state.ownerPaused && state.state == "pending" && state.version == lease.number("version") &&
+            now() < Instant.parse(lease.text("lease_until")).toEpochMilli() &&
+            proposal.ref == ref && proposal.revision == revision && proposal.digest == digest &&
+            candidateRefs[proposal.alias] == document
+    }
     val requiresObservation = program.ops.any { it.value("signal") == "page_ready" }
 
     fun start(runner: WorkflowRunner): Boolean {
@@ -221,21 +242,33 @@ internal class WorkflowDeviceSession(
     fun revision(stage: String, decision: String?): DriveRevision? =
         revisions[stage]?.takeIf { current() && it.decisionRef == decision }
 
-    fun effect(call: DriveDispatch): JSONObject? {
+    fun effect(call: DriveDispatch, recovering: Boolean): JSONObject? {
         val held = activeLease ?: return null
         val before = projection() ?: return null
-        val delivery = held.rows("pending").singleOrNull { it.text("delivery_id") == call.delivery } ?: return null
-        if (delivery.text("node_id") != call.op.text("node_id") || delivery.text("operation") != action(call.op) ||
-            RunStamp.read(held) != RunStamp(run, program.revision, epoch, before.version)) return null
+        if (before.ownerPaused || RunStamp.read(held) != RunStamp(run, program.revision, epoch, before.version)) return null
+        if (!recovering) {
+            if (reconcileOnly || call.op.text("kind") == "stage" &&
+                candidateRefs[call.op.text("alias")] != call.inputs.value("document")) return null
+            val delivery = held.rows("pending").singleOrNull { it.text("delivery_id") == call.delivery } ?: return null
+            if (delivery.text("node_id") != call.op.text("node_id") || delivery.text("operation") != action(call.op)) return null
+        }
         fun valid() = current() && snapshot === before && activeLease === held && call.current()
         if (!valid()) return null
         val payload = args().put("lease_id", held.text("lease_id")).put("delivery_id", call.delivery)
-        val result = port.signed("workflow_effect", payload, ::valid) ?: return null
+        val operation = if (recovering) "workflow_reconcile" else "workflow_effect"
+        val result = port.signed(operation, payload, ::valid) ?: return null
         if (!valid() || result.text("delivery_id") != call.delivery) return null
+        if (result.value("state") == "classifying") {
+            val request = readStage(result)
+            require(call.op.text("kind") == "stage" && request.alias == call.op.text("alias") &&
+                request.expectedVersion == call.op.number("expected_version") && request.decisionRef == null &&
+                (candidate == null || candidate == request))
+            candidate = request
+        }
         return result
     }
 
-    fun accept(call: DriveDispatch, result: JSONObject, runner: WorkflowRunner): Boolean {
+    fun accept(call: DriveDispatch, result: JSONObject, runner: WorkflowRunner, recovering: Boolean): Boolean {
         if (!call.current() || result.text("delivery_id") != call.delivery) return false
         val ref = result.text("result_ref")
         require(ref.matches(handle))
@@ -243,30 +276,35 @@ internal class WorkflowDeviceSession(
         val receipt = when (call.op.text("kind")) {
             "stage" -> {
                 val stage = readStage(result)
-                require(stage.decisionRef == null && stage.alias == call.op.text("alias") &&
+                require(ref == stage.stageRef && stage.decisionRef == null && stage.alias == call.op.text("alias") &&
                     stage.expectedVersion == call.op.number("expected_version") &&
                     revisions[stage.stageRef]?.let { it != stage } != true)
+                require(candidate == null || candidate == stage)
+                candidate = null
                 revisions[stage.stageRef] = stage
                 stage.stageRef
             }
             "request_approval", "write" -> {
                 val stage = checkNotNull(revisions[call.inputs.text("stage")])
                 require(result.text("stage_ref") == stage.stageRef && result.text("request_ref") == stage.ref &&
-                    result.number("revision") == stage.revision.toLong() && result.text("digest") == stage.digest)
+                    result.number("revision") == stage.revision.toLong() && result.text("digest") == stage.digest &&
+                    result.text("alias") == stage.alias && result.number("expected_version") == stage.expectedVersion)
                 if (call.op.text("kind") == "request_approval") {
                     require(result.text("state") in setOf("approved", "denied"))
                     approved = result.text("state") == "approved"
                     val decision = result.text("decision_ref").also { require(it.matches(handle)) }
+                    require(ref == decision && (stage.decisionRef == null || stage.decisionRef == decision))
                     if (approved) revisions[stage.stageRef] = stage.copy(decisionRef = decision)
                     decision
                 } else {
-                    require(result.text("decision_ref") == stage.decisionRef && stage.decisionRef == call.inputs.text("decision"))
+                    require(ref == candidateRefs[stage.alias] && result.text("decision_ref") == stage.decisionRef && stage.decisionRef == call.inputs.text("decision"))
                     result.text("receipt_ref").also { require(it.matches(handle)) }
                 }
             }
             else -> return false
         }
-        return runner.complete(call.delivery, JSONObject(), ref, receipt, approved)
+        return if (recovering) runner.reconcile(call.delivery, JSONObject(), ref, receipt, approved)
+            else runner.complete(call.delivery, JSONObject(), ref, receipt, approved)
     }
 
     fun setPaused(paused: Boolean, before: NativeProjection): Boolean {
@@ -288,6 +326,10 @@ internal class WorkflowDeviceSession(
         val receipt = port.signed("workflow_control_receipt", args().put("from_version", fromVersion), ::valid)
         return receipt?.takeIf { valid() && it.number("version") == before.version }
     }
+
+    override fun withdrawInitial(run: String): Boolean =
+        run == this.run && epoch == 0L && snapshot.version == 0L && snapshot.state == "running" &&
+            stop(run, epoch)
 
     override fun stop(run: String, epoch: Long): Boolean {
         if (this.run != run || this.epoch != epoch) return false
@@ -323,8 +365,12 @@ private fun WorkflowProgram.admitted(capabilities: Set<String>, versions: Map<St
                 }
                 else -> false
             }
-            "stage", "write" -> kind in capabilities && versions[op.text("alias")] == op.number("expected_version")
-            "request_approval" -> kind in capabilities
+            "stage", "write" -> {
+                val version = versions[op.text("alias")]
+                val expected = op.number("expected_version")
+                kind in capabilities && version == expected || "reconcile" in capabilities && version == expected + 1
+            }
+            "request_approval" -> kind in capabilities || "reconcile" in capabilities
             else -> false
         }
     }

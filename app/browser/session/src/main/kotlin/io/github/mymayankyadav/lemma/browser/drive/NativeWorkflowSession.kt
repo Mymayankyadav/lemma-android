@@ -35,7 +35,11 @@ internal class NativeWorkflowSession(
     @Volatile private var wait: NativeWait? = null
     @Volatile private var evidence: WorkflowObservation? = null
     private var polling: DriveDispatch? = null
+    private var recovering = false
     private var last: NativeProjection? = null
+
+    fun classifying(ref: String, revision: Int, digest: String, document: String) =
+        !closed.get() && device.classifying(ref, revision, digest, document)
 
     fun current() = !closed.get() && device.current()
 
@@ -134,15 +138,22 @@ internal class NativeWorkflowSession(
         check(call.op.text("kind") in setOf("stage", "request_approval", "write"))
         check(polling == null && call.current())
         polling = call
+        recovering = false
         pollDelivery(checkNotNull(executor))
     }
 
     private fun pollDelivery(runner: WorkflowRunner) {
         val call = polling ?: return
-        val reply = device.effect(call)
-        if (reply != null && reply.value("state") in setOf("waiting", "classifying")) return
+        val reply = device.effect(call, recovering)
+        if (reply != null && reply.value("state") in setOf("waiting", "classifying")) {
+            // On the first acknowledged handoff retire the write route. All later checks can
+            // only recover an existing result and cannot create another manager assignment.
+            recovering = true
+            polling = runner.recoverable() ?: call
+            return
+        }
         polling = null
-        if (reply == null || !device.accept(call, reply, runner)) {
+        if (reply == null || !device.accept(call, reply, runner, recovering)) {
             runner.uncertain(call.delivery)
             end("Outcome unconfirmed. Reconcile the original delivery.")
         }
@@ -157,9 +168,12 @@ internal class NativeWorkflowSession(
             status.awaitingCommit -> if (!runner.flush()) return end("Waiting for a confirmed checkpoint")
             status.state == "running" -> if (!runner.tick()) return end("The run needs a fresh lease")
             status.state == "waiting" -> runner.tick()
-            status.state in setOf("pending", "needs_owner") -> {
-                if (polling != null) pollDelivery(runner) else if (runner.dispatch() == 0) {
-                    return end("Pending delivery needs a fresh review")
+            status.state in setOf("pending", "needs_owner", "needs_reconciliation") -> {
+                if (polling != null) pollDelivery(runner)
+                else if (device.reconcileOnly || runner.dispatch() == 0) {
+                    polling = runner.recoverable() ?: return end("Pending delivery needs a fresh review")
+                    recovering = true
+                    pollDelivery(runner)
                 }
             }
             else -> return end("Run " + status.state.replace('_', ' '))

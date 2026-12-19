@@ -32,7 +32,7 @@
       "frame": "top",
       "recipient": "https://fixture.invalid",
       "site": "https://fixture.invalid",
-      "field": "Checklist.txt"
+      "field": "page"
     }
   },
   "statement_json": "{\"domain\":\"drive-decision-v1\",\"device_id\":\"12121212-1212-4121-8121-121212121212\",\"enrollment_id\":\"34343434-3434-4343-8343-343434343434\",\"key_id\":\"850cc8e846332a972e62b5f8345fdbb80799925fc0e954030be0275806f8880f\",\"statement_id\":\"56565656-5656-4565-8565-565656565656\",\"task\":\"task_A420001\",\"ref\":\"decision_A420001\",\"revision\":2,\"digest\":\"385efea7325d5f60e66ecf07620ef89d7b397e077e1c7800f5b38efec53bd33c\",\"generation\":3,\"expires_at\":\"2032-01-01T00:00:57Z\",\"action\":\"approve\",\"candidate_digest\":\"271ee3d951e4695cbf38410f79f1fef3c27f65f3fd974a5021b57d5ec63f964e\"}",
