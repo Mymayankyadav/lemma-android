@@ -33,17 +33,39 @@ object JourneyAccess {
     }
 
     @Volatile private var live: Grant? = null
+    private val observers = java.util.concurrent.CopyOnWriteArraySet<Runnable>()
+
+    /** Observers receive no owner identity. They only schedule a fresh UI-thread admission check. */
+    @JvmStatic fun observe(listener: Runnable): AutoCloseable {
+        observers.add(listener)
+        return AutoCloseable { observers.remove(listener) }
+    }
+
+    private fun invalidate() { observers.forEach { runCatching { it.run() } } }
+
+    @JvmStatic fun habits(owner: String, session: String, elapsed: Long) =
+        active(owner, session, elapsed)?.sites(elapsed) == true
+
+    @JvmStatic fun workflows(owner: String, session: String, elapsed: Long) = runCatching {
+        active(owner, session, elapsed)?.source?.workflows() == true
+    }.getOrDefault(false)
 
     @JvmStatic @Synchronized fun bind(source: JourneyAuthority, owner: String, session: String): AutoCloseable {
         require(owner.isNotBlank() && session.isNotBlank())
         val next = Grant(source, owner, session, source.expiresAtElapsed())
         live = next
+        invalidate()
         return AutoCloseable {
-            synchronized(this) { if (live === next) live = null }
+            synchronized(this) { if (live === next) revoke() }
         }
     }
 
-    @JvmStatic @Synchronized fun revoke() { live = null }
+    @JvmStatic @Synchronized fun revoke() {
+        if (live != null) {
+            live = null
+            invalidate()
+        }
+    }
 
     internal fun active(owner: String, session: String, elapsed: Long): Grant? =
         live?.takeIf { it.owner == owner && it.session == session && it.current(elapsed) }

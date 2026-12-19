@@ -26,8 +26,15 @@ object InstalledJourneySources {
         return JourneyAccess.active(session.owner, session.session, SystemClock.elapsedRealtime())
     }
 
+    @Volatile private var verified = false
+
+    @JvmStatic fun ready() = verified && LocalSites.installed?.kit != null
+
+    // Erasure remains active even when the owner or an individual capability is unavailable.
     @JvmStatic fun install() = installSiteActivityKit {
-        active()?.sites(SystemClock.elapsedRealtime()) == true
+        active()?.sites(SystemClock.elapsedRealtime()) == true && ready()
+    }.also {
+        verified = JourneyKitCheck.linked(LocalSites.installed?.kit != null)
     }
 
     internal fun mount(

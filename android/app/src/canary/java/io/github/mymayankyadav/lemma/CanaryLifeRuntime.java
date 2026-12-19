@@ -14,6 +14,7 @@ import io.github.mymayankyadav.lemma.browser.BrowserEntry;
 import io.github.mymayankyadav.lemma.browser.drive.WorkflowAlarms;
 import io.github.mymayankyadav.lemma.browser.drive.WorkflowPhone;
 import io.github.mymayankyadav.lemma.browser.features.CompanionCore;
+import io.github.mymayankyadav.lemma.browser.journey.WorkflowRoute;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
@@ -64,7 +65,7 @@ public final class CanaryLifeRuntime {
                 }
                 @Override public long version() { return SessionStore.version(); }
                 @Override public PendingIntent open(String route) {
-                    if (!io.github.mymayankyadav.lemma.browser.journey.WorkflowRoute.accepted(route)) {
+                    if (!WorkflowRoute.accepted(route)) {
                         throw new IllegalArgumentException("Unknown workflow destination");
                     }
                     return Links.pending(app, route, 40917);

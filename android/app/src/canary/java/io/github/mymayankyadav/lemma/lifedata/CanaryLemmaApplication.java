@@ -29,6 +29,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
     private CanaryMailHost mail;
     private CanaryLifeRuntime life;
     private LifeDataSessionClient siteSessions;
+    private volatile JourneyLifecycle journeyLifecycle;
 
     @Override protected void initializeLifeGateway() {
         life = new CanaryLifeRuntime(this);
@@ -41,6 +42,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
             LocalSites.install(this, SessionStore::version);
             InstalledJourneySources.install();
             updateSiteOwner();
+            if (InstalledJourneySources.ready()) journeyLifecycle = new JourneyLifecycle(this, sessions);
         });
         health = new CanaryHealthHost(sessions);
         usage = new CanaryUsageHost(sessions);
@@ -82,6 +84,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
 
     @Override public void phoneDataSessionChanged() {
         JourneyAccess.revoke();
+        if (journeyLifecycle != null) journeyLifecycle.sessionChanged();
         restore(ignored -> updateSiteOwner());
         if (life != null) life.sessionChanged();
         if (health == null || usage == null || mail == null) return;

@@ -23,6 +23,26 @@ class A47JourneyAccessTest {
     private val source = Source()
     private fun active(at: Long = 100) = JourneyAccess.active("owner", "session", at)
 
+    @Test fun onlyTheCompleteLinkedKitAndInstalledHistoryBoundaryCanParticipate() {
+        assertFalse(JourneyKitCheck.linked(false))
+        assertTrue(JourneyKitCheck.linked(true))
+    }
+
+    @Test fun mountedOwnersReceiveRevocationAndIgnoreStaleClose() {
+        var changes = 0
+        val subscription = JourneyAccess.observe { changes++ }
+        val first = JourneyAccess.bind(source, "owner", "session")
+        val second = JourneyAccess.bind(source, "owner", "session")
+        first.close()
+        assertEquals(2, changes)
+        assertNotNull(active())
+        second.close()
+        assertEquals(3, changes)
+        subscription.close()
+        JourneyAccess.bind(source, "owner", "session").close()
+        assertEquals(3, changes)
+    }
+
     @Test fun offByDefaultAndPositivePermissionsAreIndependent() {
         JourneyAccess.bind(source, "owner", "session").use {
             val grant = checkNotNull(active())

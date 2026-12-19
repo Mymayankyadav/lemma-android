@@ -44,6 +44,7 @@ import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
 import io.github.mymayankyadav.lemma.browser.journey.InstalledJourneySources
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess
 import io.github.mymayankyadav.lemma.browser.local.AndroidLocalFiles
 import io.github.mymayankyadav.lemma.browser.local.resource.LocalTabPort
 import io.github.mymayankyadav.lemma.browser.local.resource.MediaKind
@@ -124,6 +125,7 @@ class BrowserActivity : Activity() {
     private lateinit var fileRequests: BrowserFileRequests
     private var localFiles: AndroidLocalFiles? = null
     private var journeySources: AutoCloseable? = null
+    private var journeySubscription: AutoCloseable? = null
     private var localTabVisible = false
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
@@ -557,6 +559,15 @@ class BrowserActivity : Activity() {
                 unlocked = ::pane.isInitialized && pane.visibleAndUnlocked(),
             )
         }
+        journeySubscription = JourneyAccess.observe {
+            main.post {
+                if (featureContext !== context) return@post
+                journeySources?.close()
+                journeySources = null
+                siteWindow?.refresh()
+                attachJourneySources()
+            }
+        }
         context.mediaForeground?.invoke(started)
         attachJourneySources()
         syncSessionRows()
@@ -619,6 +630,8 @@ class BrowserActivity : Activity() {
     }
 
     internal fun closeFeatures() {
+        journeySubscription?.close()
+        journeySubscription = null
         journeySources?.close()
         journeySources = null
         localFiles?.close()

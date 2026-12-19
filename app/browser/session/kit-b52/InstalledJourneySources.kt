@@ -9,6 +9,7 @@ import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 @Suppress("UNUSED_PARAMETER")
 object InstalledJourneySources {
     @JvmStatic fun install() = Unit
+    @JvmStatic fun ready() = false
     internal fun mount(
         activity: BrowserActivity, context: BrowserFeatureContext, root: LinearLayout,
         page: FrameLayout, retired: () -> Unit, covered: (Boolean) -> Unit,
