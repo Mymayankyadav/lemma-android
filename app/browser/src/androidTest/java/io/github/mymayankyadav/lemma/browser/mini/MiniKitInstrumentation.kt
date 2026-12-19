@@ -537,13 +537,16 @@ object MiniKitInstrumentation {
 
     /** A visible card can be from the last draw before the workspace disconnected. Require the
      * same eligible button and document across a new reply from the real workspace observer. */
-    internal class CardReadiness(private val activity: MiniBrowserHostInstrumentation.FixtureActivity, private val kit: View) {
+    internal class CardReadiness(private val activity: MiniBrowserHostInstrumentation.FixtureActivity, private val kit: View,
+                                 private val watchAsk: Boolean = false) {
         private val safety = declared(activity.layer, "safety") as WorkspaceBrowserSafety
         private val start = SystemClock.elapsedRealtime()
         private var previous: CardTarget? = null
         private var lastReply = start
         private var steadyIntervals = 0
         private var drawnReply: Long? = null
+        private var drawnAsk: CardTarget? = null
+        private var askDocument: Long? = null
         private var lastSample = start
         private var maxGap = 0L
         private var maxAdvance = 0L
@@ -564,8 +567,14 @@ object MiniKitInstrumentation {
         fun sample(button: View, eligible: Boolean, forTap: Boolean = false, preDraw: Boolean = false): CardTarget? {
             val reply = declared(safety, "lastReply") as Long
             val ready = safety.ready() && reply > start
-            val target = if (eligible && ready && activity.hasWindowFocus())
+            val observed = if (eligible && ready && activity.hasWindowFocus())
                 cardTarget(activity, kit, button, safety.documentEpoch()) else null
+            if (watchAsk && preDraw) {
+                // A new channel at the same URL must never replace this Ask target.
+                if (askDocument == null) askDocument = observed?.document
+                drawnAsk = observed
+            }
+            val target = observed?.takeIf { !watchAsk || it == drawnAsk && it.document == askDocument }
             // A reply can be newer than the last one but already stale when the UI thread
             // handles the sample. Before injecting DOWN, observe two healthy intervals of
             // the existing 250 ms workspace check on the same target. Never re-open a menu.
@@ -584,7 +593,11 @@ object MiniKitInstrumentation {
             }
             if (!sameTarget) steadyIntervals = 0
             else if (advanced) {
-                steadyIntervals = if (reply - lastReply <= 500L && age in 0L..250L) steadyIntervals + 1 else 0
+                // Ask needs two fresh replies for the same drawn target. The 250 ms
+                // workspace poll is scheduled on the UI queue, not a frame clock.
+                // Reject a gap beyond the live channel timeout even on a late callback.
+                val limit = if (watchAsk) 2_000L else 500L
+                steadyIntervals = if (reply - lastReply in 1L..limit && age in 0L..250L) steadyIntervals + 1 else 0
             }
             peak = maxOf(peak, steadyIntervals)
             val settled = sameTarget && advanced && (!forTap || steadyIntervals >= 2)
@@ -598,7 +611,8 @@ object MiniKitInstrumentation {
             previous = target
             lastReply = reply
             detail = "ownerFocus=${activity.hasWindowFocus()} shown=${button.isShown} ready=$ready " +
-                "hit=${target != null} ageMs=$age intervals=$steadyIntervals settled=$settled"
+                "hit=${target != null} ageMs=$age intervals=$steadyIntervals settled=$settled" +
+                if (watchAsk) " sameAskDocument=${safety.documentEpoch() == askDocument}" else ""
             return target?.takeIf { !preDraw && (settled || confirmed) }
         }
     }
