@@ -493,6 +493,10 @@ jobs:
             GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
           fi
       - name: Run the browser host's device tests
+        id: device_tests
+        # Successful A35 device steps took 251–419 s. Leave room inside the 100-minute job for
+        # setup, shutdown and evidence even on a very slow device. Keep all in-test limits intact.
+        timeout-minutes: 65
         shell: bash
         env:
           MODE: ${{ matrix.mode }}
@@ -507,6 +511,21 @@ jobs:
           # A fixed PIN for the throwaway CI emulator only, used by runners that need a screen lock; not a secret.
           LEMMA_TEST_PIN: '3591'
         run: |
+          root=$PWD
+          mkdir -p "$root/build/instrument"
+          # Stream the connected task output to a real file, including before UTP produces a report.
+          # Process substitution keeps Gradle and every registered runner's original exit semantics.
+          exec > >(tee "$root/build/instrument/device.log") 2>&1
+          logcat_pid=
+          finish_capture() {
+            local rc=$?
+            if [[ -n $logcat_pid ]]; then kill "$logcat_pid" 2>/dev/null || true; fi
+            printf 'shell_exit=%s\n' "$rc" >> "$root/build/instrument/status.txt" || true
+            exit "$rc"
+          }
+          trap finish_capture EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           # An empty selector must never turn a diagnostic into a full run.
           if [[ $GITHUB_EVENT_NAME == push ]]; then
             [[ -n $TESTS && $SUITE == true && $RUNNERS == none && $JOURNEY == none ]] || exit 1
@@ -523,8 +542,44 @@ jobs:
           retry "$adb" -s emulator-5554 shell wm dismiss-keyguard
           if [[ $MODE == night ]]; then retry "$adb" -s emulator-5554 shell cmd uimode night yes
           else retry "$adb" -s emulator-5554 shell cmd uimode night no; fi
-          "$adb" -s emulator-5554 logcat -v threadtime '*:W' > build/logcat.txt 2>&1 &
-          root=$PWD
+          # Keep the original warning logcat for the shard verifier. Print only the test identity
+          # and actual events live. A failed step's cleanup can hang, so never infer the next start.
+          "$adb" -s emulator-5554 logcat -v threadtime '*:W' </dev/null > >(
+            tee "$root/build/logcat.txt" | sed -unE '
+              s/^[0-9-]+ [0-9:.]+ +[0-9]+ +[0-9]+ W LemmaEntry: start index=([0-9]+) step=([A-Za-z0-9_.#]+)\r?$/device test START index=\1 step=\2/p
+              s/^[0-9-]+ [0-9:.]+ +[0-9]+ +[0-9]+ [WE] LemmaShard: (pass|fail) index=([0-9]+) step=([A-Za-z0-9_.#]+)( ms=[0-9]+)?\r?$/device test END index=\2 step=\3 result=\1\4/p'
+          ) 2>&1 &
+          logcat_pid=$!
+          if [[ $SUITE == true && $JOURNEY == none ]]; then
+            # The checked-out SHA stays untouched. Add one start log to the disposable test APK
+            # after selection and before timing. Refuse a changed or ambiguous execution loop.
+            python3 - "$STAGE" "$SHA" <<'PYENTRY'
+          import difflib, hashlib, pathlib, subprocess, sys
+          stage = pathlib.Path(sys.argv[1]).resolve(strict=True)
+          name = 'app/browser/src/androidTest/java/io/github/mymayankyadav/lemma/browser/BrowserEntryInstrumentation.java'
+          target = stage / name
+          original = subprocess.check_output(['git', 'show', sys.argv[2] + ':' + name])
+          if (not target.is_file() or target.resolve() != target or target.samefile(name)
+                  or target.read_bytes() != original or pathlib.Path(name).read_bytes() != original):
+              sys.exit('BrowserEntry staging does not match the tested commit')
+          guard = b'                if (!selected.contains(step.name())) continue;\n'
+          timer = b'                long started = SystemClock.uptimeMillis();\n'
+          anchor = guard + timer + b'                try {\n                    step.body().run();\n'
+          start = b'                Log.w("LemmaEntry", "start index=" + logIndex() + " step=" + step.name());\n'
+          if original.count(anchor) != 1 or original.count(b'step.body().run();') != 1 or start in original:
+              sys.exit('Expected a single selected BrowserEntry loop')
+          staged = original.replace(anchor, guard + start + anchor[len(guard):])
+          evidence = pathlib.Path('build/instrument')
+          (evidence / 'entry.diff').write_bytes(b''.join(difflib.diff_bytes(
+              difflib.unified_diff, original.splitlines(True), staged.splitlines(True),
+              fromfile=b'tested/BrowserEntryInstrumentation.java', tofile=b'staged/BrowserEntryInstrumentation.java')))
+          target.write_bytes(staged)
+          if target.read_bytes() != staged or pathlib.Path(name).read_bytes() != original:
+              sys.exit('BrowserEntry diagnostics did not stay in the staged copy')
+          for label, data in [('tested', original), ('staged', staged)]:
+              print('BrowserEntry', label, 'sha256', hashlib.sha256(data).hexdigest(), flush=True)
+          PYENTRY
+          fi
           cd "$STAGE/android"
           status=0
           suite_status=-
@@ -544,10 +599,13 @@ jobs:
             # runner and test manifest through its own existing init script; the suite run is otherwise the same.
             init=()
             if [[ $JOURNEY == siteaccess ]]; then init=(--init-script "$STAGE/app/browser/siteaccess/test/device-fixture.init.gradle"); fi
+            if [[ $JOURNEY == siteaccess ]]; then echo 'device journey START siteaccess'; fi
             suite_status=0
             GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true "${init[@]}" \
               "${shard_args[@]}" :browser-host:connectedCanaryDebugAndroidTest || suite_status=$?
             status=$suite_status
+            printf 'suite_exit=%s\n' "$suite_status" >> "$root/build/instrument/status.txt"
+            if [[ $JOURNEY == siteaccess ]]; then echo "device journey END siteaccess exit=$suite_status"; fi
           fi
           # Registered runners (Control, 15 Dec 2026): a task's own instrumentation entry and its Node verifier.
           # A runner passes only when `am instrument` ends OK and the verifier exits 0.
@@ -625,8 +683,10 @@ jobs:
                 if [[ -z $watcher ]]; then echo "::error::runner $id: the fingerprint watcher did not start"; runner_status=1; fi
               fi
               if (( runner_status == 0 )); then
+                echo "device instrument START $id"
                 timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "${extra[@]}" "$component" </dev/null > "$out/instrument.txt" 2>&1 ||
                   runner_status=$?
+                echo "device instrument END $id exit=$runner_status"
                 tail -n 40 "$out/instrument.txt"
               fi
               if (( runner_status == 0 )) && grep -q 'INSTRUMENTATION_CODE: -1' "$out/instrument.txt" &&
@@ -646,7 +706,6 @@ jobs:
               echo "$id $runner_status" >> "$root/build/runners/summary.txt"
             done < "$root/build/runners.tsv"
           fi
-          tail -n 300 "$root/build/emulator-full.log" > "$root/build/emulator.log" || true
           # A40w: this leg's evidence for the `browser device` job: its shard, the suite's exit status and the suite's
           # LemmaShard lines (A40: one plan line, then a pass line per step, or a fail and a why line per failed step;
           # with keep-going a shard can have several, and a stop line if a failed step left the device unclean).
@@ -658,9 +717,49 @@ jobs:
           # Every failed step, with its reason, in this leg's own log as well as in the `browser device` job.
           grep -aE ' LemmaShard: (fail|why|stop) ' "$root/build/shard/lines.txt" |
             sed -E "s/^.* LemmaShard: /::error::shard $SHARD_INDEX: /" || true
-          mkdir -p "$root/build/results"
-          cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
           exit "$status"
+      - name: Collect device evidence even after an interrupted step
+        if: ${{ always() }}
+        timeout-minutes: 1
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.device_tests.outcome }}
+        run: |
+          mkdir -p build/instrument build/results build/shard
+          printf 'device_step=%s\n' "$OUTCOME" >> build/instrument/status.txt
+          if [[ -s build/emulator-full.log ]]; then tail -n 300 build/emulator-full.log > build/emulator.log || true; fi
+          if [[ -n ${STAGE:-} && -d $STAGE/app/browser/build ]]; then
+            cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" build/results/ || true
+          fi
+          if [[ $OUTCOME != success || ! -s build/logcat.txt ]]; then
+            # Preserve any partial stream and separately request the last available buffer.
+            adb="${ANDROID_HOME:-}/platform-tools/adb"
+            if [[ -x $adb ]]; then
+              timeout --kill-after=2s 12s "$adb" -s emulator-5554 logcat -d -v threadtime '*:W' \
+                > build/instrument/logcat-tail.txt 2>&1 || true
+            fi
+          fi
+          if [[ ! -s build/logcat.txt && -s build/instrument/logcat-tail.txt ]]; then
+            cp build/instrument/logcat-tail.txt build/logcat.txt
+          fi
+          if [[ ! -f build/shard/lines.txt && -s build/logcat.txt ]]; then
+            grep -a ' LemmaShard: ' build/logcat.txt > build/shard/lines.txt || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        timeout-minutes: 3
+        with:
+          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ matrix.sample || inputs.journey }}-${{ env.SHA }}-shard${{ matrix.shard }}
+          path: |
+            build/instrument/
+            build/results/
+            build/runners/
+            build/shard/
+            build/logcat.txt
+            build/emulator.log
+            build/walk-fixtures.log
+          retention-days: 7
+          if-no-files-found: warn
       - name: Save the Gradle dependency cache
         # After the build, whether or not the tests passed (see the restore step). Only a fresh key is saved.
         if: ${{ !cancelled() && steps.gradle-cache.outputs.cache-hit != 'true' }}
@@ -670,19 +769,6 @@ jobs:
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ matrix.sample || inputs.journey }}-${{ env.SHA }}-shard${{ matrix.shard }}
-          path: |
-            build/results/
-            build/runners/
-            build/shard/
-            build/logcat.txt
-            build/emulator.log
-            build/walk-fixtures.log
-          retention-days: 7
-          if-no-files-found: warn
 
   # Diagnostics only. No commit status, full run or follow-up dispatch, even if all 36 legs pass.
   order-result:
