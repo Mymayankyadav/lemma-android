@@ -3,11 +3,11 @@ package io.github.mymayankyadav.lemma.browser.securefill
 import android.app.Activity
 import android.os.Build
 import io.github.mymayankyadav.lemma.browser.drive.OwnerOperationCard
+import io.github.mymayankyadav.lemma.browser.drive.statement
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.keys.ApprovalSigner
 import io.github.mymayankyadav.lemma.gateway.keys.BrowserFillApprovalPrompt
 import io.github.mymayankyadav.lemma.gateway.keys.DriveDeviceSigner
-import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -133,7 +133,11 @@ internal class DriveOwnerApproval(
                     registration.deviceId(), id, exact)
                 check(current())
                 val launch = {
-                    val title = if (action == "approve") "Unlock to send" else "Unlock to " + action.replace('_', ' ')
+                    val title = when {
+                        action == "approve" && card.candidate != null -> "Unlock to approve this version"
+                        action == "approve" -> "Unlock to send"
+                        else -> "Unlock to " + action.replace('_', ' ')
+                    }
                     BrowserFillApprovalPrompt.sign(activity, registration, worker, frame, expires,
                         title, context, ::current) { visible ->
                         if (start == epoch && visible) {
@@ -209,14 +213,7 @@ internal class DriveOwnerApproval(
 
         fun statement(card: OwnerOperationCard, action: String, device: UUID, enrollment: UUID, key: String,
                       id: UUID, expires: Long): String {
-            require(expires <= card.expiresAt.toEpochMilli() && (action == "grant_scope") == (card.scope != null))
-            val value = JSONObject().put("domain", card.domain).put("device_id", device.toString())
-                .put("enrollment_id", enrollment.toString()).put("key_id", key).put("statement_id", id.toString())
-                .put("task", card.task).put("ref", card.ref).put("revision", card.revision)
-                .put("digest", card.digest).put("generation", card.generation)
-                .put("expires_at", Instant.ofEpochMilli(expires).toString()).put("action", action)
-            if (card.scope != null) value.put("scope", JSONObject(card.scope))
-            return value.toString()
+            return card.statement(action, device, enrollment, key, id, expires)
         }
     }
 }

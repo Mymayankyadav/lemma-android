@@ -48,6 +48,7 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_
     "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt
 cp="$classes/core:$cp"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
+    "$session/../drive/WorkflowSave.kt" "$session/../drive/workflow/WorkflowProgram.kt" \
     "$session/../drive/"{DriveCapabilities,DriveGrants,DriveTabOpening,DriveTaskBinding,DriveThreadProjection,DriveDecisions,AndroidDriveTaskHost,DriveFileExecution,ParticipantOperations,SecurityOperations}.kt \
     "$session/"{CommandRuleFence,SessionPage,BrowserSessionTarget}.kt \
     "$session/"{GeckoKitCommands,DriveStepsV3,DriveProjection,DriveScreenshotUpload}.kt \

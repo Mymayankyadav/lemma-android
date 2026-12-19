@@ -3,6 +3,8 @@ package io.github.mymayankyadav.lemma.browser.features
 import android.content.Context
 import io.github.mymayankyadav.lemma.browser.drive.DriveCapabilities
 import io.github.mymayankyadav.lemma.browser.drive.DriveTaskChannel
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDevicePort
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowSeat
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway
 import io.github.mymayankyadav.lemma.gateway.CoreAccess
 import io.github.mymayankyadav.lemma.gateway.keys.DriveDeviceSigner
@@ -52,11 +54,48 @@ internal class DriveDeviceChannel(
         return send(Channel.TASK, id, body).get("value")
     }
 
-    private fun send(channel: Channel, id: UUID, body: JSONObject): JSONObject {
+    override fun classifySave(task: String, args: JSONObject, current: () -> Boolean): Boolean {
+        if (!enabled() || !current()) return false
+        val id = UUID.randomUUID()
+        val body = JSONObject().put("device_id", connection.keys().device().toString()).put("statement_id", id.toString())
+            .put("expires_at", Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(60).toString())
+            .put("task", task).put("op", "tab").put("args", args)
+        return send(Channel.TASK, id, body) { enabled() && current() }.opt("value") == true
+    }
+
+    fun workflowPort(seat: WorkflowSeat): WorkflowDevicePort {
+        check(identity.first.toString() == seat.owner && connection.keys().device().toString() == seat.device)
+        return object : WorkflowDevicePort {
+            override fun signed(operation: String, args: JSONObject, current: () -> Boolean): JSONObject? {
+                require(operation in setOf("workflow_list", "workflow_due", "workflow_schedule_start",
+                    "workflow_context", "workflow_claim", "workflow_advance",
+                    "workflow_stop", "workflow_control_receipt", "workflow_effect", "workflow_reconcile") && seat.matches(args))
+                fun permitted() = enabled() && connection.keys().device().toString() == seat.device && current()
+                if (!permitted()) return null
+                val id = UUID.randomUUID()
+                val body = JSONObject().put("device_id", seat.device).put("statement_id", id.toString())
+                    .put("expires_at", Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(60).toString())
+                    .put("task", seat.task).put("op", operation).put("args", args)
+                return send(Channel.TASK, id, body, ::permitted).optJSONObject("value")?.takeIf { permitted() }
+            }
+
+            override fun ownerPause(run: String, epoch: Long, version: Long, paused: Boolean,
+                                    current: () -> Boolean) =
+                CompanionRequest().pauseWorkflow(core, identity.first, identity.second, seat.task,
+                    UUID.fromString(run), epoch, version, paused) { enabled() && current() }
+
+            // Withdrawal needs the original first-party owner, even after device authority has gone.
+            override fun ownerStop(run: String, epoch: Long) =
+                CompanionRequest().stopWorkflow(core, identity.first, identity.second, seat.task,
+                    UUID.fromString(run), epoch)
+        }
+    }
+
+    private fun send(channel: Channel, id: UUID, body: JSONObject, permitted: () -> Boolean = ::current): JSONObject {
         val exact = body.toString()
-        val der = DriveDeviceSigner.sign(context, gateway, connection, channel, id, exact, ::current)
+        val der = DriveDeviceSigner.sign(context, gateway, connection, channel, id, exact) { current() && permitted() }
         val key = if (channel == Channel.REPORT) "capabilities_json" else "drive_json"
-        return post(JSONObject().put(key, exact).put("signature_der_base64", der)) { current() }
+        return post(JSONObject().put(key, exact).put("signature_der_base64", der)) { current() && permitted() }
     }
 
     fun post(envelope: JSONObject, allowed: () -> Boolean): JSONObject {
