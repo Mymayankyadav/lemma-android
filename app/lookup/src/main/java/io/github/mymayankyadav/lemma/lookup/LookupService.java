@@ -45,6 +45,15 @@ public final class LookupService extends Service {
     private static final long VALIDATE_WINDOW_MS = 2_000L;
     private static final LookupStartTicket<Authorized> start = new LookupStartTicket<>();
     private static volatile Runtime runtime;
+    private static final Map<UUID, LookupWindow> approvedReads = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** A hint for the scheduler only. Actual reads still require a signed A6 command on the live window. */
+    public static boolean permitsWorkflowRead(String grant, String recipe) {
+        UUID id = readUuid(grant);
+        if (id == null || recipe == null) return false;
+        var window = approvedReads.get(id);
+        return window != null && stillCurrent(() -> window.permitsWorkflowRead(recipe));
+    }
 
     public record Authorized(UUID requestId, LookupWindow.Approval approval, LookupWindow.Transport transport,
             LookupWindow.Recipes recipes, boolean pinnedLookupV2, BooleanSupplier current,
@@ -255,6 +264,7 @@ public final class LookupService extends Service {
             promote(notification());
             if (!registered) registerDisplay();
             window.start();
+            if (approved.pinnedLookupV2()) approvedReads.put(id, window);
         } catch (RuntimeException unavailable) {
             windows.remove(id);
             window.close();
@@ -341,6 +351,7 @@ public final class LookupService extends Service {
             long remaining = active.window().remainingMillis();
             if (!active.grant().isCurrent() || remaining == 0) {
                 iterator.remove();
+                approvedReads.remove(active.grant().approval().permit().grant(), active.window());
                 active.window().close();
                 removed = true;
             } else {
@@ -378,7 +389,10 @@ public final class LookupService extends Service {
     }
 
     private void releaseWindows() {
-        for (var active : windows.values()) active.window().close();
+        for (var active : windows.values()) {
+            approvedReads.remove(active.grant().approval().permit().grant(), active.window());
+            active.window().close();
+        }
         windows.clear();
         windowId = null;
         main.removeCallbacks(timer);

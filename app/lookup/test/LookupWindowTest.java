@@ -61,7 +61,10 @@ public final class LookupWindowTest {
             var authorized = ownerReview.take(ticket, fixture.elapsed + 10);
             check(authorized == fixture.approval && ownerReview.take(ticket, fixture.elapsed + 50) == null,
                     "owner approval was not single use");
+            check(!fixture.window.permitsWorkflowRead(RECIPE), "a pending review looked approved");
             fixture.window.start();
+            check(fixture.window.permitsWorkflowRead(RECIPE) && !fixture.window.permitsWorkflowRead("unexpected"),
+                    "A43 must see only approved recipes");
             check(fixture.opened.get() == 1, "confirmed review did not subscribe");
             var result = fixture.window.run(fixture.command(RECIPE, new JSONArray())).get();
             check(result.status().equals("done") && result.payload().getString("summary").equals("Fixture summary"),
@@ -78,6 +81,7 @@ public final class LookupWindowTest {
             var running = fixture.window.run(fixture.command(RECIPE, new JSONArray()));
             check(fixture.reads.get() == 1, "the test did not enter the recipe");
             fixture.window.close();
+            check(!fixture.window.permitsWorkflowRead(RECIPE), "a stopped lookup remained eligible");
             check(fixture.read.isCancelled() && fixture.closed.get() == 1 && fixture.ended.get() == 1,
                     "Stop did not cancel the renderer and Realtime");
             check(running.get().status().equals("refused"), "a cancelled read returned content");
@@ -109,6 +113,7 @@ public final class LookupWindowTest {
     private static void lookupValidatesContractsAndLock() throws Exception {
         try (var fixture = new Fixture(15, false)) {
             fixture.window.start();
+            check(!fixture.window.permitsWorkflowRead(RECIPE), "the installed v1 pin exposed Lookup to workflows");
             check(fixture.window.run(fixture.command(RECIPE, new JSONArray())).get().payload().getString("code")
                     .equals("unsupported") && fixture.reads.get() == 0, "an unpinned v2 contract reached the Kit");
         }
