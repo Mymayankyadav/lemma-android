@@ -808,18 +808,20 @@ test('only task branches and the exact A41 branch are preview candidates', () =>
     'claude/other', a41 + '-copy', a41 + '/child', a41.toUpperCase()]) assert.equal(isStackedBase(b), false, b);
 });
 
-test('A38 directly on #92 and A42 above A38 get one lowest-first preview through A41', () => {
+test('A38 and A42 retain the lowest-first diagnostic union but run only their own selection', () => {
   const pr = { ...sctx().pr, baseRef: a41, headRef: 'task/A38', body: self().body };
   const stack = stackFor(pr, throughA41, R);
-  const preview = evaluateFocused(sctx({ pr, stack }));
+  const preview = evaluatePreview(sctx({ pr, stack }));
   assert.equal(preview.action, 'preview');
   assert.deepEqual(preview.levels, [82, 81, 92]);
   assert.equal(preview.tests, 'A37Profiles,MiniKit,A36Drive,A41Walk,A38Tasks');
-  assert.equal(evaluateFocused(sctx({ pr, stack, preview: { state: 'success' } })).action, 'none');
+  assert.equal(evaluateFocused(sctx({ pr, stack, preview: { state: 'success' } })).action, 'focused');
+  assert.equal(evaluateFocused(sctx({ pr, stack })).tests, 'A38Tasks,A37Profiles');
   assert.equal(evaluateFocused(sctx({ pr, stack, protectedHit: ['scripts/ci/gate.mjs'] })).action, 'none');
   assert.equal(evaluateFocused(sctx({ pr, stack, checks: { gate: 'pending' } })).action, 'none');
   const next = { ...pr, number: 100, headRef: 'task/A42', baseRef: pr.headRef, body: body('A42Walk, MiniKit') };
-  const upper = evaluateFocused(sctx({ pr: next, stack: stackFor(next, [...throughA41, pr], R) }));
+  const upper = evaluatePreview(sctx({ pr: next, stack: stackFor(next, [...throughA41, pr], R) }));
+  assert.equal(evaluateFocused(sctx({ pr: next, stack: stackFor(next, [...throughA41, pr], R) })).tests, 'A42Walk,MiniKit');
   assert.equal(upper.action, 'preview');
   assert.deepEqual(upper.levels, [82, 81, 92, 99]);
   assert.equal(upper.tests, preview.tests + ',A42Walk');
@@ -863,22 +865,24 @@ test('stackFor refuses a broken, ambiguous, looping, too deep, foreign or oversi
   assert.match(stackFor(self({ body: 'none' }), open.map((p) => ({ ...p, body: 'none' })), R).problem, /no level/);
 });
 
-test('a stacked PR gets exactly one preview per head, never the focused chain or a whole run', () => {
-  const r = evaluateFocused(sctx());
+test('a stacked PR gets three focused slots, regardless of preview state, never a whole run', () => {
+  const r = evaluatePreview(sctx());
   assert.equal(r.action, 'preview');
-  assert.equal(r.tests, 'A37Profiles,MiniKit,A36Drive,A41Walk,A38Tasks,A37Profiles'.split(',').filter((t, i, a) => a.indexOf(t) === i).join(','));
+  assert.equal(r.tests, 'A37Profiles,MiniKit,A36Drive,A41Walk,A38Tasks');
   assert.deepEqual(r.levels, [82, 81, 92]);
-  assert.equal(evaluateFocused(sctx({ preview: { state: 'pending', description: 'running' } })).action, 'none');
-  assert.equal(evaluateFocused(sctx({ preview: { state: 'success', description: 'passed' } })).action, 'none');
-  assert.equal(evaluateFocused(sctx({ preview: { state: 'failure', description: 'failed' } })).action, 'none');
-  // whatever the chain statuses say, a stacked head never starts a focused run or the whole run
-  for (const focused of [null, st('success', '3 of 3 passed'), st('pending', '1 of 3 passed')]) {
-    assert.notEqual(evaluateFocused(sctx({ focused, preview: { state: 'success' } })).action, 'focused');
-    assert.notEqual(evaluateFocused(sctx({ focused, preview: { state: 'success' } })).action, 'full');
+  for (const preview of [null, { state:'pending' }, { state:'failure' }, { state:'success' }]) {
+    const run = evaluateFocused(sctx({ preview }));
+    assert.equal(run.action, 'focused');
+    assert.equal(run.tests, 'A38Tasks');
+    assert.deepEqual(run.slots, [1,2,3]);
+    for (const focused of [st('success','3 of 3 passed'), st('pending','1 of 3 passed'),
+      st('failure','run 1 of 3 failed: error'),{ state:'pending',parallelWaiting:true }]) {
+      assert.equal(evaluateFocused(sctx({ preview, focused })).action, 'none');
+    }
   }
 });
 
-test('a stacked preview waits for gate and refuses holds, drafts, forks, protected paths and broken stacks', () => {
+test('a stacked focused run waits for gate and refuses holds, drafts, forks, protected paths and broken stacks', () => {
   assert.equal(evaluateFocused(sctx({ checks: { gate: 'pending' } })).action, 'none');
   assert.equal(evaluateFocused(sctx({ checks: { gate: 'failure' } })).action, 'none');
   assert.equal(evaluateFocused(sctx({ checks: { gate: 'success', 'pr-gate': 'failure' } })).action, 'none');

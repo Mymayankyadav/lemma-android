@@ -13,13 +13,9 @@
 //     its full-e2e smoke are unchanged.
 // New generations bind the exact line, PR and SHA. In-flight serial chains preserve their original protocol.
 // Runs from the default branch only and never checks out or runs PR code.
-// Stacked previews (Mayank, 19 Dec 2026: "a37 failing test could have been [found] while a35 was being fixed ... the test
-// that didn't fail in a37 but fail in a38 are of a38 to fix ... This might be right way to approach failing test like
-// pretest"): a PR whose base is another task's branch, itself in a stack that ends at an open PR into integration/<name>,
-// gets one preview run per head: the union of its own `Focused tests:` steps and those of every PR below it, lowest
-// first, as the commit status `browser-device-check`. A test belongs to the lowest level of the stack where it fails.
-// A preview never counts as a focused run, never starts a whole run, and the merge bot (approve.mjs) still merges only
-// PRs into main or integration/*: a stacked PR lands only after it is retargeted there and passes its own three runs.
+// Each eligible stack level runs its own three tests on its exact head. A union preview
+// cannot earn focused credit. A stacked head never starts full e2e or merges into its parent.
+import { stackSelection, landingSelection } from './stack-count.mjs';
 import { api, appendSummary, CONFIG, matchesAny, paginate, repoPath, REPO } from './lib.mjs';
 
 import { FOCUSED, SLOTS, history, selection, reservation, inspect, launch, confirmed, legacyStatus } from './parallel-focused.mjs';
@@ -134,11 +130,13 @@ export function evaluateFocused(ctx) {
   if (pr.state !== 'open') return none('the PR is not open');
   if (pr.draft) return none('the PR is a draft');
   if (pr.headRepo && pr.headRepo !== ctx.repo) return none('the head branch is in another repository');
-  if (isStackedBase(pr.baseRef)) {
+  const stacked = isStackedBase(pr.baseRef);
+  if (stacked) {
     if ((pr.labels || []).includes('hold')) return none('the hold label is on');
-    return evaluatePreview(ctx);
+    const guard = evaluatePreview({ ...ctx, preview:null });
+    if (guard.action !== 'preview') return guard;
   }
-  const integration = isIntegrationBase(pr.baseRef);
+  const integration = stacked || isIntegrationBase(pr.baseRef);
   if (pr.baseRef !== ctx.defaultBranch && !integration) return none(`the base branch is ${pr.baseRef}, not ${ctx.defaultBranch}`);
   if ((pr.labels || []).includes('hold')) return none('the hold label is on');
   const list = parseFocused(pr.body);
@@ -165,6 +163,8 @@ export function evaluateFocused(ctx) {
     }
     return none(`${FOCUSED} is success with an unexpected description (${f.description}); Control decides`);
   }
+  // Old serial chains never supply stack credit or launch serial follow-ups.
+  if (stacked) return none('waiting for the parallel stack generation');
   // pending
   if (c.phase === 'passed') {
     if (c.run >= REPEATS) return none(`${FOCUSED} says ${c.run} passed but is still pending; Control decides`);
@@ -191,55 +191,86 @@ async function checkStates(sha) {
   return out;
 }
 
-export async function handle(number) {
-  const pr = await api('GET', repoPath(`/pulls/${number}`));
-  const defaultBranch = (await api('GET', repoPath(''))).default_branch;
+export async function handle(number, io = {}) {
+  // Dependency injection lets local tests exercise the entire coordinator without credentials.
+  const request = io.request ?? api, list = io.list ?? paginate;
+  const states = io.states ?? checkStates, controller = io.controller ?? process.env.GITHUB_RUN_ID;
+  const pr = await request('GET', repoPath(`/pulls/${number}`));
+  const defaultBranch = (await request('GET', repoPath(''))).default_branch;
   const sha = pr.head.sha;
-  const statuses = await history(sha);
+  const statuses = await history(sha, request);
   const ctx = {
     pr: { number, body: pr.body || '', draft: pr.draft, state: pr.state, baseRef: pr.base.ref, headSha: sha, headRef: pr.head.ref, headRepo: pr.head.repo?.full_name, labels: pr.labels.map((l) => l.name) },
-    defaultBranch, repo: REPO, checks: await checkStates(sha),
+    defaultBranch, repo: REPO, checks: await states(sha),
     focused: statuses.find((s) => s.context === FOCUSED && s.creator?.login === 'github-actions[bot]') || null, e2e: statuses.find((s) => s.context === E2E) || null,
     now: Date.now(),
   };
-  if (isStackedBase(pr.base.ref)) {
-    const open = (await paginate(repoPath('/pulls?state=open'))).map((p) => ({
+  const stacked = isStackedBase(pr.base.ref);
+  let lower;
+  if (stacked) {
+    const live = await list(repoPath('/pulls?state=open'));
+    const open = live.map((p) => ({
       number: p.number, headRef: p.head.ref, headRepo: p.head.repo?.full_name, baseRef: p.base.ref, body: p.body || '' }));
     ctx.stack = stackFor({ number, baseRef: pr.base.ref, headRepo: pr.head.repo?.full_name, body: pr.body || '' }, open, REPO);
-    const files = await paginate(repoPath(`/pulls/${number}/files`));
+    const files = await list(repoPath(`/pulls/${number}/files`));
     ctx.protectedHit = [...new Set(files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean))
       .filter((p) => matchesAny(p, CONFIG.protected)))];
-    ctx.preview = statuses.find((s) => s.context === PREVIEW) || null;
+    if (ctx.stack.problem || !files.length || files.length !== pr.changed_files || new Set(files.map(f => f.filename)).size !== files.length || ctx.protectedHit.length ||
+        pr.head.repo?.full_name !== REPO || pr.state !== 'open' || pr.draft ||
+        pr.labels.some(l => l.name === 'hold') || !parseFocused(pr.body)?.tests) {
+      return { action:'none', reasons:[ctx.stack.problem || 'ineligible stack or incomplete files'] };
+    }
+    lower = live.find(p => p.number === ctx.stack.levels.at(-1));
+    const bottom = live.find(p => p.number === ctx.stack.levels[0]);
+    if (bottom?.base.ref !== 'integration/lemma-android') throw Error('invalid stack root');
+    let child = pr;
+    for (const n of [...ctx.stack.levels].reverse()) {
+      const parent = live.find(p => p.number === n);
+      if (parent?.state !== 'open' || parent.head.repo?.full_name !== REPO ||
+          parent.base.repo?.full_name !== REPO || parent.head.sha !== child.base.sha) {
+        throw Error('stack changed during planning');
+      }
+      child = parent;
+    }
   }
-  const selected = selection(pr, parseFocused(pr.body)?.tests);
+  const selectedFor = async (p, parent) => {
+    const plain = selection(p, parseFocused(p.body)?.tests);
+    return stacked ? stackSelection(p, plain, parent) : landingSelection(p, plain, statuses, request);
+  };
+  const selected = await selectedFor(pr, lower);
+  const freshSelection = p => stacked ?
+    request('GET', repoPath('/pulls/' + lower.number)).then(parent => selectedFor(p,parent)) :
+    selectedFor(p,null);
   const batch = reservation(statuses, selected);
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-  if (!batch && !isStackedBase(pr.base.ref) && ctx.focused) {
-    const old = await legacyStatus(statuses, api, pause);
+  if (stacked && !batch) ctx.focused = null;
+  if (!batch && !stacked && ctx.focused) {
+    const old = await legacyStatus(statuses, request, pause);
     if (old?.state === 'failure' && ctx.focused.state !== 'failure') {
-      await api('POST', repoPath('/statuses/' + sha), old);
+      await request('POST', repoPath('/statuses/' + sha), old);
     }
     ctx.focused = old;
   }
-  if (batch && !isStackedBase(pr.base.ref)) {
+  if (batch) {
     if (batch.blocked) throw Error(batch.blocked);
     if (batch.changed) ctx.focused = null;
     else {
-      const result = await inspect(batch, statuses, api, pause);
+      const result = await inspect(batch, statuses, request, pause);
       const f = ctx.focused;
       if (result.state === 'pending') {
         if (f?.state === 'success') {
-          await api('POST', repoPath('/statuses/' + sha), { state: 'pending', context: FOCUSED, description: result.reason });
+          await request('POST', repoPath('/statuses/' + sha), { state: 'pending', context: FOCUSED, description: result.reason });
         }
         // No child or a definitively refused dispatch can be recovered on the next wake.
         if (result.missing) ctx.focused = null;
         else ctx.focused = { state: 'pending', description: result.reason, parallelWaiting: true };
       } else {
         if (f?.state !== result.state || f.description !== result.description || f.target_url !== result.target_url) {
-          const latest = await api('GET', repoPath('/pulls/' + number));
-          if (selection(latest, parseFocused(latest.body)?.tests)?.key !== batch.key ||
-              latest.base.ref !== pr.base.ref || latest.state !== 'open') throw Error('PR changed during evaluation');
-          await api('POST', repoPath('/statuses/' + sha), result);
+          const latest = await request('GET', repoPath('/pulls/' + number));
+          if ((await freshSelection(latest))?.key !== batch.key ||
+              latest.base.ref !== pr.base.ref || latest.base.sha !== pr.base.sha || latest.state !== 'open' ||
+              latest.draft || latest.labels.some(l => l.name === 'hold')) throw Error('PR changed during evaluation');
+          await request('POST', repoPath('/statuses/' + sha), result);
         }
         ctx.focused = result;
       }
@@ -248,14 +279,14 @@ export async function handle(number) {
   const res = evaluateFocused(ctx);
   console.log(`#${number} ${sha}: ${res.action} ${JSON.stringify(res.reasons)}`);
   if (res.action === 'focused' || res.action === 'full') {
-    const fresh = await api('GET', repoPath('/pulls/' + number));
-    const current = selection(fresh, parseFocused(fresh.body)?.tests);
-    if (!current || current.key !== selected?.key || fresh.base.ref !== pr.base.ref ||
+    const fresh = await request('GET', repoPath('/pulls/' + number));
+    const current = await freshSelection(fresh);
+    if (!current || current.key !== selected?.key || fresh.base.ref !== pr.base.ref || fresh.base.sha !== pr.base.sha ||
         fresh.state !== 'open' || fresh.draft || fresh.labels.some(l => l.name === 'hold')) {
       throw Error('PR changed before dispatch');
     }
     if (res.action === 'full') {
-      const proof = await confirmed(fresh, current.tests, await history(sha));
+      const proof = await confirmed(fresh, current.tests, await history(sha, request), request);
       const c = parseChain(proof?.description);
       if (proof?.state !== 'success' || c?.phase !== 'passed' || c.run !== REPEATS) {
         throw Error('focused evidence changed before full dispatch');
@@ -263,25 +294,18 @@ export async function handle(number) {
     }
   }
   if (res.action === 'focused' && res.slots) {
-    await launch(selected, statuses, defaultBranch, process.env.GITHUB_RUN_ID);
+    await launch(selected, statuses, defaultBranch, controller, request);
   } else if (res.action === 'focused') {
     const again = res.again ? ' again' : '';
-    await api('POST', repoPath(`/statuses/${sha}`), { state: 'pending', context: FOCUSED, description: `run ${res.run} of ${REPEATS} queued${again}` });
-    await api('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), {
+    await request('POST', repoPath(`/statuses/${sha}`), { state: 'pending', context: FOCUSED, description: `run ${res.run} of ${REPEATS} queued${again}` });
+    await request('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), {
       ref: defaultBranch,
       inputs: { sha, pr: String(number), tests: res.tests, chain: `${res.run}${again}`, runners: 'none', devices: 'both', modes: 'both' },
     });
-  } else if (res.action === 'preview') {
-    // No chain input: browser-device posts browser-device-check on the head and wakes nothing.
-    await api('POST', repoPath(`/statuses/${sha}`), { state: 'pending', context: PREVIEW,
-      description: `stacked preview queued: ${res.levels.length} level(s) below, ${res.tests.split(',').length} test(s)` });
-    await api('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), {
-      ref: defaultBranch, inputs: { sha, pr: String(number), tests: res.tests, runners: 'none', devices: 'both', modes: 'both' },
-    });
   } else if (res.action === 'full') {
     // The whole suite and every registered runner, both devices and modes: the run Control starts by hand today.
-    await api('POST', repoPath(`/statuses/${sha}`), { state: 'pending', context: E2E, description: `queued after ${REPEATS} passing focused runs` });
-    await api('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), { ref: defaultBranch, inputs: { sha, pr: String(number) } });
+    await request('POST', repoPath(`/statuses/${sha}`), { state: 'pending', context: E2E, description: `queued after ${REPEATS} passing focused runs` });
+    await request('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), { ref: defaultBranch, inputs: { sha, pr: String(number) } });
   }
   return res;
 }

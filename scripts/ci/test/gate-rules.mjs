@@ -227,6 +227,7 @@ function androidDelivery({ number = 900001, a38 = 900002 } = {}) {
     const key = path.slice(repoPath('').length)
       .replace(/\/status\?per_page=100$/, '/status');
     requests.push(key);
+    if (/^\/commits\/[0-9a-f]{40}\/statuses\?per_page=100&page=1$/.test(key)) return []; // Ordinary historical PR without stack receipts.
     assert.ok(responses.has(key), 'Unexpected read ' + key);
     return responses.get(key);
   };

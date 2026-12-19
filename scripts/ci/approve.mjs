@@ -105,7 +105,7 @@ async function loadContext(number) {
   const combined = await api('GET', repoPath(`/commits/${pr.head.sha}/status`));
   const e2e = (combined.statuses || []).find((s) => s.context === E2E) || null; // newest first
   return {
-    pr: { number, title: pr.title, body: pr.body || '', draft: pr.draft, state: pr.state, baseRef: pr.base.ref, headSha: pr.head.sha, headRef: pr.head.ref, headRepo: pr.head.repo?.full_name, labels: pr.labels.map((l) => l.name) },
+    pr: { number, title: pr.title, body: pr.body || '', draft: pr.draft, state: pr.state, baseRef: pr.base.ref, baseSha: pr.base.sha, headSha: pr.head.sha, headRef: pr.head.ref, headRepo: pr.head.repo?.full_name, labels: pr.labels.map((l) => l.name) },
     defaultBranch: process.env.DEFAULT_BRANCH || (await api('GET', repoPath(''))).default_branch, repo: REPO,
     comments: await paginate(repoPath(`/issues/${number}/comments`)), checks: await checkStates(pr.head.sha), e2e,
     focused: isIntegrationBase(pr.base.ref) ?
@@ -144,6 +144,7 @@ async function handle(number) {
     const before = selection({ ...ctx.pr, head: { sha: ctx.pr.headSha } }, parseFocused(ctx.pr.body)?.tests);
     const now = selection(fresh, parseFocused(fresh.body)?.tests);
     if (!before || before.key !== now?.key || fresh.base.ref !== ctx.pr.baseRef ||
+        fresh.base.sha !== ctx.pr.baseSha || !await confirmed(fresh, now.tests, await history(fresh.head.sha)) ||
         fresh.state !== 'open' || fresh.draft || fresh.labels.some(l => l.name === 'hold') ||
         !fresh.labels.some(l => l.name === 'ready')) throw Error('PR changed during focused verification');
   }

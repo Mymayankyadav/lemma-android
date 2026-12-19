@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Only the default-branch evaluator writes the aggregate. Its per-PR concurrency group serializes
 // reservations and reconciliation. Every evaluation reads all receipts, even after a coalesced wake.
+import { landingSelection, stackMark } from './stack-count.mjs';
 import { createHash } from 'node:crypto';
 import { api, repoPath, REPO } from './lib.mjs';
 
@@ -55,6 +56,7 @@ export function reservation(rows, selected) {
   const m = MARK.exec(newest.description);
   if (!m || !validId(m[2]) || newest.state !== 'pending' || newest.creator?.login !== BOT ||
       newest.target_url !== source(m[2])) return { blocked: 'invalid reservation' };
+  if (rows.some(s => s.context === 'focused-line-changed/' + selected?.pr && s.id > newest.id)) return { changed: true };
   if (!selected || Number(m[1]) !== selected.pr || m[3] !== selected.key) return { changed: true };
   return { ...selected, id: m[2], start: newest.id };
 }
@@ -74,6 +76,7 @@ export async function launch(selected, rows, ref, id, request = api) {
   const post = body => request('POST', repoPath('/statuses/' + selected.sha), body);
   if (!b || b.changed) {
     b = { ...selected, id: String(id) };
+    if (b.stack) await post(stackMark(b, source(b.id)));
     await post({ context: FOCUSED, state: 'pending', description: marker(b), target_url: source(b.id) });
   }
   const attempts = await Promise.allSettled(SLOTS.map(async n => {
@@ -241,7 +244,9 @@ export async function inspect(b, rows, read = api, pause = null) {
 // cannot grant a merge or start a full run, even on the same commit after a body edit.
 export async function confirmed(pr, tests, rows, read = api) {
   const f = rows.find(s => s.context === FOCUSED && s.creator?.login === BOT);
-  const b = reservation(rows, selection(pr, tests));
+  const expected = await landingSelection(pr, selection(pr, tests), rows, read);
+  if (!expected) return null;
+  const b = reservation(rows, expected);
   if (!b) {
     const old = await legacyStatus(rows, read);
     return old?.state === 'success' ? old : null;

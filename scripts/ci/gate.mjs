@@ -8,6 +8,8 @@ import {
 } from './lib.mjs';
 import { checkRepairSequence } from './integration-repairs.mjs';
 import { parseFocused } from './focused.mjs';
+import { history } from './parallel-focused.mjs';
+import { effectiveFiles } from './stack-count.mjs';
 
 const fail = (rule, what, how) => ({ rule, msg: `[${rule}] ${what} To comply: ${how}` });
 
@@ -60,7 +62,7 @@ export function evaluateGate(ctx, cfg = CONFIG) {
     `remove those changes; only a rules: PR by ${OWNER} may change ${cfg.protected.join(', ')}. Put what you need in a "Notes for Control:" line in the PR body.`));
 
   // rule 4: Scope from the spec
-  const sc = scopeFindings(task, found.id, paths);
+  const sc = scopeFindings(task, found.id, ctx.effective?.map(f => f.filename) ?? paths);
   if (sc.outside.length && sc.hint) {
     warnings.push(`Outside ${found.id}'s Scope as parsed (its Scope line also says: ${task.scope_unreadable.join('; ')}): ${sc.outside.join(', ')}. Reviewer: check these belong to the task.`);
   } else if (sc.outside.length) {
@@ -232,13 +234,17 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
       // Check both names as removal and addition, including protected paths.
       const checked = later ? files.flatMap(f => f.previous_filename ?
         [{ filename: f.previous_filename, status: 'removed' }, { filename: f.filename, status: 'added' }] : [f]) : files;
+      // Only an authenticated, already landed stack may have duplicate inherited
+      // paths on GitHub's three-dot diff. Keep raw path and dependency checks.
+      const needReplay = prefix && later;
+      const effective = needReplay ? await effectiveFiles(p,files,await history(p.head.sha,read),read) : null;
       const result = evaluateGate({ ...ctx, board, number: p.number, title: p.title,
-        body: p.body, author: p.user?.login, files: checked });
+        body: p.body, author: p.user?.login, files: checked, effective });
       // A repair or sync also needs explicit proof for every original path.
       // A41's scope_open flag cannot turn its eight listed paths into a wildcard.
       if (prefix) {
         const allowed = board[task.id].scope;
-        const paths = files.flatMap(f => f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]);
+        const paths = (effective ?? files).flatMap(f => f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]);
         if (!files.length || ((later || p.changed_files != null) && files.length !== p.changed_files) ||
             new Set(files.map(f => f.filename)).size !== files.length ||
             !Array.isArray(allowed) || !allowed.length || allowed.some(g => typeof g !== 'string' || !g) ||
@@ -246,7 +252,7 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
           failures.push(fail('TASK-SCOPE', `#${p.number} lacks a complete file list inside ${task.id}'s explicit Scope.`,
             'verify each original task file, including both paths of any rename.'));
         }
-        if (later) laterTasks.set(sha, { id: task.id, pr: p, files });
+        if (later) laterTasks.set(sha, { id: task.id, pr: p, files:effective ?? files });
       }
       for (const f of result.failures) failures.push({ ...f, msg: `#${p.number}: ${f.msg}` });
       warnings.push(...result.warnings.map(w => `#${p.number}: ${w}`));
@@ -284,7 +290,11 @@ async function main() {
     files: await paginate(repoPath(`/pulls/${number}/files`)),
     openPrs: (await paginate(repoPath('/pulls?state=open'))).map((p) => ({ number: p.number, title: p.title, body: p.body || '' })),
   };
-  const res = board && isIntegrationPR(pr) ? await integrationGate(pr, ctx) : evaluateGate(ctx);
+  let res = board && isIntegrationPR(pr) ? await integrationGate(pr, ctx) : evaluateGate(ctx);
+  if (board && pr.base.ref === ANDROID_BRANCH && !/^rules:/.test(pr.title.trim())) {
+    const effective = await effectiveFiles(pr,ctx.files,await history(pr.head.sha));
+    if (effective) res = evaluateGate({ ...ctx,effective });
+  }
   const ok = res.failures.length === 0;
   const lines = [`## gate: ${ok ? 'passed' : 'FAILED'}`, '', `PR #${number} "${pr.title}" (task: ${res.task ?? '-'})`, ''];
   for (const task of res.tasks || []) { lines.push(`- ${task}`); console.log(`Integration task ${task}`); }
