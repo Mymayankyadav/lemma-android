@@ -201,7 +201,7 @@ function block(source, label) {
   return lines.slice(0, end < 0 ? lines.length : end).map(l => l.slice(10)).join('\n');
 }
 test('actual shell emits isolated receipts and rejects an incomplete device matrix and malformed slot', t => {
-  assert.ok(yml('pr-gate').includes('scripts/ci/test/parallel-focused.mjs'));
+  assert.match(yml('pr-gate'), /^        run: node --test scripts\/ci\/test\/\*\.mjs$/m);
   const wf = yml('browser-device');
   const dir = mkdtempSync(join(tmpdir(), 'parallel-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
