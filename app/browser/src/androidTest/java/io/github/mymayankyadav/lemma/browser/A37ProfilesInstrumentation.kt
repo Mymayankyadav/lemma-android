@@ -145,6 +145,12 @@ object A37ProfilesInstrumentation {
                     Log.e(TAG, "A37 cleanup: the Personal browser was not destroyed within 20000 ms")
                     BrowserIdle.census("A37 cleanup")
                 }
+                // Stop finishes the Private activity but leaves the :lemma_private process running with its own
+                // GeckoRuntime, which keeps Gecko child services the test process's runtime needs later (the
+                // Mini steps then flood "different GeckoRuntime owner" and re-create their TextureView surface).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !BrowserIdle.endProcesses("A37 cleanup", ":lemma_private")) {
+                    Log.e(TAG, "A37 cleanup: the Private browser process was still running after 20000 ms")
+                }
                 // Bounded, and never hiding the step's own failure: the evidence goes to the log.
                 val settled = BrowserIdle.tryAwait(test, "A37 cleanup", 20_000L)
                 server.close()

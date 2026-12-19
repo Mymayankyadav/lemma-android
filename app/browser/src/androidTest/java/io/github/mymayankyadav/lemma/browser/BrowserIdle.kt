@@ -8,6 +8,7 @@ import android.content.ContextWrapper
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.SurfaceView
@@ -16,6 +17,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import org.mozilla.geckoview.GeckoView
+import java.io.File
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -48,8 +51,52 @@ object BrowserIdle {
     @JvmStatic fun census(label: String) {
         val lines = mutableListOf<String>()
         val ran = onMain(2_000) { geckoViews().forEach { lines.add(describe(it)) } }
-        log("census $label views=${lines.size}${if (ran) "" else " main=busy"}", lines)
+        log("census $label views=${lines.size}${if (ran) "" else " main=busy"} processes=${processes()}", lines)
     }
+
+    /**
+     * Ends this app's own processes whose name ends with [suffix] (for example ":lemma_private") and waits up to
+     * 20 seconds for them to go. Each such process runs its own GeckoRuntime and holds Gecko child services that
+     * the test process's runtime also needs; one left running from an earlier step belongs to no later step.
+     * Returns true when none is left. Logs the process names and IDs only.
+     */
+    @JvmStatic fun endProcesses(label: String, suffix: String): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + DEADLINE_MS
+        val found = appProcesses().filter { it.second.endsWith(suffix) }
+        found.forEach { Process.killProcess(it.first) }
+        var left = found
+        while (left.isNotEmpty() && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(100)
+            val running = appProcesses().map { it.first }.toSet()
+            left = left.filter { it.first in running }
+        }
+        val names = found.joinToString { "${it.second.substringAfter(':', it.second)}/${it.first}" }
+        if (found.isNotEmpty() || left.isNotEmpty()) {
+            Log.w(TAG, "processes $label ended=[$names] left=${left.size} now=${processes()}")
+        }
+        return left.isEmpty()
+    }
+
+    /** This app's processes (same Linux user), as name/pid, read from /proc; the caller's own process included. */
+    private fun appProcesses(): List<Pair<Int, String>> {
+        val uid = Process.myUid().toString()
+        return File("/proc").listFiles().orEmpty().mapNotNull { dir ->
+            val pid = dir.name.toIntOrNull() ?: return@mapNotNull null
+            try {
+                val owner = File(dir, "status").useLines { lines ->
+                    lines.firstOrNull { it.startsWith("Uid:") }?.split(Regex("\\s+"))?.getOrNull(1)
+                }
+                if (owner != uid) return@mapNotNull null
+                val name = File(dir, "cmdline").readText().substringBefore('\u0000')
+                if (name.isEmpty()) null else pid to name
+            } catch (gone: IOException) {
+                null
+            }
+        }
+    }
+
+    private fun processes(): String = appProcesses().sortedBy { it.first }
+        .joinToString(prefix = "[", postfix = "]") { "${it.second.substringAfter(':', "main")}/${it.first}" }
 
     private fun idle(instrumentation: Instrumentation, timeoutMs: Long): Boolean {
         val reached = CountDownLatch(1)
@@ -64,6 +111,7 @@ object BrowserIdle {
         log("queue $label messages=${queue.size}", queue.take(60))
         log("senders $label", senders)
         log("stacks $label", stacks())
+        log("processes $label", listOf(processes()))
         val churn = churn()
         log("churn $label", churn)
         return "queue=${queue.size} senders=${senders.take(3)} churn=${churn.firstOrNull() ?: "none"}"
