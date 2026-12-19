@@ -1,0 +1,5 @@
+## Native evidence in the phone walk (15 Dec 2026)
+
+A check in `walk/checks.json` may carry `nativeEvidence: { "runner": "<id>", "markers": ["...", ...] }`, either on its `check` object (`check.nativeEvidence`, the form A36–A38 use) or on the row, never both. The runner id names an entry in `walk/device-runners.json`, and the markers are the exact native DONE markers its verifier must find. `scripts/ci/phone-walk.mjs` does not page-load such a row. It reports it as `native (<runner>)` with `pass: null` and a `native` field in the walk's checks.json, and it never counts it as passed or failed. Only the browser-device registered runner on the same head and device/mode settles it: its verifier must assert the check id, its passed status and the exact markers, and missing, repeated or out-of-order markers fail. A row with a malformed `nativeEvidence` fails the walk's data check (lemma-control #1433, QUESTION7742825624).
+
+Screens in `walk/screens.json` with `nativeEvidence` are handled by the walk's own screens catalogue and pass (`walk/screens/*`, task Scope); the screenshot of such a screen never counts as its native DONE.

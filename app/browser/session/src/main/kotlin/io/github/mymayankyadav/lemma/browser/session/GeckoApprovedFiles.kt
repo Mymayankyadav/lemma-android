@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicReference
 internal class GeckoApprovedFiles(
     private val task: DriveTaskBinding,
     private val seat: GeckoDriveSeat,
+    private val drivingAndIdle: () -> Boolean,
     private val currentTab: (DriveFileTarget) -> Boolean,
 ) : DriveFilePort, ApprovedFileAuthority {
     private data class Operation(val target: DriveFileTarget, val proposal: ApprovedFileProposal, val claim: ApprovedFileClaim?)
@@ -50,13 +51,14 @@ internal class GeckoApprovedFiles(
 
     private fun live(op: Operation): Boolean {
         val target = op.target
-        return Looper.myLooper() == owner.looper && operation.get() === op && task.current() &&
+        return Looper.myLooper() == owner.looper && operation.get() === op && drivingAndIdle() && task.current() &&
             task.session == target.session && task.task == target.task && task.generation == target.generation &&
             Instant.now() < target.expiresAt && Instant.now() < target.file.expiresAt &&
             task.fileCurrent(target) && currentTab(target)
     }
 
     val busy get() = operation.get() != null
+    override val ready get() = !busy && drivingAndIdle() && task.current()
 
     /** B50 file reads are native requests, never relay Work. The Kit asks canRead against
      * the selected document and optional child before mapping the one approved input. */

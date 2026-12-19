@@ -1,0 +1,3 @@
+## Browser host may declare USE_BIOMETRIC (15 Dec 2026)
+
+`app/browser/test/manifest_test.py` now lets `app/browser/src/main/AndroidManifest.xml` declare at most `android.permission.USE_BIOMETRIC`, which must already be one of the app's own permissions. The browser host's BiometricPrompt signing needs the declaration where its lint reads the manifest, and because the app already declares it, the merged app keeps the exact same permission list. Every other host manifest still declares no permission, and the app manifest still declares exactly BASE_APP_PERMISSIONS (lemma-control #1433, QUESTION7744196281; the declaration itself is AB74's).

@@ -11,5 +11,10 @@ javac --release 17 -cp "$android_jar" -d "$classes" \
     "$browser/src/main/java/io/github/mymayankyadav/lemma/browser/BrowserIntent.java" \
     "$browser/test/BrowserIntentTest.java"
 java -cp "$classes:$android_jar" io.github.mymayankyadav.lemma.browser.BrowserIntentTest
+# A40: which steps of the device suite each browser-device shard runs (plain Java, no Android types).
+javac --release 17 -d "$classes" \
+    "$browser/src/androidTest/java/io/github/mymayankyadav/lemma/browser/BrowserEntryShards.java" \
+    "$browser/test/BrowserEntryShardsTest.java"
+java -cp "$classes" io.github.mymayankyadav.lemma.browser.BrowserEntryShardsTest
 python3 -B "$browser/test/manifest_test.py" "$@"
 python3 -B "$browser/test/packaged_manifest_test.py"

@@ -18,6 +18,7 @@ import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDeviceSessio
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDiscovery
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowSeat
 import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
+import io.github.mymayankyadav.lemma.browser.securefill.PersonalReadCompletion
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
@@ -46,6 +47,7 @@ internal class DriveTaskController private constructor(
     @Volatile private var closed = false
     @Volatile private var present = false
     private var reported = false
+    private val verifiedRead = PersonalReadCompletion(::available)
     private var reporting = false
     private var lastPoll = 0L
     private var chosen: Pair<Setup, DriveTaskRef>? = null
@@ -131,6 +133,7 @@ internal class DriveTaskController private constructor(
     }
 
     fun pause() {
+        verifiedRead.cancel()
         handler.removeCallbacks(poll)
         present = false
         approval.cancel()
@@ -142,12 +145,14 @@ internal class DriveTaskController private constructor(
             present = pane.foregroundForPicker() && (activity.hasWindowFocus() || approval.promptShowing)
             if (reported && !reporting && !channel.enabled()) {
                 reported = false
+                verifiedRead.cancel()
                 approval.cancel()
                 changed(null)
                 if (seat()?.driveTask != null) pane.stopSession()
                 remount()
             }
             if (reported && present && !reporting && channel.enabled() && activity.hasWindowFocus()) {
+                verifiedRead.onFocus()
                 seat()?.observeTaskTab()
                 if (SystemClock.elapsedRealtime() - lastPoll >= 3_000L) {
                     lastPoll = SystemClock.elapsedRealtime()
@@ -159,6 +164,7 @@ internal class DriveTaskController private constructor(
     }
 
     private fun enabled() = reported && !closed && channel.enabled()
+    fun tabProfilesAvailable() = !closed && !reporting && channel.tabProfilesAvailable()
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
 
@@ -195,7 +201,24 @@ internal class DriveTaskController private constructor(
         chosen = null
         if (option.first !== selection) return null
         check(available() && snapshot()?.task == option.second)
-        return checkNotNull(host.session(session))
+        return checkNotNull(host.session(session)).also { binding ->
+            binding.signedPrompt = {
+                !closed && pane.foregroundForPicker() && seat()?.driveTask === binding &&
+                    approval.authenticating(binding.task, binding.generation)
+            }
+        }
+    }
+
+    fun verifyPersonalRead(task: DriveTaskBinding, site: String, grant: () -> Unit) {
+        if (!available() || !task.current()) return
+        verifiedRead.cancel()
+        val deadline = SystemClock.elapsedRealtime() + 60_000
+        fun current() = !closed && channel.enabled() && task.current() && SystemClock.elapsedRealtime() < deadline
+        approval.verifyPersonalRead(site, ::current) {
+            // A credential dialog can finish before focus returns. Leave the Kit's one-shot
+            // tab, version and origin checks in charge of final grant delivery.
+            verifiedRead.verified(::current, grant)
+        }
     }
 
     private fun summary(card: OwnerOperationCard): String? {
@@ -241,17 +264,20 @@ internal class DriveTaskController private constructor(
         if (!pane.visibleAndUnlocked()) return
         val link = DriveInboxActivity.take() ?: return
         val request = link.resolve(snapshot(), Instant.now())
-        if (request == null) unavailable() else openCard(request.ref)
+        if (request == null) unavailable() else openCard(request.ref, request)
     }
 
     private fun unavailable() {
         Toast.makeText(activity, "This request is no longer open.", Toast.LENGTH_SHORT).show()
     }
 
-    private fun openCard(ref: DecisionRef) {
+    private fun openCard(ref: DecisionRef) = openCard(ref, null)
+
+    private fun openCard(ref: DecisionRef, linked: DecisionRequest?) {
         val view = snapshot() ?: return unavailable()
         val request = view.events.filterIsInstance<DriveTaskEvent.Decision>().singleOrNull {
-            it.request.ref == ref && host.presented("drive-decision-v1", ref.value)?.digest == it.request.digest
+            it.request.ref == ref && (linked == null || linked == it.request) &&
+                host.presented("drive-decision-v1", ref.value)?.digest == it.request.digest
         }?.request ?: return unavailable()
         val area = surface(view) ?: return
         area.addView(ScrollView(activity).apply {

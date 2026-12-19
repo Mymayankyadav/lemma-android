@@ -6,7 +6,9 @@
 //      `Agent:` commit trailer in the PR, one per order; no standing Rework or Spec question on H;
 //   3. `gate` and `pr-gate` are green on H, and the commit status `full-e2e` is success on H. When 1-2 hold and the
 //      once-per-PR full run has not started for H, the bot dispatches full-e2e.yml for H;
-//   4. the PR has the `ready` label and no `hold` label, is open, not a draft, targets the default branch from this repo;
+//   4. the PR has the `ready` label and no `hold` label, is open, not a draft, targets the default branch from this repo
+//      or an integration/* branch (rules/integration-branches: no approval and no full run there; the gate and the three
+//      focused runs must pass on H, and the PR needs a `Focused tests:` line);
 //   5. it is a board task's PR, not a rules: PR (the Owner or Control merges those).
 // Runs from the default branch only and never checks out or runs PR code. Without CI_BOT_TOKEN it refuses to merge.
 import { readFileSync } from 'node:fs';
@@ -14,6 +16,7 @@ import {
   CONFIG, api, paginate, repoPath, appendSummary, REPO, GhError, parseLine1, validAgentName, signalsFor, orderApprovals,
   commitTrailers, loadBoard, boardTaskFor, reviewerOrderIds, renderFeedback, upsertFeedback, parseReady, parseVerdict,
 } from './lib.mjs';
+import { parseFocused, parseChain, isIntegrationBase, FOCUSED, REPEATS } from './focused.mjs';
 
 export const E2E = 'full-e2e';
 const STALE_E2E_MS = 2 * 3600e3; // a full run still pending after 2 hours lost its runner: one retry
@@ -29,7 +32,8 @@ export function evaluateMerge(ctx, cfg = CONFIG) {
   const labels = new Set(pr.labels || []);
   if (pr.state !== 'open') reasons.push('the PR is not open');
   if (pr.draft) reasons.push('the PR is a draft (mark it ready for review)');
-  if (pr.baseRef !== ctx.defaultBranch) reasons.push(`the base branch is ${pr.baseRef}, not ${ctx.defaultBranch}`);
+  const intoIntegration = isIntegrationBase(pr.baseRef);
+  if (pr.baseRef !== ctx.defaultBranch && !intoIntegration) reasons.push(`the base branch is ${pr.baseRef}, not ${ctx.defaultBranch}`);
   if (pr.headRepo && pr.headRepo !== ctx.repo) reasons.push('the head branch is in another repository');
   if (/^rules:/.test(String(pr.title))) reasons.push('a rules: PR is merged by the Owner or Control, not by CI');
   const found = boardTaskFor(pr.number, pr.title, ctx.board, cfg.repo);
@@ -45,7 +49,7 @@ export function evaluateMerge(ctx, cfg = CONFIG) {
   const attempted = (ctx.comments || []).some((c) => parseReady(c.body) || parseVerdict(c.body));
   if (!sig.ready) reasons.push(`there is no "Ready · Head: ${pr.headSha}" comment (with "Agent: <name>" on the next line)`);
   const changes = sig.verdicts.filter((v) => v.kind === 'changes');
-  const needed = task?.lock ? 2 : 1;
+  const needed = intoIntegration ? 0 : task?.lock ? 2 : 1;
   const { ok: approvals, ignored } = orderApprovals({ verdicts: sig.verdicts, head: pr.headSha, orders: ctx.orders, trailers: ctx.trailers });
   if (changes.length) reasons.push(`${changes[0].agent} answered ${changes[0].verdict} on this head${changes[0].what ? `: ${changes[0].what.split('\n')[0]}` : ''}`);
   else if (approvals.length < needed) {
@@ -57,7 +61,14 @@ export function evaluateMerge(ctx, cfg = CONFIG) {
   // once-per-PR full run, only after everything else holds
   let dispatchE2e = false;
   let retryE2e = false;
-  if (!reasons.length) {
+  if (intoIntegration) {
+    // rules/integration-branches: no approval and no full run; the three focused runs are the tests here.
+    const list = parseFocused(pr.body);
+    const f = ctx.focused;
+    const c = f && f.state === 'success' ? parseChain(f.description) : null;
+    if (!list || list.problem) reasons.push(`a PR into ${pr.baseRef} needs a valid "Focused tests:" line: its focused runs are its only tests`);
+    else if (!(c && c.phase === 'passed' && c.run >= REPEATS)) reasons.push(`${FOCUSED} must read "${REPEATS} of ${REPEATS} passed" on this head (status success)`);
+  } else if (!reasons.length) {
     const e = ctx.e2e;
     if (!e) { dispatchE2e = true; reasons.push(`${E2E} has not run on this head: CI starts it now`); }
     else if (e.state === 'pending') {
@@ -72,7 +83,7 @@ export function evaluateMerge(ctx, cfg = CONFIG) {
 /** Pure: the squash commit message. */
 export function mergeMessage(res, prBody) {
   const author = parseLine1(prBody)?.agent ?? 'unknown';
-  return `Task: ${res.task}\nAgent: ${author}\nApproved by: ${res.approvals.map((a) => `${a.agent} (order ${a.order})`).join(', ')}\nMerged by CI (scripts/ci/approve.mjs).`;
+  return `Task: ${res.task}\nAgent: ${author}\nApproved by: ${res.approvals.length ? res.approvals.map((a) => `${a.agent} (order ${a.order})`).join(', ') : 'no review (integration branch: gate and three focused runs passed)'}\nMerged by CI (scripts/ci/approve.mjs).`;
 }
 
 async function checkStates(sha) {
@@ -96,6 +107,7 @@ async function loadContext(number) {
     pr: { number, title: pr.title, body: pr.body || '', draft: pr.draft, state: pr.state, baseRef: pr.base.ref, headSha: pr.head.sha, headRef: pr.head.ref, headRepo: pr.head.repo?.full_name, labels: pr.labels.map((l) => l.name) },
     defaultBranch: process.env.DEFAULT_BRANCH || (await api('GET', repoPath(''))).default_branch, repo: REPO,
     comments: await paginate(repoPath(`/issues/${number}/comments`)), checks: await checkStates(pr.head.sha), e2e,
+    focused: (combined.statuses || []).find((s) => s.context === FOCUSED) || null,
     board, boardError,
     orders: boardTaskFor(number, pr.title, board) ? await reviewerOrderIds() : new Set(),
     trailers: commitTrailers(await paginate(repoPath(`/pulls/${number}/commits`))),
@@ -128,7 +140,7 @@ async function handle(number) {
   try {
     await api('PUT', repoPath(`/pulls/${number}/merge`), { merge_method: 'squash', sha: ctx.pr.headSha, commit_title: `${ctx.pr.title} (#${number})`, commit_message: mergeMessage(res, ctx.pr.body) }, { token });
     console.log(`#${number}: squash-merged`);
-    await upsertFeedback({ pr: number, gate: 'merge', text: renderFeedback({ gate: 'merge', sha: ctx.pr.headSha, ok: true, note: `Merged by CI after the approval by ${res.approvals.map((a) => a.agent).join(', ')}.` }), createIfMissing: false });
+    await upsertFeedback({ pr: number, gate: 'merge', text: renderFeedback({ gate: 'merge', sha: ctx.pr.headSha, ok: true, note: `Merged by CI after ${res.approvals.length ? `the approval by ${res.approvals.map((a) => a.agent).join(', ')}` : 'the gate and three focused runs (integration branch, no review)'}.` }), createIfMissing: false });
   } catch (e) {
     const why = e instanceof GhError && [405, 409].includes(e.status) ? `GitHub did not merge yet (${e.message.slice(0, 200)}); the next event retries` : `merge failed: ${e.message.slice(0, 200)}`;
     await upsertFeedback({ pr: number, gate: 'merge', text: renderFeedback({ gate: 'merge', sha: ctx.pr.headSha, ok: false, items: [why] }) });
