@@ -469,6 +469,82 @@ object MiniKitInstrumentation {
         override fun close() = binding.close()
     }
 
+    /** One wait owns each record. The original timeout is always constructed first. */
+    internal abstract class OptionsCounts(private val byteLimit: Int) {
+        protected var overflow = 0
+            private set
+
+        protected fun increment(value: Int): Int {
+            if (value < 65535) return value + 1
+            overflow = 1
+            return 65535
+        }
+
+        protected abstract fun suffix(): String
+
+        fun timeout(original: String): String = try {
+            val extra = suffix()
+            if (extra.length <= byteLimit && extra.all { it in ' '..'~' }) original + extra else original
+        } catch (_: Throwable) {
+            // Only optional formatting and concatenation can fail inside this guard.
+            original
+        }
+    }
+
+    /** Short Floating Large Start anchor only. No target, geometry or clock retained. */
+    internal class OptionsStart : OptionsCounts(104) {
+        private var polls = 0
+        private var ineligible = 0
+        private var missingTarget = 0
+        private var frameRejected = 0
+        private var drawn = 0
+        private var filtered = 0
+        private var first = 0
+        private var reacquired = 0
+        private var changed = 0
+        private var repeated = 0
+        private var gap = 0
+        private var backwards = 0
+        private var outOfAge = 0
+        private var valid = 0
+        private var peak = 0
+        private var lastReset = 0
+        private var hadTarget = false
+
+        fun frame(eligible: Boolean, candidate: Boolean, drawnTarget: Boolean) {
+            polls = increment(polls)
+            when {
+                !eligible -> ineligible = increment(ineligible)
+                !candidate -> missingTarget = increment(missingTarget)
+                !drawnTarget -> frameRejected = increment(frameRejected)
+                else -> drawn = increment(drawn)
+            }
+        }
+
+        fun observe(drawnTarget: Boolean, missing: Boolean, reset: Boolean, delta: Long,
+                    timely: Boolean, intervals: Int) {
+            when {
+                missing -> {
+                    if (drawnTarget) filtered = increment(filtered)
+                    if (hadTarget) lastReset = if (drawnTarget) 2 else 1
+                }
+                !hadTarget -> if (first == 0) first = 1 else reacquired = increment(reacquired)
+                reset -> { changed = increment(changed); lastReset = 3 }
+                delta == 0L -> repeated = increment(repeated)
+                // Age was never sampled when the reply delta was outside 1..500.
+                delta > 500L -> { gap = increment(gap); lastReset = 4 }
+                delta < 0L -> { backwards = increment(backwards); lastReset = 5 }
+                !timely -> { outOfAge = increment(outOfAge); lastReset = 6 }
+                else -> valid = increment(valid)
+            }
+            hadTarget = !missing
+            if (intervals > peak) peak = increment(peak)
+        }
+
+        override fun suffix() = " optStart1=$overflow,$polls,$ineligible,$missingTarget,$frameRejected,$drawn," +
+            "$filtered,$first,$reacquired,$changed,$repeated,$gap,$backwards,$outOfAge,$valid,$peak,$lastReset"
+    }
+
     /** Observe timely workspace replies with the same eligible target on both sides.
      * Never adopt a replacement document or send an extra check to the workspace. */
     internal class WorkspaceReply<T : Any>(activity: MiniBrowserHostInstrumentation.FixtureActivity,
@@ -479,14 +555,18 @@ object MiniKitInstrumentation {
 
         private var steadyIntervals = 0
 
-        fun observed(target: T?): Boolean {
+        fun observed(target: T?, counts: OptionsStart? = null): Boolean {
             val current = target?.takeIf { safety.documentEpoch() == document && safety.ready() }
             val reply = declared(safety, "lastReply") as Long
-            val timely = reply - lastReply in 1L..500L && SystemClock.elapsedRealtime() - reply in 0L..250L
-            if (current == null || current != previous) steadyIntervals = 0
+            val delta = reply - lastReply
+            val timely = delta in 1L..500L && SystemClock.elapsedRealtime() - reply in 0L..250L
+            val missing = current == null
+            val reset = missing || current != previous
+            if (reset) steadyIntervals = 0
             else if (reply != lastReply) steadyIntervals = if (timely) steadyIntervals + 1 else 0
             previous = current
             lastReply = reply
+            counts?.observe(target != null, missing, reset, delta, timely, steadyIntervals)
             return timely && steadyIntervals >= intervals
         }
     }

@@ -149,7 +149,11 @@ internal object MiniWatchCompanionInstrumentation {
                 assertOpen(instrumentation, activity, adapter, gateway, window)
                 assertNotificationAndApproval(instrumentation, activity, adapter, gateway, fixture, window)
                 fun read() = gateway.submit(Kind.SNAPSHOT).get(3, TimeUnit.SECONDS)
-                fun auditedRead(stage: String) = awaitRead(instrumentation, ::read, audits, stage) {
+                fun auditedRead(stage: String, counts: OptionsResume? = null) = awaitRead(
+                    instrumentation, if (counts == null) ::read else ({
+                        gateway.submit(Kind.SNAPSHOT, counts = counts).get(3, TimeUnit.SECONDS)
+                    }), audits, stage, counts
+                ) {
                     "pending=${field(activity.layer, "pendingAction") != null} popup=${field(activity.layer, "options") != null} " +
                         "focus=${activity.hasWindowFocus()} page=${adapter.watchPageVisible()} " +
                         "lease=${gateway.recipient != null} paused=${field(fixture, "serverPaused")} " +
@@ -186,7 +190,7 @@ internal object MiniWatchCompanionInstrumentation {
                 try {
                     tapOwnerOptions(instrumentation, activity, adapter, controller, R.string.mini_host_resume_watch,
                         trace.document, trace)
-                    auditedRead("Options Resume")
+                    auditedRead("Options Resume", OptionsResume())
                 } finally {
                     ui(instrumentation) { trace.close() }
                 }
@@ -463,7 +467,8 @@ internal object MiniWatchCompanionInstrumentation {
                 safety.documentEpoch()
             }
             val before = ui(instrumentation) { audits.size }
-            tapOwnerOptions(instrumentation, activity, adapter, controller, R.string.mini_host_start_watch, document)
+            tapOwnerOptions(instrumentation, activity, adapter, controller, R.string.mini_host_start_watch, document,
+                observeStart = true)
             var started: WatchSession? = null
             var owner: WatchWindow? = null
             // Start can attach a Watch session before its content port connects. Bind the first
@@ -771,8 +776,43 @@ internal object MiniWatchCompanionInstrumentation {
             SystemClock.elapsedRealtime() - started < 1_000) { "Watch did not refuse within one second after $event: $outcome" }
     }
 
+    /** Instrumentation thread only, from the Resume row tap until its audited read returns. */
+    private class OptionsResume : MiniKitInstrumentation.OptionsCounts(61) {
+        private var noRecipient = 0
+        private var submitted = 0
+        private var transitions = 0
+        private var firstSubmission = 0
+        private var ownerRequired = 0
+        private var offline = 0
+        private var missingHeading = 0
+        private var other = 0
+        private var previous = false
+
+        fun branch(present: Boolean) {
+            if ((noRecipient != 0 || submitted != 0) && previous != present) transitions = increment(transitions)
+            previous = present
+            if (present) {
+                if (submitted == 0) firstSubmission = increment(noRecipient)
+                submitted = increment(submitted)
+            } else noRecipient = increment(noRecipient)
+        }
+
+        fun result(last: String) {
+            when (last) {
+                "owner_required" -> ownerRequired = increment(ownerRequired)
+                "offline" -> offline = increment(offline)
+                "missing heading" -> missingHeading = increment(missingHeading)
+                else -> other = increment(other)
+            }
+        }
+
+        // Derive post-submission owner_required offline only after validating both totals.
+        override fun suffix() = " optResume1=$overflow,$noRecipient,$submitted,$transitions,$firstSubmission," +
+            "$ownerRequired,$offline,$missingHeading,$other"
+    }
+
     private fun awaitRead(instrumentation: Instrumentation, read: () -> CommandGateway.Outcome,
-                          audits: MutableList<Int>, stage: String, detail: () -> String) {
+                          audits: MutableList<Int>, stage: String, counts: OptionsResume?, detail: () -> String) {
         val before = ui(instrumentation) { audits.size }
         val deadline = SystemClock.elapsedRealtime() + 10_000
         var attempts = 0
@@ -790,10 +830,12 @@ internal object MiniWatchCompanionInstrumentation {
                 "offline" -> "offline"
                 else -> if (result.status() == "done") "missing heading" else "other refusal"
             }
+            counts?.result(last)
             SystemClock.sleep(50)
         } while (SystemClock.elapsedRealtime() < deadline)
         val state = ui(instrumentation) { "audits=${audits.size - before} ${detail()}" }
-        error("Watch $stage did not return the two audited loopback results (attempts=$attempts last=$last $state)")
+        val original = "Watch $stage did not return the two audited loopback results (attempts=$attempts last=$last $state)"
+        error(counts?.timeout(original) ?: original)
     }
 
     private class FixtureGateway : MiniWatchConnection.WatchGateway {
@@ -875,8 +917,14 @@ internal object MiniWatchCompanionInstrumentation {
         }
         override fun close() { recipient = null }
 
-        fun submit(kind: Kind, args: JSONObject = JSONObject()): CompletableFuture<CommandGateway.Outcome> {
-            val open = recipient ?: return CompletableFuture.completedFuture(CommandGateway.Outcome.refused("owner_required"))
+        fun submit(kind: Kind, args: JSONObject = JSONObject(),
+                   counts: OptionsResume? = null): CompletableFuture<CommandGateway.Outcome> {
+            val open = recipient
+            if (open == null) {
+                counts?.branch(false)
+                return CompletableFuture.completedFuture(CommandGateway.Outcome.refused("owner_required"))
+            }
+            counts?.branch(true)
             val now = Instant.now()
             val expires = now.plusSeconds(5)
             val command = CommandGateway.Queued(UUID.randomUUID(), UUID.randomUUID(), device, UUID.randomUUID(),
@@ -1103,7 +1151,7 @@ internal object MiniWatchCompanionInstrumentation {
 
     private fun tapOwnerOptions(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
                                 adapter: MiniBrowserKit, controller: Any, label: Int, original: Long? = null,
-                                trace: OptionsTrace? = null) {
+                                trace: OptionsTrace? = null, observeStart: Boolean = false) {
         val workspace = ui(instrumentation) { activity.web.parent as MiniBrowserWorkspace }
         val anchor = ui(instrumentation) { workspace.options() }
         val kit = ui(instrumentation) { adapter.view() }
@@ -1144,12 +1192,16 @@ internal object MiniWatchCompanionInstrumentation {
         }
         val hit = try {
             ui(instrumentation) { workspace.postOnAnimation(arm) }
-            awaitValue(instrumentation, "The native Options button was absent", { state }) {
+            val counts = if (observeStart) MiniKitInstrumentation.OptionsStart() else null
+            awaitValue(instrumentation, "The native Options button was absent", { state }, counts) {
                 val eligible = visible(activity, controller) && adapter.watchPageVisible() && safety.ready() &&
                     field(activity.layer, "options") == null
-                val current = frame.current(safety.documentEpoch(), if (eligible) target() else null)
+                val epoch = safety.documentEpoch()
+                val candidate = if (eligible) target() else null
+                val current = frame.current(epoch, candidate)
                 if (eligible && current == null) workspace.postInvalidateOnAnimation()
-                val settled = reply.observed(current)
+                val settled = reply.observed(current, counts)
+                counts?.frame(eligible, candidate != null, current != null)
                 state = "eligible=$eligible currentCapture=${currentCapture(activity)} drawn=${current != null} " +
                     "bounds=${screenBounds(anchor)} settled=$settled ${history.sample("options")}"
                 current?.hit?.takeIf { settled }?.also { trace?.accepted() }
@@ -1270,13 +1322,15 @@ internal object MiniWatchCompanionInstrumentation {
     }
 
     private fun <T> awaitValue(instrumentation: Instrumentation, message: String,
-                               detail: (() -> String)? = null, ready: () -> T?): T {
+                               detail: (() -> String)? = null, counts: MiniKitInstrumentation.OptionsStart? = null,
+                               ready: () -> T?): T {
         val deadline = SystemClock.elapsedRealtime() + 10_000
         while (SystemClock.elapsedRealtime() < deadline) {
             ui(instrumentation, ready)?.let { return it }
             SystemClock.sleep(50)
         }
-        error(if (detail == null) message else "$message (${detail()})")
+        val original = if (detail == null) message else "$message (${detail()})"
+        error(counts?.timeout(original) ?: original)
     }
 
     private fun <T> ui(instrumentation: Instrumentation, action: () -> T): T {
