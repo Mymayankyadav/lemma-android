@@ -15,6 +15,7 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.inspector.WindowInspector
 import org.mozilla.geckoview.GeckoView
 import java.io.File
@@ -45,6 +46,48 @@ object BrowserIdle {
         if (idle(instrumentation, timeoutMs.coerceAtLeast(1L))) return true
         report(label)
         return false
+    }
+
+    /**
+     * Observe the fixture's existing window draws without scheduling work or replacing Gecko's
+     * texture listener. These are tree traversals, not a frame rate or a count of texture updates.
+     * All methods run on the UI thread. Only aggregate counts and view state leave the fixture.
+     */
+    internal class DrawSample(private val host: Activity, private val view: GeckoView, private val label: String) :
+        ViewTreeObserver.OnDrawListener, AutoCloseable {
+        private val observer = host.window.decorView.viewTreeObserver
+        private val backend = surface(view) as? TextureView
+        private val start = SystemClock.elapsedRealtime()
+        private var draws = 0
+        private var attached = 0
+        private var texture = System.identityHashCode(backend?.surfaceTexture)
+        private var session = System.identityHashCode(view.session)
+        private var textureChanges = 0
+        private var sessionChanges = 0
+
+        init { observer.addOnDrawListener(this) }
+
+        override fun onDraw() {
+            draws++
+            if (!view.isAttachedToWindow) return
+            attached++
+            val nextTexture = System.identityHashCode(backend?.surfaceTexture)
+            val nextSession = System.identityHashCode(view.session)
+            if (texture != nextTexture) { textureChanges++; texture = nextTexture }
+            if (session != nextSession) { sessionChanges++; session = nextSession }
+        }
+
+        fun mark(stage: String) {
+            Log.w(TAG, "$label $stage elapsedMs=${SystemClock.elapsedRealtime() - start} " +
+                "treeDraws=$draws attachedDraws=$attached textureChanges=$textureChanges sessionChanges=$sessionChanges " +
+                "sameBackend=${surface(view) === backend} attached=${view.isAttachedToWindow} " +
+                "sessionPresent=${view.session != null} destroyed=${host.isDestroyed}")
+        }
+
+        override fun close() {
+            if (observer.isAlive) observer.removeOnDrawListener(this)
+            mark("cleanup")
+        }
     }
 
     /** Logs every GeckoView in this process's windows, for the steps after a failed one. */
