@@ -22,27 +22,10 @@ import org.lemma.browser.shell.companion.drive.DecisionRequest
 import org.lemma.browser.shell.companion.drive.DriveTaskCompanionHost
 import org.lemma.browser.shell.companion.drive.DriveTaskSnapshot
 
-/** App-owned, authenticated ports. Each effect must check call.current at the final handoff and use
- * call.key for deduplication. A classified command can only be existing, enrolled gateway work. */
-internal interface WorkflowRuntime {
-    fun capabilities(): LiveWorkflow?
-    fun observationsAvailable(): Boolean
-    fun scheduleSource(): ScheduleSource? = null
-    fun observe(call: DriveDispatch)
-    fun transform(call: DriveDispatch)
-    fun consult(call: DriveDispatch)
-    fun stage(call: DriveDispatch, alias: String, expectedVersion: Long)
-    fun revision(stage: String, decision: String?): DriveRevision?
-    fun destination(call: DriveDispatch, request: DecisionRequest): Destination
-    fun commit(call: DriveDispatch, alias: String, expectedVersion: Long, request: DecisionRequest)
+/** Only the enrolled Drive gateway can supply classified command work. Never reconstruct it from a plan. */
+internal interface ClassifiedWorkflowRuntime : WorkflowRuntime {
+    fun classified(call: DriveDispatch, request: DecisionRequest): Work?
     fun classifiedResult(call: DriveDispatch, outcome: CompletableFuture<CommandGateway.Outcome>)
-    fun notifyOwner(call: DriveDispatch)
-    fun cancel(run: String)
-
-    sealed interface Destination {
-        data object Workspace : Destination
-        class Classified(val work: Work) : Destination
-    }
 }
 
 /** Construct on the authenticated Drive session. Run journal and worker calls off the main thread.
@@ -68,7 +51,7 @@ internal class AndroidWorkflowHost(
     val runner = WorkflowRunner(program, binding, journal, authority, this, System::currentTimeMillis)
 
     fun observeSchedule() {
-        WorkflowAlarms.bind(this, binding, program, journal, runtime?.scheduleSource())
+        WorkflowAlarms.bind(this, binding, program, journal, WorkflowAlarms.sourceFor(binding.owner))
     }
 
     private fun <T> onOwnerThread(block: () -> T?): T? {
@@ -99,12 +82,14 @@ internal class AndroidWorkflowHost(
         if (snapshot() == null || runtime?.observationsAvailable() != true) null else runtime.capabilities()
     }
 
-    override fun observe(call: DriveDispatch) = checkNotNull(runtime).observe(call)
-    override fun transform(call: DriveDispatch) = checkNotNull(runtime).transform(call)
-    override fun consult(call: DriveDispatch) = checkNotNull(runtime).consult(call)
-    override fun stage(call: DriveDispatch, alias: String, expectedVersion: Long) =
-        checkNotNull(runtime).stage(call, alias, expectedVersion)
-    override fun notifyOwner(call: DriveDispatch) = checkNotNull(runtime).notifyOwner(call)
+    override fun observe(call: DriveDispatch) = checkNotNull(runtime).deliver(call)
+    override fun transform(call: DriveDispatch) = checkNotNull(runtime).deliver(call)
+    override fun consult(call: DriveDispatch) = checkNotNull(runtime).deliver(call)
+    override fun stage(call: DriveDispatch, alias: String, expectedVersion: Long) {
+        check(call.op.text("alias") == alias && call.op.number("expected_version") == expectedVersion)
+        checkNotNull(runtime).deliver(call)
+    }
+    override fun notifyOwner(call: DriveDispatch) = checkNotNull(runtime).deliver(call)
     override fun cancel() { runtime?.cancel(run) }
 
     override fun revision(stage: String, decision: String?) = runtime?.revision(stage, decision)
@@ -126,6 +111,7 @@ internal class AndroidWorkflowHost(
         check(onOwnerThread {
             if (!call.current() || request(call) == null) false else { task.showThread(); true }
         } == true)
+        checkNotNull(runtime).deliver(call)
     }
 
     override fun write(call: DriveDispatch, alias: String, expectedVersion: Long) {
@@ -135,15 +121,14 @@ internal class AndroidWorkflowHost(
             call.current() && request(call) == card
         }
         check(guarded.current())
-        when (val route = port.destination(guarded, card)) {
-            WorkflowRuntime.Destination.Workspace -> {
-                check(guarded.current())
-                port.commit(guarded, alias, expectedVersion, card)
-            }
-            is WorkflowRuntime.Destination.Classified -> {
-                val result = onOwnerThread { classified(route.work, guarded) }
-                port.classifiedResult(guarded, checkNotNull(result))
-            }
+        check(call.op.text("alias") == alias && call.op.number("expected_version") == expectedVersion)
+        if (port is ClassifiedWorkflowRuntime) {
+            val work = checkNotNull(port.classified(guarded, card))
+            val result = onOwnerThread { classified(work, guarded) }
+            port.classifiedResult(guarded, checkNotNull(result))
+        } else {
+            check(guarded.current())
+            port.deliver(guarded)
         }
     }
 
@@ -170,6 +155,7 @@ internal class AndroidWorkflowHost(
         if (closed) return
         closed = true
         runner.retire()
+        runtime?.cancel(run)
         WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.suspendForOwner()
@@ -180,6 +166,7 @@ internal class AndroidWorkflowHost(
     fun stop() {
         closed = true
         runner.retire()
+        runtime?.cancel(run)
         WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.stop()
@@ -191,6 +178,7 @@ internal class AndroidWorkflowHost(
     fun erase() {
         closed = true
         runner.retire()
+        runtime?.cancel(run)
         WorkflowAlarms.release(this)
         cancel()
         journal.erase()

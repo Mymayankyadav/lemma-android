@@ -50,6 +50,8 @@ internal class AndroidDriveTaskHost(
     @Volatile private var classified: DriveFileTarget? = null
     var showThread: () -> Unit = {}
     var eligible: () -> Boolean = { true }
+    var workflowSaveAllowed: (UUID, DriveLiveTab, String, Int, String, String) -> Boolean =
+        { _, _, _, _, _, _ -> false }
     var nativeCurrent: (UUID, DriveLiveTab) -> Boolean = { _, _ -> false }
 
     fun snapshot(): DriveTaskSnapshot? = state?.snapshot?.takeIf {
@@ -266,6 +268,25 @@ internal class AndroidDriveTaskHost(
 
     /** One inert proposal at a time. No page-level observation can authorize a concrete operation. */
     private fun processFiles(task: DriveTaskRef, session: UUID, status: JSONObject): Boolean {
+        val selected = currentTabs().lastOrNull()
+        val generation = status.getInt("generation")
+        if (selected != null && active == session && activeGeneration == generation) {
+            for (row in status.optJSONArray("pending_classifications")?.objects().orEmpty()) {
+                if (row.opt("effect") != "save" || !row.has("candidate")) continue
+                val proof = runCatching {
+                    WorkflowSave.classification(row, generation, selected, files, Instant.now()) { ref, rev, digest, document ->
+                        workflowSaveAllowed(session, selected, ref, rev, digest, document)
+                    }
+                }.getOrNull() ?: continue
+                val request = proof.getJSONObject("policy_request")
+                fun current() = active == session && activeGeneration == generation && currentTabs().lastOrNull() == selected &&
+                    workflowSaveAllowed(session, selected, request.getString("ref"),
+                        request.getInt("revision"), request.getString("digest"), row.getJSONObject("candidate").getString("version_ref"))
+                if (!current()) return false
+                return channel.classifySave(task.value, JSONObject().put("generation", generation)
+                    .put("tab_ref", selected.ref).put("snapshot", proof), ::current)
+            }
+        }
         val port = filePort ?: return false
         fun authorized(previous: DriveFileTarget, claim: UUID): Boolean {
             if (!targetLive(previous)) return false
