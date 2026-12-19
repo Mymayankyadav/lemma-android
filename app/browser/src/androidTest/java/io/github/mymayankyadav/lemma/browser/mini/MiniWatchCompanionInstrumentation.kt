@@ -20,6 +20,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.PopupMenu
 import android.widget.Toast
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.R
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
@@ -1086,7 +1087,7 @@ internal object MiniWatchCompanionInstrumentation {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
             try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
         }
-        if (waitForIdle) instrumentation.waitForIdleSync()
+        if (waitForIdle) BrowserIdle.await(instrumentation, "MiniKit after the Watch gesture")
     }
 
     private fun field(target: Any, name: String): Any? = target.javaClass.getDeclaredField(name).let {

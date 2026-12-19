@@ -5,6 +5,7 @@ import android.app.Instrumentation
 import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import org.json.JSONObject
@@ -97,7 +98,7 @@ internal object MiniAdapterContractInstrumentation {
         } finally {
             receiver?.let { full -> ui(instrumentation, full::finish) }
             instrumentation.removeMonitor(monitor)
-            instrumentation.waitForIdleSync()
+            BrowserIdle.await(instrumentation, "MiniKit after the full-browser handoff")
         }
         await(instrumentation, "The workspace did not regain focus after the full-browser fixture") { activity.hasWindowFocus() }
     }
@@ -142,7 +143,7 @@ internal object MiniAdapterContractInstrumentation {
             held.complete(Unit)
             receiver?.let { full -> ui(instrumentation, full::finish) }
             instrumentation.removeMonitor(monitor)
-            instrumentation.waitForIdleSync()
+            BrowserIdle.await(instrumentation, "MiniKit after Back during shell creation")
         }
     }
 
