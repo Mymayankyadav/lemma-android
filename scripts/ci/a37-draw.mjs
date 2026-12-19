@@ -41,7 +41,7 @@ export function samples() {
   return list;
 }
 
-async function plan() {
+export async function plan() {
   if (REPO !== REPOSITORY || process.env.GITHUB_REF !== 'refs/heads/main' ||
       process.env.GITHUB_EVENT_NAME !== 'push' || process.env.GITHUB_RUN_ATTEMPT !== '1') {
     throw new Error('Expected the original main push');
@@ -81,8 +81,15 @@ export function evidence({ tests, mode, sample }, leg, lines, report) {
   return outcomes;
 }
 
+export function privateLive(report) {
+  const ids = new Set(report.processes.filter(p => p.name === 'lemma_private').map(p => p.pid));
+  if (!ids.size) return false;
+  return report.censusNs.some(([first, last, pids]) =>
+    first >= 0 && last < 60_000_000_000 && pids.some(pid => ids.has(pid)));
+}
+
 export function compare(read) {
-  const rows = ['| Sample | Theme | Steps | App window FPS | Main idle seen | Private PID seen in window |',
+  const rows = ['| Sample | Theme | Steps | App window FPS | Main idle seen | Private PID in live census |',
     '| --- | --- | --- | --- | --- | --- |'];
   let failed = 0, incomplete = 0;
   for (const entry of samples()) {
@@ -94,7 +101,9 @@ export function compare(read) {
       const outcomes = evidence(entry, read(dir + 'shard/leg.txt'), read(dir + 'shard/lines.txt'), report);
       if (outcomes.includes('FAIL')) failed++;
       const fps = (report.frames.reduce((a, b) => a + b, 0) / 60).toFixed(2);
-      const seen = report.processes.some(p => p.name === 'lemma_private');
+      // Android can log process death after cleanup has already seen the PID disappear.
+      // Retain events as evidence, but never describe a death notification as a live sample.
+      const seen = privateLive(report);
       rows.push(prefix + [outcomes.join(' '), fps, report.idleSeconds.length > 0, seen].join(' | ') + ' |');
     } catch {
       incomplete++;

@@ -17,7 +17,7 @@ OUT = Path('build/instrument')
 LOG = Path('build/logcat.txt')
 BEGIN = re.compile(r' LemmaDraw: begin pid=(\d+) bootNs=(\d+) monoNs=(\d+)')
 # Native trace timestamps use the boot clock on API 35. Cross-check our app trace marker in that clock.
-EVENT = re.compile(rb'^\s*(.*?)-(\d+)\s+(?:\([^)]*\)\s+)?\[\d+\].*?\s(\d+)\.(\d+):\s+(?:tracing_mark_write|0):\s+([BE])(?:\|(\d+)(?:\|(.*))?)?\s*$')
+EVENT = re.compile(rb'^\s*(.*?)-(\d+)\s+(?:\([^)]*\)\s+)?\[(\d+)\].*?\s(\d+)\.(\d+):\s+(?:tracing_mark_write|0):\s+([BE])(?:\|(\d+)(?:\|(.*))?)?\s*$')
 PROC = re.compile(r'^\s*(\d+)\s+' + re.escape(PACKAGE) + r'(?::([\w.-]+))?(?:\s|$)')
 GUARD = '                Log.w("LemmaEntry", "start index=" + logIndex() + " step=" + step.name());\n'
 OBSERVE = ('                if ("MiniKitInstrumentation".equals(step.name())) '
@@ -65,7 +65,7 @@ def native(trace, start, main, pids):
     stacks = collections.defaultdict(list)
     submits = {pid: [0] * 60 for pid in pids}
     threads = {pid: collections.Counter() for pid in pids}
-    locations = {}
+    locations, first_by_cpu, last_by_cpu = {}, {}, {}
     markers, parsed, malformed, first, last = [], 0, 0, None, None
     counts = re.search(rb'entries-in-buffer/entries-written:\s*(\d+)/(\d+)', trace)
     for raw in trace.splitlines():
@@ -75,8 +75,11 @@ def native(trace, start, main, pids):
                 malformed += 1
             continue
         parsed += 1
-        thread, tid, sec, frac, kind, process, name = m.groups()
+        thread, tid, cpu, sec, frac, kind, process, name = m.groups()
         ts = int(sec) * NS + int(frac[:9].ljust(9, b'0'))
+        core = int(cpu)
+        first_by_cpu[core] = min(ts, first_by_cpu.get(core, ts))
+        last_by_cpu[core] = max(ts, last_by_cpu.get(core, ts))
         first = ts if first is None else min(first, ts)
         last = ts if last is None else max(last, ts)
         if kind == b'B':
@@ -100,15 +103,24 @@ def native(trace, start, main, pids):
                 submits[pid][(ts - start) // NS] += 1
                 threads[pid][group] += 1
                 locations.setdefault(pid, []).append((ts - start) // 1000)
+    cpus = re.search(rb'entries-in-buffer/entries-written:[^\n]*#P:(\d+)', trace)
+    total = int(cpus[1]) if cpus else 0
+    # A global first timestamp can hide a truncated ring on another CPU. Require the
+    # trace from every reported CPU to bracket this window, even when counts agree.
+    bracketed = (0 < total <= 256 and set(first_by_cpu) == set(range(total))
+                 and all(first_by_cpu[cpu] <= start and last_by_cpu[cpu] >= start + 60 * NS
+                         for cpu in first_by_cpu))
     coverage = {
         'traceSha256': hashlib.sha256(trace).hexdigest(), 'parsed': parsed, 'malformed': malformed,
         'markerOffsetNs': markers, 'firstNs': first, 'lastNs': last,
+        'cpuCount': total, 'allCpusBracketWindow': bracketed,
+        'firstByCpuNs': first_by_cpu, 'lastByCpuNs': last_by_cpu,
         'bufferCounts': [int(i) for i in counts.groups()] if counts else None,
         'overflow': (not counts or counts[1] != counts[2] or b'LOST ' in trace),
         'pendingProducerCalls': sum(bool(g and t < start + 60 * NS) for stack in stacks.values() for _, g, t in stack)
     }
     # Do not turn a failed trace, bad alignment or a missing positive control into zero Gecko FPS.
-    valid = (not coverage['overflow'] and not malformed and not coverage['pendingProducerCalls']
+    valid = (bracketed and not coverage['overflow'] and not malformed and not coverage['pendingProducerCalls']
              and len(markers) == 1 and abs(markers[0]) < 100_000_000
              and sum(submits[main]) > 0)
     return coverage, valid, submits, threads, locations
@@ -190,7 +202,9 @@ def capture():
     errors, samples = [], []
     raw = b''
     try:
-        adb('shell', 'atrace', '--async_start', '-b', '32768', '-a', PACKAGE, 'gfx')
+        # Two CPU tablets. Earlier long legs wrote up to 1.84M events before collection, more
+        # than the 1.49M retained. Double the kernel ring, keeping the same observer and clock.
+        adb('shell', 'atrace', '--async_start', '-b', '65536', '-a', PACKAGE, 'gfx')
     except (subprocess.SubprocessError, OSError):
         errors.append('trace-start-error')
     # This host-side sampler runs alongside Gradle. It cannot control the test process.
