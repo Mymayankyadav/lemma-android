@@ -6,6 +6,9 @@ name: focused-device
 # three pass. Nothing is cancelled: every leg runs to the end. No such line: nothing happens here.
 # Woken by gate.yml when `gate` passes, and by browser-device.yml after each chain run. Each wake reads the PR's current
 # head and the statuses on it, so an old head's run finishing changes nothing on the new head.
+# Stacked previews (Mayank, 19 Dec 2026): a PR whose base is another task's branch, in a stack ending at an open PR into
+# integration/*, instead gets one browser-device run per head (status `browser-device-check`) of its own and every lower
+# level's Focused tests, lowest first; a test belongs to the lowest level where it fails. A preview is never a focused run.
 # browser-device is not a merge check, so this changes nothing about merging. Runs from the default branch only and
 # never checks out or runs PR code.
 on:
