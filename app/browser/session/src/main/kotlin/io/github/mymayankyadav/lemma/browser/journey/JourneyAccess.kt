@@ -9,6 +9,8 @@ interface JourneyAuthority {
     fun current(owner: String, session: String): Boolean
     fun workflows(): Boolean
     fun habitGoals(): Boolean
+    fun customViews(): Boolean = false
+    fun tutorWidgets(): Boolean = false
     fun localFilesAvailable(): Boolean
     fun expiresAtElapsed(): Long
 }
@@ -48,6 +50,12 @@ object JourneyAccess {
 
     @JvmStatic fun workflows(owner: String, session: String, elapsed: Long) = runCatching {
         active(owner, session, elapsed)?.source?.workflows() == true
+    }.getOrDefault(false)
+
+    @JvmStatic fun sharing(owner: String, session: String, elapsed: Long, placement: String) = runCatching {
+        val grant = active(owner, session, elapsed) ?: return@runCatching false
+        grant.sites(elapsed) && grant.source.customViews() &&
+            (placement == "today" || (placement == "tutor" && grant.source.tutorWidgets()))
     }.getOrDefault(false)
 
     @JvmStatic @Synchronized fun bind(source: JourneyAuthority, owner: String, session: String): AutoCloseable {

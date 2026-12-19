@@ -187,6 +187,15 @@ object SiteMeasures {
         activity: Activity, owner: String, sessionId: String, requested: JSONObject, grant: String,
     ) = project(activity, owner, sessionId, requested, grant, false)
 
+    /** A named shared placement always requires its own native consent and single-use grant. */
+    @JvmStatic fun approveShare(
+        activity: Activity, owner: String, sessionId: String, requested: JSONObject, expiresAt: Long,
+    ) = confirm(activity, owner, sessionId, requested, expiresAt, true)
+
+    @JvmStatic fun readShare(
+        activity: Activity, owner: String, sessionId: String, requested: JSONObject, grant: String,
+    ) = project(activity, owner, sessionId, requested, grant, true)
+
     @JvmStatic fun share(
         activity: Activity, owner: String, sessionId: String, requested: JSONObject, expiresAt: Long,
     ): CompletableFuture<JSONObject> = confirm(activity, owner, sessionId, requested, expiresAt, true).thenCompose {

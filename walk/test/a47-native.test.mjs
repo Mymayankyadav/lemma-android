@@ -26,3 +26,28 @@ test('Canary starts settings checks only after session installation and positive
   assert.ok(browser.includes('InstalledJourneySources.mount('))
   assert.doesNotMatch(lifecycle, /@JavascriptInterface|\.getIntent\(|getStringExtra|\.putExtra\(/)
 })
+
+test('the installed promise uses the workspace guard, native selection and scoped sources', () => {
+  const facade = source('android/app/src/main/java/io/github/mymayankyadav/lemma/bridge/LifeBridgeFacade.java')
+  const app = source(android+'lifedata/CanaryLemmaApplication.java')
+  const manager = source(android+'lifedata/CanaryLocalMeasures.java')
+  const chooser = source(android+'lifedata/DeviceSelection.java')
+  const site = source('app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/activity/SiteSettings.kt')
+  assert.match(facade, /@PluginMethod\s+public void localMeasure\(PluginCall call\) \{\s+invoke\("localMeasure", call\);/)
+  assert.match(facade, /"localMeasure" -> resolvePhoneData\(bridge, method, call\);/)
+  assert.match(facade, /private void resolvePhoneData\([\s\S]+?withWorkspace\(bridge,[\s\S]+?provider\.phoneDataCall\([\s\S]+?destroyed \|\| !current\.getAsBoolean\(\)/)
+  assert.match(app, /case "localMeasure" -> measures\.call\(activity, arguments, current, reply\);/)
+  for (const hook of ['sessions.currentIdentity(', 'stamp == SessionStore.version()', 'window == generation',
+      'JourneyAccess.habits(', 'JourneyAccess.sharing(', 'SiteMeasures.approveShare(', 'SiteMeasures.readShare(',
+      'SiteMeasures.remove(', 'SiteMeasures.approve(', 'SiteMeasures.read(', 'app.deviceMeasures(',
+      'source.approve(', 'source.read(', 'source.remove(', 'siteGrants.clear()', 'source.close()']) {
+    assert.ok(manager.includes(hook), hook)
+  }
+  assert.match(site, /fun approveShare\([\s\S]*?\) = confirm\(activity, owner, sessionId, requested, expiresAt, true\)/)
+  assert.match(site, /fun readShare\([\s\S]*?\) = project\(activity, owner, sessionId, requested, grant, true\)/)
+  for (const hook of ['settings.apps()', 'settings.access()', 'FLAG_SECURE', 'setSaveEnabled(false)',
+      'setFilterTouchesWhenObscured(true)', 'IME_FLAG_NO_PERSONALIZED_LEARNING', 'host.hasWindowFocus()']) {
+    assert.ok(chooser.includes(hook), hook)
+  }
+  assert.doesNotMatch(chooser, /getIntent\(|\.putExtra\(|JSONArray|JSONObject|[.](?:get|opt)Double\(|\bLog\./)
+})

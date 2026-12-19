@@ -39,10 +39,11 @@ public final class CanaryJourneyOwner {
     private final class Authority implements JourneyAuthority {
         private final String owner, session;
         private final long stamp, wallExpiry, deadline;
-        private final boolean workflows, goals, viewer;
+        private final boolean workflows, goals, viewer, views, tutor;
         private volatile long confirmedUntil;
 
-        Authority(CoreAccess.Credentials account, long stamp, long start, boolean workflows, boolean goals) {
+        Authority(CoreAccess.Credentials account, long stamp, long start, boolean workflows, boolean goals,
+                boolean views, boolean tutor) {
             this.stamp = stamp;
             owner = account.owner().toString();
             session = account.sessionId().toString();
@@ -50,6 +51,8 @@ public final class CanaryJourneyOwner {
             deadline = start + Math.min(WINDOW_MS, wallExpiry - wall.getAsLong());
             this.workflows = workflows;
             this.goals = goals;
+            this.views = views;
+            this.tutor = tutor;
             viewer = workflows && files.getAsBoolean();
             confirmedUntil = start + CONFIRM_MS;
         }
@@ -63,7 +66,7 @@ public final class CanaryJourneyOwner {
         boolean renew(Authority next) {
             if (!fresh() || !owner.equals(next.owner) || !session.equals(next.session) ||
                     workflows != next.workflows || goals != next.goals || viewer != next.viewer ||
-                    stamp != next.stamp || wallExpiry != next.wallExpiry) return false;
+                    views != next.views || tutor != next.tutor || stamp != next.stamp || wallExpiry != next.wallExpiry) return false;
             confirmedUntil = next.confirmedUntil;
             return true;
         }
@@ -74,6 +77,8 @@ public final class CanaryJourneyOwner {
         @Override public boolean approvedKit() { return kit.getAsBoolean(); }
         @Override public boolean workflows() { return workflows && current(owner, session); }
         @Override public boolean habitGoals() { return goals && current(owner, session); }
+        @Override public boolean customViews() { return views && current(owner, session); }
+        @Override public boolean tutorWidgets() { return tutor && current(owner, session); }
         @Override public boolean localFilesAvailable() { return viewer && workflows(); }
         @Override public long expiresAtElapsed() { return deadline; }
     }
@@ -90,7 +95,8 @@ public final class CanaryJourneyOwner {
         if (flags == null) return null;
         boolean workflows = Boolean.TRUE.equals(flags.opt("workflows"));
         boolean goals = Boolean.TRUE.equals(flags.opt("habitGoals"));
-        return workflows || goals ? new Authority(credentials, stamp, start, workflows, goals) : null;
+        return workflows || goals ? new Authority(credentials, stamp, start, workflows, goals,
+                Boolean.TRUE.equals(flags.opt("customViews")), Boolean.TRUE.equals(flags.opt("tutorWidgets"))) : null;
     }
 
     public synchronized void refresh() {

@@ -30,6 +30,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
     private CanaryLifeRuntime life;
     private LifeDataSessionClient siteSessions;
     private volatile JourneyLifecycle journeyLifecycle;
+    private CanaryLocalMeasures measures;
 
     @Override protected void initializeLifeGateway() {
         life = new CanaryLifeRuntime(this);
@@ -38,6 +39,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
     @Override protected void initializeLifeData() {
         LifeDataSessionClient sessions = new LifeDataSessionClient(this);
         siteSessions = sessions;
+        measures = new CanaryLocalMeasures(this, sessions);
         restore(ignored -> {
             LocalSites.install(this, SessionStore::version);
             InstalledJourneySources.install();
@@ -85,6 +87,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
     @Override public void phoneDataSessionChanged() {
         JourneyAccess.revoke();
         if (journeyLifecycle != null) journeyLifecycle.sessionChanged();
+        if (measures != null) measures.sessionChanged();
         restore(ignored -> updateSiteOwner());
         if (life != null) life.sessionChanged();
         if (health == null || usage == null || mail == null) return;
@@ -136,6 +139,7 @@ public final class CanaryLemmaApplication extends LemmaApplication
         if (!current.getAsBoolean()) { reply.accept(failure("state_changed")); return; }
         try {
             switch (method) {
+                case "localMeasure" -> measures.call(activity, arguments, current, reply);
                 case "healthStatus" -> CanaryHealthModule.status(activity, current, reply);
                 case "healthRequest" -> CanaryHealthModule.request(activity, arguments, current, reply);
                 case "usageStatus" -> reply.accept(CanaryUsageModule.status(activity));

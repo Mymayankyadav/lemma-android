@@ -157,4 +157,21 @@ public class CanaryJourneyOwnerTest {
         wall = NOW + 3_570_000;
         assertFalse(workflows());
     }
+
+    @Test public void eachSharedPlacementRequiresItsOwnCurrentFlags() {
+        response = settings("{\"habitGoals\":true,\"customViews\":true}");
+        refresh();
+        assertTrue(JourneyAccess.sharing(OWNER, SESSION, elapsed, "today"));
+        assertFalse(JourneyAccess.sharing(OWNER, SESSION, elapsed, "tutor"));
+        response = settings("{\"habitGoals\":true,\"customViews\":true,\"tutorWidgets\":true}");
+        refresh();
+        assertTrue(JourneyAccess.sharing(OWNER, SESSION, elapsed, "tutor"));
+        assertFalse(JourneyAccess.sharing(OWNER, SESSION, elapsed, "notification"));
+        response = settings("{\"habitGoals\":true,\"tutorWidgets\":true}");
+        refresh();
+        assertFalse(JourneyAccess.sharing(OWNER, SESSION, elapsed, "tutor"));
+        assertFalse(JourneyAccess.sharing(OWNER, SESSION, elapsed, "today"));
+        owner.sessionChanged();
+        assertFalse(JourneyAccess.sharing(OWNER, SESSION, elapsed, "today"));
+    }
 }
