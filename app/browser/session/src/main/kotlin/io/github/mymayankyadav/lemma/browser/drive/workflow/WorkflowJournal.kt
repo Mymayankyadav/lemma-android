@@ -19,6 +19,8 @@ internal class WorkflowJournal(
     val run: String,
     private val secret: () -> SecretKey,
 ) {
+    /** Optional no-payload wake hint. Readers reload the committed cursor on their own worker. */
+    @Volatile var changed: (() -> Unit)? = null
     private val aad = associatedData(owner, device, run)
     private val directory = noBackup.resolve("workflow-v1").resolve(fingerprint(aad))
     private val slot = directory.resolve("checkpoint")
@@ -73,12 +75,12 @@ internal class WorkflowJournal(
             clear.fill(0)
             Files.deleteIfExists(temporary)
         }
-    }
+    }.also { if (it) runCatching { changed?.invoke() } }
 
     fun erase() = exclusive {
         Files.deleteIfExists(temporary)
         Files.deleteIfExists(slot)
-    }
+    }.also { runCatching { changed?.invoke() } }
 
     companion object {
         private const val MAX_BYTES = 2_097_152L

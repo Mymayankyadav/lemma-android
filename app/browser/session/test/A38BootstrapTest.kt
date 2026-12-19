@@ -1,11 +1,18 @@
 package io.github.mymayankyadav.lemma.browser.session
 
 import io.github.mymayankyadav.lemma.browser.drive.*
+import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import java.time.Instant
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
 import org.json.JSONArray
 import org.json.JSONObject
+import org.lemma.browser.agent.DriveStep
+import org.lemma.browser.agent.StepOutcome
+import org.lemma.browser.agent.StepResult
 import org.lemma.browser.agent.tabs.DriveTabBinding
 import org.lemma.browser.agent.tabs.DriveTabProfile
 import org.lemma.browser.shell.companion.drive.*
@@ -97,6 +104,35 @@ object A38BootstrapTest {
         check(trace == listOf("create", "invite", "confirm", "session_start", "tab", "grant_scope"))
         val snapshot = commands.execute(work).join()
         check(snapshot.status() == "done" && snapshot.payload().getJSONObject("page").getString("profile") == "private")
+
+        // A command can outlive the last authenticated task status even though
+        // its gateway lease is still valid. A renewal must see the loss too.
+        lateinit var dispatched: Work
+        lateinit var applied: Outcome
+        val reply = CompletableFuture<Outcome>()
+        val held = object : GeckoKitCommands.Seat by seat {
+            override fun run(work: Work, steps: List<DriveStep>): CompletableFuture<Outcome> {
+                dispatched = work
+                val step = steps.single() as DriveStep.OpenTab
+                applied = BrowserActReceipt(work, steps).use {
+                    it.outcome(listOf(StepResult(step.kind, StepOutcome.APPLIED)))
+                }
+                return reply
+            }
+        }
+        val opening = JSONObject("""{"source_kind":"standalone","opener_ref":null,"opener_version":null}""")
+        val act = fixture.work(Kind.ACT, JSONObject(request.toString()).put("opening", opening)
+            .put("steps", JSONArray().put(JSONObject().put("kind", "tab_open").put("url", site))))
+        val result = GeckoKitCommands({ held }, {}, null) { false }.execute(act)
+        check(dispatched.active().asBoolean && !result.isDone)
+        status.put("generation", 2)
+        host.refresh()
+        check(!pending.current() && act.active().asBoolean)
+        check(!dispatched.active().asBoolean) { "An in-flight ACT retained authority after its task generation changed" }
+        reply.complete(applied)
+        val stopped = result.join()
+        check(stopped.status() == "paused" && !stopped.payload().has("page"))
+        check(stopped.payload().getJSONArray("results").getJSONObject(0).getString("outcome") == "applied")
         println("A38_BOOTSTRAP_PASS")
     }
 }

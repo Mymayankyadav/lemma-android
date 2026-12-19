@@ -1,5 +1,9 @@
 package io.github.mymayankyadav.lemma.browser.session
 
+import io.github.mymayankyadav.lemma.browser.securefill.BrowserActReceipt
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Outcome
+import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.browser.agent.DriveKey
@@ -8,8 +12,11 @@ import org.lemma.browser.agent.ElementRef
 import org.lemma.browser.agent.ScreenPoint
 import org.lemma.browser.agent.ScreenshotRef
 import org.lemma.browser.agent.ScrollDirection
+import org.lemma.browser.agent.StepOutcome
+import org.lemma.browser.agent.StepResult
 import org.lemma.browser.securefill.FillKind
 import java.net.URI
+import java.util.concurrent.CompletableFuture
 
 object DriveStepsV3Test {
     private fun element(ref: String) = ElementRef("123-456:1", ref)
@@ -32,6 +39,48 @@ object DriveStepsV3Test {
     }
     private fun badField(json: JSONObject, key: String, vararg values: Any) {
         for (value in values) invalid(JSONObject(json.toString()).put(key, value))
+    }
+
+    private fun legacyCommand(protocol: Int) {
+        val fixture = DriveCommandFixture(JSONObject("""{
+            "id":"123-456:1","untrusted":true,"elements":[
+                {"ref":"e1","role":"link","name":"Menu"},
+                {"ref":"e2","role":"textbox","name":"City"},
+                {"ref":"e3","role":"combobox","name":"Language","options":[{"ref":"e4","name":"English"}]},
+                {"ref":"e5","role":"button","name":"Next"}
+            ]}"""))
+        var dispatched = 0
+        val seat = object : GeckoKitCommands.Seat by fixture {
+            override fun run(work: Work, steps: List<DriveStep>): CompletableFuture<Outcome> {
+                dispatched++
+                check(steps == listOf(
+                    DriveStep.Click(element("e1")), DriveStep.Type(element("e2"), "Pune"),
+                    DriveStep.Select(element("e3"), element("e4")), DriveStep.Click(element("e5")),
+                    DriveStep.Scroll(ScrollDirection.DOWN, 2),
+                ))
+                val result = BrowserActReceipt(work, steps).outcome(steps.map { StepResult(it.kind, StepOutcome.APPLIED) })
+                return CompletableFuture.completedFuture(result)
+            }
+        }
+        val commands = GeckoKitCommands({ seat }, {}, null) { false }
+        fun execute(kind: Kind, args: JSONObject) = commands.execute(fixture.work(kind, args, protocol)).join()
+        val document = execute(Kind.SNAPSHOT, JSONObject()).payload().getJSONObject("document")
+        check(document.length() == 4 && document.getJSONArray("targets").length() == 4)
+        val args = JSONObject().put("snapshot_ref", document.getString("snapshot_ref"))
+        val future = execute(Kind.ACT, args.put("steps", JSONArray().put(step("reload"))))
+        check(future.status() == "refused" && future.payload().getString("code") == "invalid_request" && dispatched == 0)
+        args.put("steps", JSONArray()
+            .put(step("navigate", "target_ref" to "e1", "rule_ref" to "r1"))
+            .put(step("fill_text", "target_ref" to "e2", "text" to "Pune"))
+            .put(step("select", "target_ref" to "e3", "option_ref" to "e4"))
+            .put(step("click", "target_ref" to "e5"))
+            .put(step("scroll", "direction" to "down", "viewport_steps" to 2)))
+        val expected = JSONObject().put("kind", "steps").put("results", JSONArray((0..4).map {
+            JSONObject().put("step_index", it).put("outcome", "applied")
+        }))
+        val result = execute(Kind.ACT, args)
+        check(result.status() == "done" && result.payload().toString() == expected.toString())
+        check(execute(Kind.ACT, args).status() == "stale_ref" && dispatched == 1)
     }
 
     @JvmStatic
@@ -118,6 +167,8 @@ object DriveStepsV3Test {
         check(runCatching { batch(step("click", "target_ref" to "e99"), step("future_step")) }
             .exceptionOrNull() is DriveStepsV3.UnsupportedStep)
         check(runCatching { parse(step("click", "target_ref" to "e99")) }.exceptionOrNull() is DriveStepsV3.StaleRef)
+        legacyCommand(1)
+        legacyCommand(2)
         println("A36_DRIVE_STEPS_V3_PASS")
     }
 }

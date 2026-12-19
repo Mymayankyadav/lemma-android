@@ -1,5 +1,5 @@
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
-index 77ba42b..fd361c3 100644
+index 77ba42bf..fd361c3c 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/guard.mjs
 @@ -80,7 +80,18 @@ function normalizePolicy(message) {
@@ -150,20 +150,20 @@ index 77ba42b..fd361c3 100644
          void drainAudits();
          return;
 diff --git a/guard-extension/guard/src/main/assets/lemma-guard/manifest.json b/guard-extension/guard/src/main/assets/lemma-guard/manifest.json
-index eaf4c90..6298b68 100644
+index 94578a28..6298b68f 100644
 --- a/guard-extension/guard/src/main/assets/lemma-guard/manifest.json
 +++ b/guard-extension/guard/src/main/assets/lemma-guard/manifest.json
 @@ -1,7 +1,7 @@
  {
    "manifest_version": 2,
    "name": "Lemma network guard",
--  "version": "1.0",
-+  "version": "1.1",
+-  "version": "1.0.1",
++  "version": "1.1.1",
    "browser_specific_settings": {"gecko": {"id": "network-guard@lemma.invalid"}},
    "background": {"page": "background.html", "persistent": true},
    "content_scripts": [{
 diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
-index 3f7a0fd..c070651 100644
+index 3f7a0fd9..c0706515 100644
 --- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 +++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
 @@ -9,6 +9,7 @@ import java.util.Locale

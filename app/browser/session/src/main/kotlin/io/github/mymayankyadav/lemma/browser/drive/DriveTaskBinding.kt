@@ -21,6 +21,10 @@ class DriveTaskBinding internal constructor(
 ) {
     internal var installFiles: (DriveFilePort) -> Unit = {}
     internal var fileCurrent: (DriveFileTarget) -> Boolean = { false }
+    internal var signedPrompt: () -> Boolean = { false }
+
+    /** An enrolled Owner prompt may temporarily have window focus. It never admits a command. */
+    internal fun authenticating(): Boolean = current() && signedPrompt()
 
     fun matches(work: Work, args: JSONObject): Boolean =
         work.command().protocol() == 3 && work.command().session() == session &&
