@@ -200,9 +200,17 @@ object A37ProfilesInstrumentation {
                 siblingVisible = activity.findViewById<View>(otherId)?.createAccessibilityNodeInfo()?.isVisibleToUser
                 val bars = if (Build.VERSION.SDK_INT >= 30)
                     view.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars()) else null
+                fun placement(target: View?): String {
+                    if (target == null) return "absent"
+                    val position = IntArray(2)
+                    target.getLocationInWindow(position)
+                    return "y=${position[1]},topPadding=${target.paddingTop}"
+                }
+                val host = activity.findViewById<android.view.ViewGroup>(android.R.id.content)?.getChildAt(0)
                 personal = "focus=${activity.hasWindowFocus()} attached=${view.isAttachedToWindow} " +
                     "shown=${view.isShown} enabled=${view.isEnabled} visible=$shown bounds=$bounds " +
-                    "modeMatches=${mode == null || view.contentDescription?.toString() == mode} bars=$bars"
+                    "modeMatches=${mode == null || view.contentDescription?.toString() == mode} bars=$bars " +
+                    "host=${placement(host)} shell=${placement(BrowserActivity.personalShell())}"
             }
             test.runOnMainSync {
                 // A stale view must not raise an exception on the application's main thread.
@@ -367,7 +375,8 @@ object A37ProfilesInstrumentation {
         }
 
         private fun editedNote(value: String) {
-            val notes = find("Field notes") { it.isEditable && it.viewIdResourceName == null }
+            // Gecko exposes the fixture input's DOM id through viewIdResourceName.
+            val notes = find("Field notes") { it.isEditable && it.viewIdResourceName == "notes" }
             write(notes, value)
             visible("A37 note edited")
         }

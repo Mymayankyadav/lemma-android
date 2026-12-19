@@ -217,7 +217,7 @@ class BrowserActivity : Activity() {
             addView(page, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(whatItSaw, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(pane, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            setOnApplyWindowInsetsListener(::bottomBarInsets)
+            setOnApplyWindowInsetsListener(::browserInsets)
         }
         pane.setNotificationsAvailable(AndroidLifeGateway.instance()?.notificationsConfigured() == true)
         pane.setOnLaunchChanged { syncSessionRows() }
@@ -946,15 +946,18 @@ class BrowserActivity : Activity() {
     }
 
     /**
-     * lemma-android #50: Android draws this screen edge to edge, and the shell pads only itself for the gesture bar,
-     * so the session pane below it sat under the bar. The root takes the bottom inset; the shell gets the rest.
+     * The Personal toolbar can arrive after the first inset dispatch or move into a Companion wrapper.
+     * Reserve the visible top bar here, alongside the navigation bar below the session pane (#50).
+     * Decor may already have inset this host. Pass only the remaining space to the shell and wrapper.
      */
-    private fun bottomBarInsets(view: View, insets: WindowInsets): WindowInsets {
+    private fun browserInsets(view: View, insets: WindowInsets): WindowInsets {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return insets
-        val nav = insets.getInsets(WindowInsets.Type.navigationBars())
-        val ime = insets.getInsets(WindowInsets.Type.ime())
-        view.setPadding(nav.left, 0, nav.right, nav.bottom)
-        return WindowInsets.Builder(insets)
+        val top = if (isInPictureInPictureMode) 0 else insets.getInsets(WindowInsets.Type.systemBars()).top
+        val remaining = insets.inset(0, top, 0, 0)
+        val nav = remaining.getInsets(WindowInsets.Type.navigationBars())
+        val ime = remaining.getInsets(WindowInsets.Type.ime())
+        view.setPadding(nav.left, top, nav.right, nav.bottom)
+        return WindowInsets.Builder(remaining)
             .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, nav.top, 0, 0))
             .setInsets(WindowInsets.Type.ime(), Insets.of(ime.left, ime.top, ime.right, (ime.bottom - nav.bottom).coerceAtLeast(0)))
             .build()
