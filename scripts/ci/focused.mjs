@@ -254,11 +254,12 @@ export async function handle(number, io = {}) {
         board:await (io.board??loadBoard)(), files:await list(repoPath('/pulls/'+number+'/files')),
         openPrs:await list(repoPath('/pulls?state=open')),
       },request,list);
-      if(result.failures.length || p.number!==number || parent?.number!==82) throw Error('invalid A37 experiment');
-      const current=trialSelection(p,plain);
+      if(result.failures.length || p.number!==number || !result.spec || parent?.number!==result.spec.anchor ||
+         parent?.head?.sha!==result.spec.parent) throw Error('invalid experiment');
+      const current=trialSelection(p,plain,result.spec);
       for(const sha of result.earlier) {
         const prior={...p,head:{...p.head,sha}};
-        if (!await trialFinished(trialSelection(prior,selection(prior,plain.tests)),request)) {
+        if (!await trialFinished(trialSelection(prior,selection(prior,plain.tests),result.spec),request)) {
           throw Error('earlier experiment slots are not complete');
         }
       }

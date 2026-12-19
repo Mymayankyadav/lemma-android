@@ -317,15 +317,16 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
 
 // This path runs on the default branch for exp/*, including attempted
 // retargets. A rules: title cannot bypass its source or identity checks.
+// The rule id stays A37-EXPERIMENT for any task so existing comments and receipts still match.
 export async function experimentGate(pr,ctx,read=api,list=paginate) {
   try {
-    const {files,earlier,openPrs}=await experimentContext(pr,ctx,read,list);
+    const {files,earlier,spec,openPrs}=await experimentContext(pr,ctx,read,list);
     const res=evaluateGate({...ctx,number:pr.number,title:pr.title,body:pr.body,author:pr.user.login,files,openPrs});
-    if (res.task!=='A37' || res.warnings.length) throw Error('not an explicit A37 Scope');
-    return {...res,earlier};
+    if (res.task!==spec.task || res.warnings.length) throw Error('not an explicit task Scope');
+    return {...res,earlier,spec};
   } catch {
     return {task:null,warnings:[],failures:[fail('A37-EXPERIMENT','Unverified experiment.',
-      'Keep the fixed A37 parent, an authorized trial source, the complete focused list and no Ready or retarget.')]};
+      'Build exp/<TASK>-<n> on the task PR\'s current head with its exact Focused line, inside its Scope, with no Ready or retarget.')]};
   }
 }
 async function main() {
