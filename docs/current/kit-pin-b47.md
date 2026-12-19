@@ -8,3 +8,5 @@ Two session patches were re-created by a three-way replay of all twelve patches,
 - `kit-companion-host.patch`: B47 split the toolbar's Ask button into the v12 path (opens the companion when there is an entry) and the old path. The old path now checks `opensFromToolbar` (as the patch did before); the v12 path is B47's, unchanged.
 
 The other ten patches apply unchanged.
+
+**Moved to the merge commit (15 Dec 2026).** B47 merged as `8421b612807a681c17370a347761cd42350928fd` (#93, squash). `app/browser/kit.sha` now pins that commit. The twelve patches, replayed three-way from `1625b9f` onto `8421b61`, give the replay's tree exactly (`1a83d97`). Only `kit-companion-host.patch` was re-created, with context changes only.

@@ -36,6 +36,8 @@ public final class CoreTransportTest {
         leaseRequiresFirstPartyPhoneAndExactFields();
         privateChannelJoinDispatchesOnlyItsBroadcasts();
         productionCommandWireRoundTrip();
+        legacyUploadsAndClaims();
+        legacyFillAndPayment();
         pendingDriveCarriers();
         exactDriveUpload();
         ownerPhoneWritesRequireTheRealCoreContract();
@@ -273,6 +275,86 @@ public final class CoreTransportTest {
                 && upload.getString("signature_der_base64").equals(Base64.getEncoder().encodeToString(signature)),
                 "upload did not retain the original signed bytes and signature");
         check(f.last().getURL().getPath().equals("/functions/v1/mcp/life/device-result"), "result endpoint changed");
+    }
+
+    private static void legacyUploadsAndClaims() throws Exception {
+        Fixture f = new Fixture();
+        CoreCommandBackend backend = new CoreCommandBackend(f.core, f.core.current());
+        for (Kind kind : List.of(Kind.ACT, Kind.TAB, Kind.LOOKUP)) {
+            int version = kind == Kind.ACT ? 1 : 2;
+            String wire = kind.name().toLowerCase(java.util.Locale.ROOT);
+            f.body = new JSONArray().put(queued().put("kind", wire).put("protocol_version", version)
+                    .put("drive_protocol", JSONObject.NULL).put("drive_kind", JSONObject.NULL)).toString();
+            var command = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, version, kind,
+                    GOOD.issued(), GOOD.expires(), GOOD.nonce());
+            check(backend.pending(PHONE).equals(List.of(command)), "legacy queue binding changed for " + kind);
+            var args = switch (kind) {
+                case ACT -> json("snapshot_ref", "page1", "steps",
+                        new JSONArray().put(json("kind", "click", "target_ref", "e1")));
+                case TAB -> json("tab_ref", "t1");
+                default -> json("query", "café");
+            };
+            f.body = json("command_id", COMMAND, "device_id", DEVICE, "session_id", SESSION,
+                    "protocol_version", version, "kind", wire, "issued_at", command.issued().toString(),
+                    "expires_at", command.expires().toString(), "correlation_id", command.nonce(), "args", args).toString();
+            var claimed = backend.claim(PHONE, command);
+            check(claimed.id().equals(COMMAND) && claimed.device().equals(DEVICE) && claimed.session().equals(SESSION)
+                    && claimed.protocol() == version && claimed.kind() == kind && claimed.issued().equals(command.issued())
+                    && claimed.expires().equals(command.expires()) && claimed.nonce().equals(command.nonce())
+                    && claimed.args().toString().equals(args.toString()), "legacy claim changed for " + kind);
+            var expected = json("protocol_version", version, "command_id", COMMAND.toString(), "completed_at", NOW.toString());
+            if (version == 1) expected.put("outcome", "refused").put("payload", json("code", "unsupported"));
+            else expected.put("result", json(kind == Kind.TAB ? "reason" : "code", "unsupported", "outcome", "refused"));
+            byte[] bytes = ResultWire.encode(command, Outcome.refused("unsupported"), NOW);
+            check(new String(bytes, StandardCharsets.UTF_8).equals(expected.toString()), "legacy bytes changed for " + kind);
+            byte[] signature = {48, 6, 2, 1, 1, 2, 1, 1};
+            f.body = "{}";
+            backend.upload(PHONE, new SignedDeviceResult(new SignedDeviceResult.Context(OWNER, DEVICE, COMMAND, SESSION),
+                    bytes, signature));
+            JSONObject upload = requestJson(f.last());
+            check(upload.length() == 2 && upload.getString("result_json").equals(expected.toString())
+                    && upload.getString("signature_der_base64").equals(Base64.getEncoder().encodeToString(signature)),
+                    "legacy upload or signature changed for " + kind);
+        }
+    }
+
+    private static void legacyFillAndPayment() throws Exception {
+        var command = new Queued(COMMAND, OWNER, DEVICE, KEY, SESSION, GRANT, 2, 1, 1, Kind.ACT,
+                GOOD.issued(), GOOD.expires(), GOOD.nonce());
+        var steps = new JSONArray().put(json("kind", "secure_fill", "fill_kind", "password", "target_ref", "e1"))
+                .put(json("kind", "click", "target_ref", "e2"));
+        var claim = new Claimed(COMMAND, DEVICE, SESSION, 1, Kind.ACT, GOOD.issued(), GOOD.expires(),
+                GOOD.nonce(), json("snapshot_ref", "page1", "steps", steps));
+        String origin = "https://shop.example";
+        String frame = json("action", "secret.fill.password", "arrivalMillis", JSONObject.NULL,
+                "expiresAtMillis", NOW.plusSeconds(60).toEpochMilli(), "field", "e1", "kind", "password",
+                "origin", origin, "sender", JSONObject.NULL, "session", SESSION.toString(), "snapshot", "123-456:1",
+                "step", COMMAND.toString(), "tab", "t1", "target", "1/2/3", "version", 1).toString();
+        var proof = json("enrollment_id", OTHER.toString(), "key_id", "key1", "frame_json", frame,
+                "signature_der_base64", "MAYCAQECAQE=");
+        var approval = json("step_index", 0, "event", "approved_with_passkey", "origin", origin,
+                "performed_at", NOW.toString(), "approval", proof);
+        var filled = json("step_index", 0, "event", "password_filled", "origin", origin, "performed_at", NOW.toString());
+        var rows = new JSONArray().put(json("step_index", 0, "outcome", "filled"))
+                .put(json("step_index", 1, "outcome", "your_turn_payment"));
+        var payment = json("step_index", 1, "origin", origin);
+        var payload = json("kind", "steps", "results", rows, "audit", new JSONArray().put(approval).put(filled),
+                "payment", payment);
+        var handoff = new Outcome("handed_over", payload);
+        FillVerifier verifier = (id, key, raw, signature) -> id.equals(OTHER) && key.equals("key1")
+                && new String(raw, StandardCharsets.UTF_8).equals(frame)
+                && java.util.Arrays.equals(signature, new byte[]{48, 6, 2, 1, 1, 2, 1, 1});
+        byte[] exact = ResultWire.encode(command, handoff, NOW);
+        check(ResultWire.fillReceipt(claim, exact, verifier) && !ResultWire.stepReceipt(claim, exact),
+                "payment after secure fill must keep its exact approval evidence");
+        check(!ResultWire.fillReceipt(claim, exact, (id, key, raw, signature) -> false), "unverified fill accepted");
+        payment.put("step_index", 0);
+        check(!ResultWire.fillReceipt(claim, ResultWire.encode(command, handoff, NOW), verifier),
+                "payment hand-off accepted the wrong step");
+        payment.put("step_index", 1);
+        filled.put("origin", "https://other.example");
+        check(!ResultWire.fillReceipt(claim, ResultWire.encode(command, handoff, NOW), verifier),
+                "secure-fill evidence accepted a different origin");
     }
 
     private static void pendingDriveCarriers() throws Exception {

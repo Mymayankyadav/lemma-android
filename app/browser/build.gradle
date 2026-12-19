@@ -10,6 +10,9 @@ android {
         minSdk 26
         testInstrumentationRunner 'io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation'
     }
+    testOptions {
+        targetSdk = rootProject.ext.targetSdkVersion
+    }
     flavorDimensions 'distribution'
     productFlavors {
         community { dimension 'distribution' }
@@ -108,12 +111,51 @@ browserCore.tasks.matching { it.name == 'secureFillPageMapAssets' }.configureEac
         page_height: Math.max(height, document.scrollingElement?.scrollHeight || 0) };
     }
     // Reserve space for the false/true truncation change and separators.''')
+        // A visible label can be merged into the identically named control. Retain this
+        // classification without reintroducing the duplicate target or reading a value.
+        def distinctLabels = '    const distinctCandidates = semanticOnly || companion ? candidates : candidates.filter(item => {'
+        addHook('page-map.js', distinctLabels, '    const labelledControls = new WeakSet();\n' + distinctLabels)
+        def aliasCheck = '      return !name || name !== nameOf(control.node, control.role, control.sensitive, secrets, runs);'
+        addHook('page-map.js', aliasCheck,
+            '''      const alias = name && name === nameOf(control.node, control.role, control.sensitive, secrets, runs);
+      if (alias) labelledControls.add(control.node);
+      return !alias;''')
+        // Describe only existing, cleaned text. A text run inherits the closest structural
+        // ancestor in the rendered tree, including nested spans and slotted labels. Never
+        // inspect form values, recover suppressed text, or change the Kit's target roles.
         addHook('page-map.js', "      if (!semanticOnly && entry.role !== 'text') entry.where = where;",
             '''      if (!semanticOnly && entry.role !== 'text') entry.where = where;
       if (!semanticOnly && !companion && entry.role === 'heading') {
         const level = Number(item.node.getAttribute('aria-level') || item.node.localName.slice(1));
         if (Number.isInteger(level) && level >= 1 && level <= 6) entry.level = level;
+      }
+      if (!semanticOnly && !companion && entry.value === undefined &&
+          (labelledControls.has(item.node) || entry.role === 'clickable' && item.node.localName === 'label'))
+        entry.text_kind = 'label';
+      if (!semanticOnly && !companion && entry.role === 'text') {
+        for (let owner = parentOf(item.node); owner; owner = parentOf(owner)) {
+          if (owner.namespaceURI !== HTML_NAMESPACE) continue;
+          const name = owner.localName;
+          const role = owner.getAttribute('role');
+          if (name === 'td' || name === 'th' || ['cell', 'gridcell', 'rowheader', 'columnheader'].includes(role))
+            entry.text_kind = 'td';
+          else if (name === 'label') entry.text_kind = 'label';
+          else if (name === 'caption' || name === 'figcaption' || role === 'caption') entry.text_kind = 'caption';
+          else if (name === 'li' || role === 'listitem') entry.text_kind = 'li';
+          else if (role === 'alert') entry.text_kind = 'alert';
+          else if (name === 'dialog' || role === 'dialog') entry.text_kind = 'dialog';
+          if (entry.text_kind) break;
+        }
       }''')
+        // frameElements deliberately drops unknown fields. Admit only the same closed
+        // semantics, before the normal authenticated route and redaction checks.
+        def frameEntry = "      const copy = { ref: entry.ref, role: String(entry.role), name: clean(entry.name ?? '') };"
+        addHook('page-map.js', frameEntry, frameEntry + '''
+      if (copy.role === 'heading' && Number.isInteger(entry.level) && entry.level >= 1 && entry.level <= 6)
+        copy.level = entry.level;
+      if (entry.text_kind === 'label' && entry.value === undefined) copy.text_kind = 'label';
+      if (copy.role === 'text' && ['td', 'label', 'caption', 'li', 'alert', 'dialog'].includes(entry.text_kind))
+        copy.text_kind = entry.text_kind;''')
         def exports = '  return { mediaInfo, mediaDownloadProof,'
         addHook('page-map.js', exports, drawingGeometry.getText('UTF-8') + '\n  return { drawingGeometry, mediaInfo, mediaDownloadProof,')
         // Only the internal geometry call requests placement. Every screenshot keeps B34's media masks.
@@ -163,9 +205,6 @@ if (miniKitHook.isFile()) {
                 exclude 'manifest.json', 'start.js'
             }
             from(browserShell.file('../testing/watch/fixture-extension'))
-        }
-        into('a36-hard') {
-            from(file('../../walk/fixtures/a36-hard'))
         }
         into('a24-fixture') {
             from(browserShell.file('../testing/fixtures/bf4-watch.html'))

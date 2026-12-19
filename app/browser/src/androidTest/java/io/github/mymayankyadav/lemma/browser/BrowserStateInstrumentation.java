@@ -3,11 +3,13 @@ package io.github.mymayankyadav.lemma.browser;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.PointF;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
@@ -25,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import org.lemma.browser.shell.ManualTabView;
 import org.mozilla.geckoview.GeckoView;
@@ -35,16 +38,16 @@ public final class BrowserStateInstrumentation {
     private static final String DRAFT_PAGE = """
             <!doctype html>
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>Draft fixture</title>
             <style>
               body { margin: 0 }
-              textarea { display: block; width: 100%; height: 96px; box-sizing: border-box; font-size: 16px }
+              textarea { display: block; width: 100%; height: 100vh; box-sizing: border-box; font-size: 16px }
             </style>
             <form><textarea id="draft" name="draft" aria-label="Draft"></textarea></form>
             <script>
               document.getElementById('draft').addEventListener('input', () => {
                 document.title = 'Draft edited';
               });
+              document.title = 'Draft fixture';
             </script>
             """;
 
@@ -72,7 +75,9 @@ public final class BrowserStateInstrumentation {
                 });
                 require(awaitPage(shell, form) == before && onMain(before::getSession) == original,
                         "Preparing the draft replaced the original Gecko session");
-                var editor = focusEditor(instrumentation, before);
+                // An address change alone does not mean the form has installed its input listener.
+                var editor = focusEditor(instrumentation, before, () -> before.hasWindowFocus()
+                        && "Draft fixture".contentEquals(activity.getTitle()));
                 require(onEditor(editor, () -> editor.commitText(DRAFT, 1)), "Gecko refused the draft input");
                 await(() -> onMain(() -> "Draft edited".contentEquals(activity.getTitle()) ? Boolean.TRUE : null),
                         "The draft input never reached the fixture document");
@@ -93,7 +98,7 @@ public final class BrowserStateInstrumentation {
                 require(session != original && restored != before, "Resume reused the closed Gecko session");
                 require(onMain(() -> findShell(activity) == shell && tabId.equals(shell.selectedPersonalTab().getId())),
                         "Resume changed the shell or selected tab");
-                var restoredEditor = focusEditor(instrumentation, restored);
+                var restoredEditor = focusEditor(instrumentation, restored, restored::hasWindowFocus);
                 await(() -> DRAFT.equals(editorText(restoredEditor)) ? Boolean.TRUE : null,
                         "The restored form lost the unsaved draft");
 
@@ -128,9 +133,11 @@ public final class BrowserStateInstrumentation {
         }), "The manual browser did not reach " + address);
     }
 
-    private static InputConnection focusEditor(Instrumentation instrumentation, GeckoView view) throws Exception {
+    private static InputConnection focusEditor(Instrumentation instrumentation, GeckoView view,
+                                               BooleanSupplier ready) throws Exception {
         onMain(view::requestFocus);
         return await(() -> {
+            if (!onMain(ready::getAsBoolean)) return null;
             InputConnection connection = onMain(() -> {
                 var editor = new EditorInfo();
                 InputConnection candidate = view.onCreateInputConnection(editor);
@@ -138,17 +145,32 @@ public final class BrowserStateInstrumentation {
                 return type == InputType.TYPE_CLASS_TEXT && editor.initialSelStart >= 0 ? candidate : null;
             });
             if (connection == null) tapField(instrumentation, view);
-            return connection;
+            // EditorInfo alone does not establish that Gecko can service the connection yet.
+            return connection != null && editorText(connection) != null ? connection : null;
         }, "The fixture's plain text editor did not receive focus");
     }
 
+    /**
+     * The textarea fills the page's viewport, so the centre of the Gecko view's visible area is inside it on every
+     * device. A point near the view's top edge is not: on a phone the view starts at the top of the window, where the
+     * status bar and the test APK's default action bar sit, and an injected touch there misses the page or is
+     * rejected because it lands in the system UI's window.
+     */
     private static void tapField(Instrumentation instrumentation, GeckoView view) throws Exception {
         PointF position = onMain(() -> {
+            var visible = new Rect();
+            if (!view.isAttachedToWindow() || !view.isShown() || !view.getLocalVisibleRect(visible)) return null;
             int[] screen = new int[2];
             view.getLocationOnScreen(screen);
-            return new PointF(screen[0] + view.getWidth() / 2f,
-                    screen[1] + 32 * view.getResources().getDisplayMetrics().density);
+            var tap = new PointF(screen[0] + visible.exactCenterX(), screen[1] + visible.exactCenterY());
+            var frame = new Rect();
+            view.getWindowVisibleDisplayFrame(frame);
+            Log.i("BrowserState", "Tapping the draft at " + tap + "; view at " + screen[0] + "," + screen[1]
+                    + " visible " + visible.toShortString() + "; window frame without system bars "
+                    + frame.toShortString());
+            return tap;
         });
+        require(position != null, "The Gecko view left the window before the fixture could tap its editor");
         long down = SystemClock.uptimeMillis();
         for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
             var event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, position.x, position.y, 0);

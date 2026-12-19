@@ -12,6 +12,11 @@ const session = 'app/browser/session';
 const browserKotlin = `${session}/src/main/kotlin/io/github/mymayankyadav/lemma/browser`;
 const read = (path) => readFileSync(join(root, path), 'utf8');
 
+test('the browser host instrumentation APK targets the app SDK', () => {
+    assert.match(read('app/browser/build.gradle'),
+        /^\s*testOptions\s*\{\s*targetSdk\s*=\s*rootProject\.ext\.targetSdkVersion\s*\}\s*$/m);
+});
+
 test('the Android 11/12 picker harness restores the previous platform Autofill service', () => {
     const directory = mkdtempSync(join(tmpdir(), 'a19-picker-'));
     const adb = join(directory, 'adb');
@@ -162,7 +167,10 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         }
         const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
         assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
-        assert.match(seat, /class GeckoDriveSeat\([\s\S]*?^    policy: DrivePolicy,$/m);
+        // Check the installed primary constructor. Other overloads take a narrower DriveRulePolicy.
+        assert.match(seat, /^class GeckoDriveSeat @JvmOverloads constructor\(\n(?:    [^\n]*\n)*?    policy: DrivePolicy,$/m);
+        assert.match(seat, /else -> browser\.protectTaskPolicy\(policy, ::personalReadNeeded\)/);
+        assert.match(seat, /fun runClassified\(\s*steps: List<DriveStep>, bindRenewed: \(DriveStep, DriveStep\) -> Boolean = \{ _, _ -> false \},\s*\) = runSteps\(steps, bindRenewed\)/);
         const chrome = readFileSync(join(checkout, 'approvals-ui/DriveChrome.kt'), 'utf8');
         assert.match(chrome, /button\("Stop", "Cancel payment handover and stop Drive", danger = true, press = stop\)/);
         assert.match(seat, /else resumeToDrive\(\)\s*\}, ::stopFromOwner, \{ id, choice -> runner\.decide/);

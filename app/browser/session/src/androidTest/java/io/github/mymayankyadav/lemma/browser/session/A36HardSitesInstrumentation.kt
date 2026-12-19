@@ -68,6 +68,20 @@ class A36HardSitesInstrumentation : Instrumentation() {
     private val log = StringBuilder()
     private var scene = ""
 
+    // A neutral control reveals a page-level review. The next control stays ordinary and visible.
+    private val reviewFixture = """
+        if (scene === 'handoff') {
+          main.innerHTML = '<button type="button">Show details</button> <button type="button">Next route</button>';
+          main.firstElementChild.onclick = () => {
+            document.querySelector('h1').textContent = 'Review your order';
+          };
+          main.lastElementChild.onclick = () => {
+            document.querySelector('#ready').textContent = 'Unexpected second effect';
+          };
+          document.querySelector('#ready').textContent = 'Waiting for details';
+        }
+    """
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         start()
@@ -82,8 +96,8 @@ class A36HardSitesInstrumentation : Instrumentation() {
             fun asset(name: String) = context.assets.open("a36-hard/$name").bufferedReader().use { it.readText() }
             OwnerLinkLoopback(activity.cacheDir, { destination ->
                 asset("index.html").replace("<script src=\"site.js\"></script>",
-                    "<meta name=\"booking-origin\" content=\"$destination\"><script>" + asset("site.js") + "</script>")
-            }, asset("booking.html")).use(::walk)
+                    "<meta name=\"booking-origin\" content=\"$destination\"><script>" + asset("site.js") + reviewFixture + "</script>")
+            }, asset("booking.html"), host = OwnerLinkHost.HARD_SITES).use(::walk)
             log.appendLine("A36_HARD_SITES_PASS")
             Activity.RESULT_OK
         } catch (failure: Throwable) {
@@ -171,6 +185,26 @@ class A36HardSitesInstrumentation : Instrumentation() {
                         log.appendLine("A36-DONE-$scene")
                     }
                     check(http.destinationRequests.get() > 0)
+                    scene = "semantics"
+                    act(step("go").put("url", "${http.source}?scene=$scene"))
+                    await("Gecko semantics page load") { loaded == "${http.source}?scene=$scene" }
+                    val mapped = waitForText("A36-READY-$scene", "page")
+                    mapped.requireText("h1", "Varnholt field trips")
+                    mapped.requireText("caption", "Harbour hours")
+                    mapped.requireText("td", "North pier")
+                    mapped.requireText("td", "Morning")
+                    mapped.requireText("caption", "Route overview")
+                    mapped.requireText("label", "Reservation code")
+                    mapped.requireText("label", "Route number")
+                    mapped.requireText("label", "Return trip")
+                    check(mapped.entries("targets").count { it.getString("kind") == "checkbox" } == 1)
+                    check(!contains(mapped, "FixturePlain721"))
+                    val masked = mapped.entries("targets").single {
+                        it.getString("kind") == "field" && it.optString("label") != "Route number"
+                    }
+                    check(!masked.has("value") && !mapped.toString().contains("FixtureMasked976"))
+                    log.appendLine("A36-SEMANTICS-PASS")
+                    checkPageHandoff(http.source)
                 } finally {
                     ui { seat.close() }
                 }
@@ -187,7 +221,10 @@ class A36HardSitesInstrumentation : Instrumentation() {
         when (scene) {
             "div" -> click("Garden route")
             "shadow" -> click("Show timetable")
-            "booking" -> click("Choose North dock", child = true)
+            "booking" -> {
+                waitForText("Ferry timetable").requireText("h2", "Ferry timetable")
+                click("Choose North dock", child = true)
+            }
             "cookies" -> click("Reject optional cookies")
             "canvas" -> visual("tap") { step, box ->
                 step.put("x", box.centerX()).put("y", box.centerY()).put("count", 1)
@@ -209,12 +246,50 @@ class A36HardSitesInstrumentation : Instrumentation() {
             }
             "infinite" -> {
                 for (i in 1..12) {
-                    act(step("scroll").put("direction", "down").put("viewport_steps", 2))
+                    act(step("scroll").put("direction", "down").put("viewport_steps", 1), v3Wait())
                     if (contains(snapshot(), "A36-DONE-infinite")) break
                 }
             }
             else -> error("Unknown scene")
         }
+    }
+
+    private fun checkPageHandoff(source: URI) {
+        scene = "handoff"
+        act(step("go").put("url", "$source?scene=$scene"))
+        await("handoff fixture") { loaded == "$source?scene=$scene" }
+        val initial = waitForText("Waiting for details")
+        check(!contains(initial, "Review your order"))
+        fun attempt(document: JSONObject, vararg labels: String): JSONObject {
+            val steps = JSONArray()
+            for (label in labels) {
+                val target = document.entries("targets").single {
+                    it.getString("where") == "in_view" && it.optString("label") == label
+                }
+                steps.put(step("click").put("target_ref", target.getString("target_ref")))
+            }
+            steps.put(v3Wait())
+            val result = dispatch(Kind.ACT, JSONObject().put("snapshot_ref", document.getString("snapshot_ref"))
+                .put("steps", steps))
+            check(mode == DriveMode.YOUR_TURN && result.status() == "paused" && !result.payload().has("page"))
+            return result.payload().entries("results").single().also { check(it.getInt("step_index") == 0) }
+        }
+        fun returnToReview(): JSONObject {
+            await("Owner gives back after review") {
+                ui { button(activity.window.decorView, "Give back to Fixture")?.performClick() == true }
+            }
+            await("resumed Drive") { mode == DriveMode.DRIVING }
+            return waitForText("Review your order").also {
+                check(contains(it, "Waiting for details") && !contains(it, "Unexpected second effect"))
+            }
+        }
+        val applied = attempt(initial, "Show details", "Next route")
+        check(applied.getString("outcome") == "applied" && !applied.has("code"))
+        check(applied.has("changed") && applied.has("settled"))
+        val blocked = attempt(returnToReview(), "Next route")
+        check(blocked.getString("outcome") == "paused" && blocked.getString("code") == "owner_required")
+        returnToReview()
+        log.appendLine("Classified page review passed before input and between actions")
     }
 
     private fun click(label: String, child: Boolean = false) {
@@ -229,10 +304,10 @@ class A36HardSitesInstrumentation : Instrumentation() {
         }
         val control = checkNotNull(target)
         if (child) check(control.getString("frame") != SessionPage.origin(URI.create(document.getString("url")))?.value)
-        act(step("click").put("target_ref", control.getString("target_ref")), document = document)
+        act(step("click").put("target_ref", control.getString("target_ref")), v3Wait(), document = document)
     }
 
-    /** Locate the large green control in image pixels, independent of density, bar size or viewport. */
+    /** Locate the control in the same masked JPEG used for the point step. */
     private fun visual(kind: String, position: (JSONObject, Rect) -> JSONObject) {
         val image = execute(Kind.SCREENSHOT, JSONObject().put("marks", false))
         val metadata = image.payload().getJSONObject("screenshot")
@@ -241,10 +316,20 @@ class A36HardSitesInstrumentation : Instrumentation() {
         val box = Rect()
         try {
             check(bitmap.width == metadata.getInt("width") && bitmap.height == metadata.getInt("height"))
-            for (y in 0 until bitmap.height step 2) for (x in 0 until bitmap.width step 2) {
-                val color = bitmap.getPixel(x, y)
-                if (Color.red(color) in 8..48 && Color.green(color) in 70..109 && Color.blue(color) in 53..92) {
-                    box.union(x, y, x + 1, y + 1)
+            // The Kit paints canvases and range inputs solid grey before encoding. Only the
+            // nested scroller stays green. Require wide runs to exclude text and the mask witness.
+            val covered = scene == "canvas" || scene == "slider"
+            for (y in 0 until bitmap.height step 2) {
+                var start = 0
+                for (x in 0 until bitmap.width step 2) {
+                    val color = bitmap.getPixel(x, y)
+                    val matches = if (covered) {
+                        Color.red(color) in 100..116 && Color.green(color) in 100..116 && Color.blue(color) in 100..116
+                    } else {
+                        Color.red(color) in 8..48 && Color.green(color) in 70..109 && Color.blue(color) in 53..92
+                    }
+                    if (!matches) start = x + 2
+                    else if (x + 1 - start > bitmap.width / 3) box.union(start, y, x + 1, y + 1)
                 }
             }
             check(box.width() > bitmap.width / 3 && box.height() > 12) { "Missing visual control for $scene" }
@@ -254,6 +339,9 @@ class A36HardSitesInstrumentation : Instrumentation() {
         }
         act(position(step(kind).put("screenshot", metadata.getString("id")), box))
     }
+
+    // Match the public walk's mixed batches. This is a guarded step inside the same ACT.
+    private fun v3Wait() = step("wait").put("ms", 100)
 
     private fun step(kind: String) = JSONObject().put("kind", kind)
 
@@ -266,8 +354,14 @@ class A36HardSitesInstrumentation : Instrumentation() {
         check(payload.has("page"))
     }
 
-    private fun snapshot() = execute(Kind.SNAPSHOT, JSONObject().put("scope", "viewport").put("from", 0))
+    private fun snapshot(scope: String = "viewport") = execute(Kind.SNAPSHOT, JSONObject().put("scope", scope).put("from", 0))
         .payload().getJSONObject("document")
+
+    private fun JSONObject.requireText(tag: String, value: String) {
+        check(entries("text").any { it.getString("t") == tag && it.getString("s") == value }) {
+            "Missing guarded <$tag> entry for $value"
+        }
+    }
 
     private fun contains(document: JSONObject, text: String) = document.entries("text").any { it.getString("s").contains(text) }
 
@@ -276,16 +370,22 @@ class A36HardSitesInstrumentation : Instrumentation() {
         return List(array.length()) { array.getJSONObject(it) }
     }
 
-    private fun waitForText(text: String): JSONObject {
+    private fun waitForText(text: String, scope: String = "viewport"): JSONObject {
         lateinit var document: JSONObject
         await(text) {
-            document = snapshot()
+            document = snapshot(scope)
             contains(document, text)
         }
         return document
     }
 
     private fun execute(kind: Kind, args: JSONObject): Outcome {
+        val answer = dispatch(kind, args)
+        check(answer.status() == "done") { "$scene $kind ${answer.status()} ${answer.payload()}" }
+        return answer
+    }
+
+    private fun dispatch(kind: Kind, args: JSONObject): Outcome {
         val issued = Instant.now()
         val nonce = UUID.randomUUID().toString()
         val command = Queued(UUID.randomUUID(), owner, phone, key, permit.session(), permit.grant(),
@@ -300,9 +400,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
                 response.isDone
             }
         }
-        val answer = response.get(20, TimeUnit.SECONDS)
-        check(answer.status() == "done") { "$scene $kind ${answer.status()} ${answer.payload()}" }
-        return answer
+        return response.get(20, TimeUnit.SECONDS)
     }
 
     private fun button(view: View, label: String): Button? {

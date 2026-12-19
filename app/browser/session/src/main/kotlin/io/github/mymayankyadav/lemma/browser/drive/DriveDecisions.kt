@@ -35,7 +35,7 @@ internal class DriveDecisions(
 
     private fun begin(card: OwnerOperationCard, action: String, done: (DecisionOutcome) -> Unit) {
         val origin = card.copy(scope = null)
-        fun current() = !closed && now() < card.expiresAt && present() && presented(card.domain, card.ref) == origin
+        fun current() = !closed && now() < card.expiresAt && present() && presented(card.domain, card.displayedRef) == origin
         if (!current()) return done(DecisionOutcome.CHANGED)
         val ticket = gate.begin(card, action) ?: return done(DecisionOutcome.REFUSED)
         val completed = AtomicBoolean()

@@ -272,14 +272,18 @@ Filled in from the walk runs on this branch; see the last run named in the hand-
 
 ### A36 guarded Drive check
 
-Install the Canary browser-host Android test APK on the emulator. With that device selected by adb, run
-`node walk/drive/hard-sites.mjs`. It starts the dedicated
-`io.github.mymayankyadav.lemma.browser.session.A36HardSitesInstrumentation` runner in the browser test
-package. The test starts a disposable Gecko profile, two HTTPS origins, an Owner-approved Drive and
+The browser-device workflow runs the `a36-hard-sites` component from `walk/device-runners.json`
+with the Canary browser-host test APK installed. Run the same verification with
+`INSTRUMENT_OUTPUT=build/runners/a36-hard-sites/instrument.txt node walk/drive/hard-sites.mjs build/runners/a36-hard-sites`.
+The result file `a36-hard-sites.json` names each catalogue check and its guarded evidence.
+The verifier reads the raw instrument result without running another session. The test starts a disposable Gecko profile, two HTTPS origins, an Owner-approved Drive and
 a scripted client using the installed v3 adapter. For each scene the client checks for a ready page
 without its effect, sends guarded actions, then reads the changed page. Every receipt must be applied.
-The command fails if any of the nine ordered effects or the overall Android pass is missing.
+The booking scene also checks a heading from the readable second origin. A final read checks
+a table, captions, ordinary and wrapping labels, plus a password field. The command fails if
+an ordered effect, the subsequent semantic checks or the overall Android pass is missing.
 
-The ordinary VIEW pass only opens a fresh fixture. Its HTTP response and the initial marker cannot
-satisfy the guarded checks. When integrating this check, run the dedicated command once and use
-its nine results keyed by `a36-<scene>`. Do not reload the fixture between the effect and its assertion.
+Each `check.nativeEvidence` and matching screen’s `nativeEvidence` name the registered runner and both ordered markers. Only the
+browser-device result for the same head, device and mode settles the nine `a36-<scene>` checks.
+The verifier compares every ID, passed status and marker pair with the catalogue. The generic
+phone walk may identify the native runner. An HTTP response or a fresh VIEW cannot prove an effect.
