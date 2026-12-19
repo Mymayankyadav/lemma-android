@@ -22,7 +22,7 @@ async function treeEntries(sha, read, cache) {
   if (!SHA.test(sha || '')) throw new Error('Missing tree identity.');
   if (!cache.has(sha)) {
     const tree = await read('GET', repoPath('/git/trees/' + sha + '?recursive=1'));
-    if (tree?.sha !== sha || tree.truncated || !Array.isArray(tree.tree)) throw new Error('Incomplete tree.');
+    if (tree?.sha !== sha || tree.truncated !== false || !Array.isArray(tree.tree)) throw new Error('Incomplete tree.');
     const files = new Map();
     for (const e of tree.tree) {
       if (e.type === 'tree') continue;
@@ -111,6 +111,33 @@ async function completedCycle(heads, read) {
   return !!focusedRun && !!fullRun && String(focusedRun.id) !== String(fullRun.id);
 }
 
+// The sole non-CI path in the approved main delta through #116 is its
+// one-line biometric assertion. Pin both full blobs, the original mode and
+// the reviewed main merge. This cannot admit a change to any other test.
+const A23 = 'android/app/src/test/java/io/github/mymayankyadav/lemma/A23EntryResourcesTest.java';
+const REPAIR_116 = '70cc08a4942abd5f552d189041a49ece4b61d381';
+async function approvedA23(main, base, before, incoming, read) {
+  if (entryKey(base) !== '100644 blob 56e7c14dea2c6ee99e0674aebd0c1f5b50cf4d3d' ||
+      entryKey(before) !== entryKey(base) ||
+      entryKey(incoming) !== '100644 blob 79e7aa248c29111f0074c09388d0694ad4c7b571') return false;
+  if (main === REPAIR_116) return true;
+  const proof = await read('GET',repoPath('/compare/' + REPAIR_116 + '...' + main));
+  return proof?.base_commit?.sha === REPAIR_116 && proof.merge_base_commit?.sha === REPAIR_116 &&
+    proof.behind_by === 0 && proof.status === 'ahead' && proof.ahead_by > 0;
+}
+
+// A CI-only main sync can carry the gate itself between original squashes.
+// It cannot admit an ordinary repair or supply evidence of a completed cycle.
+export async function prefixSync(entry, previous, previousTree, read) {
+  if (!SHA.test(previousTree || '') || entry.parents?.length !== 2 ||
+      entry.parents[0]?.sha !== previous || !SHA.test(entry.parents[1]?.sha || '')) return null;
+  const detail = await read('GET',repoPath('/commits/' + entry.sha));
+  if (detail?.sha !== entry.sha || !SHA.test(detail.commit?.tree?.sha || '') ||
+      detail.parents?.length !== 2 || !signed(detail) ||
+      !detail.parents.every((p,i) => p.sha === entry.parents[i].sha)) return null;
+  return await mainSync(detail,previous,previousTree,read,new Map()) ? detail.commit.tree.sha : null;
+}
+
 async function mainSync(detail, previous, previousTree, read, cache) {
   const main = detail.parents[1]?.sha;
   if (!SHA.test(main || '') || main === previous) return false;
@@ -133,8 +160,10 @@ async function mainSync(detail, previous, previousTree, read, cache) {
   let changed = 0;
   for (const path of new Set([...base.keys(), ...incoming.keys()])) {
     if (entryKey(base.get(path)) === entryKey(incoming.get(path))) continue;
-    if (!matchesAny(path, MAIN_CI) ||
-        entryKey(before.get(path)) !== entryKey(base.get(path)) && entryKey(before.get(path)) !== entryKey(incoming.get(path))) return false;
+    if (!matchesAny(path, MAIN_CI) && (path !== A23 ||
+        !await approvedA23(main,base.get(path),before.get(path),incoming.get(path),read))) return false;
+    if (entryKey(before.get(path)) !== entryKey(base.get(path)) &&
+        entryKey(before.get(path)) !== entryKey(incoming.get(path))) return false;
     if (entryKey(before.get(path)) !== entryKey(incoming.get(path))) changed++;
     if (incoming.has(path)) expected.set(path, incoming.get(path));
     else expected.delete(path);

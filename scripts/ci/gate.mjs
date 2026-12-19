@@ -6,7 +6,7 @@ import {
   CONFIG, CONTROL_REPO, OWNER, api, paginate, repoPath, appendSummary, matchesAny, validAgentName, NAME_FORMATS,
   parseLine1, signalsFor, loadBoard, boardTaskFor, scopeFindings, dependencyChanges, renderFeedback, upsertFeedback,
 } from './lib.mjs';
-import { checkRepairSequence } from './integration-repairs.mjs';
+import { checkRepairSequence, prefixSync } from './integration-repairs.mjs';
 import { parseFocused } from './focused.mjs';
 import { history } from './parallel-focused.mjs';
 import { effectiveFiles } from './stack-count.mjs';
@@ -138,13 +138,26 @@ async function repairPrefix(pr, board, commits, landed, list, read) {
   if (open.length !== 1 || !repairPR(open[0], board) || open[0].number !== pr.number || open[0].head.sha !== pr.head.sha) {
     return { issue: 'Expected one current integration PR at the recorded head.' };
   }
-  let anchor = ANDROID_BASE, anchorTree;
+  let anchor = ANDROID_BASE, anchorTree, fixedCount = 0, end = 0;
+  const syncs = [];
   const components = new Map(), ids = new Set(), numbers = new Set([pr.number]);
   const heads = new Set(commits.map(c => c.sha));
   for (const [i, { sha }] of commits.entries()) {
     const matches = landed.filter(p => p.merge_commit_sha === sha);
-    const fixed = COMPONENTS[i];
-    if (!fixed && !matches.length) continue; // Independent repair or main sync candidate.
+    const fixed = COMPONENTS[fixedCount];
+    if (!matches.length) {
+      if (!fixed) continue; // Repairs remain eligible only after all five squashes.
+      let tree;
+      try {
+        if (fixedCount > 0) tree = await prefixSync(commits[i],anchor,anchorTree,read);
+      } catch { return { issue: 'Missing data for initial approved-main sync at ' + sha + '.' }; }
+      if (!tree) return { issue: 'Unexpected commit before ' + fixed[0] + ' at ' + sha + '.' };
+      syncs.push(sha);
+      anchor = sha;
+      anchorTree = tree;
+      end = i+1;
+      continue;
+    }
     const entry = matches[0];
     const expected = fixed ?? laterComponent(entry, board);
     if (matches.length !== 1 || !expected || !componentPR(entry, board, expected, sha) ||
@@ -172,12 +185,14 @@ async function repairPrefix(pr, board, commits, landed, list, read) {
     }
     anchor = sha;
     anchorTree = detail.commit.tree.sha;
+    fixedCount++;
+    end = i+1;
   }
-  return { components, anchor, anchorTree };
+  return { components, anchor, anchorTree, fixedCount, end, syncs };
 }
 
 // Normal task-only PRs, including partial drafts, keep their existing checks.
-// A repair or CI sync must follow the complete verified component history.
+// Verify CI-only syncs at their exact position. A repair still requires all five squashes.
 export async function integrationGate(pr, ctx, list = paginate, read = api) {
   const failures = [], warnings = [], tasks = [];
   const commits = await list(repoPath(`/pulls/${pr.number}/commits`));
@@ -189,32 +204,33 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
   const closed = await list(repoPath('/pulls?state=closed&base=' + encodeURIComponent(pr.head.ref)));
   const landed = closed.filter(p => p.merged_at && p.base.ref === pr.head.ref);
   const merged = new Map(landed.map(p => [p.merge_commit_sha, p]));
-  const extra = commits.slice(COMPONENTS.length);
+  const needsHistory = commits.length > COMPONENTS.length || commits.some(c => !merged.has(c.sha));
   const laterTasks = new Map();
   let prefix;
   // Keep ordinary draft prefixes cheap, but a later task cannot displace an
   // original component merely because the first five have not all landed.
-  if (!extra.length && androidRepo(pr.base.repo) && commits.some(({ sha }, i) =>
+  if (!needsHistory && androidRepo(pr.base.repo) && commits.some(({ sha }, i) =>
       landed.filter(p => p.merge_commit_sha === sha).length !== 1 ||
       !componentPR(merged.get(sha), ctx.board, COMPONENTS[i], sha))) {
     failures.push(fail('INTEGRATION-PR', 'Unexpected task in the initial Android sequence.',
       'keep A35, A37, A36, A41 and A38 in order before adding later tasks.'));
     return { failures, warnings, tasks };
   }
-  if (extra.length || commits.some(c => !merged.has(c.sha))) {
-    if (!extra.length || commits.some(c => !SHA.test(c.sha || ''))) {
+  if (needsHistory) {
+    if (!androidRepo(pr.base.repo) || commits.some(c => !SHA.test(c.sha || ''))) {
       failures.push(fail('INTEGRATION-PR', 'Unexpected integration commit outside the five task squashes.',
-        'keep the complete task history before any repair or approved main sync.'));
+        'verify the task history and the ordered parents of any approved main sync.'));
       return { failures, warnings, tasks };
     }
     prefix = await repairPrefix(pr, ctx.board, commits, landed, list, read);
     if (prefix.issue) {
-      failures.push(fail('INTEGRATION-PR', prefix.issue, 'verify the integration PR and its five merged tasks.'));
+      failures.push(fail('INTEGRATION-PR', prefix.issue, 'verify each task in order and each approved main sync.'));
       return { failures, warnings, tasks };
     }
   }
   for (const [index, { sha }] of commits.entries()) {
-    const later = index >= COMPONENTS.length;
+    if (prefix?.syncs.includes(sha)) continue;
+    const later = index >= (prefix?.end ?? COMPONENTS.length);
     const p = (prefix?.components ?? merged).get(sha);
     if (later && !p) continue; // Never treat an unmatched suffix commit as a task.
     if (!p) {
@@ -283,13 +299,16 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
     }
   }
   if (prefix && !failures.length) {
-    const verified = await checkRepairSequence({ commits: extra, laterTasks, board: ctx.board,
+    if (prefix.fixedCount !== COMPONENTS.length) {
+      return { failures, warnings, tasks, repairs: [], syncs: prefix.syncs };
+    }
+    const verified = await checkRepairSequence({ commits: commits.slice(prefix.end), laterTasks, board: ctx.board,
       componentIds: COMPONENTS.map(([id]) => id), anchor: prefix.anchor, anchorTree: prefix.anchorTree, read });
     if (verified.issue) {
       failures.push(fail('INTEGRATION-REPAIR', verified.issue,
         'preserve the ordered history and verify the preceding CI cycle and repair scope.'));
     } else {
-      return { failures, warnings, tasks, repairs: verified.repairs, syncs: verified.syncs };
+      return { failures, warnings, tasks, repairs: verified.repairs, syncs: [...prefix.syncs, ...verified.syncs] };
     }
   }
   return { failures, warnings, tasks };
