@@ -32,11 +32,22 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
+import io.github.mymayankyadav.lemma.browser.drive.AndroidWorkflowHost
+import io.github.mymayankyadav.lemma.browser.drive.WorkflowRuntime
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowAuthority
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowBinding
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowProgram
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowRunner
 import io.github.mymayankyadav.lemma.browser.features.CompanionPersonalWatch
 import io.github.mymayankyadav.lemma.browser.features.DriveTaskController
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
+import io.github.mymayankyadav.lemma.browser.local.AndroidLocalFiles
+import io.github.mymayankyadav.lemma.browser.local.resource.LocalTabPort
+import io.github.mymayankyadav.lemma.browser.local.resource.MediaKind
+import io.github.mymayankyadav.lemma.browser.local.resource.PickerAdmission
+import io.github.mymayankyadav.lemma.browser.local.resource.PickerReplies
 import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
@@ -76,6 +87,7 @@ import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
+import org.mozilla.geckoview.GeckoSession
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
@@ -110,8 +122,10 @@ class BrowserActivity : Activity() {
     private var started = false
     private var menuRowWhenFocused: Runnable? = null
     private lateinit var fileRequests: BrowserFileRequests
+    private var localFiles: AndroidLocalFiles? = null
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
+    private var workflow: AndroidWorkflowHost? = null
     internal var driveController: DriveTaskController? = null
         private set
     private var companionWatch: CompanionPersonalWatch? = null
@@ -124,6 +138,7 @@ class BrowserActivity : Activity() {
     private var incomingAddress: String? = null
     private var incomingPersonal: PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? = null
     private var personalTabs: SharedPersonalTabs? = null
+    private val releasedPersonal = linkedMapOf<GeckoSession, String?>()
     private var incomingPersonalTab: String? = null
     private var fromMini = false
     private var miniBack: AutoCloseable? = null
@@ -224,7 +239,7 @@ class BrowserActivity : Activity() {
             addView(page, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(whatItSaw, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(pane, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            setOnApplyWindowInsetsListener(::bottomBarInsets)
+            setOnApplyWindowInsetsListener(::browserInsets)
         }
         pane.setNotificationsAvailable(AndroidLifeGateway.instance()?.notificationsConfigured() == true)
         pane.setOnLaunchChanged { syncSessionRows() }
@@ -309,6 +324,11 @@ class BrowserActivity : Activity() {
         featureContext?.mediaForeground?.invoke(true)
     }
 
+    override fun onLowMemory() {
+        localFiles?.releasePreviews()
+        super.onLowMemory()
+    }
+
     override fun onStop() {
         started = false
         featureContext?.mediaForeground?.invoke(false)
@@ -324,6 +344,7 @@ class BrowserActivity : Activity() {
         }
         if (::pane.isInitialized) {
             pane.setResumed(true)
+            localFiles?.foreground(hasWindowFocus() && pane.visibleAndUnlocked())
             siteWindow?.refresh()
             driveController?.resume()
             deliverAccessRequest()
@@ -332,6 +353,8 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        localFiles?.foreground(false)
+        workflow?.close()
         featureContext?.stopProvenance?.invoke()
         menuRowWhenFocused = null
         driveController?.pause()
@@ -342,9 +365,11 @@ class BrowserActivity : Activity() {
 
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (!isTopResumedActivity) workflow?.close()
         if (!isTopResumedActivity) featureContext?.stopProvenance?.invoke()
         if (::pane.isInitialized) {
             pane.setTopResumed(isTopResumedActivity)
+            localFiles?.foreground(isTopResumedActivity && hasWindowFocus() && pane.visibleAndUnlocked())
             siteWindow?.refresh()
             if (isTopResumedActivity) {
                 deliverAccessRequest()
@@ -355,6 +380,8 @@ class BrowserActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        localFiles?.foreground(hasFocus && ::pane.isInitialized && pane.visibleAndUnlocked())
+        if (!hasFocus) workflow?.close()
         siteWindow?.refresh()
         if (hasFocus && ::pane.isInitialized) main.post {
             deliverAccessRequest()
@@ -369,6 +396,8 @@ class BrowserActivity : Activity() {
         super.onPictureInPictureModeChanged(inPictureInPicture, configuration)
         if (!::pane.isInitialized) return
         if (inPictureInPicture) {
+            localFiles?.foreground(false)
+            workflow?.close()
             featureContext?.stopProvenance?.invoke()
             pane.enteredPictureInPicture()
         }
@@ -387,6 +416,7 @@ class BrowserActivity : Activity() {
             dismissOwnerLink()
             return true
         }
+        if (localFiles?.back() == true) return true
         if (driveController?.dismiss() == true) return true
         if (guarded?.seat?.view?.dismissSheet() == true) {
             if (mounting != null) pane.ownerTookOver()
@@ -407,6 +437,9 @@ class BrowserActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
+        workflow?.close()
+        workflow = null
+        discardReleasedPersonal()
         incomingPersonal?.cancel()
         incomingPersonal = null
         if (activeBrowser.get() === this) activeBrowser.clear()
@@ -452,7 +485,8 @@ class BrowserActivity : Activity() {
             incomingPersonal?.let { transfer ->
                 incomingPersonal = null
                 val opened = transfer.select(SystemClock.elapsedRealtime()) { request ->
-                    PersonalHandoffReceiver.enabled(this) && shell.openPersonalAddress(request.url, request.origin)
+                    // The Kit checks the original deadline and coordinates both trays for a switch.
+                    PersonalHandoffReceiver.enabled(this) && request.openIn(shell)
                 }
                 if (!opened) PersonalHandoffReceiver.rejected()
             }
@@ -462,6 +496,32 @@ class BrowserActivity : Activity() {
             hostRequests.remove(id)
             BrowserSearch.deliver(id, shell)
         }
+    }
+
+    // Kit can release a tab during close or after secure-delivery teardown. Never attach
+    // an ordinary view before the guard has been disabled and the manual shell resumed.
+    private fun receivePersonalTab(session: GeckoSession, location: URI?) {
+        if (destroyed || isFinishing) {
+            if (session.isOpen) session.close()
+            return
+        }
+        releasedPersonal[session] = location?.toASCIIString()
+        browser?.let(::attachReleasedPersonal)
+    }
+
+    private fun attachReleasedPersonal(shell: ManualTabView) {
+        val registry = personalTabs ?: return
+        if (guarded != null || !registry.canDisplay || browser !== shell) return
+        for ((session, location) in releasedPersonal.toMap()) {
+            releasedPersonal.remove(session)
+            val attached = runCatching { registry.adoptPersonal(session, location, shell) }.getOrDefault(false)
+            if (!attached && session.isOpen) session.close()
+        }
+    }
+
+    private fun discardReleasedPersonal() {
+        releasedPersonal.keys.forEach { if (it.isOpen) it.close() }
+        releasedPersonal.clear()
     }
 
     private fun restoreBrowser() {
@@ -474,6 +534,7 @@ class BrowserActivity : Activity() {
                 restoringManual = false
                 if (destroyed || isFinishing) return@post
                 if (failure != null) {
+                    discardReleasedPersonal()
                     page.addView(TextView(this).apply { text = "The browser could not open" })
                     hostRequests.forEach(BrowserSearch::abandon)
                     hostRequests.clear()
@@ -496,6 +557,7 @@ class BrowserActivity : Activity() {
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 attachFeatures(shell)
                 shell.onPictureInPictureModeChanged(isInPictureInPictureMode)
+                attachReleasedPersonal(shell)
                 openIncomingTab()
                 openIncomingAddress()
                 deliverHostRequests()
@@ -567,6 +629,8 @@ class BrowserActivity : Activity() {
     }
 
     internal fun closeFeatures() {
+        localFiles?.close()
+        localFiles = null
         siteWindow?.close()
         siteWindow = null
         menuRowWhenFocused = null
@@ -674,6 +738,36 @@ class BrowserActivity : Activity() {
         main.postDelayed({ if (menuRowWhenFocused === pending) menuRowWhenFocused = null }, 1_000L)
     }
 
+    /** B54 supplies the installed local switcher capability. Never pass these grants to task upload. */
+    internal fun bindLocalFiles(
+        tabs: LocalTabPort, workflows: () -> Boolean, owner: () -> Boolean, expiresAtElapsed: Long,
+    ): AndroidLocalFiles? {
+        val admission = PickerAdmission(workflows, tabs::available, owner)
+        if (destroyed || isFinishing || !started || !hasWindowFocus() || features == null ||
+            !pane.visibleAndUnlocked() || openingGuard || guarded != null || gateway.siteAccessObscuresPage() ||
+            android.os.SystemClock.elapsedRealtime() >= expiresAtElapsed || !admission.enabled()) return null
+        localFiles?.close()
+        return AndroidLocalFiles(this, tabs, admission, expiresAtElapsed, ::pickLocalFile).also {
+            localFiles = it
+            it.foreground(true)
+        }
+    }
+
+    private fun pickLocalFile(receive: (Uri?, Int) -> Unit) {
+        if (destroyed || isFinishing || !pane.visibleAndUnlocked()) return receive(null, 0)
+        val id = fileRequests.beginLocal(receive) ?: return receive(null, 0)
+        try {
+            val types = MediaKind.entries.flatMap { it.types }.toTypedArray()
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, types).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), id)
+        } catch (_: ActivityNotFoundException) {
+            fileRequests.deliver(id, null)
+        } catch (_: SecurityException) {
+            fileRequests.deliver(id, null)
+        }
+    }
+
     internal fun pickTaskFile(receive: (Uri?) -> Unit) {
         if (destroyed || isFinishing || !pane.visibleAndUnlocked()) return receive(null)
         val id = fileRequests.begin(receive) ?: return receive(null)
@@ -719,7 +813,9 @@ class BrowserActivity : Activity() {
     @Deprecated("Platform Activity result delivery")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        fileRequests.deliver(requestCode, data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" })
+        val grantFlags = if (data != null && (data.clipData?.itemCount ?: 0) <= 1)
+            data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION else 0
+        fileRequests.deliver(requestCode, data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" }, grantFlags)
     }
 
     private fun openIncomingTab() {
@@ -799,6 +895,46 @@ class BrowserActivity : Activity() {
         return DrivePolicy(policy.engine, selected.request,
             siteRule = { policy.inputs(origin, it).site }, sessionRule = { policy.inputs(origin, it).session },
             relaxation = { policy.inputs(origin, it).relaxation })
+    }
+
+    internal fun releaseWorkflow(run: String, stop: Boolean) {
+        val active = workflow?.takeIf { it.run == run } ?: return
+        workflow = null
+        if (stop) active.stop() else active.close()
+    }
+
+    /** A42 is available only through a live, authenticated task. Never restore it on focus alone. */
+    internal fun bindWorkflow(
+        run: String, target: WorkflowBinding, program: WorkflowProgram,
+        authority: WorkflowAuthority, runtime: WorkflowRuntime?,
+    ): WorkflowRunner? {
+        if (Looper.myLooper() != Looper.getMainLooper() || destroyed || !hasWindowFocus() ||
+            runtime == null || workflow?.let { !it.detached || it.run != run } == true) return null
+        val owner = guarded ?: return null
+        val task = owner.seat.driveTask ?: return null
+        val companion = driveController?.companion() ?: return null
+        val commands = owner.commands
+        fun current(): GeckoKitSeat? {
+            val active = owner.binding
+            val phone = active.connection.phone()
+            return owner.seat.takeIf {
+                guarded === owner && owner.activated && owner.commands === commands && guardMode == DriveMode.DRIVING &&
+                    !destroyed && hasWindowFocus() && !gateway.siteAccessObscuresPage() && pane.visibleAndUnlocked() &&
+                    active.commandsActive() && active.gateway.current(active.connection) && active.permit.mode() == Mode.DRIVE &&
+                    active.permit.session() == task.session && Instant.now() < active.permit.ends() &&
+                    target.owner == phone.owner().toString() && target.device == phone.device().toString()
+            }
+        }
+        if (current() == null) return null
+        val host = AndroidWorkflowHost(this, run, target, program, authority, runtime, pane, companion, task, ::current, commands)
+        val state = runCatching { host.live() }.getOrNull() ?: return null
+        if (state.ownerPaused || state.serviceVersion == null || !state.workflows || !state.runtime ||
+            !state.ownerPresent || !state.visibleWatch ||
+            !state.activeDevice || state.selectedCount != 1 || state.binding != target ||
+            state.programDigest != program.digest || System.currentTimeMillis() >= target.expiresAt) return null
+        workflow = host
+        host.observeSchedule()
+        return host.runner
     }
 
     private fun commands(seat: GeckoKitSeat, policy: BrowserSessionPolicy, setup: BrowserSessionHost.Setup): GeckoKitCommands {
@@ -905,6 +1041,9 @@ class BrowserActivity : Activity() {
         val colors = V12DriveColors.forLook(v12Look, night)
         val setup = binding.setup
         val task = driveController?.binding(setup, binding.permit.session())
+        val privateTabs = driveController?.takeIf {
+            task == null && setup.mode() == Mode.DRIVE && it.tabProfilesAvailable()
+        }
         val seat = GeckoKitSeat(this, runtime.runtime, runtime.pageMap, address, colors, policy.engine,
             { site, action -> policies.get()?.inputs(site, action) }, { target -> policies.get()?.classify(target) },
             runtime.driveGuard, policy.audit, { SessionPage.origin(it) == origin }, { false }, { _, _ -> },
@@ -915,7 +1054,17 @@ class BrowserActivity : Activity() {
                 }
             }, onOwnerOpen = if (setup.mode() == Mode.DRIVE && policy.siteAccess != null) {
                 { offer -> showOwnerLink(runtime, offer) }
-            } else null, driveTask = task)
+            } else null, driveTask = task, privateProfiles = privateTabs?.let { it::tabProfilesAvailable },
+            personalHandoff = if (task != null && personalTabs != null) {
+                { _, session, location -> receivePersonalTab(session, location) }
+            } else null,
+            verifyPersonalScreenLock = if (task != null && personalTabs != null) {
+                { site, grant ->
+                    driveController?.verifyPersonalRead(task, site) {
+                        if (guarded?.runtime === runtime && !gateway.siteAccessObscuresPage()) grant()
+                    }
+                }
+            } else null)
         val retained = RetainedSessionSeat(seat, { currentSeat ->
             policies.set(null)
             currentSeat.pauseRetainingPage()
@@ -929,6 +1078,7 @@ class BrowserActivity : Activity() {
         seat.observeState({ state ->
             if (guarded?.seat !== seat) return@observeState
             guardMode = state.mode
+            if (state.mode != DriveMode.DRIVING) workflow?.close()
             if (state.mode != DriveMode.DRIVING) dismissOwnerLink()
             if (state.mode == DriveMode.YOU_ARE_DRIVING &&
                 state.pauseReason in setOf(PauseReason.TOUCH, PauseReason.KEY, PauseReason.KEYBOARD, PauseReason.TAKE_OVER)) {
@@ -976,6 +1126,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun pauseGuarded() {
+        workflow?.close()
         dismissOwnerLink()
         val old = guarded
         if (old == null || !old.activated || !Instant.now().isBefore(old.binding.permit.ends())) {
@@ -989,6 +1140,8 @@ class BrowserActivity : Activity() {
     }
 
     private fun cancelGuarded() {
+        workflow?.stop()
+        workflow = null
         dismissOwnerLink()
         val pending = mounting
         mounting = null
@@ -1004,15 +1157,18 @@ class BrowserActivity : Activity() {
     }
 
     /**
-     * lemma-android #50: Android draws this screen edge to edge, and the shell pads only itself for the gesture bar,
-     * so the session pane below it sat under the bar. The root takes the bottom inset; the shell gets the rest.
+     * The Personal toolbar can arrive after the first inset dispatch or move into a Companion wrapper.
+     * Reserve the visible top bar here, alongside the navigation bar below the session pane (#50).
+     * Decor may already have inset this host. Pass only the remaining space to the shell and wrapper.
      */
-    private fun bottomBarInsets(view: View, insets: WindowInsets): WindowInsets {
+    private fun browserInsets(view: View, insets: WindowInsets): WindowInsets {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return insets
-        val nav = insets.getInsets(WindowInsets.Type.navigationBars())
-        val ime = insets.getInsets(WindowInsets.Type.ime())
-        view.setPadding(nav.left, 0, nav.right, nav.bottom)
-        return WindowInsets.Builder(insets)
+        val top = if (isInPictureInPictureMode) 0 else insets.getInsets(WindowInsets.Type.systemBars()).top
+        val remaining = insets.inset(0, top, 0, 0)
+        val nav = remaining.getInsets(WindowInsets.Type.navigationBars())
+        val ime = remaining.getInsets(WindowInsets.Type.ime())
+        view.setPadding(nav.left, top, nav.right, nav.bottom)
+        return WindowInsets.Builder(remaining)
             .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, nav.top, 0, 0))
             .setInsets(WindowInsets.Type.ime(), Insets.of(ime.left, ime.top, ime.right, (ime.bottom - nav.bottom).coerceAtLeast(0)))
             .build()
@@ -1054,31 +1210,12 @@ class BrowserActivity : Activity() {
 
 /** A late result from a parked shell or a destroyed Activity cannot claim a new mount's callback. */
 internal class BrowserFileRequests(firstCode: Int) {
-    var nextCode = firstCode
-        private set
-    private var pendingCode: Int? = null
-    private var receiver: ((Uri?) -> Unit)? = null
-
-    fun begin(receive: (Uri?) -> Unit): Int? {
-        if (pendingCode != null) return null
-        val code = nextCode
-        nextCode = if (code == 0xffff) FIRST else code + 1
-        pendingCode = code
-        receiver = receive
-        return code
-    }
-
-    fun deliver(code: Int, uri: Uri?) {
-        if (code != pendingCode) return
-        val receive = receiver
-        abandon()
-        receive?.invoke(uri)
-    }
-
-    fun abandon() {
-        pendingCode = null
-        receiver = null
-    }
+    private val replies = PickerReplies<Uri>(firstCode, FIRST)
+    val nextCode get() = replies.nextCode
+    fun begin(receive: (Uri?) -> Unit) = replies.begin(receive)
+    fun beginLocal(receive: (Uri?, Int) -> Unit) = replies.beginLocal(receive)
+    fun deliver(code: Int, uri: Uri?, grantFlags: Int = 0) = replies.deliver(code, uri, grantFlags)
+    fun abandon() = replies.abandon()
 
     companion object {
         // The lower range includes the Kit browser-role request (0x4B32).

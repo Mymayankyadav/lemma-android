@@ -1,0 +1,40 @@
+{
+  "request": {
+    "task": "task_A420001",
+    "ref": "decision_A420001",
+    "revision": 2,
+    "digest": "385efea7325d5f60e66ecf07620ef89d7b397e077e1c7800f5b38efec53bd33c",
+    "expires_at": "2032-01-01T00:01:00Z",
+    "effect": "save",
+    "state": "waiting",
+    "tier": "screen_lock",
+    "review": "clear",
+    "transient": false,
+    "file": "Checklist.txt",
+    "size": 24,
+    "sha256": "1d7d53b8bd5e204e382cc2c3df4374d15fb99c37234fa20598b891534b0cfa68",
+    "consequence": "Save a new version of Checklist.txt",
+    "candidate": {
+      "version_ref": "snapshot_0000005",
+      "version": 5,
+      "sha256": "68ac8557ee8be9b2ace258e453540802b2b2213c0dc7b7e462a0b29c0f23492c",
+      "size": 24,
+      "mime": "text/plain",
+      "digest": "271ee3d951e4695cbf38410f79f1fef3c27f65f3fd974a5021b57d5ec63f964e"
+    },
+    "binding": {
+      "file_ref": "file_A420001",
+      "file_version": 4,
+      "generation": 3,
+      "profile": "personal",
+      "tab_ref": "tab_A420001",
+      "tab_version": 7,
+      "frame": "top",
+      "recipient": "https://fixture.invalid",
+      "site": "https://fixture.invalid",
+      "field": "page"
+    }
+  },
+  "statement_json": "{\"domain\":\"drive-decision-v1\",\"device_id\":\"12121212-1212-4121-8121-121212121212\",\"enrollment_id\":\"34343434-3434-4343-8343-343434343434\",\"key_id\":\"850cc8e846332a972e62b5f8345fdbb80799925fc0e954030be0275806f8880f\",\"statement_id\":\"56565656-5656-4565-8565-565656565656\",\"task\":\"task_A420001\",\"ref\":\"decision_A420001\",\"revision\":2,\"digest\":\"385efea7325d5f60e66ecf07620ef89d7b397e077e1c7800f5b38efec53bd33c\",\"generation\":3,\"expires_at\":\"2032-01-01T00:00:57Z\",\"action\":\"approve\",\"candidate_digest\":\"271ee3d951e4695cbf38410f79f1fef3c27f65f3fd974a5021b57d5ec63f964e\"}",
+  "statement_sha256": "c88f7a3a50a7517035568e916139933f1063b9fc475a15df29b07f36f66bd5b9"
+}

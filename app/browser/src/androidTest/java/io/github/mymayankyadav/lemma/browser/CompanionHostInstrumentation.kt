@@ -52,8 +52,12 @@ object CompanionHostInstrumentation {
                     val shell = wrapper.browser
                     val panel = wrapper.findViewById<View>(KitR.id.companion_panel)
                     check(shell.findViewById<View>(KitR.id.browser_ask).performClick())
-                    check(panel.isShown) { "Toolbar Ask must open the local Companion with transport disabled" }
-                    check(!panel.findViewById<View>(KitR.id.companion_send).isShown)
+                    check(panel.isShown) { "Toolbar Ask must open the installed Companion" }
+                    // A34 mounts HandOffTransport even without a relay, so Ask never dead-ends, and B45 shows Send to
+                    // Claude with or without a transport (it hands the question off). B47 Part D: disabled while empty.
+                    val send = panel.findViewById<View>(KitR.id.companion_send)
+                    check(send.isShown) { "Toolbar Ask must offer Send to Claude without an attached chat (A34, B45)" }
+                    check(!send.isEnabled) { "Send must stay disabled while there is nothing to send (B47 Part D)" }
                     check(wrapper.back() && !panel.isShown)
 
                     val selection = MenuContext(MenuTarget.SELECTION, isPrivate = false, url = address, quote = "Local quote")

@@ -13,7 +13,12 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.drive.*
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowChoice
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDeviceSession
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDiscovery
+import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowSeat
 import io.github.mymayankyadav.lemma.browser.securefill.DriveOwnerApproval
+import io.github.mymayankyadav.lemma.browser.securefill.PersonalReadCompletion
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost.Setup
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
@@ -42,6 +47,7 @@ internal class DriveTaskController private constructor(
     @Volatile private var closed = false
     @Volatile private var present = false
     private var reported = false
+    private val verifiedRead = PersonalReadCompletion(::available)
     private var reporting = false
     private var lastPoll = 0L
     private var chosen: Pair<Setup, DriveTaskRef>? = null
@@ -65,6 +71,8 @@ internal class DriveTaskController private constructor(
             }
         }, { host.refresh() })
     private var panel: LinearLayout? = null
+    private var session: NativeWorkflowSession? = null
+    private var refreshControls: AutoCloseable? = null
     private var visibilityKey: List<DriveLiveTab> = emptyList()
     private var thread: NativeDriveThread? = null
     private var displayed: DriveTaskRef? = null
@@ -81,6 +89,13 @@ internal class DriveTaskController private constructor(
         host.nativeCurrent = { session, tab ->
             onOwnerThread {
                 seat()?.currentTaskTab(session, tab.ref, tab.profile.wire, tab.version, tab.site) == true
+            }
+        }
+        host.workflowSaveAllowed = { id, tab, ref, revision, digest, document ->
+            onOwnerThread {
+                val active = session
+                present && activity.hasWindowFocus() && active != null &&
+                    active.classifying(ref, revision, digest, document) && seat()?.permitsWorkspaceReview(id, tab) == true
             }
         }
         (page.parent as LinearLayout).addView(header, 1)
@@ -118,6 +133,7 @@ internal class DriveTaskController private constructor(
     }
 
     fun pause() {
+        verifiedRead.cancel()
         handler.removeCallbacks(poll)
         present = false
         approval.cancel()
@@ -129,12 +145,14 @@ internal class DriveTaskController private constructor(
             present = pane.foregroundForPicker() && (activity.hasWindowFocus() || approval.promptShowing)
             if (reported && !reporting && !channel.enabled()) {
                 reported = false
+                verifiedRead.cancel()
                 approval.cancel()
                 changed(null)
                 if (seat()?.driveTask != null) pane.stopSession()
                 remount()
             }
             if (reported && present && !reporting && channel.enabled() && activity.hasWindowFocus()) {
+                verifiedRead.onFocus()
                 seat()?.observeTaskTab()
                 if (SystemClock.elapsedRealtime() - lastPoll >= 3_000L) {
                     lastPoll = SystemClock.elapsedRealtime()
@@ -146,6 +164,7 @@ internal class DriveTaskController private constructor(
     }
 
     private fun enabled() = reported && !closed && channel.enabled()
+    fun tabProfilesAvailable() = !closed && !reporting && channel.tabProfilesAvailable()
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
 
@@ -182,7 +201,24 @@ internal class DriveTaskController private constructor(
         chosen = null
         if (option.first !== selection) return null
         check(available() && snapshot()?.task == option.second)
-        return checkNotNull(host.session(session))
+        return checkNotNull(host.session(session)).also { binding ->
+            binding.signedPrompt = {
+                !closed && pane.foregroundForPicker() && seat()?.driveTask === binding &&
+                    approval.authenticating(binding.task, binding.generation)
+            }
+        }
+    }
+
+    fun verifyPersonalRead(task: DriveTaskBinding, site: String, grant: () -> Unit) {
+        if (!available() || !task.current()) return
+        verifiedRead.cancel()
+        val deadline = SystemClock.elapsedRealtime() + 60_000
+        fun current() = !closed && channel.enabled() && task.current() && SystemClock.elapsedRealtime() < deadline
+        approval.verifyPersonalRead(site, ::current) {
+            // A credential dialog can finish before focus returns. Leave the Kit's one-shot
+            // tab, version and origin checks in charge of final grant delivery.
+            verifiedRead.verified(::current, grant)
+        }
     }
 
     private fun summary(card: OwnerOperationCard): String? {
@@ -201,7 +237,7 @@ internal class DriveTaskController private constructor(
         val decision = current.events.filterIsInstance<DriveTaskEvent.Decision>().singleOrNull {
             it.request.ref.value == card.ref && it.request.digest == card.digest
         }?.request
-        if (decision != null) return listOfNotNull(decision.site, decision.field,
+        if (decision != null) return listOfNotNull(card.candidate?.summary, decision.site, decision.field,
             decision.file?.let { it + " v" + decision.fileVersion }).joinToString(" · ")
         return if (card.domain == APPOINTMENT) "Security appointment · " + current.title
             else "Security case · " + current.title
@@ -228,17 +264,20 @@ internal class DriveTaskController private constructor(
         if (!pane.visibleAndUnlocked()) return
         val link = DriveInboxActivity.take() ?: return
         val request = link.resolve(snapshot(), Instant.now())
-        if (request == null) unavailable() else openCard(request.ref)
+        if (request == null) unavailable() else openCard(request.ref, request)
     }
 
     private fun unavailable() {
         Toast.makeText(activity, "This request is no longer open.", Toast.LENGTH_SHORT).show()
     }
 
-    private fun openCard(ref: DecisionRef) {
+    private fun openCard(ref: DecisionRef) = openCard(ref, null)
+
+    private fun openCard(ref: DecisionRef, linked: DecisionRequest?) {
         val view = snapshot() ?: return unavailable()
         val request = view.events.filterIsInstance<DriveTaskEvent.Decision>().singleOrNull {
-            it.request.ref == ref && host.presented("drive-decision-v1", ref.value)?.digest == it.request.digest
+            it.request.ref == ref && (linked == null || linked == it.request) &&
+                host.presented("drive-decision-v1", ref.value)?.digest == it.request.digest
         }?.request ?: return unavailable()
         val area = surface(view) ?: return
         area.addView(ScrollView(activity).apply {
@@ -251,10 +290,170 @@ internal class DriveTaskController private constructor(
         val binding = companion() ?: return
         val area = surface(view) ?: return
         area.addView(button("Access and invitations", ::settings))
+        if (WorkflowAlarms.inbox(view.task.value).isNotEmpty()) {
+            area.addView(button("Workflow Inbox", ::workflowInbox))
+        }
+        workflowControls(view, area)
         val group = NativeDriveThread(activity, binding, ::available)
         thread = group
         area.addView(group, LinearLayout.LayoutParams(-1, 0, 1f))
         group.render(view)
+    }
+
+    private fun workflowInbox() {
+        val view = snapshot() ?: return unavailable()
+        val area = surface(view) ?: return
+        val rows = WorkflowAlarms.inbox(view.task.value)
+        val list = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val format = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+        if (rows.isEmpty()) list.addView(TextView(activity).apply { text = "Nothing is waiting." })
+        rows.forEach { row ->
+            val detail = buildString {
+                append(row.reason.label)
+                row.earliest?.let { append("\nEarliest possible wake · ").append(format.format(java.util.Date(it))) }
+                append("\nWindow ends · ").append(format.format(java.util.Date(row.cutoff)))
+                append("\nOpen in Lemma")
+            }
+            list.addView(button(detail) {
+                if (snapshot()?.task == view.task) WorkflowAlarms.open(row)
+            })
+        }
+        area.addView(ScrollView(activity).apply { addView(list) })
+    }
+
+    private fun selected(view: DriveTaskSnapshot): WorkflowSeat? {
+        if (!available() || !activity.hasWindowFocus()) return null
+        val active = seat() ?: return null
+        val task = active.driveTask ?: return null
+        if (active.ownerOpening || !task.current() || task.task != view.task.value ||
+            view.sessionRef != task.session.toString() || view.generation != task.generation.toLong()) return null
+        val tab = view.liveTabs.singleOrNull { it.ref == active.activeTab() } ?: return null
+        if (tab.profile.wire != "personal" ||
+            !active.currentTaskTab(task.session, tab.ref, tab.profile.wire, tab.version, tab.site)) return null
+        val phone = channel.connection.phone()
+        return runCatching {
+            WorkflowSeat(phone.owner().toString(), phone.device().toString(), task.task, task.session.toString(),
+                task.generation.toLong(), tab.ref, tab.profile.wire, tab.version.toLong())
+        }.getOrNull()
+    }
+
+    private fun workflowStatus(message: String) {
+        if (available()) Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun workflowControls(view: DriveTaskSnapshot, area: LinearLayout) {
+        val bound = session?.takeIf { it.current() }
+        if (bound != null) {
+            val controls = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            area.addView(controls)
+            fun render() {
+                if (panel !== area || session !== bound) return
+                controls.removeAllViews()
+                val state = bound.device.projection() ?: return
+                controls.addView(TextView(activity).apply {
+                    text = "Run " + bound.device.run.take(8) + " · " + state.node + " · " + state.state.replace('_', ' ')
+                })
+                controls.addView(button(if (state.ownerPaused) "Resume run" else "Pause run") {
+                    if (bound.device.projection() === state) bound.pause(!state.ownerPaused)
+                })
+                controls.addView(button("Stop run") {
+                    if (session === bound) {
+                        session = null
+                        activity.releaseWorkflow(bound.device.run, true)
+                        workflowStatus("Stopped locally. Check the run for remote confirmation.")
+                        dismiss()
+                    }
+                })
+            }
+            refreshControls = bound.invalidated(::render)
+            render()
+            return
+        }
+        val target = selected(view) ?: return
+        fun valid(participant: String?) = onOwnerThread {
+            val fresh = snapshot() ?: return@onOwnerThread false
+            selected(fresh) == target && (participant == null || fresh.participants.singleOrNull {
+                it.ref.value == participant && it.role == ParticipantRole.MAIN && it.live(Instant.now())
+            } != null)
+        }
+        val discovery = WorkflowDiscovery(target, channel.workflowPort(target), ::valid)
+        worker.execute {
+            val runs = runCatching { discovery.list() }.getOrDefault(emptyList())
+            main.execute render@{
+                if (runs.isEmpty() || panel !== area || !valid(null)) return@render
+                val show = button("Workflow runs (" + runs.size + ")") {
+                    val fresh = snapshot() ?: return@button unavailable()
+                    if (!valid(null)) return@button unavailable()
+                    val actions = surface(fresh) ?: return@button
+                    val items = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                    actions.addView(ScrollView(activity).apply { addView(items) })
+                    for (run in runs) {
+                        val title = run.plan + " r" + run.revision + " · " + run.run.take(8) + " · " + run.state.replace('_', ' ')
+                        val action = when {
+                            run.canResume -> "Resume"
+                            run.state == "paused" -> "Review in Workflows"
+                            run.state == "needs_reconciliation" -> "Check receipt"
+                            else -> "Run here"
+                        }
+                        items.addView(button(action + " · " + title) {
+                            if (run.state == "paused" && !run.canResume) {
+                                workflowStatus("Open Workflows to review the original checkpoint.")
+                            } else selectRun(actions, target, discovery, run)
+                        })
+                    }
+                }
+                area.addView(show, 2)
+            }
+        }
+    }
+
+    private fun selectRun(area: LinearLayout, target: WorkflowSeat, discovery: WorkflowDiscovery, run: WorkflowChoice) {
+        if (panel !== area || session?.current() == true) return
+        val busy = TextView(activity).apply { text = "Checking current run and permissions…" }
+        area.removeViews(1, area.childCount - 1)
+        area.addView(busy)
+        worker.execute {
+            if (!onOwnerThread { panel === area }) return@execute
+            if (run.canResume) {
+                val resumed = runCatching { discovery.resume(run) }.getOrDefault(false)
+                main.execute {
+                    if (panel === area) {
+                        workflowStatus(if (resumed) "Resumed. Select the run again to attach." else "Resume unavailable.")
+                        openThread()
+                    }
+                }
+            } else {
+                val device = runCatching {
+                    discovery.select(run) { androidWorkflowJournal(activity, target.owner, target.device, run.run).read() }
+                }.getOrNull()
+                main.execute {
+                    if (panel !== area || device == null || !device.current()) {
+                        device?.retire()
+                        if (panel === area) busy.text = "Unavailable. Check inputs, permissions and the selected tab."
+                    } else mountRun(device)
+                }
+            }
+        }
+    }
+
+    private fun mountRun(device: WorkflowDeviceSession) {
+        dismiss()
+        lateinit var runtime: NativeWorkflowSession
+        runtime = NativeWorkflowSession(device, worker, main, { delay, task -> handler.postDelayed(task, delay) },
+            SystemClock::elapsedRealtime, ::workflowStatus, {
+                if (session === runtime) {
+                    session = null
+                    activity.releaseWorkflow(device.run, false)
+                }
+            })
+        val runner = activity.bindWorkflow(device.run, device.binding, device.program, device, runtime)
+        if (runner == null) {
+            runtime.cancel(device.run)
+            workflowStatus("A live Drive window and a current tab are required.")
+            return
+        }
+        session = runtime
+        runtime.attach(runner)
     }
 
     private fun settings() {
@@ -331,6 +530,8 @@ internal class DriveTaskController private constructor(
 
     fun dismiss(): Boolean {
         val area = panel ?: return false
+        refreshControls?.close()
+        refreshControls = null
         approval.cancel()
         thread?.clear()
         thread = null
@@ -342,6 +543,8 @@ internal class DriveTaskController private constructor(
     }
 
     override fun close() {
+        session?.let { it.cancel(it.device.run) }
+        session = null
         closed = true
         pause()
         dismiss()

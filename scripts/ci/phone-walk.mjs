@@ -49,6 +49,11 @@ const devices = ['phone', 'tablet'];
 // The v12 frames' sizes in dp (lemma-control assets-v12, v12/docs/v12-spec.md: phone 390 x 844, tablet 1180 x 820).
 const frameSizes = {phone: [390, 844], tablet: [1180, 820]};
 
+/** A check's native evidence descriptor: on the check itself (check.nativeEvidence) or on its row; never both. */
+function nativeOf(item) {
+  return item?.check?.nativeEvidence ?? item?.nativeEvidence;
+}
+
 /** What is wrong with walk/checks.json and walk/screens.json (empty when both are usable). */
 function dataProblems() {
   const problems = [];
@@ -59,6 +64,12 @@ function dataProblems() {
     seen.add(item?.id);
     if (!kinds.includes(item?.check?.kind)) problems.push(`checks.json ${item?.id}: unknown kind ${item?.check?.kind}`);
     if (typeof item?.expected !== 'string' || !Array.isArray(item?.tasks)) problems.push(`checks.json ${item?.id}: needs expected and tasks`);
+    const native = nativeOf(item);
+    if ((item?.nativeEvidence !== undefined && item?.check?.nativeEvidence !== undefined) || (native !== undefined &&
+        (!/^[a-z0-9-]+$/.test(native?.runner ?? '') || !Array.isArray(native?.markers) || !native.markers.length ||
+         !native.markers.every(marker => typeof marker === 'string' && marker)))) {
+      problems.push(`checks.json ${item?.id}: nativeEvidence needs a runner id and its markers`);
+    }
   }
   problems.push(...(screensError ? [screensError] : catalogueProblems(screensDoc)));
   return problems;
@@ -657,6 +668,17 @@ async function step(name, action) {
 /** Run one check from walk/checks.json as a step: the action returns {pass, actual}; a mismatch fails the step. */
 async function checkStep(id, action) {
   const check = checks.get(id);
+  if (nativeOf(check)) {
+    // Native evidence (Control, 15 Dec 2026): only the browser-device registered runner on the same head and
+    // device/mode settles this check, through its verifier. A page load here proves nothing, so it is never a pass.
+    if (!runsStep(id)) return;
+    const {runner, markers} = nativeOf(check);
+    report.steps.push({step: id, ok: true, native: runner, check: id, tasks: check.tasks, expected: check.expected,
+      actual: `settled by browser-device runner ${runner} (markers ${markers.join(', ')}), not by the walk`,
+      notes: [], shots: []});
+    console.log(`== ${id}\n   native: browser-device runner ${runner}`);
+    return;
+  }
   const ran = await step(id, async entry => {
     if (!check) throw new Error(`No check "${id}" in walk/checks.json`);
     entry.check = id;
@@ -1809,9 +1831,10 @@ try {
 report.finishedAt = new Date().toISOString();
 report.fixture ??= {...fixture};
 writeFileSync(join(out, 'walk.json'), `${JSON.stringify(report, null, 2)}\n`);
-const checked = report.steps.filter(entry => entry.check);
-writeFileSync(join(out, 'checks.json'), `${JSON.stringify(checked.map(entry => ({id: entry.check, tasks: entry.tasks,
-  pass: entry.ok, expected: entry.expected, actual: entry.actual, shots: entry.shots.map(item => item.file)})), null, 2)}\n`);
+const nativeChecks = report.steps.filter(entry => entry.native);
+const checked = report.steps.filter(entry => entry.check && !entry.native);
+writeFileSync(join(out, 'checks.json'), `${JSON.stringify([...checked, ...nativeChecks].map(entry => ({id: entry.check,
+  tasks: entry.tasks, pass: entry.native ? null : entry.ok, ...(entry.native ? {native: entry.native} : {}), expected: entry.expected, actual: entry.actual, shots: entry.shots.map(item => item.file)})), null, 2)}\n`);
 const failed = report.steps.filter(entry => !entry.ok);
 const cell = text => String(text ?? '').replace(/\|/g, '/').replace(/\n/g, ' ');
 const lines = [`## Phone walk (${device}, ${part}${runsScreens ? `, ${walkModes.join(' and ')}` : ''}${filter ? `, ${filter}` : ''})`, '',
@@ -1823,10 +1846,12 @@ for (const entry of report.steps) {
   const notes = [entry.check ? entry.actual : '', ...entry.notes, !entry.check && entry.error ? `Error: ${entry.error}` : '']
     .filter(Boolean).join('; ');
   const name = entry.tasks?.length ? `${entry.step} (${entry.tasks.join(', ')})` : entry.step;
-  lines.push(`| ${cell(name)} | ${entry.ok ? (entry.check ? 'pass' : 'ok') : 'failed'} | ${cell(entry.expected ?? '')} | ` +
+  const result = entry.native ? `native (${entry.native})` : entry.ok ? (entry.check ? 'pass' : 'ok') : 'failed';
+  lines.push(`| ${cell(name)} | ${result} | ${cell(entry.expected ?? '')} | ` +
     `${cell(notes)} | ${entry.shots.map(item => item.file).join(', ')} |`);
 }
 lines.push('', `${checked.filter(entry => entry.ok).length} of ${checked.length} checks passed; ` +
+  (nativeChecks.length ? `${nativeChecks.length} native checks are settled only by their browser-device runners; ` : '') +
   `${failed.length} of ${report.steps.length} steps failed. Screenshots, UI dumps, logcat and the fixture server's ` +
   `requests are in the artifact${runsScreens ? '; screens.json lists every screen, screens/<mode>/<id>.png and .xml are ' +
   'its captures' : ''}.`);

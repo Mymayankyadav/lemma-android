@@ -31,6 +31,7 @@ class GeckoKitCommands(
     interface Seat {
         val ownerOpening: Boolean
         val driveTask: DriveTaskBinding? get() = null
+        val privateTabProfiles: Boolean get() = false
         fun activeTab(): String?
         fun read(work: Work, request: PageRead = PageRead()): CompletableFuture<MappedPage>
         fun listTabs(work: Work): CompletableFuture<List<DriveTab>>
@@ -68,12 +69,17 @@ class GeckoKitCommands(
                 if (task != null) return completed(Outcome.refused("denied"))
                 original
             }
-            when (work.command().kind()) {
-                Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(work, seat, args)
+            // The gateway lease can outlive a linked generation. Keep the same
+            // command, claim and permit, but check both authorities on each use.
+            val guarded = if (task == null) work else Work(work.command(), work.claim(), work.permit()) {
+                work.active().asBoolean && task.current()
+            }
+            when (guarded.command().kind()) {
+                Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(guarded, seat, args)
                 Kind.TABS -> {
                     require(args.length() == 0)
-                    seat.listTabs(work).thenApply { tabs ->
-                        if (!work.active().asBoolean) Outcome.refused("owner_required")
+                    seat.listTabs(guarded).thenApply { tabs ->
+                        if (!guarded.active().asBoolean) Outcome.refused("owner_required")
                         else list("tabs", "tabs", tabs.map { it.id to it.title })
                     }
                 }
@@ -82,10 +88,10 @@ class GeckoKitCommands(
                     val count = WireValues.integer(args, "limit")
                     require(count in 1L..20)
                     if (!allowHistory()) completed(Outcome.refused("denied"))
-                    else history?.read(work, count.toInt()) ?: completed(Outcome.refused("unsupported"))
+                    else history?.read(guarded, count.toInt()) ?: completed(Outcome.refused("unsupported"))
                 }
-                Kind.SCREENSHOT -> screenshot(work, seat, args)
-                Kind.ACT -> run(work, seat, args)
+                Kind.SCREENSHOT -> screenshot(guarded, seat, args)
+                Kind.ACT -> run(guarded, seat, args)
                 else -> completed(Outcome.refused("unsupported"))
             }
         } catch (_: IllegalArgumentException) {
@@ -130,13 +136,21 @@ class GeckoKitCommands(
                 snapshot = null
                 return@thenApply Outcome.refused("stale_ref")
             }
-            val source = previous?.source ?: page.data
+            // MappedPage.data and its nested arrays are mutable. Retain a private copy of
+            // the published read so a subsequent seat update cannot change later slices.
+            val source = previous?.source ?: JSONObject(page.data.toString())
             val ref = previous?.publicRef ?: UUID.randomUUID().toString()
-            val projection = DriveProjection.v3(session.toString(), ref, source, from)
+            val projection = try {
+                DriveProjection.v3(session.toString(), ref, source, from)
+            } catch (_: DriveProjection.InvalidOffset) {
+                return@thenApply Outcome.refused("invalid_request")
+            }
             snapshot = Snapshot(session, ref, projection.kitRef,
                 previous?.targets.orEmpty() + projection.targets, source, scope)
             snapshotResult(projection).also {
-                if (seat.driveTask != null) it.payload().put("page", pageIdentity(page.data))
+                if (seat.driveTask != null || seat.privateTabProfiles) {
+                    it.payload().put("page", pageIdentity(page.data, profileRequired = true, privateOnly = seat.driveTask == null))
+                }
             }
         }
     }
@@ -151,12 +165,22 @@ class GeckoKitCommands(
         if (last != null && !sameDocument(last, data)) snapshot = null
     }
 
-    private fun pageIdentity(data: JSONObject) = JSONObject()
-        .put("url", data.optString("url"))
+    private fun pageIdentity(data: JSONObject, profileRequired: Boolean, privateOnly: Boolean = false) = JSONObject()
+        .put("url", WireValues.text(data, "url").also { raw ->
+            require(raw.length in 1..2048 && raw.none { it.isISOControl() })
+            val url = java.net.URI.create(raw)
+            require(url.scheme in setOf("http", "https") && !url.host.isNullOrEmpty() && url.userInfo == null)
+        })
         .put("title", DriveProjection.clean(data.optString("title"), 500))
         .put("tab", WireValues.text(data, "tab").also { require(it.matches(Regex("t[1-5]"))) })
 
-        .also { result -> if (data.has("profile")) result.put("profile", WireValues.text(data, "profile")) }
+        .also { result ->
+            if (profileRequired || data.has("profile")) {
+                val profile = WireValues.text(data, "profile")
+                require(profile == "private" || !privateOnly && profile == "personal")
+                result.put("profile", profile)
+            }
+        }
 
     private fun snapshotResult(projection: DriveProjection.Projection): Outcome =
         Outcome.done(JSONObject().put("kind", "snapshot").put("document", projection.document))
@@ -171,7 +195,10 @@ class GeckoKitCommands(
             val visual = page.visual ?: return@thenApply Outcome.refused("unavailable")
             if (visual.tabId != seat.activeTab()) return@thenApply Outcome.refused("stale_screenshot")
             val envelope = DriveScreenshotUpload.from(page) ?: return@thenApply Outcome.refused("unavailable")
-            if (seat.driveTask != null) envelope.getJSONObject("payload").put("page", pageIdentity(page.data))
+            if (seat.driveTask != null || seat.privateTabProfiles) {
+                envelope.getJSONObject("payload").put("page",
+                    pageIdentity(page.data, profileRequired = true, privateOnly = seat.driveTask == null))
+            }
             val outcome = Outcome.screenshot(work, envelope)
             if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
             if (outcome.status() == "done") {
@@ -186,7 +213,7 @@ class GeckoKitCommands(
         if (work.command().protocol() == 3) {
             val task = seat.driveTask
             require(args.keys().asSequence().all { it == "steps" || it == "snapshot_ref" ||
-                (it == "opening" && task != null) })
+                (it == "opening" && (task != null || seat.privateTabProfiles)) })
             val ref = if (args.has("snapshot_ref")) WireValues.text(args, "snapshot_ref").also {
                 require(WireValues.opaque(it))
             } else null
@@ -212,7 +239,7 @@ class GeckoKitCommands(
             if (typed.any { !DriveScreenshotUpload.validPoint(latest, work.command().session(), seat.activeTab(), it) }) return completed(Outcome.refused("stale_screenshot"))
             // B48's guarded seat validates document and screenshot binding at dispatch.
             // No alternate input path: the command fence and audited receipt still own the batch.
-            val bound = if (task == null) typed else DriveTabOpening.bind(typed,
+            val bound = if (task == null && !args.has("opening")) typed else DriveTabOpening.bind(typed,
                 if (args.has("opening")) args.getJSONObject("opening") else null)
             return perform(work, seat, bound)
         }
@@ -288,23 +315,40 @@ class GeckoKitCommands(
         if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
         return seat.run(work, typed).thenCompose { outcome ->
             val result = outcome.payload()
-            // A paused/parked seat must never be asked for a page. The gateway's existing
-            // allowlists alone decide whether a signed status/proof can drain after a pause.
-            if (!work.active().asBoolean || outcome.status() in setOf("paused", "handed_over") ||
-                result.has("audit") || result.has("payment")) {
+            val protected = result.has("audit") || result.has("payment")
+            fun withoutPage(): Outcome {
                 snapshot = null
-                return@thenCompose completed(outcome)
+                latest = null
+                // A post-read cannot undo input. Preserve every applied row without claiming
+                // a fresh page, even when the owner paused after the last effect.
+                return if (!protected && work.command().protocol() == 3 && outcome.status() == "done")
+                    Outcome("paused", result) else outcome
             }
-            seat.read(work).handle { page, failure ->
+            if (!work.active().asBoolean || outcome.status() in setOf("paused", "handed_over") || protected) {
+                return@thenCompose completed(withoutPage())
+            }
+            val reading = try {
+                seat.read(work)
+            } catch (_: Exception) {
+                return@thenCompose completed(withoutPage())
+            }
+            reading.handle { page, failure ->
                 if (failure != null || !work.active().asBoolean || page?.data?.opt("untrusted") != true) {
-                    snapshot = null
-                    // Never sign a completed v3 batch with invented page information.
-                    return@handle if (work.command().protocol() == 3 && outcome.status() == "done")
-                        Outcome.refused("unavailable") else outcome
+                    return@handle withoutPage()
                 }
-                observeDocument(page.data)
-                if (work.command().protocol() == 3) result.put("page", pageIdentity(page.data))
-                outcome
+                try {
+                    observeDocument(page.data)
+                    if (work.command().protocol() == 3) {
+                        val profiled = work.claim().args().has("opening") || seat.privateTabProfiles || seat.driveTask != null
+                        result.put("page", pageIdentity(page.data, profileRequired = profiled,
+                            privateOnly = profiled && seat.driveTask == null))
+                    }
+                    outcome
+                } catch (_: IllegalArgumentException) {
+                    withoutPage()
+                } catch (_: org.json.JSONException) {
+                    withoutPage()
+                }
             }
         }
     }

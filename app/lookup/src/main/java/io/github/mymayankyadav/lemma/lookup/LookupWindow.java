@@ -96,6 +96,12 @@ public final class LookupWindow implements CommandGateway.Recipient, AutoCloseab
         if (remainingMillis() == 0) close();
     }
 
+    /** A43 may ask whether an existing approved public reader is usable. This grants no command. */
+    boolean permitsWorkflowRead(String recipe) {
+        return lookupV2 && started.get() && !stopped.get() && remainingMillis() > 0
+                && approval.recipes().contains(recipe) && reading.get() == null && displayAvailable.getAsBoolean();
+    }
+
     @Override public CompletableFuture<Outcome> run(Work work) {
         if (!live(work)) return refused("expired");
         if (!lookupV2 || work.command().protocol() != 2) return refused("unsupported");
