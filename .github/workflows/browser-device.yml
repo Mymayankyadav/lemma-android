@@ -452,8 +452,13 @@ jobs:
           for attempt in $(seq 1 20); do grep -q '"ready":true' build/walk-fixtures.log && break; sleep 0.5; done
           cat build/walk-fixtures.log
       - name: Start the emulator
+        id: emulator
         shell: bash
         env:
+          HEALTH_PR: ${{ inputs.pr }}
+          HEALTH_CHAIN: ${{ inputs.chain }}
+          HEALTH_TESTS: ${{ inputs.tests }}
+          HEALTH_SHAPE: ${{ format('{0}/{1}/{2}/{3}/{4}/{5}', inputs.devices, inputs.modes, inputs.runners, inputs.journey, inputs.suite, inputs.shard_offset) }}
           DEVICE: ${{ matrix.device }}
         run: |
           sudo chgrp "$(id -gn)" /dev/kvm
@@ -482,6 +487,361 @@ jobs:
           # Vulkan off, as in phone-walk.yml. It boots while the app builds.
           nohup "$ANDROID_HOME/emulator/emulator" -avd lemma-device -port 5554 -feature -Vulkan -no-window -no-audio \
             -no-boot-anim -no-snapshot -gpu swiftshader_indirect > build/emulator-full.log 2>&1 &
+          # The caller's normal focused slot shape only. No extra launch on a rerun or trial.
+          emulator_pid=$!
+          if [[ $GITHUB_REPOSITORY == Mymayankyadav/lemma-android && $GITHUB_EVENT_NAME == workflow_dispatch &&
+                $GITHUB_REF == refs/heads/main && $GITHUB_ACTOR == 'github-actions[bot]' &&
+                $GITHUB_RUN_ATTEMPT == 1 && $HEALTH_PR == 82 && $HEALTH_CHAIN =~ ^p[123]\.[1-9][0-9]{0,16}$ &&
+                ${HEALTH_SHAPE,,} == both/both/none/none/true/0 &&
+                $HEALTH_TESTS == BrowserEntryInstrumentation#linksPreservePersonalTabs,A37ProfilesInstrumentation,MiniKitInstrumentation,A35MiniV12Instrumentation ]] &&
+              health_dir=$(mktemp -d -- "$RUNNER_TEMP/device-health.XXXXXXXX") &&
+              printf 'health=%s\n' "$health_dir" >> "$GITHUB_OUTPUT"; then
+            # The lifetime includes setup. A missing trailer means incomplete. Never wait in the test path.
+            nohup timeout --kill-after=1s 3900s python3 -I - "$health_dir" "$emulator_pid" <<'PYHEALTH' >/dev/null 2>&1 &
+          # Standalone host observer. No task code, app changes, adb client or daemon startup.
+          import os, re, select, socket, sys, time
+          from pathlib import Path
+
+          PACKAGE = b'io.github.mymayankyadav.lemma.browser.test'
+          EVENTS = b'shell:logcat -b events -T 1 -v threadtime -v monotonic -s am_proc_start:I am_proc_died:I am_kill:I am_crash:I am_anr:I'
+          BOUND = 3900
+          clock = time.monotonic
+
+          class Evidence:
+              # All values after the fixed tag are numeric. Keep an independent adverse-event reserve.
+              def __init__(self, write):
+                  self.write, self.started = write, clock()
+                  self.left = dict(pid=16, mem=48, adb=80, proc=216, adverse=96, gap=24, summary=32)
+                  self.drops, self.incomplete = 0, False
+                  self.row('summary', 'version', 1)
+
+              def row(self, quota, tag, *values):
+                  ms = int((clock() - self.started) * 1000)
+                  line = ('\t'.join(map(str, (tag, ms, *values))) + '\n').encode('ascii')
+                  if len(line) > 96 or not self.left[quota]:
+                      self.drops = min(65535, self.drops + 1)
+                      self.incomplete = True
+                      return
+                  self.left[quota] -= 1
+                  if self.write(line) != len(line):
+                      raise OSError('short observer write')
+
+              def gap(self, code):
+                  self.incomplete = True
+                  self.row('gap', 'unknown', code)
+
+          # Host samples. Unavailable = -1, unlimited = -2. Only Linux process identity and counters.
+          def read(path, limit):
+              try:
+                  with open(path, 'rb', buffering=0) as f:
+                      b = f.read(limit + 1)
+                  if len(b) <= limit:
+                      return b
+              except OSError:
+                  pass
+              return b''
+
+          def number(b, key):
+              found = re.search(rb'^' + key + rb'\s+([0-9]{1,18})\b', b, re.M)
+              return int(found[1]) if found else -1
+
+          def identity(pid):
+              # 0 disappeared, 1 live, 2 zombie, 3 PID reused, -1 unknowable.
+              try:
+                  path = Path('/proc') / str(pid)
+                  with (path / 'stat').open('rb') as f:
+                      fields = f.read(384).rsplit(b') ', 1)[1].split()
+                  return (2 if fields[0] in (b'Z', b'X') else 1, int(fields[19]))
+              except FileNotFoundError:
+                  return (0, -1)
+              except (IndexError, ValueError, OSError):
+                  return (-1, -1)
+
+          def qemu(pid):
+              try:
+                  return os.path.basename(os.readlink('/proc/%d/exe' % pid)).startswith('qemu-system-')
+              except OSError:
+                  return False
+
+          def group(pid):
+              path = read('/proc/%d/cgroup' % pid, 1024)
+              leaf = re.search(rb'^0::/([^\n]*)$', path, re.M)
+              if leaf and b'..' not in leaf[1].split(b'/'):
+                  return Path('/sys/fs/cgroup') / os.fsdecode(leaf[1])
+
+          def size(path):
+              b = read(path, 32).strip()
+              return -2 if b == b'max' else int(b) // 1024 if b.isdigit() else -1
+
+          # process role 0 = launcher, 1 = confirmed QEMU. Do not infer guest exit
+          # from a launcher disappearing. Never try to signal either process.
+          class Host:
+              def __init__(self, ev, launcher):
+                  self.ev, self.launcher, self.guest = ev, launcher, None
+                  self.bound = {launcher: identity(launcher)}
+                  self.states, self.cgroup, self.counts = {}, None, None
+                  self.n = 0
+                  self.low, self.peak, self.rss = -1, -1, -1
+
+              def state(self, pid, role):
+                  initial = self.bound[pid]
+                  current, born = identity(pid)
+                  if initial[0] != 1:
+                      current = -1
+                  elif born >= 0 and born != initial[1]:
+                      current = 3
+                  if self.states.get(role) != current:
+                      self.ev.row('pid', 'process', role, pid, initial[1], current)
+                      self.states[role] = current
+                      if current == -1:
+                          self.ev.gap(1)
+                  return current == 1
+
+              def sample(self):
+                  self.n += 1
+                  if self.guest is None and self.state(self.launcher, 0):
+                      p = self.launcher
+                      children = read('/proc/%d/task/%d/children' % (p, p), 256).split()
+                      for child in [p] + [int(c) for c in children[:4] if c.isdigit()]:
+                          info = identity(child)
+                          if info[0] == 1 and qemu(child) and identity(child) == info and self.state(p, 0):
+                              self.guest, self.bound[child] = child, info
+                              break
+                  pid = self.guest or self.launcher
+                  alive = self.state(pid, int(self.guest is not None))
+                  avail = number(read('/proc/meminfo', 4096), b'MemAvailable:')
+                  system = number(read('/proc/vmstat', 12288), b'oom_kill')
+                  rss = number(read('/proc/%d/status' % pid, 4096), b'VmRSS:') if alive else -1
+                  cg = group(pid) if alive else None
+                  if alive and not self.state(pid, int(self.guest is not None)):
+                      rss, cg = -1, None
+                  if cg:
+                      try:
+                          info = cg.stat()
+                          key = info.st_dev, info.st_ino
+                          if self.cgroup is not None and key != self.cgroup[1]:
+                              self.ev.gap(2)
+                              self.counts = None
+                          self.cgroup = cg, key
+                      except OSError:
+                          self.ev.gap(3)
+                  current = limit = oom = killed = -1
+                  if self.cgroup:
+                      cg, key = self.cgroup
+                      events = read(cg / 'memory.events', 1024)
+                      try:
+                          info = cg.stat()
+                          if (info.st_dev, info.st_ino) == key:
+                              oom, killed = number(events, b'oom'), number(events, b'oom_kill')
+                              current, limit = size(cg / 'memory.current'), size(cg / 'memory.max')
+                      except OSError:
+                          pass
+                  counts = (system, oom, killed)
+                  if self.counts != counts:
+                      if self.counts and any(a < b for a, b in zip(counts, self.counts)):
+                          self.ev.gap(4)
+                      self.ev.row('mem', 'oom', *counts)
+                      self.counts = counts
+                  if -1 in (system, oom, killed, avail, current, limit):
+                      self.ev.incomplete = True
+                  if avail >= 0:
+                      self.low = avail if self.low < 0 else min(self.low, avail)
+                  self.peak = max(self.peak, current)
+                  if self.guest:
+                      self.rss = max(self.rss, rss)
+                  self.last = avail, current, limit, rss
+                  if self.n == 1:
+                      self.ev.row('mem', 'initial', *self.last)
+
+              def summary(self):
+                  if self.guest is None:
+                      self.ev.gap(5)
+                  self.ev.row('summary', 'host', self.n, self.states.get(1, -1), self.low, self.peak, self.rss)
+                  self.ev.row('summary', 'last', *self.last)
+                  self.ev.row('summary', 'counters', *self.counts)
+
+          # ActivityManager event tags. A child PID does not prove a renderer. Correlate
+          # only explicit renderer crash reports in the separate, unchanged warning log.
+          class Guest:
+              def __init__(self, ev):
+                  self.ev, self.live, self.generation = ev, {}, 0
+                  self.last = (-1, -1, -1, -1, -1)
+
+              def line(self, raw):
+                  if not raw.strip() or raw.startswith(b'---------'):
+                      return
+                  m = re.fullmatch(rb'\s*(\d{1,10})\.(\d{1,9})\s+\d+\s+\d+\s+[IWEF]\s+am_(proc_start|proc_died|kill|crash|anr)\s*:\s*\[([^\r\n]*)\]\s*', raw)
+                  if not m:
+                      self.ev.gap(6)
+                      return
+                  event = (b'proc_start', b'proc_died', b'kill', b'crash', b'anr').index(m[3])
+                  fields = m[4].split(b',', 4)
+                  ix = 3 if event == 0 else 2
+                  if len(fields) <= ix or not re.fullmatch(rb'[1-9][0-9]{0,7}', fields[1]):
+                      self.ev.gap(7)
+                      return
+                  pid, name = int(fields[1]), fields[ix]
+                  if event == 0:
+                      self.live.pop(pid, None)
+                  if name != PACKAGE and not name.startswith(PACKAGE + b':'):
+                      return
+                  role = int(name != PACKAGE)
+                  if event == 0:
+                      if len(self.live) == 64:
+                          self.ev.gap(8)
+                          return
+                      self.generation += 1
+                      self.live[pid] = role, self.generation
+                  seen, generation = self.live.get(pid, (-1, -1))
+                  if seen != role:
+                      self.ev.gap(9)
+                      generation = -1
+                  stamp = int(m[1]) * 1000 + int(m[2][:3].ljust(3, b'0'))
+                  self.last = event, role, pid, generation, stamp
+                  self.ev.row('adverse' if event >= 2 or (event == 1 and role == 0) else 'proc', 'guest', *self.last)
+                  if event == 1:
+                      self.live.pop(pid, None)
+
+          # Single-open, read-only ADB services via the existing runner-local server.
+          # No CLI invocation, server start, reconnect, fallback transport or shell input.
+          def request(sock, payload):
+              sock.sendall(b'%04x' % len(payload) + payload)
+
+          def subscribe(events, deadline):
+              s = socket.socket()
+              try:
+                  for payload in ([b'host:transport:emulator-5554', EVENTS] if events else [b'host:track-devices']):
+                      s.settimeout(max(0, deadline - clock()))
+                      if payload.startswith(b'host:'):
+                          s.connect(('127.0.0.1', 5037))
+                      s.settimeout(max(0, deadline - clock()))
+                      request(s, payload)
+                      reply = b''
+                      while len(reply) < 4:
+                          s.settimeout(max(0, deadline - clock()))
+                          part = s.recv(4 - len(reply))
+                          if not part:
+                              raise EOFError
+                          reply += part
+                      if reply != b'OKAY':
+                          raise ValueError
+                  s.setblocking(False)
+                  return s
+              except BaseException:
+                  s.close()
+                  raise
+
+          # Transport: 0 absent, 1 device, 2 offline, 3 other. Stream EOF is separate.
+          class Stream:
+              def __init__(self, ev, events):
+                  self.ev, self.events = ev, events
+                  self.guest = Guest(ev)
+                  self.buf, self.bytes, self.records = b'', 0, 0
+                  self.state, self.interrupted = -1, False
+
+              def accept(self, data):
+                  self.bytes += len(data)
+                  if self.bytes > (4194304 if self.events else 262144):
+                      raise OverflowError
+                  self.buf += data
+                  while self.buf:
+                      if self.records >= (32768 if self.events else 512):
+                          raise OverflowError
+                      if self.events:
+                          line, sep, rest = self.buf.partition(b'\n')
+                          if not sep:
+                              break
+                          self.buf = rest
+                          self.guest.line(line)
+                      else:
+                          if len(self.buf) < 4:
+                              break
+                          if not re.fullmatch(rb'[0-9a-fA-F]{4}', self.buf[:4]):
+                              raise ValueError
+                          n = 4 + int(self.buf[:4], 16)
+                          if n > 4096:
+                              raise OverflowError
+                          if len(self.buf) < n:
+                              break
+                          rows = [row[14:] for row in self.buf[4:n].splitlines() if row.startswith(b'emulator-5554\t')]
+                          self.buf = self.buf[n:]
+                          if len(rows) > 1:
+                              raise ValueError
+                          self.state = 0 if not rows else {b'device': 1, b'offline': 2}.get(rows[0], 3)
+                          self.interrupted |= self.state != 1
+                          self.ev.row('adb', 'transport', self.state)
+                      self.records += 1
+                  if len(self.buf) == 4096:
+                      raise OverflowError
+
+          def observe(folder, launcher, output):
+              ev = Evidence(output)
+              host = Host(ev, launcher)
+              tracker, events = Stream(ev, 0), Stream(ev, 1)
+              opened, active = set(), {}
+              terminal = [0, 0]
+
+              def attach(stream):
+                  opened.add(stream.events)
+                  try:
+                      active[subscribe(stream.events, clock() + 2)] = stream
+                      ev.row('adb', 'open', stream.events)
+                  except (EOFError, OSError, ValueError):
+                      terminal[stream.events] = 1
+                      ev.gap(10 + stream.events)
+
+              due = ev.started
+              stopped = False
+              try:
+                  while clock() < ev.started + BOUND and host.n < BOUND:
+                      if (folder / 'stop').is_dir():
+                          stopped = True
+                          break
+                      if clock() >= due:
+                          if clock() - due >= 1:
+                              ev.gap(12)
+                          due = clock() + 1
+                          host.sample()
+                      if not opened and (folder / 'ready').is_dir():
+                          ev.row('summary', 'ready', host.n)
+                          attach(tracker)
+                      for s in select.select(list(active), [], [], 0.05 if opened else 0.2)[0]:
+                          stream = active[s]
+                          try:
+                              data = s.recv(4096 - len(stream.buf))
+                              if not data:
+                                  raise EOFError
+                              stream.accept(data)
+                          except (OSError, EOFError, ValueError, OverflowError) as error:
+                              code = {EOFError: 2, ValueError: 3, OverflowError: 4}.get(type(error), 5)
+                              terminal[stream.events] = code
+                              ev.gap(20 + stream.events * 10 + code)
+                              del active[s]
+                              s.close()
+                          if tracker.records and 1 not in opened and not (folder / 'stop').is_dir():
+                              if not tracker.interrupted and not terminal[0]:
+                                  attach(events)
+                              else:
+                                  opened.add(1)
+                                  ev.gap(13)
+              finally:
+                  for s in active:
+                      s.close()
+              if (tracker.interrupted or not stopped or not tracker.records or not events.guest.generation
+                      or not host.n or tracker.buf or events.buf):
+                  ev.gap(14)
+              if host.n:
+                  host.summary()
+              ev.row('summary', 'channels', tracker.state, *terminal, tracker.records, events.records)
+              ev.row('summary', 'latest', *events.guest.last)
+              ev.row('summary', 'end', int(stopped), int(ev.incomplete), ev.drops)
+
+          if __name__ == '__main__':
+              folder = Path(sys.argv[1])
+              with (folder / 'health').open('xb', buffering=0) as report:
+                  observe(folder, int(sys.argv[2]), report.write)
+          PYHEALTH
+          fi
       - name: Build the web app and the test APKs
         # The same stage as scripts/build-community-android.sh: the locked public web source with this commit's
         # Android files on top, and the pinned Kit with its session patches.
@@ -521,6 +881,7 @@ jobs:
         timeout-minutes: 65
         shell: bash
         env:
+          DEVICE_HEALTH: ${{ steps.emulator.outputs.health }}
           MODE: ${{ matrix.mode }}
           RUNNERS: ${{ github.event_name == 'push' && 'none' || inputs.runners }}
           SUITE: ${{ github.event_name == 'push' || inputs.suite }}
@@ -543,6 +904,7 @@ jobs:
           logcat_pid=
           finish_capture() {
             local rc=$?
+            if [[ -n ${DEVICE_HEALTH:-} ]]; then mkdir -- "$DEVICE_HEALTH/stop" 2>/dev/null || true; fi
             if [[ -n $logcat_pid ]]; then kill "$logcat_pid" 2>/dev/null || true; fi
             printf 'shell_exit=%s\n' "$rc" >> "$root/build/instrument/status.txt" || true
             exit "$rc"
@@ -574,6 +936,7 @@ jobs:
               s/^[0-9-]+ [0-9:.]+ +[0-9]+ +[0-9]+ [WE] LemmaShard: (pass|fail) index=([0-9]+) step=([A-Za-z0-9_.#]+)( ms=[0-9]+)?\r?$/device test END index=\2 step=\3 result=\1\4/p'
           ) 2>&1 &
           logcat_pid=$!
+          if [[ -n ${DEVICE_HEALTH:-} ]]; then mkdir -- "$DEVICE_HEALTH/ready" 2>/dev/null || true; fi
           if [[ $SUITE == true && $JOURNEY == none ]]; then
             # The checked-out SHA stays untouched. Add one start log to the disposable test APK
             # after selection and before timing. Refuse a changed or ambiguous execution loop.
@@ -759,6 +1122,7 @@ jobs:
         timeout-minutes: 1
         shell: bash
         env:
+          DEVICE_HEALTH: ${{ steps.emulator.outputs.health }}
           OUTCOME: ${{ steps.device_tests.outcome }}
         run: |
           mkdir -p build/instrument build/results build/shard
@@ -780,6 +1144,29 @@ jobs:
           fi
           if [[ ! -f build/shard/lines.txt && -s build/logcat.txt ]]; then
             grep -a ' LemmaShard: ' build/logcat.txt > build/shard/lines.txt || true
+          fi
+          # A missing, partial or unreadable diagnostic cannot change the result.
+          if [[ -n ${DEVICE_HEALTH:-} ]]; then
+            mkdir -- "$DEVICE_HEALTH/stop" 2>/dev/null || true
+            timeout --signal=KILL 0.25s python3 -I - "$DEVICE_HEALTH" <<'PYSNAPSHOT' >/dev/null 2>&1 || true
+          import os, re, stat, sys
+
+          # Pin every component, reject links and never overwrite a file. No raw input lines.
+          directory = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+          src = os.open(sys.argv[1], directory)
+          f = os.open('health', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=src)
+          if not stat.S_ISREG(os.fstat(f).st_mode):
+              sys.exit(1)
+          data = os.read(f, 49152)
+          rows = data.splitlines(keepends=True)
+          tags = rb'(?:version|unknown|process|oom|initial|host|last|counters|guest|transport|open|ready|channels|latest|end)'
+          if not rows or len(rows) > 512 or any(len(r) > 96 or not re.fullmatch(tags + rb'(?:\t-?[0-9]{1,18}){2,8}\n', r) for r in rows):
+              sys.exit(1)
+          build = os.open('build', directory)
+          folder = os.open('instrument', directory, dir_fd=build)
+          fd = os.open('device-health.tsv', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+          os.write(fd, data)
+          PYSNAPSHOT
           fi
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
