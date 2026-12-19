@@ -256,8 +256,8 @@ export async function handle(number, io = {}) {
       },request,list);
       if(result.failures.length || p.number!==number || parent?.number!==82) throw Error('invalid A37 experiment');
       const current=trialSelection(p,plain);
-      if (result.previous!==p.base.sha) {
-        const prior={...p,head:{...p.head,sha:result.previous}};
+      for(const sha of result.earlier) {
+        const prior={...p,head:{...p.head,sha}};
         if (!await trialFinished(trialSelection(prior,selection(prior,plain.tests)),request)) {
           throw Error('earlier experiment slots are not complete');
         }
