@@ -2,6 +2,19 @@ name: browser-device
 # Control, 15 Dec 2026: runs the browser host's own device tests (BrowserEntryInstrumentation, which calls the task
 # fixtures such as A32, A35 and A37) on an emulator, by day and by night, on the phone and on the tablet. No other
 # workflow runs :browser-host:connectedCanaryDebugAndroidTest. Started by hand with the commit to test; it never blocks.
+# Shards (A40w, Mayank, 16 Dec 2026: "create shards for lemma android too"): each device and mode runs the suite as
+# SHARDS emulator legs, each on its own emulator with its own build (A40's numShards/shardIndex arguments), and the
+# registered runners are dealt across the same legs. The `browser device` job then checks that every suite step and
+# every runner ran in exactly one leg and passed, and gives one result for the run. A focus journey runs one leg.
+# Gradle dependencies and the API 35 system image and emulator are cached, so a leg downloads only what changed.
+# Tests (Mayank, 17 Dec 2026: focused runs pass before a full run): with `tests` set, each device and mode runs only the
+# named BrowserEntry steps (A40's tests argument), in one unsharded leg, and the `browser device` job checks that each
+# named step passed. Every leg runs to the end, as a full run does. Without `tests` nothing changes.
+# Focused chain (Mayank, 17 Dec 2026, scripts/ci/focused.mjs): for a PR body's `Focused tests:` line, focused-device.yml
+# dispatches this with `pr`, `tests` and `chain` 1, 2 or 3, then the whole run with `pr` alone. With `pr` set, the run
+# posts a commit status on `sha` (`browser-device-focused` for a chain run, `browser-device-check` for another tests run,
+# `browser-device` for the whole suite) and a chain run wakes focused-device.yml. Without `pr` nothing is posted, as before.
+# A tests run is never cancelled by a newer one: it queues, and every run finishes.
 on:
   workflow_dispatch:
     inputs:
@@ -18,36 +31,113 @@ on:
         type: choice
         options: [both, day, night]
         default: both
+      runners:
+        description: Registered runners from walk/device-runners.json to run after the suite (ids, comma separated; all; or none)
+        required: false
+        default: all
+      suite:
+        description: Run the full BrowserEntry suite first
+        type: boolean
+        default: true
+      journey:
+        description: Instead of the BrowserEntry suite, run a focus journey that has its own Gradle init script
+        type: choice
+        options: [none, siteaccess]
+        default: none
+      shard_offset:
+        description: Regroup the shards (0 to 15; A40w's order-dependence trial uses 0 and 1)
+        required: false
+        default: '0'
+      tests:
+        description: Only these BrowserEntry steps (comma separated, e.g. BrowserStateInstrumentation,BrowserEntryInstrumentation#filtersResolveToTheBrowser); empty runs the whole suite
+        required: false
+        default: ''
+      pr:
+        description: PR number whose head is sha; posts the result as a commit status on sha (set by focused-device.yml)
+        required: false
+        default: ''
+      chain:
+        description: Set by focused-device.yml only. Which of the three focused runs this is (1, 2 or 3, maybe followed by "again")
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: browser-device-${{ inputs.sha }}
-  cancel-in-progress: true
+  # A tests run has its own group, so it never cancels a whole-suite run of the same commit, or the other way round.
+  group: browser-device-${{ inputs.sha }}-${{ inputs.journey }}${{ inputs.tests != '' && '-tests' || '' }}
+  # A whole-suite run of the same commit replaces the older one, as before. A tests run is never cancelled: it waits.
+  cancel-in-progress: ${{ inputs.tests == '' }}
 env:
   SHA: ${{ inputs.sha }}
+  # The commit status this run posts when `pr` is set (see the header).
+  STATUS_CONTEXT: ${{ inputs.tests != '' && (inputs.chain != '' && 'browser-device-focused' || 'browser-device-check') || 'browser-device' }}
+  # A40w: emulator legs per device and mode for the BrowserEntry suite. One setting; a journey always runs one leg.
+  SHARDS: 3
 
 jobs:
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      devices: ${{ steps.plan.outputs.devices }}
+      modes: ${{ steps.plan.outputs.modes }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - name: Check the requested commit
         run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Mark the run as started on the PR's head
+        if: inputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          CHAIN: ${{ inputs.chain }}
+          TESTS: ${{ inputs.tests }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ $PR =~ ^[1-9][0-9]{0,6}$ ]] || { echo "::error::pr must be a PR number"; exit 1; }
+          if [[ -n $CHAIN ]] && [[ ! $CHAIN =~ ^[123]( again)?$ || -z $TESTS ]]; then
+            echo "::error::chain must be 1, 2 or 3 (maybe followed by again), and only with tests"
+            exit 1
+          fi
+          description=running
+          [[ -z $CHAIN ]] || description="run ${CHAIN%% *} of 3 running${CHAIN#[123]}"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="$description" -f target_url="$URL"
       - id: plan
         env:
           DEVICES: ${{ inputs.devices }}
           MODES: ${{ inputs.modes }}
+          JOURNEY: ${{ inputs.journey }}
+          SHARD_OFFSET: ${{ inputs.shard_offset }}
+          SUITE: ${{ inputs.suite }}
+          TESTS: ${{ inputs.tests }}
         run: |
+          [[ $SHARD_OFFSET =~ ^([0-9]|1[0-5])$ ]] || { echo "::error::shard_offset must be 0 to 15"; exit 1; }
+          if [[ -n $TESTS ]]; then
+            [[ $TESTS =~ ^[A-Za-z0-9_.#,]{1,500}$ ]] || { echo "::error::tests may hold only step names, dots, # and commas"; exit 1; }
+            [[ $JOURNEY == none ]] || { echo "::error::tests names BrowserEntry steps; a focus journey has its own runner"; exit 1; }
+            [[ $SUITE == true ]] || { echo "::error::tests needs suite on: the named steps are BrowserEntry suite steps"; exit 1; }
+          fi
+          [[ $SHARDS =~ ^([1-9]|1[0-6])$ ]] || { echo "::error::SHARDS must be 1 to 16"; exit 1; }
           devices='["phone","tablet"]'; modes='["day","night"]'
           [[ $DEVICES == both ]] || devices="[\"$DEVICES\"]"
           [[ $MODES == both ]] || modes="[\"$MODES\"]"
-          echo "matrix={\"device\":$devices,\"mode\":$modes}" >> "$GITHUB_OUTPUT"
+          # A40w: a focus journey swaps in its own instrumentation, which has no shard arguments: one leg.
+          count=$SHARDS
+          [[ $JOURNEY == none ]] || count=1
+          # A tests run is a few steps: one leg per device and mode, with no shard arguments.
+          [[ -z $TESTS ]] || count=1
+          shards=$(seq 0 $((count - 1)) | paste -sd, -)
+          echo "matrix={\"device\":$devices,\"mode\":$modes,\"shard\":[$shards]}" >> "$GITHUB_OUTPUT"
+          { echo "devices=$devices"; echo "modes=$modes"; echo "count=$count"; } >> "$GITHUB_OUTPUT"
 
   device:
     needs: plan
-    name: browser device (${{ matrix.device }}, ${{ matrix.mode }})
+    name: browser device (${{ matrix.device }}, ${{ matrix.mode }}, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 100
     strategy:
@@ -58,6 +148,14 @@ jobs:
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
+      - name: Check that this commit understands tests
+        # A commit from before A40's tests argument would ignore it and run the whole unsharded suite for an hour.
+        if: inputs.tests != ''
+        run: |
+          if ! grep -q 'parseTests' app/browser/src/androidTest/java/io/github/mymayankyadav/lemma/browser/BrowserEntryShards.java; then
+            echo "::error::this commit predates the tests input (A40 tests argument); merge main into the branch first"
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -65,7 +163,33 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+      - name: Restore the Gradle dependency cache
+        # A40w: keyed on the dependency list and the Kit pin; a changed build restores the nearest earlier cache and
+        # fetches only the difference. Build outputs are not cached: the legs build in parallel.
+        # Restore and save are separate steps: actions/cache saves only when the whole job passes, and no leg has passed
+        # yet, so neither cache was ever written and every leg downloaded everything (run 49891176280).
+        id: gradle-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-deps-v1-${{ hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'app/browser/kit.sha') }}
+          restore-keys: gradle-deps-v1-
+      - name: Note the SDK location and the runner image
+        run: |
+          echo "SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "SDK_IMAGE_OS=$ImageOS" >> "$GITHUB_ENV"
+      - name: Restore the emulator and the API 35 system image
+        # A40w: sdkmanager below finds them installed and downloads nothing. A new runner image or a new v<N> marker
+        # starts a fresh cache. Never the AVD or a snapshot: every run boots clean (-no-snapshot).
+        id: sdk-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.SDK_ROOT }}/system-images/android-35/default/x86_64
+            ${{ env.SDK_ROOT }}/emulator
+          key: android-sdk-v1-api35-default-x86_64-${{ runner.os }}-${{ env.SDK_IMAGE_OS }}
       - name: Use Google's Maven Central mirror
         # Maven Central answers runners with HTTP 429 at busy times (Control, 15 Dec 2026). The script is written here, not
         # read from the checkout, so it also applies to older PR heads.
@@ -97,6 +221,17 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools' 'emulator' \
             'system-images;android-35;default;x86_64'
+      - name: Save the emulator and the API 35 system image
+        # Saved as soon as sdkmanager has installed them, whatever the tests do later. Twelve legs race for the same key;
+        # the first save wins and the others only warn. 49891176280 phone/day shard 0 lost its leg to a corrupt download
+        # ("Error reading Zip content from a SeekableByteChannel") because twelve legs each fetched the 1.5 GB image.
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ env.SDK_ROOT }}/system-images/android-35/default/x86_64
+            ${{ env.SDK_ROOT }}/emulator
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
       - name: Start the walk fixture site
         run: |
           mkdir -p build
@@ -137,6 +272,8 @@ jobs:
       - name: Build the web app and the test APKs
         # The same stage as scripts/build-community-android.sh: the locked public web source with this commit's
         # Android files on top, and the pinned Kit with its session patches.
+        env:
+          SUITE: ${{ inputs.suite }}
         run: |
           upstream=$(sed -n 's/^upstream=\([0-9a-f]\{40\}\)$/\1/p' scripts/build-community-android.sh)
           [[ $upstream =~ ^[0-9a-f]{40}$ ]]
@@ -156,11 +293,26 @@ jobs:
           npm ci
           npm run build:android
           cd android
-          GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
+          # One Gradle invocation per run (Control, 15 Dec 2026, QUESTION7742723657): the first build regenerates the kit's
+          # Room schema outputs, and a second invocation then fails prepare-kit's source check. With the suite on, the
+          # connected task below builds the test APK itself; without it, assemble here.
+          if [[ $SUITE != true ]]; then
+            GITHUB_RUN_NUMBER=0 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true :browser-host:assembleCanaryDebugAndroidTest
+          fi
       - name: Run the browser host's device tests
         shell: bash
         env:
           MODE: ${{ matrix.mode }}
+          RUNNERS: ${{ inputs.runners }}
+          SUITE: ${{ inputs.suite }}
+          JOURNEY: ${{ inputs.journey }}
+          TESTS: ${{ inputs.tests }}
+          # A40w: this leg's shard. A journey runs one leg with no shard arguments.
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.plan.outputs.count }}
+          SHARD_OFFSET: ${{ inputs.shard_offset }}
+          # A fixed PIN for the throwaway CI emulator only, used by runners that need a screen lock; not a secret.
+          LEMMA_TEST_PIN: '3591'
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
           deadline=$((SECONDS + 600))
@@ -178,20 +330,400 @@ jobs:
           root=$PWD
           cd "$STAGE/android"
           status=0
-          GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true \
-            :browser-host:connectedCanaryDebugAndroidTest || status=$?
+          suite_status=-
+          sharded=false
+          shard_args=()
+          if [[ -n $TESTS ]]; then
+            # Only the named steps, in one leg; A40's runner checks every name and writes a focus line.
+            shard_args=(-Pandroid.testInstrumentationRunnerArguments.tests="${TESTS// /}")
+          elif [[ $JOURNEY == none ]]; then
+            sharded=true
+            shard_args=(-Pandroid.testInstrumentationRunnerArguments.numShards="$SHARD_COUNT"
+              -Pandroid.testInstrumentationRunnerArguments.shardIndex="$SHARD_INDEX"
+              -Pandroid.testInstrumentationRunnerArguments.shardOffset="$SHARD_OFFSET")
+          fi
+          if [[ $SUITE == true ]]; then
+            # A focus journey (Control, 15 Dec 2026, lemma-control #1433 QUESTION7742860420) swaps the instrumentation
+            # runner and test manifest through its own existing init script; the suite run is otherwise the same.
+            init=()
+            if [[ $JOURNEY == siteaccess ]]; then init=(--init-script "$STAGE/app/browser/siteaccess/test/device-fixture.init.gradle"); fi
+            suite_status=0
+            GITHUB_RUN_NUMBER=0 ANDROID_SERIAL=emulator-5554 ./gradlew --no-daemon -PlemmaCanaryDeviceFixtures=true "${init[@]}" \
+              "${shard_args[@]}" :browser-host:connectedCanaryDebugAndroidTest || suite_status=$?
+            status=$suite_status
+          fi
+          # Registered runners (Control, 15 Dec 2026): a task's own instrumentation entry and its Node verifier.
+          # A runner passes only when `am instrument` ends OK and the verifier exits 0.
+          registry="$root/walk/device-runners.json"
+          if [[ $RUNNERS != none && -f $registry ]]; then
+            test_apk=$(ls "$STAGE"/app/browser/build/outputs/apk/androidTest/canary/debug/*.apk | head -n 1)
+            retry "$adb" -s emulator-5554 install -r -t "$test_apk"
+            node -e '
+              const [file, wanted] = process.argv.slice(1);
+              const all = JSON.parse(require("fs").readFileSync(file, "utf8"));
+              const ids = wanted === "all" ? null : new Set(wanted.split(",").map(s => s.trim()).filter(Boolean));
+              for (const r of all) {
+                if (!/^[a-z0-9-]+$/.test(r.id) || !/^[\w.]+\/[\w.$]+$/.test(r.component) ||
+                    !/^walk\/[\w./-]+\.mjs$/.test(r.verifier)) throw new Error("Invalid runner entry " + JSON.stringify(r));
+                // Optional "needs" (Control, 16 Dec 2026, A38 Part D): "screen-lock" and "fingerprint"; any other value fails closed.
+                // "fingerprint" implies "screen-lock".
+                const needs = r.needs === undefined ? [] : r.needs;
+                if (!Array.isArray(needs) || needs.some(n => n !== "screen-lock" && n !== "fingerprint"))
+                  throw new Error("Unsupported runner needs " + JSON.stringify(r));
+                if (needs.includes("fingerprint") && !needs.includes("screen-lock")) needs.push("screen-lock");
+                if (!ids || ids.has(r.id)) console.log([r.id, r.component, r.verifier, needs.join(",") || "-"].join("\t"));
+              }' "$registry" "$RUNNERS" > "$root/build/runners-all.tsv"
+            # A40w: runner k of the selected list (counting from 0) runs in leg k % SHARD_COUNT, so each runs once.
+            mkdir -p "$root/build/shard"
+            cut -f1 "$root/build/runners-all.tsv" > "$root/build/shard/runners-all.txt"
+            if [[ $sharded == true ]]; then
+              awk -v n="$SHARD_COUNT" -v i="$SHARD_INDEX" '(NR - 1) % n == i' "$root/build/runners-all.tsv" > "$root/build/runners.tsv"
+            else
+              cp "$root/build/runners-all.tsv" "$root/build/runners.tsv"
+            fi
+            mkdir -p "$root/build/runners"
+            : >> "$root/build/runners/summary.txt"
+            # Host side of "needs": ["fingerprint"] (Control, 16 Dec 2026, A38 Part D): each logcat line of tag LemmaFingerTouch
+            # reading "touch <n>" (n = 1 to 10) sends the emulator console command "finger touch <n>".
+            watch_script='
+              adb=$1; out=$2; since=$3
+              echo $$ > "$out/.watcher-group"
+              "$adb" -s emulator-5554 logcat -v brief -T "$since" -s LemmaFingerTouch:I </dev/null | while read -r line; do
+                if [[ $line =~ \):[[:space:]]touch[[:space:]]([0-9]+)[[:space:]]*$ ]] && (( BASH_REMATCH[1] >= 1 && BASH_REMATCH[1] <= 10 )); then
+                  if "$adb" -s emulator-5554 emu finger touch "${BASH_REMATCH[1]}" </dev/null >/dev/null 2>&1; then
+                    echo "touch ${BASH_REMATCH[1]} sent" >> "$out/fingerprint.txt"
+                  else
+                    echo "touch ${BASH_REMATCH[1]} FAILED" >> "$out/fingerprint.txt"
+                  fi
+                fi
+              done'
+            while IFS=$'\t' read -r id component verifier needs; do
+              out="$root/build/runners/$id"
+              mkdir -p "$out"
+              echo "::group::runner $id"
+              runner_status=0
+              # "needs" (Control, 16 Dec 2026, A38 Part D). "screen-lock": set the emulator's test PIN before the runner, check it
+              # took, hand it to the runner as the instrumentation argument lemmaScreenLockPin and to its verifier as
+              # LEMMA_SCREEN_LOCK_PIN, and clear it after the verifier. "fingerprint" also runs the touch watcher above for the
+              # runner and its verifier. If the lock cannot be set the runner fails; it never runs without what it asked for.
+              # adb reads stdin, so every adb call in this loop takes </dev/null and leaves the runner list alone.
+              extra=(); verifier_env=(); watcher=
+              if [[ ,$needs, == *,screen-lock,* ]]; then
+                if "$adb" -s emulator-5554 shell locksettings set-pin "$LEMMA_TEST_PIN" </dev/null &&
+                    "$adb" -s emulator-5554 shell locksettings verify --old "$LEMMA_TEST_PIN" </dev/null | grep -q 'verified successfully'; then
+                  extra=(-e lemmaScreenLockPin "$LEMMA_TEST_PIN"); verifier_env=("LEMMA_SCREEN_LOCK_PIN=$LEMMA_TEST_PIN")
+                  "$adb" -s emulator-5554 shell input keyevent KEYCODE_WAKEUP </dev/null || true
+                else
+                  echo "::error::runner $id needs screen-lock and the emulator lock could not be set"
+                  runner_status=1
+                fi
+              fi
+              if (( runner_status == 0 )) && [[ ,$needs, == *,fingerprint,* ]]; then
+                since=$("$adb" -s emulator-5554 shell date +'%m-%d %H:%M:%S.000' </dev/null | tr -d '\r')
+                # Its own process group (setsid -f), so stopping it also stops its logcat.
+                rm -f "$out/.watcher-group"
+                setsid -f bash -c "$watch_script" _ "$adb" "$out" "$since"
+                for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s $out/.watcher-group ]] && break; sleep 0.5; done
+                watcher=$(cat "$out/.watcher-group" 2>/dev/null || true)
+                if [[ -z $watcher ]]; then echo "::error::runner $id: the fingerprint watcher did not start"; runner_status=1; fi
+              fi
+              if (( runner_status == 0 )); then
+                timeout 1800 "$adb" -s emulator-5554 shell am instrument -w -r "${extra[@]}" "$component" </dev/null > "$out/instrument.txt" 2>&1 ||
+                  runner_status=$?
+                tail -n 40 "$out/instrument.txt"
+              fi
+              if (( runner_status == 0 )) && grep -q 'INSTRUMENTATION_CODE: -1' "$out/instrument.txt" &&
+                  ! grep -q 'INSTRUMENTATION_FAILED\|FAILURES!!!' "$out/instrument.txt"; then
+                (cd "$root" && env "${verifier_env[@]}" ANDROID_SERIAL=emulator-5554 INSTRUMENT_OUTPUT="$out/instrument.txt" \
+                  DEVICE_MODE="$MODE" node "$verifier" "$out" </dev/null) || runner_status=$?
+              else
+                runner_status=1
+              fi
+              if [[ -n $watcher ]]; then kill -TERM -- "-$watcher" 2>/dev/null || true; rm -f "$out/.watcher-group"; fi
+              if (( ${#extra[@]} )); then
+                retry "$adb" -s emulator-5554 shell locksettings clear --old "$LEMMA_TEST_PIN" </dev/null ||
+                  { echo "::error::runner $id: could not clear the test screen lock"; status=1; }
+              fi
+              echo "::endgroup::"
+              if (( runner_status == 0 )); then echo "runner $id passed"; else echo "::error::runner $id failed"; status=1; fi
+              echo "$id $runner_status" >> "$root/build/runners/summary.txt"
+            done < "$root/build/runners.tsv"
+          fi
           tail -n 300 "$root/build/emulator-full.log" > "$root/build/emulator.log" || true
+          # A40w: this leg's evidence for the `browser device` job: its shard, the suite's exit status and the suite's
+          # LemmaShard lines (A40: one plan line, then a pass line per step, or a fail and a why line per failed step;
+          # with keep-going a shard can have several, and a stop line if a failed step left the device unclean).
+          mkdir -p "$root/build/shard"
+          printf 'shard=%s\ncount=%s\noffset=%s\nsharded=%s\nsuite=%s\nsuite_status=%s\nexit=%s\ntests=%s\n' \
+            "$SHARD_INDEX" "$SHARD_COUNT" "$SHARD_OFFSET" "$sharded" "$SUITE" "$suite_status" "$status" "${TESTS// /}" \
+            > "$root/build/shard/leg.txt"
+          grep -a ' LemmaShard: ' "$root/build/logcat.txt" > "$root/build/shard/lines.txt" || true
+          # Every failed step, with its reason, in this leg's own log as well as in the `browser device` job.
+          grep -aE ' LemmaShard: (fail|why|stop) ' "$root/build/shard/lines.txt" |
+            sed -E "s/^.* LemmaShard: /::error::shard $SHARD_INDEX: /" || true
           mkdir -p "$root/build/results"
           cp -r "$STAGE/app/browser/build/outputs/androidTest-results" "$STAGE/app/browser/build/reports" "$root/build/results/" || true
           exit "$status"
+      - name: Save the Gradle dependency cache
+        # After the build, whether or not the tests passed (see the restore step). Only a fresh key is saved.
+        if: ${{ !cancelled() && steps.gradle-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ env.SHA }}
+          name: browser-device-${{ matrix.device }}-${{ matrix.mode }}-${{ inputs.journey }}-${{ env.SHA }}-shard${{ matrix.shard }}
           path: |
             build/results/
+            build/runners/
+            build/shard/
             build/logcat.txt
             build/emulator.log
             build/walk-fixtures.log
           retention-days: 7
           if-no-files-found: warn
+
+  # A40w: one result for the whole run. Passes only when every leg succeeded and, for the BrowserEntry suite, every leg
+  # saw the same suite, the legs together ran every step exactly once, and every step passed; every selected registered
+  # runner ran in exactly one leg and passed. It names the shard, step or runner that is missing, doubled or failing.
+  browser-device:
+    name: browser device
+    needs: [plan, device]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download every leg's evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: browser-device-*-${{ inputs.journey }}-${{ env.SHA }}-shard*
+          path: shards
+      - name: Check that every step and runner ran exactly once and passed
+        env:
+          DEVICES: ${{ needs.plan.outputs.devices }}
+          MODES: ${{ needs.plan.outputs.modes }}
+          COUNT: ${{ needs.plan.outputs.count }}
+          OFFSET: ${{ inputs.shard_offset }}
+          JOURNEY: ${{ inputs.journey }}
+          SUITE: ${{ inputs.suite }}
+          TESTS: ${{ inputs.tests }}
+          LEGS: ${{ needs.device.result }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, sys
+          from pathlib import Path
+
+          root = Path('shards')
+          devices, modes = json.loads(os.environ['DEVICES']), json.loads(os.environ['MODES'])
+          count, offset = int(os.environ['COUNT']), int(os.environ['OFFSET'])
+          journey, sha, suite_on = os.environ['JOURNEY'], os.environ['SHA'], os.environ['SUITE'] == 'true'
+          tests_run = bool(os.environ['TESTS'].strip())
+          sharded = journey == 'none' and not tests_run
+          plan_re = re.compile(r' LemmaShard: plan index=(\d+) of=(\d+) offset=(\d+) selected=(\d+) total=(\d+) '
+                               r'digest=([0-9a-f]{64}) steps=([A-Za-z0-9_,]*) suite=([A-Za-z0-9_,]*)\s*$')
+          pass_re = re.compile(r' LemmaShard: pass index=(\d+) step=([A-Za-z0-9_]+) ms=(\d+)\s*$')
+          fail_re = re.compile(r' LemmaShard: fail index=(\d+) step=([A-Za-z0-9_-]+)\s*$')
+          # Keep-going: the reason after each fail line, and the stop line when cleanup after a failure did not finish.
+          why_re = re.compile(r' LemmaShard: why index=(\d+) step=([A-Za-z0-9_]+) (.+?)\s*$')
+          stop_re = re.compile(r' LemmaShard: stop index=(\d+) after=([A-Za-z0-9_]+) (.+?)\s*$')
+          focus_re = re.compile(r' LemmaShard: focus selected=(\d+) total=(\d+) digest=([0-9a-f]{64}) steps=([A-Za-z0-9_,]*)\s*$')
+          errors, rows = [], []
+
+          def split(text):
+              return [name for name in text.split(',') if name]
+
+          for device in devices:
+              for mode in modes:
+                  group = f'{device}, {mode}'
+                  legs = {}
+                  for index in range(count):
+                      folder = root / f'browser-device-{device}-{mode}-{journey}-{sha}-shard{index}'
+                      leg_file = folder / 'shard' / 'leg.txt'
+                      if not leg_file.is_file():
+                          errors.append(f'{group}: shard {index} left no evidence; it stopped before its tests (see its log)')
+                          continue
+                      leg = dict(line.split('=', 1) for line in leg_file.read_text().splitlines() if '=' in line)
+                      lines_file = folder / 'shard' / 'lines.txt'
+                      leg['lines'] = lines_file.read_text(errors='replace').splitlines() if lines_file.is_file() else []
+                      leg['folder'] = folder
+                      legs[index] = leg
+                      if leg.get('exit') != '0':
+                          errors.append(f'{group}: shard {index} failed (exit {leg.get("exit")})')
+                  if len(legs) != count:
+                      continue
+
+                  # The BrowserEntry suite, split by A40's shard arguments.
+                  if sharded and suite_on:
+                      suites = set()
+                      ran = {}
+                      for index, leg in legs.items():
+                          plans = [m for m in map(plan_re.search, leg['lines']) if m]
+                          if len(plans) != 1:
+                              errors.append(f'{group}: shard {index} wrote {len(plans)} plan lines, not 1 '
+                                            f'(suite exit {leg.get("suite_status")})')
+                              continue
+                          p = plans[0]
+                          got = (int(p[1]), int(p[2]), int(p[3]))
+                          if got != (index, count, offset):
+                              errors.append(f'{group}: shard {index} ran as shard {got[0]} of {got[1]}, offset {got[2]}')
+                              continue
+                          suite, steps = split(p[8]), split(p[7])
+                          if int(p[5]) != len(suite) or hashlib.sha256('\n'.join(suite).encode()).hexdigest() != p[6]:
+                              errors.append(f'{group}: shard {index} reported a suite that does not match its own digest')
+                              continue
+                          if int(p[4]) != len(steps):
+                              errors.append(f'{group}: shard {index} counted {p[4]} steps but listed {len(steps)}')
+                          want = [name for position, name in enumerate(suite) if (position + offset) % count == index]
+                          if steps != want:
+                              errors.append(f'{group}: shard {index} ran {steps}, not its share {want}')
+                          suites.add((p[6], tuple(suite)))
+                          passed = {m[2]: int(m[3]) for m in map(pass_re.search, leg['lines']) if m and int(m[1]) == index}
+                          failed = [m[2] for m in map(fail_re.search, leg['lines']) if m and int(m[1]) == index]
+                          why = {m[2]: m[3] for m in map(why_re.search, leg['lines']) if m and int(m[1]) == index}
+                          stops = [m for m in map(stop_re.search, leg['lines']) if m and int(m[1]) == index]
+                          for name in steps:
+                              ran[name] = ran.get(name, []) + [index]
+                              if name in passed:
+                                  continue
+                              if name in failed:
+                                  reason = f': {why[name]}' if name in why else ''
+                                  errors.append(f'{group}: step {name} failed in shard {index}{reason}')
+                              elif stops:
+                                  errors.append(f'{group}: step {name} did not run in shard {index} (stopped after '
+                                                f'{stops[0][2]}: {stops[0][3]})')
+                              elif failed:
+                                  errors.append(f'{group}: step {name} did not run in shard {index} (after the failure)')
+                              else:
+                                  errors.append(f'{group}: step {name} has no result in shard {index}')
+                          extra = sorted(set(passed) - set(steps))
+                          if extra:
+                              errors.append(f'{group}: shard {index} passed steps outside its share: {extra}')
+                          if not failed and set(steps) <= set(passed) and leg.get('suite_status') != '0':
+                              errors.append(f'{group}: every step of shard {index} passed but the suite exited '
+                                            f'{leg.get("suite_status")}')
+                          slowest = max(passed.items(), key=lambda item: item[1], default=('-', 0))
+                          rows.append(f'| {group} | {index} | {len(steps)} | {len(set(steps) & set(passed))} | '
+                                      f'{slowest[0]} ({slowest[1] // 1000} s) |')
+                      if len(suites) > 1:
+                          errors.append(f'{group}: the shards saw different suites')
+                      elif suites:
+                          (_, suite), = suites
+                          missing = [name for name in suite if name not in ran]
+                          twice = [name for name, where in ran.items() if len(where) > 1]
+                          if missing:
+                              errors.append(f'{group}: steps that ran in no shard: {missing}')
+                          if twice:
+                              errors.append(f'{group}: steps that ran in more than one shard: {twice}')
+
+                  # A tests run: one leg per device and mode, which wrote one focus line, and every step it chose passed.
+                  if tests_run and suite_on:
+                      for index, leg in legs.items():
+                          focuses = [m for m in map(focus_re.search, leg['lines']) if m]
+                          failed = [m[2] for m in map(fail_re.search, leg['lines']) if m and int(m[1]) == 0]
+                          if len(focuses) != 1:
+                              reason = f'; it failed at {failed[0]}' if failed else ''
+                              errors.append(f'{group}: wrote {len(focuses)} focus lines, not 1 '
+                                            f'(suite exit {leg.get("suite_status")}{reason})')
+                              continue
+                          steps = split(focuses[0][4])
+                          if int(focuses[0][1]) != len(steps) or not steps:
+                              errors.append(f'{group}: the focus line counted {focuses[0][1]} steps but listed {len(steps)}')
+                          passed = {m[2]: int(m[3]) for m in map(pass_re.search, leg['lines']) if m and int(m[1]) == 0}
+                          for name in steps:
+                              if name in passed:
+                                  continue
+                              if name in failed:
+                                  errors.append(f'{group}: step {name} failed')
+                              elif failed:
+                                  errors.append(f'{group}: step {name} did not run (after the failure)')
+                              else:
+                                  errors.append(f'{group}: step {name} has no result')
+                          if steps and set(steps) <= set(passed) and leg.get('suite_status') != '0':
+                              errors.append(f'{group}: every named step passed but the suite exited {leg.get("suite_status")}')
+                          rows.append(f'| {group} | tests | {len(steps)} | {len(set(steps) & set(passed))} | '
+                                      f'{max(passed.items(), key=lambda item: item[1], default=("-", 0))[0]} |')
+
+                  # The registered runners, dealt across the same legs.
+                  lists = {index: (leg['folder'] / 'shard' / 'runners-all.txt') for index, leg in legs.items()}
+                  if any(path.is_file() for path in lists.values()):
+                      if not all(path.is_file() for path in lists.values()):
+                          errors.append(f'{group}: some shards have no runner list')
+                          continue
+                      selected = {index: path.read_text().split() for index, path in lists.items()}
+                      first = selected[0]
+                      if any(value != first for value in selected.values()):
+                          errors.append(f'{group}: the shards selected different runners')
+                          continue
+                      results = {}
+                      for index, leg in legs.items():
+                          summary = leg['folder'] / 'runners' / 'summary.txt'
+                          lines = summary.read_text().split('\n') if summary.is_file() else []
+                          for line in filter(None, lines):
+                              runner, status = line.split()
+                              results.setdefault(runner, []).append((index, status))
+                      for position, runner in enumerate(first):
+                          where = results.get(runner, [])
+                          home = position % count if sharded else 0
+                          if [index for index, _ in where] != [home]:
+                              errors.append(f'{group}: runner {runner} ran in shards {[i for i, _ in where]}, not only {home}')
+                          elif where[0][1] != '0':
+                              errors.append(f'{group}: runner {runner} failed in shard {home}')
+                      unknown = sorted(set(results) - set(first))
+                      if unknown:
+                          errors.append(f'{group}: runners that were not selected ran: {unknown}')
+
+          if os.environ['LEGS'] != 'success' and not errors:
+              errors.append(f'the device legs ended {os.environ["LEGS"]}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write(f'### browser device: {count} shard(s) per device and mode, offset {offset}\n\n')
+              if rows:
+                  out.write('| Device | Shard | Steps | Passed | Slowest step |\n| --- | --- | --- | --- | --- |\n')
+                  out.write('\n'.join(rows) + '\n\n')
+              out.write(('Failed:\n' + ''.join(f'- {e}\n' for e in errors)) if errors else 'Every step and runner ran exactly once and passed.\n')
+          for error in errors:
+              print(f'::error::{error}')
+          sys.exit(1 if errors else 0)
+          PY
+
+  report:
+    name: report
+    needs: [plan, device, browser-device]
+    if: ${{ always() && inputs.pr != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      statuses: write
+      actions: write
+    steps:
+      - name: Post the result on the PR's head and, for a chain run, wake focused-device
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          CHAIN: ${{ inputs.chain }}
+          PLAN: ${{ needs.plan.result }}
+          RESULT: ${{ needs.browser-device.result }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && $PR =~ ^[1-9][0-9]{0,6}$ ]]
+          status() { gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$1" -f context="$STATUS_CONTEXT" -f description="${2:0:140}" -f target_url="$URL"; }
+          run=${CHAIN%% *}
+          if [[ -n $CHAIN ]]; then
+            [[ $run =~ ^[123]$ ]] || exit 1
+            if [[ $RESULT == success && $run == 3 ]]; then
+              status success "3 of 3 passed"
+            elif [[ $RESULT == success ]]; then
+              status pending "$run of 3 passed"
+            else
+              status failure "run $run of 3 failed: browser device $RESULT, plan $PLAN"
+            fi
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/focused-device.yml/dispatches" \
+              -f ref="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)" -f "inputs[pr]=$PR"
+          elif [[ $RESULT == success ]]; then
+            status success "every step and runner passed"
+          else
+            status failure "browser device $RESULT, plan $PLAN"
+          fi

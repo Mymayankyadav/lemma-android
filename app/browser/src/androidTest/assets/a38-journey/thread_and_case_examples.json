@@ -1,0 +1,323 @@
+{
+  "provenance": "derived from specs/OS-L64.md; the Revision 7 example was not available",
+  "task": "synthetic-task",
+  "session_ref": "synthetic-session",
+  "participants": [
+    {
+      "ref": "synthetic-main",
+      "name": "Main",
+      "role": "main"
+    },
+    {
+      "ref": "synthetic-worker",
+      "name": "Ari",
+      "role": "worker"
+    }
+  ],
+  "events": [
+    {
+      "kind": "message",
+      "task": "synthetic-task",
+      "sequence": 1,
+      "from": "synthetic-main",
+      "text": "Prepare a fictional PhD application"
+    },
+    {
+      "kind": "question",
+      "task": "synthetic-task",
+      "sequence": 2,
+      "ref": "259aeaf1-a81d-4318-96e1-bf475d013def",
+      "from": "synthetic-worker",
+      "question": "Which photo?",
+      "choices": [
+        "One",
+        "Two"
+      ],
+      "allow_text": true,
+      "ends_at": "2026-12-16T00:00:00Z"
+    },
+    {
+      "kind": "report",
+      "task": "synthetic-task",
+      "sequence": 3,
+      "researcher": "Main",
+      "public_brief": "Public programme details",
+      "reported_pages": 20,
+      "reported_sites": 9,
+      "provider": "Main",
+      "claim": "A PDF transcript is accepted.",
+      "source": "https://example.org/admissions",
+      "observed": "2026-12-15",
+      "trust": "reported_by_chat"
+    },
+    {
+      "kind": "participant",
+      "task": "synthetic-task",
+      "sequence": 4,
+      "invitation": {
+        "role": "photo",
+        "input": "photo",
+        "output": "cropped photo",
+        "access": "No browser control",
+        "prompt": "Synthetic invitation prompt"
+      }
+    },
+    {
+      "kind": "participant",
+      "task": "synthetic-task",
+      "sequence": 5,
+      "join": {
+        "ref": "join-1",
+        "role": "photo",
+        "reports_to": "Main",
+        "can_read": [
+          "photo"
+        ],
+        "can_offer": [
+          "cropped photo"
+        ]
+      }
+    },
+    {
+      "kind": "decision",
+      "task": "synthetic-task",
+      "sequence": 6,
+      "transient": true,
+      "tab_ref": "t1",
+      "profile": "private",
+      "session_ref": "synthetic-session",
+      "request": {
+        "ref": "decision-private",
+        "revision": 1,
+        "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "tier": "screen_lock",
+        "site": "https://example.org",
+        "tab_version": 1,
+        "field": "photo",
+        "file": "photo.png",
+        "file_version": 1,
+        "state": "waiting",
+        "task": "synthetic-task",
+        "effect": "send",
+        "title": "Send a transcript",
+        "consequence": "Send this file to the named site.",
+        "ends_at": "2026-12-16T00:00:00Z",
+        "binding": {
+          "tab_ref": "t1",
+          "tab_version": 1,
+          "profile": "private",
+          "site": "https://example.org",
+          "recipient": "admissions",
+          "frame": "top",
+          "field": "photo",
+          "generation": 1,
+          "file_ref": "photo-123",
+          "file_version": 1
+        }
+      }
+    },
+    {
+      "kind": "decision",
+      "task": "synthetic-task",
+      "sequence": 7,
+      "tab_ref": "t2",
+      "profile": "personal",
+      "request": {
+        "ref": "decision-personal",
+        "revision": 1,
+        "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "tier": "screen_lock",
+        "site": "https://example.org",
+        "tab_version": 1,
+        "field": "transcript",
+        "file": "transcript.pdf",
+        "file_version": 1,
+        "state": "waiting",
+        "task": "synthetic-task",
+        "effect": "send",
+        "title": "Send a transcript",
+        "consequence": "Send this file to the named site.",
+        "ends_at": "2026-12-16T00:00:00Z",
+        "binding": {
+          "tab_ref": "t2",
+          "tab_version": 1,
+          "profile": "personal",
+          "site": "https://example.org",
+          "recipient": "admissions",
+          "frame": "top",
+          "field": "transcript",
+          "generation": 1,
+          "file_ref": "transcript-123",
+          "file_version": 1
+        }
+      }
+    },
+    {
+      "kind": "decision",
+      "task": "synthetic-task",
+      "sequence": 8,
+      "request": {
+        "ref": "decision-replaced",
+        "revision": 1,
+        "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "tier": "screen_lock",
+        "site": "https://example.org",
+        "tab_version": 1,
+        "field": "transcript",
+        "file": "transcript.pdf",
+        "file_version": 1,
+        "state": "replaced",
+        "task": "synthetic-task",
+        "effect": "send",
+        "title": "Send a transcript",
+        "consequence": "Send this file to the named site.",
+        "ends_at": "2026-12-16T00:00:00Z",
+        "binding": {
+          "tab_ref": "t2",
+          "tab_version": 1,
+          "profile": "personal",
+          "site": "https://example.org",
+          "recipient": "admissions",
+          "frame": "top",
+          "field": "transcript",
+          "generation": 1,
+          "file_ref": "transcript-123",
+          "file_version": 1
+        },
+        "replacement_revision": 2
+      },
+      "profile": "personal",
+      "tab_ref": "t2",
+      "transient": false
+    },
+    {
+      "kind": "decision",
+      "task": "synthetic-task",
+      "sequence": 9,
+      "request": {
+        "ref": "decision-cancelled",
+        "revision": 1,
+        "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "tier": "screen_lock",
+        "site": "https://example.org",
+        "tab_version": 1,
+        "field": "transcript",
+        "file": "transcript.pdf",
+        "file_version": 1,
+        "state": "cancelled",
+        "task": "synthetic-task",
+        "effect": "send",
+        "title": "Send a transcript",
+        "consequence": "Send this file to the named site.",
+        "ends_at": "2026-12-16T00:00:00Z",
+        "binding": {
+          "tab_ref": "t2",
+          "tab_version": 1,
+          "profile": "personal",
+          "site": "https://example.org",
+          "recipient": "admissions",
+          "frame": "top",
+          "field": "transcript",
+          "generation": 1,
+          "file_ref": "transcript-123",
+          "file_version": 1
+        }
+      },
+      "profile": "personal",
+      "tab_ref": "t2",
+      "transient": false
+    },
+    {
+      "kind": "receipt",
+      "task": "synthetic-task",
+      "sequence": 10,
+      "ref": "decision-personal",
+      "revision": 1,
+      "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "state": "confirmed",
+      "file": "transcript.pdf",
+      "file_version": 1,
+      "site": "https://example.org",
+      "receipt_ref": "receipt-1"
+    },
+    {
+      "kind": "security_status",
+      "task": "synthetic-task",
+      "sequence": 11,
+      "invitation": {
+        "prompt": "Synthetic Security invitation",
+        "ends_at": "2026-12-16T00:00:00Z"
+      }
+    },
+    {
+      "kind": "security_case",
+      "task": "synthetic-task",
+      "sequence": 12,
+      "goal": "application",
+      "operation": "upload",
+      "observations": [
+        "scope_unclear"
+      ],
+      "destination": "expected_site",
+      "sources": [
+        "task"
+      ],
+      "target_relation": "expected_site",
+      "data_class": "private",
+      "scope_match": "unknown",
+      "unknowns": [
+        "scope"
+      ]
+    },
+    {
+      "kind": "assessment",
+      "task": "synthetic-task",
+      "sequence": 13,
+      "assessment": "no_objection",
+      "verified": true
+    },
+    {
+      "kind": "assessment",
+      "task": "synthetic-task",
+      "sequence": 14,
+      "assessment": "need_fact",
+      "verified": true,
+      "fact": "scope"
+    },
+    {
+      "kind": "assessment",
+      "task": "synthetic-task",
+      "sequence": 15,
+      "assessment": "concern",
+      "verified": true
+    },
+    {
+      "kind": "assessment",
+      "task": "synthetic-task",
+      "sequence": 16,
+      "assessment": "owner_only",
+      "verified": true
+    },
+    {
+      "kind": "handover",
+      "task": "synthetic-task",
+      "sequence": 17,
+      "checklist": [
+        "Photo prepared",
+        "Transcript located"
+      ],
+      "detail": "Draft saved"
+    },
+    {
+      "kind": "answer",
+      "task": "synthetic-task",
+      "sequence": 18,
+      "from": "owner",
+      "to": [
+        "synthetic-worker"
+      ],
+      "answer_to": "259aeaf1-a81d-4318-96e1-bf475d013def",
+      "text": "Two"
+    }
+  ]
+}

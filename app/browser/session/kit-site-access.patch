@@ -1,8 +1,8 @@
 diff --git a/agent/DriveGeckoView.kt b/agent/DriveGeckoView.kt
-index c879598b..09dd17cf 100644
+index dd0ffd41..64fdfabe 100644
 --- a/agent/DriveGeckoView.kt
 +++ b/agent/DriveGeckoView.kt
-@@ -318,6 +318,7 @@ class DriveLifecycle(
+@@ -306,6 +306,7 @@ class DriveLifecycle(
      private val onBrowserAvailable: () -> Unit,
      private val pause: (PauseReason) -> Unit,
  ) : Application.ActivityLifecycleCallbacks, AutoCloseable {
@@ -10,7 +10,7 @@ index c879598b..09dd17cf 100644
      constructor(activity: Activity, view: DriveGeckoView, pause: (PauseReason) -> Unit) :
          this(activity, view, { null }, {}, pause)
  
-@@ -384,9 +385,9 @@ class DriveLifecycle(
+@@ -372,9 +373,9 @@ class DriveLifecycle(
          windowEvents.post { if (isAvailable()) onBrowserAvailable() }
      }
  
@@ -24,7 +24,7 @@ index c879598b..09dd17cf 100644
      private fun lifecycleReason(reason: PauseReason): PauseReason {
          val actual = if (activity.isFinishing || activity.isDestroyed) PauseReason.LEFT else exitReason(reason)
 diff --git a/agent/DriveRulePolicy.kt b/agent/DriveRulePolicy.kt
-index 6e5560cf..3408b3e9 100644
+index f1e926bc..fdc68a84 100644
 --- a/agent/DriveRulePolicy.kt
 +++ b/agent/DriveRulePolicy.kt
 @@ -1,6 +1,7 @@
@@ -35,7 +35,7 @@ index 6e5560cf..3408b3e9 100644
  import org.lemma.browser.agent.approval.ApprovalDetails
  import org.lemma.browser.agent.tabs.DriveTabBinding
  import org.lemma.browser.agent.tabs.PersonalReadGate
-@@ -266,7 +267,8 @@ class DriveRulePolicy private constructor(
+@@ -270,7 +271,8 @@ class DriveRulePolicy private constructor(
  
      private fun evaluateOrigin(origin: Origin, action: ActionClass): StepPermission {
          val rules = rulesFor(origin, action) ?: return StepPermission.Block
@@ -46,10 +46,10 @@ index 6e5560cf..3408b3e9 100644
              Decision.ASK_EVERY_TIME -> StepPermission.Ask()
              Decision.SESSION_ONLY -> if (rules.approvedInSetup) StepPermission.Allow
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index ad67f631..2f55fb45 100644
+index 9d6fcbec..04a11243 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -124,6 +124,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+@@ -113,6 +113,7 @@ class GeckoDriveSeat(
  
      private val scheduler = AndroidDriveScheduler()
      private val gecko = DriveGeckoView(activity)
@@ -57,7 +57,7 @@ index ad67f631..2f55fb45 100644
      private val ownerAutofillImportance = gecko.importantForAutofill
      private var autofillSuppressed = false
  
-@@ -144,7 +145,10 @@ class GeckoDriveSeat @JvmOverloads constructor(
+@@ -133,7 +134,10 @@ class GeckoDriveSeat(
              if (reason in setOf(PauseReason.LEFT, PauseReason.LOCKED, PauseReason.PICTURE_IN_PICTURE)) payment?.revokeTouch()
              if (::runner.isInitialized) runner.pause(reason)
          },
