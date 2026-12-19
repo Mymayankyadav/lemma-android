@@ -850,7 +850,8 @@ class BrowserActivity : Activity() {
             runtime == null || workflow?.let { !it.detached || it.run != run } == true) return null
         val owner = guarded ?: return null
         val task = owner.seat.driveTask ?: return null
-        val companion = driveController?.companion() ?: return null
+        val controller = driveController ?: return null
+        val companion = controller.companion() ?: return null
         val commands = owner.commands
         fun current(): GeckoKitSeat? {
             val active = owner.binding
@@ -871,6 +872,9 @@ class BrowserActivity : Activity() {
             !state.activeDevice || state.selectedCount != 1 || state.binding != target ||
             state.programDigest != program.digest || System.currentTimeMillis() >= target.expiresAt) return null
         workflow = host
+        host.controls = runCatching {
+            current()?.mountWorkflowControls(controller.controls, companion, runtime, host, target)
+        }.getOrNull()
         host.observeSchedule()
         return host.runner
     }

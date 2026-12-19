@@ -63,7 +63,12 @@ public final class CanaryLifeRuntime {
                     return session == null ? null : session.ownerId;
                 }
                 @Override public long version() { return SessionStore.version(); }
-                @Override public PendingIntent open(String route) { return Links.pending(app, route, 40917); }
+                @Override public PendingIntent open(String route) {
+                    if (!io.github.mymayankyadav.lemma.browser.journey.WorkflowRoute.accepted(route)) {
+                        throw new IllegalArgumentException("Unknown workflow destination");
+                    }
+                    return Links.pending(app, route, 40917);
+                }
                 @Override public boolean publicRead(String grant, String recipe) {
                     return LookupService.permitsWorkflowRead(grant, recipe);
                 }

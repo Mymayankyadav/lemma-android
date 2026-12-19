@@ -149,21 +149,27 @@ internal class DriveTaskController private constructor(
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
 
-    fun companion() = if (!enabled()) null else DriveTaskCompanionHost(host, ::snapshot, { task ->
-        if (host.live(task)) {
-            val stopSeat = seat()?.driveTask?.task == task.value
-            host.stop(task)
-            if (stopSeat) pane.stopSession()
-        }
-    }, { done ->
-        activity.pickTaskFile { uri ->
-            if (uri == null || !enabled()) done(null)
-            else worker.execute {
-                val file = runCatching { staging.describe(uri) }.getOrNull()
-                main.execute { done(file?.takeIf { enabled() }) }
+    internal val controls = io.github.mymayankyadav.lemma.browser.journey.InstalledWorkflowKit()
+    fun companion() = if (!enabled()) null else companionBinding
+
+    // Companion, the native thread and the active seat must observe the same link.
+    private val companionBinding by lazy(LazyThreadSafetyMode.NONE) {
+        DriveTaskCompanionHost(host, ::snapshot, { task ->
+            if (host.live(task)) {
+                val stopSeat = seat()?.driveTask?.task == task.value
+                host.stop(task)
+                if (stopSeat) pane.stopSession()
             }
-        }
-    }, ::settings, enabled = true)
+        }, { done ->
+            activity.pickTaskFile { uri ->
+                if (uri == null || !enabled()) done(null)
+                else worker.execute {
+                    val file = runCatching { staging.describe(uri) }.getOrNull()
+                    main.execute { done(file?.takeIf { enabled() }) }
+                }
+            }
+        }, ::settings, enabled = true).also(controls::prepare)
+    }
 
     private fun choice(): BrowserSessionPane.TaskChoice? {
         val current = snapshot()?.takeIf { it.sessionRef == null } ?: return null
@@ -369,6 +375,7 @@ internal class DriveTaskController private constructor(
         closed = true
         pause()
         dismiss()
+        controls.close()
         decisions.close()
         host.close()
         worker.execute { channel.close() }

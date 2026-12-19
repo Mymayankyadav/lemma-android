@@ -58,6 +58,9 @@ object WorkflowAlarms {
     internal fun refresh() { installed?.refresh() }
     internal fun inbox(task: String) = installed?.inbox(task).orEmpty()
     internal fun open(row: WakeView) { installed?.open(row) }
+    internal fun openRun(identity: String, route: String, current: () -> Boolean) {
+        installed?.openRun(identity, route, current)
+    }
 
     internal fun bind(
         host: AndroidWorkflowHost, binding: WorkflowBinding, program: WorkflowProgram,
@@ -187,6 +190,15 @@ private class PhoneAlarms(
 
     fun inbox(task: String): List<WakeView> =
         if (currentOwner()) views.filter { it.task == task } else emptyList()
+
+    fun openRun(identity: String, route: String, current: () -> Boolean) {
+        if (!currentOwner() || identity != owner || !current() ||
+            !io.github.mymayankyadav.lemma.browser.journey.WorkflowRoute.accepted(route)) return
+        runCatching {
+            val intent = phone.open(route)
+            if (currentOwner() && identity == owner && current()) intent.send()
+        }
+    }
 
     fun open(row: WakeView) {
         if (!currentOwner() || row !in views) return
