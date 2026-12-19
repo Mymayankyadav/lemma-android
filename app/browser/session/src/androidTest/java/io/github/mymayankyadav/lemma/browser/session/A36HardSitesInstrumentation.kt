@@ -307,7 +307,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
         act(step("click").put("target_ref", control.getString("target_ref")), v3Wait(), document = document)
     }
 
-    /** Locate the large green control in image pixels, independent of density, bar size or viewport. */
+    /** Locate the control in the same masked JPEG used for the point step. */
     private fun visual(kind: String, position: (JSONObject, Rect) -> JSONObject) {
         val image = execute(Kind.SCREENSHOT, JSONObject().put("marks", false))
         val metadata = image.payload().getJSONObject("screenshot")
@@ -316,10 +316,20 @@ class A36HardSitesInstrumentation : Instrumentation() {
         val box = Rect()
         try {
             check(bitmap.width == metadata.getInt("width") && bitmap.height == metadata.getInt("height"))
-            for (y in 0 until bitmap.height step 2) for (x in 0 until bitmap.width step 2) {
-                val color = bitmap.getPixel(x, y)
-                if (Color.red(color) in 8..48 && Color.green(color) in 70..109 && Color.blue(color) in 53..92) {
-                    box.union(x, y, x + 1, y + 1)
+            // The Kit paints canvases and range inputs solid grey before encoding. Only the
+            // nested scroller stays green. Require wide runs to exclude text and the mask witness.
+            val covered = scene == "canvas" || scene == "slider"
+            for (y in 0 until bitmap.height step 2) {
+                var start = 0
+                for (x in 0 until bitmap.width step 2) {
+                    val color = bitmap.getPixel(x, y)
+                    val matches = if (covered) {
+                        Color.red(color) in 100..116 && Color.green(color) in 100..116 && Color.blue(color) in 100..116
+                    } else {
+                        Color.red(color) in 8..48 && Color.green(color) in 70..109 && Color.blue(color) in 53..92
+                    }
+                    if (!matches) start = x + 2
+                    else if (x + 1 - start > bitmap.width / 3) box.union(start, y, x + 1, y + 1)
                 }
             }
             check(box.width() > bitmap.width / 3 && box.height() > 12) { "Missing visual control for $scene" }
