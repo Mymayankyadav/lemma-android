@@ -34,6 +34,22 @@ public final class LifeDataSessionClientTest {
         return session(claims(owner, authSession), owner, CORE_ORIGIN, NOW + 3_600_000);
     }
 
+    @Test public void scopedDeviceReadsRequireTheExactLiveFirstPartySession() throws Exception {
+        AtomicReference<SessionStore.Session> active = new AtomicReference<>(session(OWNER, "session-one"));
+        LifeDataSessionClient client = new LifeDataSessionClient(active::get, () -> NOW, (uri, key, token, body) -> {
+            throw new AssertionError("A current identity check reached the network");
+        });
+        assertTrue(client.currentIdentity(OWNER, "session-one"));
+        assertFalse(client.currentIdentity(OTHER, "session-one"));
+        active.set(session(OWNER, "session-two"));
+        assertFalse(client.currentIdentity(OWNER, "session-one"));
+        active.set(session(claims(OWNER, "session-one").put("client_id", "delegated"), OWNER,
+            CORE_ORIGIN, NOW + 3_600_000));
+        assertFalse(client.currentIdentity(OWNER, "session-one"));
+        active.set(null);
+        assertFalse(client.currentIdentity(OWNER, "session-one"));
+    }
+
     @Test public void sendsOnlyTheRpcBodyAndUsesTheNativeSessionForAuthentication() throws Exception {
         SessionStore.Session session = session(OWNER, "session-one");
         AtomicInteger calls = new AtomicInteger();
