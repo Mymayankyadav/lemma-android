@@ -83,10 +83,29 @@ test('native workflow Stop retires local measure reads before the asynchronous s
   assert.match(browser, /if \(stop\) active\.stop\(\) else active\.close\(\)/)
   assert.match(kit, /controls\.attach\([\s\S]*?owner::stop\)/)
   assert.match(host, /fun stop\(\) \{\s*closed = true\s*runner\.retire\(\)\s*JourneyAccess\.stopWorkflow\(binding\.owner\)[\s\S]*?CompletableFuture\.runAsync \{\s*runner\.stop\(\)\s*runner\.syncStop\(\)/)
-  assert.equal(host.match(/JourneyAccess\.stopWorkflow\(/g)?.length, 1)
+  assert.equal(host.match(/JourneyAccess\.stopWorkflow\(/g)?.length, 2)
   assert.match(manager, /current = \(\) -> call\.current\(reads\) &&/)
   assert.match(manager, /done = result -> host\.runOnUiThread\(\(\) -> \{\s*if \(!current\.getAsBoolean\(\)\)/)
   assert.match(manager, /siteGrants\.put\(call, scope,[\s\S]*?window, System\.currentTimeMillis\(\), reads\)/)
   assert.ok(manager.includes('MeasureSources.site(reading, reads, done);'))
   assert.ok(manager.includes('sources.put(token, source, reads, host::runOnUiThread);'))
+})
+
+test('terminal detach closes the same measure window without turning suspend into remote Stop', () => {
+  const pkg = 'io/github/mymayankyadav/lemma/browser/'
+  const drive = 'app/browser/session/src/main/kotlin/'+pkg+'drive/'
+  const host = source(drive+'AndroidWorkflowHost.kt')
+  const runtime = source(drive+'NativeWorkflowSession.kt')
+  const panel = source('app/browser/src/canary/java/'+pkg+'features/DriveTaskController.kt')
+  assert.match(runtime, /projection\.state in terminal -> end\([\s\S]*?private fun end\([\s\S]*?finish\(\)/)
+  assert.match(panel, /runtime = NativeWorkflowSession\([\s\S]*?activity\.releaseWorkflow\(device\.run, false\)/)
+  const close = host.slice(host.indexOf('override fun close()'), host.indexOf('fun stop()'))
+  assert.match(close, /runner\.retire\(\)[\s\S]*?JourneyAccess\.stopWorkflow\(binding\.owner\)\s*runtime\?\.cancel\(run\)[\s\S]*?runner\.suspendForOwner\(\)/)
+  assert.doesNotMatch(close, /runner\.(?:stop|syncStop)\(/)
+})
+
+test('workspace Stop authenticates before dispatch and needs no measure source or feature', () => {
+  const manager = source(android+'lifedata/CanaryLocalMeasures.java')
+  assert.match(manager, /Predicate<Identity> authenticated = candidate -> \(stamp & 1L\) == 0 && workspace\.getAsBoolean\(\) &&\s*sessions\.currentIdentity\(candidate\.owner\(\), candidate\.sessionId\(\)\) && stamp == SessionStore\.version\(\);\s*if \(call\.stopping\(\)\) \{\s*send\.accept\(call\.stopWorkflow\(authenticated\)\);\s*return;\s*\}\s*Identity user = call\.identity\(\);/)
+  assert.match(manager, /current = \(\) -> call\.current\(reads\) && authenticated\.test\(user\) &&/)
 })

@@ -18,6 +18,7 @@ import io.github.mymayankyadav.lemma.usage.UsageSettings;
 import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess.WorkflowReads;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -73,10 +74,15 @@ final class CanaryLocalMeasures {
         if (!(activity instanceof ComponentActivity host) || activity.getApplication() != app ||
                 Looper.myLooper() != Looper.getMainLooper()) { send.accept(call.failure(false)); return; }
         long stamp = SessionStore.version(), window = generation;
+        Predicate<Identity> authenticated = candidate -> (stamp & 1L) == 0 && workspace.getAsBoolean() &&
+                sessions.currentIdentity(candidate.owner(), candidate.sessionId()) && stamp == SessionStore.version();
+        if (call.stopping()) {
+            send.accept(call.stopWorkflow(authenticated));
+            return;
+        }
         Identity user = call.identity();
         WorkflowReads reads = call.reads(SystemClock.elapsedRealtime());
-        BooleanSupplier current = () -> call.current(reads) && (stamp & 1L) == 0 && workspace.getAsBoolean() &&
-                sessions.currentIdentity(user.owner(), user.sessionId()) && stamp == SessionStore.version() &&
+        BooleanSupplier current = () -> call.current(reads) && authenticated.test(user) &&
                 ("remove".equals(call.action()) || window == generation && enabled(call));
         if (!current.getAsBoolean()) { send.accept(call.failure(false)); return; }
         final Scope scope;

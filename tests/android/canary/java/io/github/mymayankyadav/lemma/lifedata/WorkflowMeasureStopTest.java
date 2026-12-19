@@ -48,6 +48,63 @@ public final class WorkflowMeasureStopTest {
         return request;
     }
 
+    private JSONObject stopRequest() throws Exception {
+        return new JSONObject().put("protocol_version", 1).put("owner", OWNER).put("sessionId", SESSION)
+            .put("action", "stop_workflow");
+    }
+
+    @Test public void workspaceStopAcceptsOnlyTheExactAuthenticatedProtocolOneCommand() throws Exception {
+        var command = LocalMeasureRequest.parse(stopRequest(), NOW);
+        assertNotNull(command);
+        assertTrue(command.stopping());
+        assertNull(command.scope());
+        assertNull(command.grant());
+        assertNull(LocalMeasureRequest.parse(stopRequest().put("scope", new JSONObject()), NOW));
+        assertNull(LocalMeasureRequest.parse(stopRequest().put("grant", "unused"), NOW));
+        assertNull(LocalMeasureRequest.parse(stopRequest().put("protocol_version", 2), NOW));
+        assertNull(LocalMeasureRequest.parse(stopRequest().put("sessionId", "invalid"), NOW));
+        try (var owner = JourneyAccess.bind(nativeHost, OWNER, SESSION)) {
+            var reads = JourneyAccess.workflowReads(OWNER, SESSION, 100);
+            assertNotNull(reads);
+            var denied = command.stopWorkflow(identity -> false);
+            assertFalse(denied.getBoolean("ok"));
+            assertFalse(denied.has("stopped"));
+            assertTrue(reads.current());
+            assertFalse(call("read", APP, "workflow").stopWorkflow(identity -> true).getBoolean("ok"));
+            assertTrue(reads.current());
+        }
+    }
+
+    @Test public void workspaceStopCompletesBeforeAcknowledgementEvenAfterFeatureRollback() throws Exception {
+        try (var owner = JourneyAccess.bind(nativeHost, OWNER, SESSION)) {
+            var read = call("read", LocalMeasureRequest.VISITS, "workflow");
+            var consent = call("approve", LocalMeasureRequest.VISITS, "workflow");
+            var range = Scope.parse(read.scope());
+            var reads = read.reads(100);
+            var links = new SiteGrantBindings();
+            assertTrue(links.put(consent, range, "site_1", read.grant(), 1, NOW, reads));
+            var pending = new CompletableFuture<JSONObject>();
+            var replies = new ArrayList<Object>();
+            MeasureSources.site(pending, reads, replies::add);
+            workflows = false;
+            var command = LocalMeasureRequest.parse(stopRequest(), NOW);
+            var reply = command.stopWorkflow(user -> nativeHost.current(user.owner(), user.sessionId()));
+            assertEquals(java.util.Set.of("protocol_version", "owner", "sessionId", "ok", "stopped"), reply.keySet());
+            assertEquals(1, reply.get("protocol_version"));
+            assertEquals(OWNER, reply.get("owner"));
+            assertEquals(SESSION, reply.get("sessionId"));
+            assertEquals(Boolean.TRUE, reply.get("ok"));
+            assertEquals(Boolean.TRUE, reply.get("stopped"));
+            assertTrue(pending.isCancelled());
+            assertEquals(1, replies.size());
+            assertNull(replies.get(0));
+            assertFalse(pending.complete(new JSONObject().put("value", 5)));
+            workflows = true;
+            assertFalse(read.current(reads));
+            assertNull(links.resolve(read, range, 1, NOW));
+        }
+    }
+
     @Test public void stopCancelsPendingSiteReadAndFencesStoredGrantAndLateConsent() throws Exception {
         try (var owner = JourneyAccess.bind(nativeHost, OWNER, SESSION)) {
             var links = new SiteGrantBindings();

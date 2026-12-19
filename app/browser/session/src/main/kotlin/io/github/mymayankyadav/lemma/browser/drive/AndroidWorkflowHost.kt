@@ -165,6 +165,8 @@ internal class AndroidWorkflowHost(
         if (closed) return
         closed = true
         runner.retire()
+        // A terminal or detached seat cannot keep a workflow measurement alive.
+        JourneyAccess.stopWorkflow(binding.owner)
         runtime?.cancel(run)
         releaseControls()
         WorkflowAlarms.release(this)

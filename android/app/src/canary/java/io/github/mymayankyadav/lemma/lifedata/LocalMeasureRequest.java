@@ -4,6 +4,7 @@ import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
+import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -12,6 +13,7 @@ import org.json.JSONObject;
 record LocalMeasureRequest(DeviceMeasures.Identity identity, String action, JSONObject scope,
         String id, String grant, long expiresAt, boolean erase) {
     static final String VISITS = "site.visits", ACTIVE = "site.active_seconds";
+    private static final String STOP = "stop_workflow";
     private static final long MAX_DURATION = 31L * 86_400_000;
 
     @Override public String toString() { return "Local measure request"; }
@@ -21,7 +23,7 @@ record LocalMeasureRequest(DeviceMeasures.Identity identity, String action, JSON
             if (input == null || integral(input.opt("protocol_version")) != 1) return null;
             var user = new DeviceMeasures.Identity(uuid(input.opt("owner")), uuid(input.opt("sessionId")));
             String action = (String) input.opt("action");
-            if ("availability".equals(action)) {
+            if ("availability".equals(action) || STOP.equals(action)) {
                 return input.length() == 4 ? new LocalMeasureRequest(user, action, null, "", null, 0, false) : null;
             }
             if (input.length() != ("remove".equals(action) ? 7 : 6)) return null;
@@ -84,6 +86,17 @@ record LocalMeasureRequest(DeviceMeasures.Identity identity, String action, JSON
     }
 
     boolean site() { return VISITS.equals(id) || ACTIVE.equals(id); }
+
+    boolean stopping() { return STOP.equals(action); }
+
+    /** Acknowledge only the local read fence. The run cancellation RPC has a separate receipt. */
+    JSONObject stopWorkflow(Predicate<DeviceMeasures.Identity> authenticated) {
+        if (!stopping() || !authenticated.test(identity)) return failure(false);
+        JourneyAccess.stopWorkflow(identity.owner());
+        if (!authenticated.test(identity)) return failure(false);
+        try { return envelope(true).put("stopped", true); }
+        catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+    }
 
     boolean workflow() { return scope != null && "workflow".equals(scope.opt("purpose")); }
 
