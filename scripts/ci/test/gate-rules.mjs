@@ -1,6 +1,7 @@
 // Run: node --test scripts/ci/test/gate-rules.mjs scripts/ci/test/merge-rules.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 import { evaluateGate, integrationGate, isIntegrationPR } from '../gate.mjs';
 import { launch, selection } from '../parallel-focused.mjs';
 import { stackSelection } from '../stack-count.mjs';
@@ -20,6 +21,19 @@ const f = (filename, status = 'added', patch = '@@\n+x') => ({ filename, status,
 const ctx = (over = {}) => ({ number: 20, title: 'T1 Engine', body: 'Task: T1 · Agent: chat-2#k7q3\n\nbody', author: 'crew-bot', board: BOARD,
   files: [f('engine/a.kt'), f('tests/a.kt')], openPrs: [], ...over });
 const rules = (c) => evaluateGate(c).failures.map((x) => x.rule);
+
+test('the hosted PR gate discovers every CI test module, including the observer, health and planner tests', () => {
+  const workflow = readFileSync(new URL('../../../.github/workflows/pr-gate.yml', import.meta.url), 'utf8');
+  const job = workflow.split(/^  ci-scripts:\s*$/m)[1]?.split(/^  \S/m)[0];
+  assert.ok(job, 'missing ci-scripts job');
+  assert.match(job, /^        run: node --test scripts\/ci\/test\/\*\.mjs$/m);
+  const modules = readdirSync(new URL('./', import.meta.url), { withFileTypes: true })
+    .filter(file => file.isFile() && file.name.endsWith('.mjs')).map(file => file.name);
+  for (const name of ['a37-draw.mjs', 'browser-device-health.mjs', 'stack-planning.mjs',
+    'a37-experiments.mjs', 'parallel-focused.mjs']) {
+    assert.ok(modules.includes(name), `missing CI regression suite ${name}`);
+  }
+});
 
 test('a task PR inside its Scope passes; docs/current/<ID>.md and NEXT.md are always allowed', () => {
   assert.deepEqual(rules(ctx({ files: [f('engine/a.kt'), f('docs/current/T1.md'), f('NEXT.md', 'modified')] })), []);

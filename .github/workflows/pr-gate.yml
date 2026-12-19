@@ -131,7 +131,7 @@ jobs:
         with:
           node-version: 22
       - name: Gate and merge bot tests
-        run: node --test scripts/ci/test/gate-rules.mjs scripts/ci/test/merge-rules.mjs scripts/ci/test/focused-rules.mjs scripts/ci/test/parallel-focused.mjs scripts/ci/test/integration-repairs.mjs scripts/ci/test/stack-count.mjs scripts/ci/test/a37-experiments.mjs
+        run: node --test scripts/ci/test/*.mjs
 
   pr-gate:
     name: pr-gate

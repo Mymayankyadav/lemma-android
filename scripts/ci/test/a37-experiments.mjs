@@ -253,7 +253,7 @@ test('actual receipt scripts preserve experiment identity, shape and failure wit
   assert.match(text,/fail-fast: false/);
   assert.match(yaml('gate'),/startsWith\(github.event.pull_request.head.ref, 'exp\/'\) && github.event.repository.default_branch/);
   for(const name of ['ready-label','e2e-check-label'])assert.ok(yaml(name).includes("!startsWith(github.event.pull_request.head.ref, 'exp/')"));
-  assert.ok(yaml('pr-gate').includes('scripts/ci/test/a37-experiments.mjs'));
+  assert.match(yaml('pr-gate'), /^        run: node --test scripts\/ci\/test\/\*\.mjs$/m);
 });
 
 test('addition, deletion, rename and dependency rows reflect every actual changed blob',async()=>{
