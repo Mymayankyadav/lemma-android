@@ -199,7 +199,7 @@ export async function handle(number) {
   const ctx = {
     pr: { number, body: pr.body || '', draft: pr.draft, state: pr.state, baseRef: pr.base.ref, headSha: sha, headRef: pr.head.ref, headRepo: pr.head.repo?.full_name, labels: pr.labels.map((l) => l.name) },
     defaultBranch, repo: REPO, checks: await checkStates(sha),
-    focused: statuses.find((s) => s.context === FOCUSED) || null, e2e: statuses.find((s) => s.context === E2E) || null,
+    focused: statuses.find((s) => s.context === FOCUSED && s.creator?.login === 'github-actions[bot]') || null, e2e: statuses.find((s) => s.context === E2E) || null,
     now: Date.now(),
   };
   if (isStackedBase(pr.base.ref)) {

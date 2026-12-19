@@ -34,15 +34,18 @@ function rig() {
     assert.ok(path.endsWith('/actions/workflows/browser-device.yml/dispatches'));
     launches.push(body.inputs);
   };
-  function finish(n, success = true, id = n + 800) {
-    const context = `${FOCUSED}/82/400/${n}`;
-    const base = { context, target_url: url(id), description: hash(tests) };
+  function finish(n, success = true, id = n + 800, gen = 400, names = tests) {
+    const context = `${FOCUSED}/82/${gen}/${n}`;
+    const base = { context, target_url: url(id), description: hash(names) };
     runs.set(String(id), { id, actor: creator, path: '.github/workflows/browser-device.yml', workflow_id: 455331072,
       event: 'workflow_dispatch', head_branch: 'main', status: 'completed', conclusion: success ? 'success' : 'failure',
-      repository: { full_name: REPO }, display_title: `focus-82-${sha}-p${n}.400`, run_attempt: 1 });
+      repository: { full_name: REPO }, display_title: `focus-82-${sha}-p${n}.${gen}`, run_attempt: 1 });
     put({ ...base, state: 'pending' });
     return put({ ...base, state: success ? 'success' : 'failure' });
   }
+  runs.set('55', { id: 55, actor: creator, path: '.github/workflows/browser-device.yml', workflow_id: 455331072,
+    event: 'workflow_dispatch', head_branch: 'main', status: 'completed', conclusion: 'success',
+    repository: { full_name: REPO }, display_title: 'browser-device', run_attempt: 1 });
   const read = async (m, p) => runs.get(p.split('/').at(-1));
   const evidence = () => inspect(reservation(rows, selected), rows, read);
   const start = (id = 400, request = post) => launch(selected, [...rows], 'main', id, request);
@@ -321,4 +324,56 @@ test('real coordinator handles edited line, late serial green, coalesced complet
   await handle(82);
   assert.equal(r.launches.length, 4);
   assert.deepEqual(r.launches.at(-1), { sha, pr: '82' });
+});
+
+test('green replacement list cannot erase an earlier owned red, even when it reports late', async () => {
+  const changed = { ...pr, body: 'Focused tests: Other' }, next = select(changed);
+  for (const when of ['early', 'late', 'unavailable', 'prior success']) {
+    const r = rig();
+    await r.start(); r.finish(1); r.finish(3);
+    if (when === 'early') r.finish(2, false);
+    await launch(next, [...r.rows], 'main', 401, r.post);
+    const b = reservation(r.rows, next);
+    for (const i of [1, 2, 3]) r.finish(i, true, 900 + i, 401, 'Other');
+    if (when !== 'early') {
+      assert.equal((await inspect(b, r.rows, r.read)).state, 'pending');
+      r.finish(2, when !== 'late');
+    }
+    const ok = { state: 'success', context: FOCUSED, description: '3 of 3 passed', target_url: url(903) };
+    r.put(ok);
+    if (when === 'unavailable') {
+      const read = (m, path) => path.endsWith('/802') ? Promise.reject(Error('offline')) : r.read(m, path);
+      await assert.rejects(confirmed(changed, 'Other', r.rows, read), /offline/);
+    } else if (when === 'prior success') {
+      assert.equal((await confirmed(changed, 'Other', r.rows, r.read)).state, 'success');
+    } else {
+      const result = await inspect(b, r.rows, r.read);
+      assert.equal(result.state, 'failure');
+      assert.equal(result.target_url, url(802));
+      assert.equal(await confirmed(changed, 'Other', r.rows, r.read), null);
+      assert.equal(evaluateFocused(ctx(result)).action, 'none');
+    }
+  }
+});
+
+test('live pre-migration serial work must finish, legitimate failure survives, foreign status is ignored', async () => {
+  const r = rig();
+  r.put({ context: FOCUSED, state: 'pending', description: 'run 1 of 3 queued' });
+  r.put({ context: FOCUSED, state: 'pending', description: 'run 1 of 3 running', target_url: url(55) });
+  r.put({ context: 'focused-line-changed/82', state: 'success', description: 'edited' });
+  await r.start(); r.finish(1); r.finish(2); r.finish(3);
+  assert.equal((await r.evidence()).state, 'pending');
+  const failed = { context: FOCUSED, state: 'failure', description: 'run 1 of 3 failed: browser device failure', target_url: url(55) };
+  r.runs.get('55').conclusion = 'failure';
+  r.put(failed);
+  assert.deepEqual(await r.evidence(), failed);
+  r.put({ state: 'success', context: FOCUSED, description: '3 of 3 passed', target_url: url(803) });
+  assert.equal(await confirmed(pr, tests, r.rows, r.read), null);
+  const safe = rig(); await safe.start(); safe.finish(1); safe.finish(2); safe.finish(3);
+  safe.put({ ...failed, creator: { login: 'elsewhere' } });
+  safe.put({ ...failed, context: FOCUSED + '/82/400/3', creator: { login: 'elsewhere' } });
+  assert.equal((await safe.evidence()).state, 'success');
+  safe.runs.get('55').repository = { full_name: 'someone/fork' };
+  safe.put(failed);
+  assert.equal((await safe.evidence()).state, 'success');
 });

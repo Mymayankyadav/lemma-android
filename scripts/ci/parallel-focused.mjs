@@ -13,6 +13,7 @@ const hash = text => createHash('sha256').update(text).digest('hex');
 const source = id => `https://github.com/${REPO}/actions/runs/${id}`;
 const context = (b, n) => `${FOCUSED}/${b.pr}/${b.id}/${n}`;
 const chain = (b, n) => `p${n}.${b.id}`;
+const requestLine = b => 'requested ' + (b.testDigest || hash(b.tests));
 const marker = b => `parallel ${b.pr} ${b.id} ${b.key}`;
 const validId = id => /^[1-9]\d{0,16}$/.test(String(id)) && Number.isSafeInteger(Number(id));
 const current = (s, aggregate) => s?.state === aggregate.state && s.description === aggregate.description &&
@@ -41,6 +42,7 @@ export async function history(sha, read = api) {
 }
 
 export function reservation(rows, selected) {
+  rows = rows.filter(s => s.creator?.login === BOT);
   const reservations = rows.filter(s => s.context === FOCUSED && s.description?.startsWith('parallel '));
   const newest = reservations.find(s => s.description.startsWith(`parallel ${selected?.pr} `));
   if (!newest) {
@@ -75,12 +77,12 @@ export async function launch(selected, rows, ref, id, request = api) {
   }
   const attempts = await Promise.allSettled(SLOTS.map(async n => {
     const slot = context(b, n);
-    const prior = rows.filter(s => s.context === slot);
+    const prior = rows.filter(s => s.context === slot && s.creator?.login === BOT);
     if (prior.length && !(prior.length === 2 && prior[0].description === 'dispatch refused' &&
-        prior[0].state === 'error' && prior[1].description === 'requested' && prior[1].state === 'pending' &&
+        prior[0].state === 'error' && prior[1].description === requestLine(b) && prior[1].state === 'pending' &&
         prior.every(s => s.creator?.login === BOT && s.target_url === source(b.id)))) return;
     const record = (state, description) => post({ context: slot, state, description, target_url: source(b.id) });
-    await record('pending', 'requested');
+    await record('pending', requestLine(b));
     try {
       await request('POST', repoPath('/actions/workflows/browser-device.yml/dispatches'), {
         ref, inputs: { sha: b.sha, pr: String(b.pr), tests: b.tests, chain: chain(b, n), runners: 'none',
@@ -94,7 +96,7 @@ export async function launch(selected, rows, ref, id, request = api) {
   if (attempts.some(a => a.status === 'rejected')) throw Error('incomplete parallel dispatch; check the reserved slots');
 }
 
-export async function inspect(b, rows, read = api, pause = null) {
+async function assess(b, rows, read, pause) {
   const pending = reason => ({ state: 'pending', reason });
   if (!b || b.blocked || b.changed) return pending('no matching generation');
   const checked = await Promise.allSettled(SLOTS.map(async n => {
@@ -103,7 +105,7 @@ export async function inspect(b, rows, read = api, pause = null) {
     if (records.some(s => s.creator?.login !== BOT || s.id <= b.start)) return {};
     const claims = records.filter(s => s.target_url === source(b.id)).reverse();
     const events = records.filter(s => s.target_url !== source(b.id)).reverse();
-    const requested = s => s?.state === 'pending' && s.description === 'requested';
+    const requested = s => s?.state === 'pending' && s.description === requestLine(b);
     const refused = s => s?.state === 'error' && s.description === 'dispatch refused';
     if (!requested(claims[0])) return {};
     if (claims.length === 2 && refused(claims[1]) && !events.length) return { missing: true };
@@ -117,7 +119,7 @@ export async function inspect(b, rows, read = api, pause = null) {
     // The report wakes us just before the child completes. Completion order is arbitrary.
     // Re-read the run before granting credit, including when earlier wakes were coalesced.
     if (!childOK(run, b, n, url) || events[0].id <= claims.at(-1).id ||
-        events.some(s => s.target_url !== url || s.description !== hash(b.tests))) return {};
+        events.some(s => s.target_url !== url || s.description !== (b.testDigest || hash(b.tests)))) return {};
     const terminal = events.at(-1).state;
     if (terminal === 'pending') return {};
     for (let i = 0; pause && run.status !== 'completed' && i < 12; i++) {
@@ -145,10 +147,76 @@ export async function inspect(b, rows, read = api, pause = null) {
   return { context: FOCUSED, state: 'success', description: '3 of 3 passed', target_url: receipts[2].url };
 }
 
+// Serial status writes predate reservations. A queued/running slot must finish, but a later
+// selector edit must not start the next serial slot. Parallel aggregate URLs are child URLs,
+// so exclude those from the set of actual old serial executions.
+async function serialEvidence(rows, read, pause) {
+  const childUrls = new Set(rows.filter(s => s.context.startsWith(FOCUSED + '/')).map(s => s.target_url));
+  const old = rows.filter(s => s.context === FOCUSED && !childUrls.has(s.target_url) &&
+    /^(?:run [1-3] of 3 (?:queued|running|retrying|failed:)|[1-3] of 3 passed)/.test(s.description));
+  const pending = { state: 'pending', reason: 'waiting for previous serial results' };
+  const queued = old.filter(s => s.state === 'pending' && /^run [1-3] of 3 (queued|retrying)/.test(s.description));
+  const seen = new Set();
+  let unresolved = false;
+  for (const row of old) {
+    const url = row.target_url, id = url?.split('/').at(-1);
+    if (!validId(id) || url !== source(id) || seen.has(url)) continue;
+    const load = () => read('GET', repoPath('/actions/runs/' + id));
+    let run = await load();
+    if (!run) { unresolved = true; continue; }
+    if (run.path !== '.github/workflows/browser-device.yml' || run?.workflow_id !== WORKFLOW_ID ||
+        run.repository?.full_name !== REPO || run.event !== 'workflow_dispatch' || run.head_branch !== 'main' ||
+        run.actor?.login !== BOT || String(run.id) !== id || run.display_title !== 'browser-device') continue;
+    seen.add(url);
+    const byRun = old.filter(s => s.target_url === url);
+    const failure = byRun.find(s => s.state === 'failure' && /^run [1-3] of 3 failed:/.test(s.description));
+    const pass = byRun.find(s => /^(?:[12] of 3 passed|3 of 3 passed)/.test(s.description) &&
+      s.state === (s.description.startsWith('3') ? 'success' : 'pending'));
+    for (let i = 0; pause && (pass || failure) && run.status !== 'completed' && i < 12; i++) {
+      await pause(5000);
+      run = await load();
+    }
+    if (run.status !== 'completed' || run.run_attempt !== 1 || String(run.id) !== id) unresolved = true;
+    else if (failure && ['failure', 'timed_out'].includes(run.conclusion)) {
+      return { state: 'failure', context: FOCUSED, description: failure.description, target_url: url };
+    } else if (!pass || failure || run.conclusion !== 'success') unresolved = true;
+  }
+  if (queued.some(q => !old.some(s => s.id > q.id && seen.has(s.target_url) &&
+      s.description.match(/^(?:run )?([123]) of 3 /)?.[1] === q.description[4]))) unresolved = true;
+  return unresolved ? pending : { state: 'success' };
+}
+
+// A line edit creates new runs. It cannot delete evidence belonging to this same PR and SHA.
+// Each earlier cohort must have three completed first attempts. A valid red always wins, even
+// when its final callback arrived after the replacement line had already earned three passes.
+export async function inspect(b, rows, read = api, pause = null) {
+  if (!b || b.blocked || b.changed) return { state: 'pending', reason: 'no matching generation' };
+  rows = rows.filter(s => s.creator?.login === BOT);
+  const previous = rows.flatMap(row => {
+    const m = MARK.exec(row.description);
+    if (row.id >= b.start || row.context !== FOCUSED || row.state !== 'pending' || !m ||
+        Number(m[1]) !== b.pr || row.target_url !== source(m[2]) || !validId(m[2])) return [];
+    const old = { pr: b.pr, sha: b.sha, id: m[2], start: row.id };
+    const claim = rows.find(s => SLOTS.some(n => s.context === context(old, n)) && s.target_url === row.target_url &&
+      s.state === 'pending' && /^requested [0-9a-f]{64}$/.test(s.description));
+    if (!claim) return [Promise.resolve({ state: 'pending' })];
+    return [assess({ ...old, testDigest: claim.description.slice(10) }, rows, read, pause)];
+  });
+  const proofs = await Promise.allSettled([assess(b, rows, read, pause), ...previous, serialEvidence(rows, read, pause)]);
+  const failed = proofs.find(p => p.status === 'fulfilled' && p.value.state === 'failure');
+  if (failed) return failed.value;
+  const unavailable = proofs.find(p => p.status === 'rejected');
+  if (unavailable) throw unavailable.reason;
+  if (proofs[0].value.state === 'success' && proofs.some(p => p.value.state !== 'success')) {
+    return { state: 'pending', reason: 'waiting for earlier focused evidence on this head' };
+  }
+  return proofs[0].value;
+}
+
 // Keep existing serial runs readable. Once a parallel reservation exists, an old aggregate alone
 // cannot grant a merge or start a full run, even on the same commit after a body edit.
 export async function confirmed(pr, tests, rows, read = api) {
-  const f = rows.find(s => s.context === FOCUSED);
+  const f = rows.find(s => s.context === FOCUSED && s.creator?.login === BOT);
   const b = reservation(rows, selection(pr, tests));
   if (!b) return f;
   if (!f || b.changed || b.blocked || f.state !== 'success' || f.id <= b.start) return null;
