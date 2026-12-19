@@ -85,7 +85,7 @@ export function stackFor(self, open, repo) {
   }
   if (!tests.length) return { problem: 'no level of the stack has a "Focused tests:" line' };
   const joined = tests.join(',');
-  if (joined.length > UNION_MAX) return { problem: `the stack's tests together exceed ${UNION_MAX} characters` };
+  // A preview-size limit must never suppress this task's own three focused slots.
   return { levels: below.reverse().map((p) => p.number), tests: joined, count: tests.length };
 }
 
@@ -93,7 +93,7 @@ export function stackFor(self, open, repo) {
  * Pure. The stacked-PR half of evaluateFocused. ctx adds stack (stackFor's result), protectedHit (protected paths this PR
  * changes, from main's ci/gate.json) and preview ({state, description, updated_at} of browser-device-check) | null.
  */
-export function evaluatePreview(ctx) {
+function stackGuard(ctx) {
   const none = (...reasons) => ({ action: 'none', run: 0, again: false, tests: '', reasons });
   const s = ctx.stack;
   if (!s) return none('the stack below this PR could not be read');
@@ -101,6 +101,14 @@ export function evaluatePreview(ctx) {
   if ((ctx.protectedHit || []).length) return none(`no stacked preview: this PR changes protected path(s) ${ctx.protectedHit.join(', ')}`);
   if (ctx.checks?.gate !== 'success') return none(`gate is ${ctx.checks?.gate ?? 'missing'} on this head: the stacked preview starts once it is green`);
   if (ctx.checks?.['pr-gate'] === 'failure') return none('pr-gate failed on this head: push a fix');
+  return null;
+}
+export function evaluatePreview(ctx) {
+  const blocked = stackGuard(ctx);
+  if (blocked) return blocked;
+  const s = ctx.stack;
+  const none = (...reasons) => ({ action: 'none', run: 0, again: false, tests: '', reasons });
+  if (s.tests.length > UNION_MAX) return none(`no stacked preview: tests together exceed ${UNION_MAX} characters`);
   if (ctx.preview) return none(`a stacked preview is already ${ctx.preview.state} on this head: a new head (a fix or a carry) starts the next`);
   return { action: 'preview', run: 0, again: false, tests: s.tests, levels: s.levels,
     reasons: [`stacked on ${s.levels.map((n) => '#' + n).join(' <- ')}: one preview run of ${s.count} test(s), lowest level first`] };
@@ -133,8 +141,8 @@ export function evaluateFocused(ctx) {
   const stacked = isStackedBase(pr.baseRef);
   if (stacked) {
     if ((pr.labels || []).includes('hold')) return none('the hold label is on');
-    const guard = evaluatePreview({ ...ctx, preview:null });
-    if (guard.action !== 'preview') return guard;
+    const guard = stackGuard(ctx);
+    if (guard) return guard;
   }
   const integration = stacked || isIntegrationBase(pr.baseRef);
   if (pr.baseRef !== ctx.defaultBranch && !integration) return none(`the base branch is ${pr.baseRef}, not ${ctx.defaultBranch}`);

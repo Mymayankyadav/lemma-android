@@ -2,6 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluateGate, integrationGate, isIntegrationPR } from '../gate.mjs';
+import { launch, selection } from '../parallel-focused.mjs';
+import { stackSelection } from '../stack-count.mjs';
 import { CONFIG, repoPath, matches, parseLine1, validAgentName, boardTaskFor, scopeFindings, dependencyChanges, loadBoard, BOARD_URL } from '../lib.mjs';
 
 const R = CONFIG.repo;
@@ -227,7 +229,7 @@ function androidDelivery({ number = 900001, a38 = 900002 } = {}) {
     const key = path.slice(repoPath('').length)
       .replace(/\/status\?per_page=100$/, '/status');
     requests.push(key);
-    if (/^\/commits\/[0-9a-f]{40}\/statuses\?per_page=100&page=1$/.test(key)) return []; // Ordinary historical PR without stack receipts.
+    if (!responses.has(key) && /^\/commits\/[0-9a-f]{40}\/statuses\?per_page=100&page=1$/.test(key)) return []; // Ordinary historical PR without stack receipts.
     assert.ok(responses.has(key), 'Unexpected read ' + key);
     return responses.get(key);
   };
@@ -620,4 +622,67 @@ test('rename sources remain subject to dependencies as well as Scope and protect
   x.file.previous_filename = 'A42/build.gradle';
   x.entries(x.previous).push({ ...x.actual[0], path: x.file.previous_filename });
   assert.ok((await x.run()).failures.some(f => f.rule === 'DEPENDENCIES'));
+});
+
+// A stack whose task was tested on the lower source, then landed unchanged by
+// squash. GitHub's three-dot file list also contains the lower task's source.
+async function retargeted(index, repair=false) {
+  const x=androidDelivery({a38:108});
+  const {oid,records,files,commits,closed,responses}=x;
+  const task=records[index], lower=records[index-1];
+  const fork=commits[index-2], before=commits[index-1], after=commits[index];
+  if (!repair) {
+    commits.splice(index+1);
+    x.pr.commits=commits.length;
+    x.pr.head.sha=after.sha;
+    x.open[0]=structuredClone(x.pr);
+  }
+  task.body=closed[index].body+='\nFocused tests: Upper';
+  const source={...task,base:lower.head,state:'open',merged:false};
+  const selected=stackSelection(source,selection(source,'Upper'),{...lower,state:'open'});
+  const statuses=[];
+  await launch(selected,[], 'main',200,async (_,path,body)=>{
+    if (path.includes('/statuses/')) statuses.unshift({...body,target_url:'https://github.com/'+x.repo.full_name+'/actions/runs/200',id:statuses.length+1,creator:{login:'github-actions[bot]'}});
+  });
+  responses.set('/commits/'+task.head.sha+'/statuses?per_page=100&page=1',statuses);
+  const raw=[{...files[lower.number][0],sha:oid(620)},{...files[task.number][0],sha:oid(621)}];
+  files[task.number]=raw;
+  task.changed_files=raw.length;
+  function detail(sha,tree,parents) {
+    responses.set('/git/commits/'+sha,{sha,tree,parents});
+  }
+  detail(lower.head.sha,before.commit.tree,fork.parents);
+  detail(task.head.sha,after.commit.tree,[{sha:lower.head.sha}]);
+  for (const c of [fork,before,after]) detail(c.sha,c.commit.tree,c.parents);
+  for (const [i,c] of [fork,before,after].entries()) x.tree(c.commit.tree.sha,
+    raw.slice(0,i).map(f=>({type:'blob',mode:'100644',path:f.filename,sha:f.sha})));
+  function compare(sha,base,extra={}) {
+    responses.set('/compare/'+sha+'...'+task.head.sha+'?per_page=1',
+      {base_commit:{sha},merge_base_commit:{sha:base},...extra});
+  }
+  compare(before.sha,fork.sha);
+  compare(lower.head.sha,lower.head.sha,{status:'ahead',ahead_by:1,behind_by:0,files:[{...raw[1]}]});
+  return {...x,task,lower,raw,statuses};
+}
+test('authenticate the A36, A41 and A38 squash even in task-only draft prefixes', async () => {
+  for (const index of [2,3,4]) {
+    const x=await retargeted(index);
+    assert.deepEqual((await x.run()).failures,[]);
+    for (const t of [x.lower,x.task]) assert.ok(x.requests.includes('/pulls/'+t.number));
+    for (const mutate of [
+      y=>y.task.changed_files++, y=>y.task.merged=false, y=>y.task.head.sha=y.oid(95),
+      y=>y.task.title+=' other', y=>y.lower.body+=' different', y=>y.statuses.splice(0),
+      y=>y.raw[0].filename='ci/gate.json',
+    ]) {
+      const y=await retargeted(index);
+      mutate(y);
+      assert.ok((await y.run()).failures.length,String(mutate));
+    }
+  }
+});
+test('authenticate a stacked fixed component again in a full repair sequence',async()=>{
+  const x=await retargeted(2,true);
+  assert.deepEqual((await x.run()).failures,[]);
+  x.statuses.length=0;
+  assert.ok((await x.run()).failures.some(f=>f.rule==='TASK-SCOPE'));
 });

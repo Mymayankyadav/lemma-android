@@ -902,3 +902,21 @@ test('PRs into main or integration keep the focused chain unchanged', () => {
   assert.equal(evaluateFocused(ctx({ pr: { ...ctx().pr, baseRef: 'integration/lemma-android' } })).action, 'focused');
   assert.equal(evaluateFocused(ctx({ pr: { ...ctx().pr, baseRef: 'rules/x' } })).action, 'none');
 });
+
+test('oversized preview union does not block the current task’s own three slots', () => {
+  const parents = Array.from({length: 5}, (_,n) => ({
+    number: n+1, headRef: 'task/'+n, headRepo: R,
+    baseRef: n ? 'task/'+(n-1) : 'integration/lemma-android',
+    body: body('Test'+n+'x'.repeat(410)),
+  }));
+  const pr = {...sctx().pr, baseRef:'task/4', number:99};
+  const stack = stackFor(pr,parents,R);
+  assert.deepEqual(stack.levels, [1,2,3,4,5]);
+  assert.ok(stack.tests.length > UNION_MAX);
+  const ctx = sctx({pr,stack});
+  assert.equal(evaluatePreview(ctx).action,'none');
+  const own = evaluateFocused(ctx);
+  assert.equal(own.action,'focused');
+  assert.equal(own.tests,'A38Tasks');
+  assert.deepEqual(own.slots,[1,2,3]);
+});

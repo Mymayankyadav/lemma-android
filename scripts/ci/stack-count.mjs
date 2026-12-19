@@ -84,7 +84,7 @@ async function promotion(pr, rows, selected, read) {
   const comparison = await read('GET',repoPath('/compare/' + original.sha + '...' + head.sha + '?per_page=1'));
   if (!same(comparison?.base_commit?.sha,original.sha) || !same(comparison.merge_base_commit?.sha,original.sha) ||
       comparison.status !== 'ahead' || comparison.behind_by !== 0 || !(comparison.ahead_by > 0)) return null;
-  return { src, comparison, before, head };
+  return { src, comparison, before, head, lower };
 }
 
 export async function landingSelection(pr, selected, rows, read = api) {
@@ -125,13 +125,16 @@ function complete(files, from, to) {
 
 // Never bypass the raw protected/dependency rules. Original Scope is evaluated
 // separately by the caller. A missing receipt leaves ordinary Scope unchanged.
-export async function effectiveFiles(pr, raw, rows, read = api) {
+export async function effectiveFiles(pr, raw, rows, read = api, previous = null) {
   if (pr.base?.ref !== integration || !Array.isArray(raw) || raw.length !== pr.changed_files ||
       raw.some(f => f.previous_filename || matchesAny(f.filename,CONFIG.protected)) ||
       dependencyChanges(raw,CONFIG).length) return null;
   const proof = await promotion(pr,rows,null,read);
   if (!proof) return null;
-  const {before,head,comparison} = proof;
+  const {before,head,comparison,lower} = proof;
+  if (previous && (previous.number !== lower.number || !same(previous.head?.sha,lower.head.sha) ||
+      previous.head.ref !== lower.head.ref || !same(previous.merge_commit_sha,before.sha) ||
+      previous.merged_at !== lower.merged_at || previous.title !== lower.title || previous.body !== lower.body)) return null;
   const landing = await read('GET',repoPath('/compare/' + before.sha + '...' + head.sha + '?per_page=1'));
   check(same(landing?.base_commit?.sha,before.sha) && sha(landing.merge_base_commit?.sha),'missing fork point');
   const fork = await commit(landing.merge_base_commit.sha,read);

@@ -236,14 +236,32 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
         [{ filename: f.previous_filename, status: 'removed' }, { filename: f.filename, status: 'added' }] : [f]) : files;
       // Only an authenticated, already landed stack may have duplicate inherited
       // paths on GitHub's three-dot diff. Keep raw path and dependency checks.
-      const needReplay = prefix && later;
-      const effective = needReplay ? await effectiveFiles(p,files,await history(p.head.sha,read),read) : null;
+      // Short, task-only drafts have no repairPrefix. Before narrowing any of
+      // their raw paths, authenticate the full merged PR against the fixed list.
+      const allowed = board[task.id].scope;
+      const needReplay = index > 0 && androidRepo(pr.base.repo) && (prefix ||
+        files.some(f => !matchesAny(f.filename, Array.isArray(allowed) ? allowed : [])));
+      let effective = null;
+      if (needReplay) {
+        const rows = await history(p.head.sha,read);
+        if (rows.some(s => s.context?.startsWith('stacked-focused/' + p.number + '/'))) {
+          const detail = prefix ? p : await read('GET',repoPath('/pulls/' + p.number));
+          const previous = (prefix?.components ?? merged).get(commits[index-1].sha);
+          if (!prefix && (!componentPR(detail, ctx.board, COMPONENTS[index], sha) ||
+              detail.merged !== true || detail.number !== p.number || detail.head.sha !== p.head.sha ||
+              detail.merged_at !== p.merged_at || detail.title !== p.title || detail.body !== p.body)) {
+            failures.push(fail('INTEGRATION-PR', `#${p.number} no longer matches its merged record.`,
+              'verify the original merged task identity and head.'));
+          } else if (previous) {
+            effective = await effectiveFiles(detail,files,rows,read,previous);
+          }
+        }
+      }
       const result = evaluateGate({ ...ctx, board, number: p.number, title: p.title,
         body: p.body, author: p.user?.login, files: checked, effective });
       // A repair or sync also needs explicit proof for every original path.
       // A41's scope_open flag cannot turn its eight listed paths into a wildcard.
-      if (prefix) {
-        const allowed = board[task.id].scope;
+      if (prefix || effective) {
         const paths = (effective ?? files).flatMap(f => f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]);
         if (!files.length || ((later || p.changed_files != null) && files.length !== p.changed_files) ||
             new Set(files.map(f => f.filename)).size !== files.length ||
