@@ -141,6 +141,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             List<BrowserEntryShards.Failure> failures = new ArrayList<>();
             for (Step step : steps) {
                 if (!selected.contains(step.name())) continue;
+                // After a failure, record what Gecko state the next step inherits (classes and counts only).
+                if (!failures.isEmpty()) BrowserIdle.census("before " + step.name());
                 long started = SystemClock.uptimeMillis();
                 try {
                     step.body().run();
@@ -154,7 +156,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                         Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + step.name());
                         Log.e(BrowserEntryShards.TAG, BrowserEntryShards.reasonLine(logIndex(), step.name(), failure));
                     }
-                    String leftOpen = closeLeftoverActivities();
+                    String leftOpen = closeLeftoverActivities(step.name());
+                    BrowserIdle.census("after failed " + step.name());
                     if (leftOpen != null) {
                         // The device is in an unknown state: running more steps would only report this step again.
                         failures.add(new BrowserEntryShards.Failure("cleanup-after-" + step.name(), leftOpen));
@@ -237,14 +240,19 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
      * After a failed step: finish every activity it left open and wait until Android has destroyed them, within the
      * same 20 seconds that the suite's UI waits use. Returns null when nothing is left, or what is still open.
      */
-    private String closeLeftoverActivities() {
+    private String closeLeftoverActivities(String failedStep) {
         List<Activity> open;
         synchronized (liveActivities) { open = new ArrayList<>(liveActivities); }
         if (open.isEmpty()) return null;
         runOnMainSync(() -> { for (Activity activity : open) if (!activity.isFinishing()) activity.finish(); });
         long deadline = SystemClock.uptimeMillis() + 20_000;
+        boolean busy = false;
         while (SystemClock.uptimeMillis() < deadline) {
-            waitForIdleSync();
+            // Bounded: a main thread that never goes idle must not hold the suite until the job limit.
+            // Once it has missed the deadline (and been reported), keep checking without waiting for idle.
+            if (!busy) {
+                busy = !BrowserIdle.tryAwait(this, "cleanup after " + failedStep, deadline - SystemClock.uptimeMillis());
+            }
             synchronized (liveActivities) { if (liveActivities.isEmpty()) return null; }
             SystemClock.sleep(100);
         }
