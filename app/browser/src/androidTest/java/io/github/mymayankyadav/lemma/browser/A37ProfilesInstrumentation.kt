@@ -102,14 +102,22 @@ object A37ProfilesInstrumentation {
                 val screen = Screen(test, opened)
                 screen.visible("A37 signed out")
                 check(!PersonalHandoffReceiver.enabled(opened))
-                prefs.privateByDefault = true
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    prefs.privateByDefault = true
                     check(!PersonalHandoffReceiver.enabled(opened))
                     test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?seed") == true) }
                     screen.visible("A37 signed in")
                 } else {
-                    check(PersonalHandoffReceiver.enabled(opened))
-                    screen.profiles(url, view)
+                    // The shell registers link routes when constructed. A live preference change
+                    // updates the toolbar but leaves the original Personal menu in legacy mode.
+                    val disabledTab = screen.finishDisabledHost(url + "?read")
+                    prefs.privateByDefault = true
+                    val launcher = Intent(context, BrowserActivity::class.java).setAction(Intent.ACTION_MAIN)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val enabled = test.startActivitySync(launcher) as BrowserActivity
+                    activity = enabled
+                    check(enabled !== opened && PersonalHandoffReceiver.enabled(enabled))
+                    Screen(test, enabled).profiles(url, view, disabledTab)
                 }
             } finally {
                 test.runOnMainSync {
@@ -129,13 +137,15 @@ object A37ProfilesInstrumentation {
     }
 
     private class Screen(val test: Instrumentation, val activity: BrowserActivity) {
-        private fun <T> await(label: String, read: () -> T?): T {
+        private fun <T> await(label: String, read: () -> T?): T = await(label, { "" }, read)
+
+        private fun <T> await(label: String, details: () -> String, read: () -> T?): T {
             val deadline = SystemClock.elapsedRealtime() + 20_000
             do {
                 read()?.let { return it }
                 SystemClock.sleep(75)
             } while (SystemClock.elapsedRealtime() < deadline)
-            error("A37 did not reach $label")
+            error("A37 did not reach $label${details()}")
         }
 
         private fun find(label: String, matches: (AccessibilityNodeInfo) -> Boolean) = await(label) { lookup(matches) }
@@ -158,8 +168,63 @@ object A37ProfilesInstrumentation {
                 .firstNotNullOfOrNull(::search)
         }
 
-        fun visible(label: String) = find(label) {
-            it.text?.toString() == label || it.contentDescription?.toString() == label
+        fun visible(label: String) = when (label) {
+            PERSONAL, PRIVATE -> toolbarControl(KitR.id.b49_profile_switch, label, label)
+            else -> find(label) { it.text?.toString() == label || it.contentDescription?.toString() == label }
+        }
+
+        // The shell replaces the profile button when the selected tab changes. Ask Android for
+        // the native ID directly, without enumerating a changing Gecko subtree to reach the row.
+        private fun toolbarControl(id: Int, label: String, mode: String? = null): AccessibilityNodeInfo {
+            val name = activity.resources.getResourceName(id)
+            val started = SystemClock.elapsedRealtime()
+            var polls = 0
+            var roots = 0
+            var found = 0
+            var visible = 0
+            fun details(): String {
+                val elapsed = SystemClock.elapsedRealtime() - started
+                var personal = "missing"
+                test.runOnMainSync {
+                    activity.findViewById<View>(id)?.let { view ->
+                        val bounds = Rect()
+                        val shown = view.getGlobalVisibleRect(bounds)
+                        personal = "focus=${activity.hasWindowFocus()} attached=${view.isAttachedToWindow} " +
+                            "shown=${view.isShown} enabled=${view.isEnabled} visible=$shown bounds=$bounds " +
+                            "modeMatches=${mode == null || view.contentDescription?.toString() == mode}"
+                    }
+                }
+                return " after ${elapsed}ms polls=$polls lastRoots=$roots idMatches=$found " +
+                    "visibleNodes=$visible PersonalView=[$personal]"
+            }
+            return await(label, ::details) {
+                polls++
+                roots = 0
+                found = 0
+                visible = 0
+                val automation = test.uiAutomation
+                if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
+                val active = automation.rootInActiveWindow?.takeIf {
+                    it.window?.type == AccessibilityWindowInfo.TYPE_APPLICATION
+                }
+                // The keyboard can own the active window during a Private edit.
+                val applications = automation.windows.asSequence()
+                    .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    .sortedByDescending { it.layer }.mapNotNull { it.root }
+                (sequenceOf(active).filterNotNull() + applications)
+                    .filter { it.packageName?.toString() == activity.packageName }
+                    .distinctBy { it.windowId }
+                    .firstNotNullOfOrNull { root ->
+                        roots++
+                        root.findAccessibilityNodeInfosByViewId(name).firstOrNull { node ->
+                            if (node.viewIdResourceName != name) return@firstOrNull false
+                            found++
+                            if (!node.isVisibleToUser) return@firstOrNull false
+                            visible++
+                            mode == null || node.contentDescription?.toString() == mode
+                        }
+                    }
+            }
         }
 
         private fun press(label: String, long: Boolean = false) {
@@ -206,9 +271,10 @@ object A37ProfilesInstrumentation {
 
         private fun besideStar(profile: String) {
             visible(profile)
-            val mode = byId(KitR.id.b49_profile_switch, "profile switch")
-            val star = byId(KitR.id.browser_ask, "star")
+            val mode = toolbarControl(KitR.id.b49_profile_switch, "profile switch", profile)
+            val star = toolbarControl(KitR.id.browser_ask, "star")
             check(mode.contentDescription?.toString() == profile)
+            check(mode.windowId == star.windowId) { "A37 profile switch and star are in different windows" }
             val modeBounds = Rect().also(mode::getBoundsInScreen)
             val starBounds = Rect().also(star::getBoundsInScreen)
             val minimum = (48f * activity.resources.displayMetrics.density).toInt()
@@ -251,6 +317,17 @@ object A37ProfilesInstrumentation {
                 if (activity.hasWindowFocus() && selected?.address == address) id = selected.id
             }
             id
+        }
+
+        fun finishDisabledHost(address: String): String {
+            val id = selectedPersonalId(address)
+            test.runOnMainSync { activity.finish() }
+            await("disabled Personal browser to close") {
+                var closed = false
+                test.runOnMainSync { closed = activity.isDestroyed && BrowserActivity.personalShell() == null }
+                true.takeIf { closed }
+            }
+            return id
         }
 
         private fun blankPersonalId(label: String): String {
@@ -303,13 +380,25 @@ object A37ProfilesInstrumentation {
         }
 
         @android.annotation.TargetApi(29)
-        fun profiles(url: String, outside: Intent) {
+        fun profiles(url: String, outside: Intent, disabledTab: String) {
+            // An enabled external VIEW belongs to Private. Keep that intent for the later
+            // isolation check and seed the two Personal witnesses through the native shell.
+            await("enabled Personal browser") {
+                var ready = false
+                test.runOnMainSync {
+                    ready = activity.hasWindowFocus() && BrowserActivity.personalShell()?.isAttachedToWindow == true
+                }
+                true.takeIf { ready }
+            }
+            test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?read") == true) }
             val initial = selectedPersonalId(url + "?read")
+            check(initial != disabledTab)
+            visible("A37 signed out")
             test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?seed") == true) }
             visible(PERSONAL)
             visible("A37 signed in")
             val seeded = selectedPersonalId(url + "?seed")
-            check(seeded != initial)
+            check(seeded != initial && seeded != disabledTab)
             besideStar(PERSONAL)
             picture("a37-switch-personal")
             press("Open field map")
@@ -340,12 +429,15 @@ object A37ProfilesInstrumentation {
             // The seed already says signed in with no referrer. Returning to it, or
             // reusing the first read tab, must not count as a successful transfer.
             val transferred = selectedPersonalId(url + "?read")
-            check(transferred != seeded && transferred != initial) { "The hand-off reused a Personal tab" }
+            check(transferred != seeded && transferred != initial && transferred != disabledTab) {
+                "The hand-off reused a Personal tab"
+            }
             visible("A37 signed in")
             visible("A37 no referrer")
             done("transfer")
             // Retain the original isolated writer regression in addition to the real Private network journey below.
             writerRegression()
+            check(selectedPersonalId(url + "?read") == transferred)
             press("Read my notebook", long = true)
             visible("Open in new tab, Personal")
             visible("Open in new tab in group, Personal")
@@ -366,7 +458,7 @@ object A37ProfilesInstrumentation {
             press(PRIVATE)
             press("Switch to Personal")
             val replacement = blankPersonalId("blank Personal replacement")
-            check(replacement !in setOf(initial, seeded, transferred))
+            check(replacement !in setOf(disabledTab, initial, seeded, transferred))
 
             test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?read") == true) }
             visible("A37 signed in")
@@ -383,7 +475,7 @@ object A37ProfilesInstrumentation {
             }
             press(PRIVATE)
             val fresh = blankPersonalId("fresh Personal after replacement")
-            check(fresh !in setOf(initial, seeded, transferred, replacement))
+            check(fresh !in setOf(disabledTab, initial, seeded, transferred, replacement))
             done("switch")
             savePrivateImage(url)
         }
