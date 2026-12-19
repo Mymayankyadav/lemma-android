@@ -342,7 +342,7 @@ internal object MiniWatchCompanionInstrumentation {
     private fun openWatchOnlyPanel(instrumentation: Instrumentation, activity: MiniBrowserHostInstrumentation.FixtureActivity,
                                    adapter: MiniBrowserKit, controller: Any, tab: String, slot: String, failure: String): WatchPanel {
         val kit = adapter.view()
-        val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit) }
+        val card = ui(instrumentation) { MiniKitInstrumentation.CardReadiness(activity, kit, watchAsk = true) }
         var state = ""
         // The title can change while the dock is still resizing.
         // Use the existing paint/visibility wait for the real Ask button on this same tab.
@@ -387,12 +387,13 @@ internal object MiniWatchCompanionInstrumentation {
         } finally {
             if (observer != null) ui(instrumentation) { detach() }
         }
-        check(SystemClock.elapsedRealtime() < deadline && card.tapFresh()) {
-            "$failure before DOWN ($state ${card.history()})"
-        }
         // Observe the actual effect of this one physical tap without waiting for unrelated
         // Gecko and WebView work to drain. Do not reopen a dismissed Companion.
-        tap(instrumentation, target.hit, waitForIdle = false)
+        tap(instrumentation, target.hit, waitForIdle = false) {
+            check(SystemClock.elapsedRealtime() < deadline && card.tapFresh()) {
+                "$failure before DOWN ($state ${card.history()})"
+            }
+        }
         var sawPanel = false
         return awaitValue(instrumentation, "The Watch strip did not mount in $slot", { state }) {
             val panel = field(kit, "companionView") as? View
@@ -998,8 +999,9 @@ internal object MiniWatchCompanionInstrumentation {
 
     // Observe the first real Options interaction. No extra tap, listener replacement or
     // workspace check. The existing gate retains its last deadline even after cancellation.
-    private class OptionsTrace(activity: MiniBrowserHostInstrumentation.FixtureActivity, private val gateway: FixtureGateway) :
-        ViewTreeObserver.OnWindowFocusChangeListener {
+    private class OptionsTrace(private val activity: MiniBrowserHostInstrumentation.FixtureActivity,
+                               private val gateway: FixtureGateway) :
+        ViewTreeObserver.OnWindowFocusChangeListener, ViewTreeObserver.OnPreDrawListener {
         private val safety = field(activity.layer, "safety") as WorkspaceBrowserSafety
         private val observer = activity.window.decorView.viewTreeObserver
         private val gate = checkNotNull(field(activity.layer, "ownerAction"))
@@ -1015,9 +1017,59 @@ internal object MiniWatchCompanionInstrumentation {
         private var originalAtLoss = false
         private var originalAtReturn = false
 
-        init { observer.addOnWindowFocusChangeListener(this) }
+        private var accepted = 0L
+        private var acceptedReply = 0L
+        private var lastSample = 0L
+        private var maxGap = 0L
+        private var originalPopup: PopupMenu? = null
+        private var sawClose = false
+        private var lastEpoch = document
+        private var lastObscured = false
+        private val events = mutableListOf<String>()
+
+        init {
+            observer.addOnWindowFocusChangeListener(this)
+            observer.addOnPreDrawListener(this)
+        }
+
+        fun accepted() {
+            accepted = SystemClock.elapsedRealtime()
+            acceptedReply = field(safety, "lastReply") as Long
+            sample("accepted")
+        }
+
+        // Observe only existing traversals, focus changes and test polls. Keep first
+        // transitions even if the document recovers before the next instrumentation poll.
+        fun sample(where: String) {
+            if (accepted == 0L || rowDown != 0L) return
+            val now = SystemClock.elapsedRealtime()
+            val gap = if (lastSample == 0L) 0L else now - lastSample
+            maxGap = maxOf(maxGap, gap)
+            lastSample = now
+            val popup = field(activity.layer, "options") as? PopupMenu
+            val opened = originalPopup == null && popup != null
+            if (opened) originalPopup = popup
+            val closed = originalPopup != null && popup !== originalPopup && !sawClose
+            if (closed) sawClose = true
+            val epoch = safety.documentEpoch()
+            val obscured = (field(safety, "status") as WorkspaceBrowserSafety.Status).obscured()
+            if (events.size < 10 && (where == "accepted" || where == "returned" || opened || closed ||
+                    lastEpoch != epoch || lastObscured != obscured)) {
+                val age = now - (field(safety, "lastReply") as Long)
+                events += "$where+${now - start}/gap=$gap/replyAge=$age/popup=${popup != null}" +
+                    "/closed=$closed/epochDelta=${epoch - document}/obscured=$obscured"
+            }
+            lastEpoch = epoch
+            lastObscured = obscured
+        }
+
+        override fun onPreDraw(): Boolean {
+            sample("draw")
+            return true
+        }
 
         override fun onWindowFocusChanged(hasFocus: Boolean) {
+            sample("focus")
             if (!hasFocus && lost == 0L) {
                 lost = SystemClock.elapsedRealtime()
                 originalAtLoss = safety.documentEpoch() == document
@@ -1028,9 +1080,14 @@ internal object MiniWatchCompanionInstrumentation {
         }
 
         fun close() {
-            if (observer.isAlive) observer.removeOnWindowFocusChangeListener(this)
+            val tree = if (observer.isAlive) observer else activity.window.decorView.viewTreeObserver
+            tree.removeOnPreDrawListener(this)
+            tree.removeOnWindowFocusChangeListener(this)
             fun offset(time: Long) = if (time >= start) (time - start).toString() else "absent"
             val deadline = (field(gate, "deadline") as Long).takeIf { it != previousDeadline } ?: 0L
+            val age = if (accepted != 0L && anchorDown != 0L) (anchorDown - acceptedReply).toString() else "absent"
+            Log.w(BrowserIdle.TAG, "Options observations accepted=${offset(accepted)} downReplyAgeMs=$age " +
+                "maxGapMs=$maxGap observedPopup=${originalPopup != null} observedClose=$sawClose events=$events")
             Log.w(BrowserIdle.TAG, "Options Resume offsetsMs anchor=${offset(anchorDown)}/${offset(anchorReturned)} " +
                 "lost=${offset(lost)} row=${offset(rowDown)}/${offset(rowReturned)} restored=${offset(restored)} " +
                 "deadline=${offset(deadline)} resume=${offset(gateway.lastResume)} connect=${offset(gateway.lastConnect)} " +
@@ -1090,16 +1147,18 @@ internal object MiniWatchCompanionInstrumentation {
                 val settled = reply.observed(current)
                 state = "eligible=$eligible currentCapture=${currentCapture(activity)} drawn=${current != null} " +
                     "bounds=${screenBounds(anchor)} settled=$settled ${history.sample("options")}"
-                current?.hit?.takeIf { settled }
+                current?.hit?.takeIf { settled }?.also { trace?.accepted() }
             }.also {
-                trace?.anchorDown = SystemClock.elapsedRealtime()
-                tap(instrumentation, it, waitForIdle = false)
+                tap(instrumentation, it, waitForIdle = false) {
+                    trace?.anchorDown = SystemClock.elapsedRealtime()
+                }
                 trace?.anchorReturned = SystemClock.elapsedRealtime()
             }
         } finally {
             ui(instrumentation) {
                 workspace.removeCallbacks(arm)
                 workspace.viewTreeObserver.removeOnDrawListener(draw)
+                trace?.sample("returned")
             }
         }
         var firstPopup: PopupMenu? = null
@@ -1108,6 +1167,7 @@ internal object MiniWatchCompanionInstrumentation {
         awaitValue(instrumentation, "The Options popup did not withdraw B39 page visibility", { state }) {
             val popup = field(activity.layer, "options") as? PopupMenu
             if (firstPopup == null) firstPopup = popup
+            trace?.sample("popup")
             val focused = activity.hasWindowFocus()
             val page = B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible")
             sawFocusLoss = sawFocusLoss || !focused
@@ -1139,6 +1199,7 @@ internal object MiniWatchCompanionInstrumentation {
                     B39.call(checkNotNull(B39.call(controller, "getSnapshot")), "getPageVisible") == false) {
                     "The original Options popup lost its document or focus before the owner action ($state)"
                 }
+                trace?.sample("row")
                 val enabled = firstPopup?.menu?.findItem(label)?.isEnabled == true
                 val ready = rowReply.observed(row?.takeIf { enabled })
                 state = "row=$row enabled=$enabled settled=$ready ${history.sample("row")}"
@@ -1180,12 +1241,16 @@ internal object MiniWatchCompanionInstrumentation {
         return Rect(position[0], position[1], position[0] + view.width, position[1] + view.height)
     }
 
-    private fun tap(instrumentation: Instrumentation, rect: Rect, waitForIdle: Boolean = true) {
+    private fun tap(instrumentation: Instrumentation, rect: Rect, waitForIdle: Boolean = true,
+                    beforeDown: (() -> Unit)? = null) {
         val started = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(started, SystemClock.uptimeMillis(), action, rect.exactCenterX(), rect.exactCenterY(), 0)
             event.source = InputDevice.SOURCE_TOUCHSCREEN
-            try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+            try {
+                if (action == MotionEvent.ACTION_DOWN) beforeDown?.invoke()
+                instrumentation.sendPointerSync(event)
+            } finally { event.recycle() }
         }
         if (waitForIdle) BrowserIdle.await(instrumentation, "MiniKit after the Watch gesture")
     }
