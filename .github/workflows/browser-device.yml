@@ -1,4 +1,5 @@
 name: browser-device
+run-name: ${{ startsWith(inputs.chain, 'p') && format('focus-{0}-{1}-{2}', inputs.pr, inputs.sha, inputs.chain) || 'browser-device' }}
 # Control, 15 Dec 2026: runs the browser host's own device tests (BrowserEntryInstrumentation, which calls the task
 # fixtures such as A32, A35 and A37) on an emulator, by day and by night, on the phone and on the tablet. No other
 # workflow runs :browser-host:connectedCanaryDebugAndroidTest. Started by hand with the commit to test; it never blocks.
@@ -11,10 +12,9 @@ name: browser-device
 # named BrowserEntry steps (A40's tests argument), in one unsharded leg, and the `browser device` job checks that each
 # named step passed. Every leg runs to the end, as a full run does. Without `tests` nothing changes.
 # Focused chain (Mayank, 17 Dec 2026, scripts/ci/focused.mjs): for a PR body's `Focused tests:` line, focused-device.yml
-# dispatches this with `pr`, `tests` and `chain` 1, 2 or 3, then the whole run with `pr` alone. With `pr` set, the run
-# posts a commit status on `sha` (`browser-device-focused` for a chain run, `browser-device-check` for another tests run,
-# `browser-device` for the whole suite) and a chain run wakes focused-device.yml. Without `pr` nothing is posted, as before.
-# A tests run is never cancelled by a newer one: it queues, and every run finishes.
+# dispatches three parallel slots. Each writes its own receipt on the tested SHA. The serialized coordinator
+# reconciles those receipts after workflow completion. Already launched serial chains keep their old contract.
+# Previews still write browser-device-check, whole runs browser-device, and no tests run cancels another.
 on:
   # The rules merge adds this file once. The read-only plan verifies the addition, PR and exact failed head.
   push:
@@ -61,14 +61,14 @@ on:
         required: false
         default: ''
       chain:
-        description: Set by focused-device.yml only. Which of the three focused runs this is (1, 2 or 3, maybe followed by "again")
+        description: Set by focused-device.yml only. Parallel slot pN.controllerRunID, or a previously started serial chain
         required: false
         default: ''
 permissions:
   contents: read
 concurrency:
   # A tests run has its own group, so it never cancels a whole-suite run of the same commit, or the other way round.
-  group: browser-device-${{ inputs.sha || github.run_id }}-${{ inputs.journey }}${{ inputs.tests != '' && '-tests' || '' }}
+  group: browser-device-${{ inputs.sha || github.run_id }}-${{ inputs.journey }}${{ inputs.tests != '' && format('-tests-{0}', github.run_id) || '' }}
   # A whole-suite run of the same commit replaces the older one, as before. A tests run is never cancelled: it waits.
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.tests == '' }}
 env:
@@ -132,15 +132,19 @@ jobs:
           PR: ${{ inputs.pr }}
           CHAIN: ${{ inputs.chain }}
           TESTS: ${{ inputs.tests }}
+          SHAPE: ${{ format('{0}/{1}/{2}/{3}/{4}/{5}', inputs.devices, inputs.modes, inputs.runners, inputs.journey, inputs.suite, inputs.shard_offset) }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           [[ $PR =~ ^[1-9][0-9]{0,6}$ ]] || { echo "::error::pr must be a PR number"; exit 1; }
-          if [[ -n $CHAIN ]] && [[ ! $CHAIN =~ ^[123]( again)?$ || -z $TESTS ]]; then
-            echo "::error::chain must be 1, 2 or 3 (maybe followed by again), and only with tests"
-            exit 1
-          fi
           description=running
-          [[ -z $CHAIN ]] || description="run ${CHAIN%% *} of 3 running${CHAIN#[123]}"
+          if [[ $CHAIN =~ ^p([123])\.([1-9][0-9]{0,16})$ ]]; then
+            STATUS_CONTEXT="$STATUS_CONTEXT/$PR/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
+            [[ -n $TESTS && ${SHAPE,,} == both/both/none/none/true/0 && $GITHUB_REF == refs/heads/main && $GITHUB_RUN_ATTEMPT == 1 ]]
+            description=$(printf %s "$TESTS" | sha256sum | cut -d' ' -f1)
+          elif [[ -n $CHAIN ]]; then
+            [[ $CHAIN =~ ^[123]( again)?$ && -n $TESTS ]]
+            description="run ${CHAIN%% *} of 3 running${CHAIN#[123]}"
+          fi
           gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context="$STATUS_CONTEXT" \
             -f description="$description" -f target_url="$URL"
       - id: plan
@@ -814,6 +818,7 @@ jobs:
           JOURNEY: ${{ inputs.journey }}
           SUITE: ${{ inputs.suite }}
           TESTS: ${{ inputs.tests }}
+          CHAIN: ${{ inputs.chain }}
           LEGS: ${{ needs.device.result }}
         run: |
           python3 - <<'PY'
@@ -835,6 +840,7 @@ jobs:
           stop_re = re.compile(r' LemmaShard: stop index=(\d+) after=([A-Za-z0-9_]+) (.+?)\s*$')
           focus_re = re.compile(r' LemmaShard: focus selected=(\d+) total=(\d+) digest=([0-9a-f]{64}) steps=([A-Za-z0-9_,]*)\s*$')
           errors, rows = [], []
+          focused_suite = None
 
           def split(text):
               return [name for name in text.split(',') if name]
@@ -933,6 +939,20 @@ jobs:
                                             f'(suite exit {leg.get("suite_status")}{reason})')
                               continue
                           steps = split(focuses[0][4])
+                          if os.environ.get('CHAIN', '').startswith('p'):
+                              want = [t.split('#')[-1].split('.')[-1] for t in os.environ['TESTS'].split(',')]
+                              results = [(int(m[1]), m[2]) for m in map(pass_re.search, leg['lines']) if m]
+                              total, digest = int(focuses[0][2]), focuses[0][3]
+                              signature = (total, digest, steps)
+                              if focused_suite is None:
+                                  focused_suite = signature
+                              required = dict(shard='0', count='1', offset='0', sharded='false', suite='true',
+                                              suite_status='0', tests=os.environ['TESTS'])
+                              if (total < len(steps) or signature != focused_suite or sorted(steps) != sorted(want)
+                                      or len(set(want)) != len(want) or results != [(0, name) for name in steps]
+                                      or any(fail_re.search(line) or stop_re.search(line) for line in leg['lines'])
+                                      or any(leg.get(k) != v for k, v in required.items())):
+                                  errors.append(f'{group}: incomplete or inconsistent focused run')
                           if int(focuses[0][1]) != len(steps) or not steps:
                               errors.append(f'{group}: the focus line counted {focuses[0][1]} steps but listed {len(steps)}')
                           passed = {m[2]: int(m[3]) for m in map(pass_re.search, leg['lines']) if m and int(m[1]) == 0}
@@ -1007,6 +1027,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
           CHAIN: ${{ inputs.chain }}
+          TESTS: ${{ inputs.tests }}
+          DEVICE: ${{ needs.device.result }}
           PLAN: ${{ needs.plan.result }}
           RESULT: ${{ needs.browser-device.result }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -1014,8 +1036,16 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ && $PR =~ ^[1-9][0-9]{0,6}$ ]]
           status() { gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$1" -f context="$STATUS_CONTEXT" -f description="${2:0:140}" -f target_url="$URL"; }
           run=${CHAIN%% *}
-          if [[ -n $CHAIN ]]; then
-            [[ $run =~ ^[123]$ ]] || exit 1
+          if [[ $CHAIN =~ ^p([123])\.([1-9][0-9]{0,16})$ ]]; then
+            STATUS_CONTEXT="$STATUS_CONTEXT/$PR/${BASH_REMATCH[2]}/${BASH_REMATCH[1]}"
+            description=$(printf %s "$TESTS" | sha256sum | cut -d' ' -f1)
+            if [[ $GITHUB_RUN_ATTEMPT == 1 && $PLAN == success && $DEVICE == success && $RESULT == success ]]; then
+              status success "$description"
+            else
+              status failure "$description"
+            fi
+          elif [[ -n $CHAIN ]]; then
+            [[ $CHAIN =~ ^[123]( again)?$ && -n $TESTS ]] || exit 1
             if [[ $RESULT == success && $run == 3 ]]; then
               status success "3 of 3 passed"
             elif [[ $RESULT == success ]]; then
@@ -1023,10 +1053,12 @@ jobs:
             else
               status failure "run $run of 3 failed: browser device $RESULT, plan $PLAN"
             fi
-            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/focused-device.yml/dispatches" \
-              -f ref="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)" -f "inputs[pr]=$PR"
           elif [[ $RESULT == success ]]; then
             status success "every step and runner passed"
           else
             status failure "browser device $RESULT, plan $PLAN"
+          fi
+          if [[ -n $CHAIN ]]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/focused-device.yml/dispatches" \
+              -f ref="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)" -f "inputs[pr]=$PR"
           fi

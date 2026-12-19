@@ -17,6 +17,7 @@ import {
   commitTrailers, loadBoard, boardTaskFor, reviewerOrderIds, renderFeedback, upsertFeedback, parseReady, parseVerdict,
 } from './lib.mjs';
 import { parseFocused, parseChain, isIntegrationBase, FOCUSED, REPEATS } from './focused.mjs';
+import { confirmed, history, selection } from './parallel-focused.mjs';
 
 export const E2E = 'full-e2e';
 const STALE_E2E_MS = 2 * 3600e3; // a full run still pending after 2 hours lost its runner: one retry
@@ -107,7 +108,8 @@ async function loadContext(number) {
     pr: { number, title: pr.title, body: pr.body || '', draft: pr.draft, state: pr.state, baseRef: pr.base.ref, headSha: pr.head.sha, headRef: pr.head.ref, headRepo: pr.head.repo?.full_name, labels: pr.labels.map((l) => l.name) },
     defaultBranch: process.env.DEFAULT_BRANCH || (await api('GET', repoPath(''))).default_branch, repo: REPO,
     comments: await paginate(repoPath(`/issues/${number}/comments`)), checks: await checkStates(pr.head.sha), e2e,
-    focused: (combined.statuses || []).find((s) => s.context === FOCUSED) || null,
+    focused: isIntegrationBase(pr.base.ref) ?
+      await confirmed(pr, parseFocused(pr.body)?.tests, await history(pr.head.sha)) : null,
     board, boardError,
     orders: boardTaskFor(number, pr.title, board) ? await reviewerOrderIds() : new Set(),
     trailers: commitTrailers(await paginate(repoPath(`/pulls/${number}/commits`))),
@@ -136,6 +138,14 @@ async function handle(number) {
   if (!token) {
     await upsertFeedback({ pr: number, gate: 'merge', text: renderFeedback({ gate: 'merge', sha: ctx.pr.headSha, ok: false, items: ['CI_BOT_TOKEN is not configured, so CI will not merge. Ask the Owner.'] }) });
     return { ...res, merge: false };
+  }
+  if (isIntegrationBase(ctx.pr.baseRef)) {
+    const fresh = await api('GET', repoPath('/pulls/' + number));
+    const before = selection({ ...ctx.pr, head: { sha: ctx.pr.headSha } }, parseFocused(ctx.pr.body)?.tests);
+    const now = selection(fresh, parseFocused(fresh.body)?.tests);
+    if (!before || before.key !== now?.key || fresh.base.ref !== ctx.pr.baseRef ||
+        fresh.state !== 'open' || fresh.draft || fresh.labels.some(l => l.name === 'hold') ||
+        !fresh.labels.some(l => l.name === 'ready')) throw Error('PR changed during focused verification');
   }
   try {
     await api('PUT', repoPath(`/pulls/${number}/merge`), { merge_method: 'squash', sha: ctx.pr.headSha, commit_title: `${ctx.pr.title} (#${number})`, commit_message: mergeMessage(res, ctx.pr.body) }, { token });
