@@ -19,3 +19,9 @@ bridge="$root/bridge/native/src/main/java/io/github/mymayankyadav/lemma"
 "$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.browser.session.RuleStoreConcurrencyTest
 "$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.browser.session.OwnerPaymentSignalsTest
 "$JAVA_HOME/bin/java" -cp "$classes:$LEMMA_JSON_JAR:$android_jar" io.github.mymayankyadav.lemma.browser.session.ParkedPaymentStopTest
+
+# The Drive suite additionally needs the local Kit, GeckoView classes and Kotlin.
+if [[ "${1:-}" == --drive ]]; then
+    bash "$root/gateway/test/run-host-tests.sh"
+    bash "$here/run-drive-host-tests.sh" "${2:-}"
+fi

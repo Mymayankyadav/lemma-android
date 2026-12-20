@@ -36,6 +36,14 @@ final class MiniBrowserHostLayout {
         return snapshot != null && snapshot.layout() != null && snapshot.layout().browser() != null;
     }
 
+    static boolean showsOptions(MiniBrowserKit.Snapshot snapshot, boolean obscured, boolean pictureInPicture,
+                                boolean v12) {
+        if (v12 || pictureInPicture || obscured || snapshot == null || snapshot.layout() == null) return false;
+        var layout = snapshot.layout();
+        return layout.browser() != null && !layout.omniboxOverWorkspace() && !layout.dockCollapsed()
+                && snapshot.mode() != MiniBrowserKit.Mode.BUBBLE && snapshot.mode() != MiniBrowserKit.Mode.FULL;
+    }
+
     static Dock dockFor(MiniBrowserKit.Snapshot snapshot, boolean visible) {
         if (!visible || snapshot == null || snapshot.closed() || snapshot.layout() == null
                 || snapshot.layout().workspace() == null || snapshot.layout().browser() == null) return Dock.NONE;

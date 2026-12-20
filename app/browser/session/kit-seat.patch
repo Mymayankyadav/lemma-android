@@ -205,10 +205,10 @@ index 0e25b830..be612022 100644
          power.isInteractive && !keyguard.isKeyguardLocked &&
          !activity.isFinishing && !activity.isDestroyed && !activity.isInPictureInPictureMode && view.isShown
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index c3d8163c..9d6fcbec 100644
+index 81980e6e..eec9809f 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -74,7 +74,7 @@ class GeckoDriveSeat(
+@@ -94,7 +94,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
      private val activity: Activity,
      runtime: GeckoRuntime,
      extension: WebExtension,
@@ -217,16 +217,16 @@ index c3d8163c..9d6fcbec 100644
      theme: LemmaColors,
      policy: DriveRulePolicy,
      private val guard: DriveGuard,
-@@ -85,6 +85,8 @@ class GeckoDriveSeat(
-     approvalAuthority: ApprovalAuthority?,
-     private val onStop: () -> Unit,
-     paymentHandover: PaymentHandover?,
+@@ -108,6 +108,8 @@ class GeckoDriveSeat @JvmOverloads constructor(
+     private val taskTabsEnabled: Boolean = false,
+     private val personalHandoff: ((String, GeckoSession, URI?) -> Unit)? = null,
+     private val verifyPersonalScreenLock: ((String, () -> Unit) -> Unit)? = null,
 +    private val deferOwnerPage: Boolean = false,
 +    private val supervisedAutofill: Boolean = false,
  ) : AutoCloseable {
      constructor(
          activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
-@@ -111,6 +113,18 @@ class GeckoDriveSeat(
+@@ -134,6 +136,18 @@ class GeckoDriveSeat @JvmOverloads constructor(
  
      private val scheduler = AndroidDriveScheduler()
      private val gecko = DriveGeckoView(activity)
@@ -242,22 +242,22 @@ index c3d8163c..9d6fcbec 100644
 +        autofillSuppressed = suppress
 +    }
 +
-     private lateinit var runner: StepRunner
-     private val lifecycle = DriveLifecycle(activity, gecko,
-         passkeyApproval = { if (::runner.isInitialized) runner.state.passkeyApproval else null },
-@@ -124,7 +138,8 @@ class GeckoDriveSeat(
-     private var paymentWatch: AutoCloseable? = null
+     private lateinit var runner: ClassifiedStepRunner
+     private val reviewReferences = ReviewReferences()
+     private class Run(var bindRenewed: ((DriveStep, DriveStep) -> Boolean)?) {
+@@ -160,7 +174,8 @@ class GeckoDriveSeat @JvmOverloads constructor(
      private val paymentAudit = PaymentStepAudit()
      private var ready = false
--    private val browser = GeckoDriveBrowser(gecko, runtime, extension, lifecycle::isAvailable, allowsUri, receiveDownload) { id, session ->
-+    private val browser = GeckoDriveBrowser(gecko, runtime, extension, lifecycle::isAvailable,
-+        { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
-         onTabSession(id, session)
-         payment?.bind(session)
-     }
-@@ -144,23 +159,23 @@ class GeckoDriveSeat(
- 
-     private var reading: Read? = null
+     private val browser = GeckoDriveBrowser(gecko, runtime, extension, lifecycle::isAvailable,
+-        allowsUri, receiveDownload, allowOwnedPopups = taskTabsEnabled, onTabSession = { id, session ->
++        { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload,
++        allowOwnedPopups = taskTabsEnabled, onTabSession = { id, session ->
+             onTabSession(id, session)
+             payment?.bind(session)
+         }, handoffPersonal = personalHandoff)
+@@ -183,23 +198,23 @@ class GeckoDriveSeat @JvmOverloads constructor(
+     private var approvedFiles: ApprovedFiles? = null
+     private val reads = DriveReadGate(scheduler) { reading != null || approvedFiles?.busy == true }
      private var closed = false
 +    internal var hostOwnsKeepScreenOn = false
 +    internal var hostState: (DriveState) -> Unit = {}
@@ -288,19 +288,19 @@ index c3d8163c..9d6fcbec 100644
 +        if (hostPaused && hostResumeRequest != null) hostResumeRequest?.invoke()
 +        else resumeToDrive()
 +    }, ::stopFromOwner, { id, choice -> runner.decide(id, choice) }, browser::crop, browser::locate, { runner.pause(it) },
-         browser::locateForDisplay, { browser.refreshApproval(runner, it) })
+         browser::locateForDisplay, { browser.refreshApproval(runner.stepRunner, it) })
  
      private val visibleAudit = DriveAudit { event ->
-@@ -169,6 +184,7 @@ class GeckoDriveSeat(
- 
-     init {
+@@ -213,6 +228,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+         // B48 Part F: the ripple and the key label appear only after the browser has delivered the input.
+         browser.onTrustedDispatch = { step, screenshot -> view.showDispatchedB48Step(step, gecko, screenshot) }
          view.setDriveActivityLog(activityLog)
 +        if (supervisedAutofill) setAutofillSuppressed(true)
          val checked = if (paymentHandover == null) browser else paymentBrowser(browser) { payment }
-         val stepPolicy = if (paymentHandover == null) policy else DrivePolicy { context ->
-             val decision = policy.evaluate(context)
-@@ -187,18 +203,18 @@ class GeckoDriveSeat(
-             approvalAuthority = approvalAuthority)
+         val personalPolicy = if (taskTabsEnabled) policy.withPersonalReadGate(
+             browser::taskTabBinding, browser::personalReadAllowed, ::personalReadNeeded,
+@@ -241,18 +257,18 @@ class GeckoDriveSeat @JvmOverloads constructor(
+         if (taskTabsEnabled) configureTaskGroup({ emptyList() }, {})
          if (paymentHandover == null) {
              view.setBrowserView(gecko)
 -            browser.openOwnerPage(initialPage)
@@ -321,7 +321,7 @@ index c3d8163c..9d6fcbec 100644
          fun driving() = runner.state.mode in setOf(DriveMode.DRIVING, DriveMode.WAITING_FOR_YOU)
          try {
              val boundary = DrivePaymentBoundary(activity, gecko, scheduler, network, ::driving, {
-@@ -210,7 +226,7 @@ class GeckoDriveSeat(
+@@ -264,7 +280,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
                  } catch (_: RuntimeException) {
                      runner.stop()
                  }
@@ -330,7 +330,7 @@ index c3d8163c..9d6fcbec 100644
              val watch = network.observePayments(boundary::gatewayRequest, boundary::ownerGateway, runner::stop)
              if (closed || runner.state.mode == DriveMode.STOPPED) {
                  watch.close()
-@@ -222,17 +238,55 @@ class GeckoDriveSeat(
+@@ -276,11 +292,48 @@ class GeckoDriveSeat @JvmOverloads constructor(
              view.setBrowserView(boundary.touchSurface().apply {
                  addView(gecko, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
              })
@@ -379,6 +379,8 @@ index c3d8163c..9d6fcbec 100644
 +        return true
 +    }
 +
+     private var observations: DriveObservations? = null
+@@ -297,7 +350,8 @@ class GeckoDriveSeat @JvmOverloads constructor(
      fun showSetup(request: DriveSetupRequest, configure: (DriveSetupSelection) -> Boolean) {
          if (closed || started) return
          view.showSetup(request) start@{ selection ->
@@ -387,7 +389,7 @@ index c3d8163c..9d6fcbec 100644
              client = request.client
              task = selection.task
              val duration = selection.minutes * 60_000L
-@@ -379,10 +433,17 @@ class GeckoDriveSeat(
+@@ -713,10 +767,17 @@ class GeckoDriveSeat @JvmOverloads constructor(
              updatePaymentWindow()
          } else payment?.updateMode()
          if (state.mode != DriveMode.DRIVING) reading?.let { completeRead(it, null) }
