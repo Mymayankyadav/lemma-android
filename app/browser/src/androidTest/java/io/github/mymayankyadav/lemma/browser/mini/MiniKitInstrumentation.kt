@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.app.Instrumentation
@@ -7,6 +8,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.graphics.Rect
@@ -20,6 +22,7 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.PopupWindow
 import android.widget.TextView
+import io.github.mymayankyadav.lemma.browser.BrowserIdle
 import io.github.mymayankyadav.lemma.browser.A26MediaLoopback
 import io.github.mymayankyadav.lemma.browser.BrowserSearch
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
@@ -64,26 +67,53 @@ object MiniKitInstrumentation {
         } catch (_: ClassNotFoundException) {
             return // The Control-approved main Kit pin predates B39.
         }
+        withAdapter(instrumentation) { activity, adapter, controller, sample ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ui(instrumentation) { sample.mark("before Drive") }
+                letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+                ui(instrumentation) { sample.mark("after Drive") }
+            }
+            personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
+            searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
+            closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
+            opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
+        }
+    }
+
+    internal fun runWatchDiagnostic(instrumentation: Instrumentation) {
+        // A diagnostic without the pinned Mini implementation must never report success.
+        Class.forName("org.lemma.browser.shell.mini.MiniBrowserView")
+        withAdapter(instrumentation) { activity, adapter, controller, _ ->
+            MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
+        }
+    }
+
+    private fun withAdapter(
+        instrumentation: Instrumentation,
+        body: (MiniBrowserHostInstrumentation.FixtureActivity, MiniBrowserKit, Any, BrowserIdle.DrawSample) -> Unit,
+    ) {
         val context = instrumentation.targetContext
         val activity = instrumentation.startActivitySync(Intent(context, MiniBrowserHostInstrumentation.FixtureActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MiniBrowserHostInstrumentation.FixtureActivity
+        var draws: BrowserIdle.DrawSample? = null
         try {
             val adapter = await(instrumentation, "The A24 adapter did not install") {
                 MiniBrowserLayer.find(activity)?.let { declared(it, "kit") as MiniBrowserKit }
             }
             val controller = ui(instrumentation) { checkNotNull(B39.call(adapter.view(), "getController")) }
+            val sample = ui(instrumentation) {
+                BrowserIdle.DrawSample(activity, B39.call(adapter.view(), "getGeckoView") as GeckoView, "MiniKit")
+            }
+            draws = sample
             MiniAdapterContractInstrumentation.run(instrumentation, activity, adapter, controller)
-            // Exercise Watch before starting the guarded process. Keep both owner flows
-            // ahead of the six-tab eviction test and the shared omnibox's IME transition.
-            MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
-            personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
-            searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
-            closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
-            opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
+            body(activity, adapter, controller, sample)
         } finally {
-            ui(instrumentation, activity::finish)
-            instrumentation.waitForIdleSync()
+            try {
+                ui(instrumentation, activity::finish)
+                BrowserIdle.await(instrumentation, "MiniKit fixture cleanup")
+            } finally {
+                ui(instrumentation) { draws?.close() }
+            }
         }
     }
 
@@ -361,14 +391,15 @@ object MiniKitInstrumentation {
                 })
             }
             val obscuredPrompt = withMenuMotion(instrumentation, adapter.view()) {
-                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage, opening = 1)
             }
             drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
             val dialog = withMenuMotion(instrumentation, adapter.view()) {
-                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage, opening = 2)
             }
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
+                check(watchGateway.permitCurrent()) { "The Watch permit expired before Drive confirmation" }
                 check(siteAccess.account.window.get() === watchGateway.binding) {
                     "An ordinary pause should retain Watch's resumable binding until Drive is confirmed"
                 }
@@ -378,7 +409,9 @@ object MiniKitInstrumentation {
                 val field = findDriveView(dialog.window!!.decorView) { it is EditText } as? EditText
                 checkNotNull(field).setText("Find the public fixture")
             }
-            tapDriveView(instrumentation, ui(instrumentation) { dialog.getButton(AlertDialog.BUTTON_POSITIVE) })
+            // The tap posts the owner action after focus returns. The guarded Activity below
+            // proves completion even while a visible Gecko texture is still producing frames.
+            tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(dialog.getButton(AlertDialog.BUTTON_POSITIVE)) })
             val deadline = SystemClock.elapsedRealtime() + 8_000
             while (SystemClock.elapsedRealtime() < deadline) {
                 val stack = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("dumpsys activity activities"))
@@ -386,6 +419,9 @@ object MiniKitInstrumentation {
                 if (stack.lineSequence().any { "topResumedActivity" in it && "GuardedDriveActivity" in it }) {
                     check(requests.get() == 1)
                     ui(instrumentation) {
+                        check(!dialog.isShowing && declared(handoff, "pendingAction") == null) {
+                            "Drive started with a visible prompt or another action armed"
+                        }
                         check(siteAccess.account.window.get() === siteAccess.binding) {
                             "Drive did not acquire the same account's real Site Access window"
                         }
@@ -420,6 +456,7 @@ object MiniKitInstrumentation {
         private val ends = Instant.now().plusSeconds(120)
         private val permit = CommandGateway.Permit(CommandGateway.Mode.WATCH, UUID.randomUUID(), null, null, 1, ends)
         val binding = siteAccess.windowBinding(permit.session(), canRequest = false)
+        fun permitCurrent() = Instant.now().isBefore(ends)
 
         override fun hasStartPage() = true
         override fun start(setup: BrowserSessionHost.Setup) = CompletableFuture.completedFuture(
@@ -448,22 +485,25 @@ object MiniKitInstrumentation {
         override fun close() = binding.close()
     }
 
-    /** Observe one timely workspace reply with the same eligible target on both sides.
+    /** Observe timely workspace replies with the same eligible target on both sides.
      * Never adopt a replacement document or send an extra check to the workspace. */
     internal class WorkspaceReply<T : Any>(activity: MiniBrowserHostInstrumentation.FixtureActivity,
-                                           private val document: Long) {
+                                           private val document: Long, private val intervals: Int = 1) {
         private val safety = declared(activity.layer, "safety") as WorkspaceBrowserSafety
         private var previous: T? = null
         private var lastReply = 0L
+
+        private var steadyIntervals = 0
 
         fun observed(target: T?): Boolean {
             val current = target?.takeIf { safety.documentEpoch() == document && safety.ready() }
             val reply = declared(safety, "lastReply") as Long
             val timely = reply - lastReply in 1L..500L && SystemClock.elapsedRealtime() - reply in 0L..250L
-            val settled = current != null && current == previous && timely
+            if (current == null || current != previous) steadyIntervals = 0
+            else if (reply != lastReply) steadyIntervals = if (timely) steadyIntervals + 1 else 0
             previous = current
             lastReply = reply
-            return settled
+            return timely && steadyIntervals >= intervals
         }
     }
 
@@ -513,39 +553,83 @@ object MiniKitInstrumentation {
 
     /** A visible card can be from the last draw before the workspace disconnected. Require the
      * same eligible button and document across a new reply from the real workspace observer. */
-    internal class CardReadiness(private val activity: MiniBrowserHostInstrumentation.FixtureActivity, private val kit: View) {
+    internal class CardReadiness(private val activity: MiniBrowserHostInstrumentation.FixtureActivity, private val kit: View,
+                                 private val watchAsk: Boolean = false) {
         private val safety = declared(activity.layer, "safety") as WorkspaceBrowserSafety
         private val start = SystemClock.elapsedRealtime()
         private var previous: CardTarget? = null
         private var lastReply = start
         private var steadyIntervals = 0
+        private var drawnReply: Long? = null
+        private var drawnAsk: CardTarget? = null
+        private var askDocument: Long? = null
+        private var lastSample = start
+        private var maxGap = 0L
+        private var maxAdvance = 0L
+        private var draws = 0
+        private var advances = 0
+        private var stale = 0
+        private var resets = 0
+        private var peak = 0
+        fun tapFresh() = SystemClock.elapsedRealtime() - lastReply in 0L..250L
+        fun history() = "draws=$draws maxGapMs=$maxGap advances=$advances maxAdvanceMs=$maxAdvance " +
+            "staleAdvances=$stale targetResets=$resets peakIntervals=$peak"
         var detail = ""
             private set
 
         fun sameDocument(document: Long) = safety.documentEpoch() == document
         fun workspaceReady() = safety.ready()
 
-        fun sample(button: View, eligible: Boolean, forTap: Boolean = false): CardTarget? {
+        fun sample(button: View, eligible: Boolean, forTap: Boolean = false, preDraw: Boolean = false): CardTarget? {
             val reply = declared(safety, "lastReply") as Long
             val ready = safety.ready() && reply > start
-            val target = if (eligible && ready && activity.hasWindowFocus())
+            val observed = if (eligible && ready && activity.hasWindowFocus())
                 cardTarget(activity, kit, button, safety.documentEpoch()) else null
+            if (watchAsk && preDraw) {
+                // A new channel at the same URL must never replace this Ask target.
+                if (askDocument == null) askDocument = observed?.document
+                drawnAsk = observed
+            }
+            val target = observed?.takeIf { !watchAsk || it == drawnAsk && it.document == askDocument }
             // A reply can be newer than the last one but already stale when the UI thread
             // handles the sample. Before injecting DOWN, observe two healthy intervals of
             // the existing 250 ms workspace check on the same target. Never re-open a menu.
-            val age = SystemClock.elapsedRealtime() - reply
+            val now = SystemClock.elapsedRealtime()
+            val age = now - reply
             val sameTarget = target != null && target == previous
             val advanced = reply > lastReply
+            maxGap = maxOf(maxGap, now - lastSample)
+            lastSample = now
+            if (preDraw) draws++
+            if (previous != null && !sameTarget) resets++
+            if (advanced) {
+                advances++
+                maxAdvance = maxOf(maxAdvance, reply - lastReply)
+                if (age !in 0L..250L) stale++
+            }
             if (!sameTarget) steadyIntervals = 0
             else if (advanced) {
-                steadyIntervals = if (reply - lastReply <= 500L && age in 0L..250L) steadyIntervals + 1 else 0
+                // Ask needs two fresh replies for the same drawn target. The 250 ms
+                // workspace poll is scheduled on the UI queue, not a frame clock.
+                // Reject a gap beyond the live channel timeout even on a late callback.
+                val limit = if (watchAsk) 2_000L else 500L
+                steadyIntervals = if (reply - lastReply in 1L..limit && age in 0L..250L) steadyIntervals + 1 else 0
             }
+            peak = maxOf(peak, steadyIntervals)
             val settled = sameTarget && advanced && (!forTap || steadyIntervals >= 2)
+            // A passive pre-draw can witness the second real interval before the poll.
+            // Only the poll can release input, after rechecking the whole target, the
+            // exact same reply and its age. A repeated read earns no interval.
+            if (!sameTarget || advanced) drawnReply = if (preDraw && forTap && settled) reply else null
+            val confirmed = !preDraw && forTap && sameTarget && steadyIntervals >= 2 &&
+                drawnReply == reply && age in 0L..250L
+            if (!preDraw) drawnReply = null
             previous = target
             lastReply = reply
             detail = "ownerFocus=${activity.hasWindowFocus()} shown=${button.isShown} ready=$ready " +
-                "hit=${target != null} ageMs=$age intervals=$steadyIntervals settled=$settled"
-            return target?.takeIf { settled }
+                "hit=${target != null} ageMs=$age intervals=$steadyIntervals settled=$settled" +
+                if (watchAsk) " sameAskDocument=${safety.documentEpoch() == askDocument}" else ""
+            return target?.takeIf { !preDraw && (settled || confirmed) }
         }
     }
 
@@ -593,7 +677,7 @@ object MiniKitInstrumentation {
 
     private fun openDrivePrompt(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
-        handoff: MiniDriveHandoff, tab: String, guardedPage: String): AlertDialog {
+        handoff: MiniDriveHandoff, tab: String, guardedPage: String, opening: Int): AlertDialog {
         fun samePage(): Boolean {
             val snapshot = checkNotNull(B39.call(controller, "getSnapshot"))
             val current = PersonalBrowserSession.registry(activity).knownPage(tab)
@@ -619,6 +703,7 @@ object MiniKitInstrumentation {
             state = "selected=$selected eligible=$eligible stopped=$stopped fragment=$fragment network=$network ${card.detail}"
             sample
         }
+        val menuStart = SystemClock.elapsedRealtime()
         tapDrivePoint(instrumentation, floatArrayOf(target.hit.exactCenterX(), target.hit.exactCenterY()))
         val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
         check(label != 0)
@@ -627,7 +712,7 @@ object MiniKitInstrumentation {
         var sawRow = false
         var sawFocus = false
         val rowReply = ui(instrumentation) { WorkspaceReply<Pair<View, List<Float>>>(activity, target.document) }
-        val point = await(instrumentation, "The shipped Let Claude drive menu item did not appear", { state }) {
+        val point = await(instrumentation, "Drive menu row not ready on opening $opening", { state }) {
             // Follow the Kit's live look. Only the menu owned by this mini can supply the row.
             val menus = checkNotNull(declared(adapter.view(), "menus"))
             val v12 = MiniLook.enabled(activity)
@@ -640,16 +725,31 @@ object MiniKitInstrumentation {
             }
             sawMenu = sawMenu || root != null
             sawRow = sawRow || row != null
+            val hadFocus = sawFocus
             sawFocus = sawFocus || row?.hasWindowFocus() == true
             val sameDocument = card.sameDocument(target.document)
             val unchanged = samePage()
             if (!v12 && root != null) check(popup?.animationStyle == 0) {
                 "The shipped Drive popup did not use the Kit's reduced motion setting"
             }
-            state = "v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
+            // A new connection always advances the epoch, even at the same workspace URL.
+            // This gesture can never become valid again. Record the first mismatching sample.
+            val ready = card.workspaceReady()
+            val elapsed = SystemClock.elapsedRealtime() - menuStart
+            check(sameDocument) {
+                val firstFocus = when {
+                    hadFocus -> "earlier"
+                    sawFocus -> "sameSample"
+                    else -> "unseen"
+                }
+                "Drive menu workspace changed (opening=$opening elapsedMs=$elapsed firstFocus=$firstFocus " +
+                    "sawMenu=$sawMenu sawRow=$sawRow samePage=$unchanged ready=$ready " +
+                    "resumed=${activity.resumed} ownerFocus=${activity.hasWindowFocus()})"
+            }
+            state = "elapsedMs=$elapsed ready=$ready v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
                 "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()} " +
                 "sawMenu=$sawMenu sawRow=$sawRow sawFocus=$sawFocus sameDocument=$sameDocument samePage=$unchanged"
-            if (!sameDocument || !card.workspaceReady() || !unchanged || row == null || !row.isShown ||
+            if (!ready || !unchanged || row == null || !row.isShown ||
                 !row.isEnabled || !row.isClickable || row.width <= 0 || row.height <= 0) {
                 rowReply.observed(null)
                 return@await null
@@ -698,9 +798,16 @@ object MiniKitInstrumentation {
                 screen[1] + (fractions.getDouble(1) * activity.web.height).toFloat())
         }
         tapDrivePoint(instrumentation, point)
-        instrumentation.waitForIdleSync()
         await(instrumentation, "The real approval button did not receive input after the mini prompt yielded") {
             true.takeIf { activity.web.title == "Approval tapped" }
+        }
+        check(workspaceScript(instrumentation, activity, "document.getElementById('approval').open") == "false") {
+            "The approval tap left the workspace sheet open"
+        }
+        ui(instrumentation) {
+            check(!prompt.isShowing && declared(handoff, "pendingAction") == null) {
+                "The approval tap reopened Drive or left a deferred action armed"
+            }
         }
     }
 
@@ -717,11 +824,6 @@ object MiniKitInstrumentation {
             findDriveView(root.getChildAt(index), predicate)?.let { return it }
         }
         return null
-    }
-
-    private fun tapDriveView(instrumentation: Instrumentation, view: View) {
-        tapDrivePoint(instrumentation, ui(instrumentation) { drivePoint(view) })
-        instrumentation.waitForIdleSync()
     }
 
     private fun drivePoint(view: View): FloatArray {
@@ -764,5 +866,29 @@ object MiniKitInstrumentation {
         val result = AtomicReference<Result<T>>()
         instrumentation.runOnMainSync { result.set(runCatching(action)) }
         return result.get().getOrThrow()
+    }
+}
+
+/** Explicit, non-gating Watch diagnostic. Never a BrowserEntry suite step. */
+class MiniWatchDiagnosticRunner : Instrumentation() {
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        start()
+    }
+
+    override fun onStart() {
+        val result = Bundle()
+        val code = try {
+            check(targetContext.packageName == "io.github.mymayankyadav.lemma.browser.test")
+            MiniKitInstrumentation.runWatchDiagnostic(this)
+            result.putString(REPORT_KEY_STREAMRESULT, "MINI_WATCH_DIAGNOSTIC_PASS (non-gating)\n")
+            Activity.RESULT_OK
+        } catch (failure: Throwable) {
+            if (failure !is Exception && failure !is AssertionError) throw failure
+            result.putString(REPORT_KEY_STREAMRESULT,
+                "MINI_WATCH_DIAGNOSTIC_FAIL (non-gating) ${failure.javaClass.name} at ${failure.stackTrace.firstOrNull()}\n")
+            Activity.RESULT_CANCELED
+        }
+        finish(code, result)
     }
 }
