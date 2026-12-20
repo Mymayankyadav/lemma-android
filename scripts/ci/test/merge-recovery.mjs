@@ -79,7 +79,7 @@ function mockGitHub(t) {
 
 test('default-branch recovery has an isolated schedule and retains the ordinary event routes', () => {
   const wf = readFileSync('.github/workflows/review-merge.yml', 'utf8');
-  assert.match(wf, /on:\n  schedule:\n    - cron: '7,22,37,52 \* \* \* \*'/);
+  assert.match(wf, /on:\n  schedule:\n    - cron: '7-52\/15 \* \* \* \*'/);
   for (const event of ['issue_comment', 'pull_request_target', 'workflow_dispatch', 'workflow_run', 'schedule']) {
     assert.ok(wf.includes("github.event_name == '" + event + "'"));
   }
