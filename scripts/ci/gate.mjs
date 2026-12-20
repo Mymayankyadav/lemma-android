@@ -1,6 +1,7 @@
 // Required check `gate` (gate.yml, lemma-control gate/SPEC.md). Runs from the BASE branch on pull_request_target and
 // reads the PR only through the API, so a PR can never change the code that judges it. On failure it writes one PR
 // comment (edited in place) naming each failing rule and how to comply.
+import { docsTask } from './docs-only.mjs';
 import { experiment, experimentContext } from './a37-experiments.mjs';
 import { readFileSync } from 'node:fs';
 import {
@@ -125,7 +126,7 @@ function laterComponent(entry, board) {
   const selected = parseFocused(entry.body);
   const ref = entry.head?.ref;
   if (!id || boardTaskFor(null, entry.title, board, CONFIG.repo)?.id !== id || !line || line.legacy || line.task !== id ||
-      !validAgentName(line.agent) || !selected || selected.problem ||
+      !validAgentName(line.agent) || (selected ? selected.problem : docsTask(entry,board,true) !== id) ||
       (board[id].pr != null && Number(board[id].pr) !== entry.number) ||
       Object.entries(board).some(([key, t]) => key !== id && t?.repo === CONFIG.repo && Number(t.pr) === entry.number) ||
       !Number.isFinite(Date.parse(entry.merged_at)) || !/^task\/.+/.test(ref) ||
@@ -190,6 +191,24 @@ async function repairPrefix(pr, board, commits, landed, list, read) {
     end = i+1;
   }
   return { components, anchor, anchorTree, fixedCount, end, syncs };
+}
+
+// The exception cannot move a task ahead of the original five squashes.
+// Reuse that same ordered history check on the live integration head.
+export async function docsPrefixReady(base, board, read) {
+  const get = path => read('GET',repoPath(path));
+  const open = await get('/pulls?state=open&base=main&head=' + encodeURIComponent(OWNER + ':' + ANDROID_BRANCH));
+  if (open?.length !== 1 || open[0].head?.sha !== base || !repairPR(open[0],board)) return false;
+  const commits = await get('/pulls/' + open[0].number + '/commits?per_page=100');
+  const closed = await get('/pulls?state=closed&base=' + encodeURIComponent(ANDROID_BRANCH) + '&sort=created&direction=asc&per_page=100');
+  if (!Array.isArray(commits) || commits.at(-1)?.sha !== base ||
+      commits.some(c => !SHA.test(c.sha || '')) || new Set(commits.map(c => c.sha)).size !== commits.length ||
+      !Array.isArray(closed) || closed.length >= 100) return false;
+  const landed = closed.filter(p => p.merged_at && p.base?.ref === ANDROID_BRANCH);
+  const last = commits.findIndex(c => landed.some(p => componentPR(p,board,COMPONENTS.at(-1),c.sha)));
+  if (last < COMPONENTS.length - 1) return false;
+  const result = await repairPrefix(open[0],board,commits.slice(0,last+1),landed,async () => open,read);
+  return !result.issue && result.fixedCount === COMPONENTS.length;
 }
 
 // Normal task-only PRs, including partial drafts, keep their existing checks.
@@ -287,7 +306,7 @@ export async function integrationGate(pr, ctx, list = paginate, read = api) {
           failures.push(fail('TASK-SCOPE', `#${p.number} lacks a complete file list inside ${task.id}'s explicit Scope.`,
             'verify each original task file, including both paths of any rename.'));
         }
-        if (later) laterTasks.set(sha, { id: task.id, pr: p, files:effective ?? files });
+        if (later) laterTasks.set(sha, { id: task.id, pr: p, files:effective ?? files, raw:files });
       }
       for (const f of result.failures) failures.push({ ...f, msg: `#${p.number}: ${f.msg}` });
       warnings.push(...result.warnings.map(w => `#${p.number}: ${w}`));
