@@ -1,7 +1,5 @@
 package io.github.mymayankyadav.lemma.browser.session
 
-import io.github.mymayankyadav.lemma.browser.drive.DriveTaskBinding
-import io.github.mymayankyadav.lemma.browser.drive.DriveTabOpening
 import io.github.mymayankyadav.lemma.browser.securefill.MaskedFillTarget
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
@@ -30,8 +28,6 @@ class GeckoKitCommands(
 ) : BrowserSessionHost.Kit {
     interface Seat {
         val ownerOpening: Boolean
-        val driveTask: DriveTaskBinding? get() = null
-        val privateTabProfiles: Boolean get() = false
         fun activeTab(): String?
         fun read(work: Work, request: PageRead = PageRead()): CompletableFuture<MappedPage>
         fun listTabs(work: Work): CompletableFuture<List<DriveTab>>
@@ -59,27 +55,14 @@ class GeckoKitCommands(
         if (!work.active().asBoolean) return completed(Outcome.refused("owner_required"))
         val seat = guardedSeat() ?: return completed(Outcome.refused("offline"))
         if (seat.ownerOpening) return completed(Outcome.refused("owner_required"))
+        val args = work.claim().args()
         return try {
-            val original = work.claim().args()
-            val task = seat.driveTask
-            val args = if (original.has("task_ref") || original.has("generation")) {
-                if (task?.matches(work, original) != true) return completed(Outcome.refused("denied"))
-                JSONObject(original.toString()).apply { remove("task_ref"); remove("generation") }
-            } else {
-                if (task != null) return completed(Outcome.refused("denied"))
-                original
-            }
-            // The gateway lease can outlive a linked generation. Keep the same
-            // command, claim and permit, but check both authorities on each use.
-            val guarded = if (task == null) work else Work(work.command(), work.claim(), work.permit()) {
-                work.active().asBoolean && task.current()
-            }
-            when (guarded.command().kind()) {
-                Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(guarded, seat, args)
+            when (work.command().kind()) {
+                Kind.SNAPSHOT, Kind.NEXT -> readSnapshot(work, seat, args)
                 Kind.TABS -> {
                     require(args.length() == 0)
-                    seat.listTabs(guarded).thenApply { tabs ->
-                        if (!guarded.active().asBoolean) Outcome.refused("owner_required")
+                    seat.listTabs(work).thenApply { tabs ->
+                        if (!work.active().asBoolean) Outcome.refused("owner_required")
                         else list("tabs", "tabs", tabs.map { it.id to it.title })
                     }
                 }
@@ -88,10 +71,10 @@ class GeckoKitCommands(
                     val count = WireValues.integer(args, "limit")
                     require(count in 1L..20)
                     if (!allowHistory()) completed(Outcome.refused("denied"))
-                    else history?.read(guarded, count.toInt()) ?: completed(Outcome.refused("unsupported"))
+                    else history?.read(work, count.toInt()) ?: completed(Outcome.refused("unsupported"))
                 }
-                Kind.SCREENSHOT -> screenshot(guarded, seat, args)
-                Kind.ACT -> run(guarded, seat, args)
+                Kind.SCREENSHOT -> screenshot(work, seat, args)
+                Kind.ACT -> run(work, seat, args)
                 else -> completed(Outcome.refused("unsupported"))
             }
         } catch (_: IllegalArgumentException) {
@@ -147,11 +130,7 @@ class GeckoKitCommands(
             }
             snapshot = Snapshot(session, ref, projection.kitRef,
                 previous?.targets.orEmpty() + projection.targets, source, scope)
-            snapshotResult(projection).also {
-                if (seat.driveTask != null || seat.privateTabProfiles) {
-                    it.payload().put("page", pageIdentity(page.data, profileRequired = true, privateOnly = seat.driveTask == null))
-                }
-            }
+            snapshotResult(projection)
         }
     }
 
@@ -165,7 +144,7 @@ class GeckoKitCommands(
         if (last != null && !sameDocument(last, data)) snapshot = null
     }
 
-    private fun pageIdentity(data: JSONObject, profileRequired: Boolean, privateOnly: Boolean = false) = JSONObject()
+    private fun pageIdentity(data: JSONObject) = JSONObject()
         .put("url", WireValues.text(data, "url").also { raw ->
             require(raw.length in 1..2048 && raw.none { it.isISOControl() })
             val url = java.net.URI.create(raw)
@@ -173,14 +152,6 @@ class GeckoKitCommands(
         })
         .put("title", DriveProjection.clean(data.optString("title"), 500))
         .put("tab", WireValues.text(data, "tab").also { require(it.matches(Regex("t[1-5]"))) })
-
-        .also { result ->
-            if (profileRequired || data.has("profile")) {
-                val profile = WireValues.text(data, "profile")
-                require(profile == "private" || !privateOnly && profile == "personal")
-                result.put("profile", profile)
-            }
-        }
 
     private fun snapshotResult(projection: DriveProjection.Projection): Outcome =
         Outcome.done(JSONObject().put("kind", "snapshot").put("document", projection.document))
@@ -195,10 +166,6 @@ class GeckoKitCommands(
             val visual = page.visual ?: return@thenApply Outcome.refused("unavailable")
             if (visual.tabId != seat.activeTab()) return@thenApply Outcome.refused("stale_screenshot")
             val envelope = DriveScreenshotUpload.from(page) ?: return@thenApply Outcome.refused("unavailable")
-            if (seat.driveTask != null || seat.privateTabProfiles) {
-                envelope.getJSONObject("payload").put("page",
-                    pageIdentity(page.data, profileRequired = true, privateOnly = seat.driveTask == null))
-            }
             val outcome = Outcome.screenshot(work, envelope)
             if (!work.active().asBoolean) return@thenApply Outcome.refused("owner_required")
             if (outcome.status() == "done") {
@@ -211,9 +178,7 @@ class GeckoKitCommands(
     private fun run(work: Work, seat: Seat, args: JSONObject): CompletableFuture<Outcome> {
         if (work.permit().mode() != Mode.DRIVE) return completed(Outcome.refused("denied"))
         if (work.command().protocol() == 3) {
-            val task = seat.driveTask
-            require(args.keys().asSequence().all { it == "steps" || it == "snapshot_ref" ||
-                (it == "opening" && (task != null || seat.privateTabProfiles)) })
+            require(args.length() == if (args.has("snapshot_ref")) 2 else 1)
             val ref = if (args.has("snapshot_ref")) WireValues.text(args, "snapshot_ref").also {
                 require(WireValues.opaque(it))
             } else null
@@ -239,9 +204,7 @@ class GeckoKitCommands(
             if (typed.any { !DriveScreenshotUpload.validPoint(latest, work.command().session(), seat.activeTab(), it) }) return completed(Outcome.refused("stale_screenshot"))
             // B48's guarded seat validates document and screenshot binding at dispatch.
             // No alternate input path: the command fence and audited receipt still own the batch.
-            val bound = if (task == null && !args.has("opening")) typed else DriveTabOpening.bind(typed,
-                if (args.has("opening")) args.getJSONObject("opening") else null)
-            return perform(work, seat, bound)
+            return perform(work, seat, typed)
         }
         val ref = WireValues.text(args, "snapshot_ref")
         require(WireValues.opaque(ref) && args.length() == 2)
@@ -338,11 +301,7 @@ class GeckoKitCommands(
                 }
                 try {
                     observeDocument(page.data)
-                    if (work.command().protocol() == 3) {
-                        val profiled = work.claim().args().has("opening") || seat.privateTabProfiles || seat.driveTask != null
-                        result.put("page", pageIdentity(page.data, profileRequired = profiled,
-                            privateOnly = profiled && seat.driveTask == null))
-                    }
+                    if (work.command().protocol() == 3) result.put("page", pageIdentity(page.data))
                     outcome
                 } catch (_: IllegalArgumentException) {
                     withoutPage()

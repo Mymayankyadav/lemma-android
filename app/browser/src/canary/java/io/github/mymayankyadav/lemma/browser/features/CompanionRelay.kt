@@ -220,12 +220,6 @@ internal class CompanionRelay private constructor(
     }
 
     companion object {
-        /** This is the only notification for transient requests. No event payload crosses this boundary. */
-        fun notifyPrivate(activity: BrowserActivity) {
-            android.widget.Toast.makeText(activity, "Lemma: a request needs you in the browser",
-                android.widget.Toast.LENGTH_SHORT).show()
-        }
-
         /** A34: what the live path can do on this device (see [CompanionAvailability]). */
         fun availability(c: BrowserFeatureContext): CompanionAvailability = CompanionAvailability.of(
             Build.VERSION.SDK_INT, c.activity is BrowserActivity, AndroidLifeGateway.instance() != null,

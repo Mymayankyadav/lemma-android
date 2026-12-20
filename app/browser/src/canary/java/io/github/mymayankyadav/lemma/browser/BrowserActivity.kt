@@ -30,7 +30,6 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import io.github.mymayankyadav.lemma.browser.features.CompanionPersonalWatch
-import io.github.mymayankyadav.lemma.browser.features.DriveTaskController
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
@@ -73,7 +72,6 @@ import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
-import org.mozilla.geckoview.GeckoSession
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
@@ -109,8 +107,6 @@ class BrowserActivity : Activity() {
     private lateinit var fileRequests: BrowserFileRequests
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
-    internal var driveController: DriveTaskController? = null
-        private set
     private var companionWatch: CompanionPersonalWatch? = null
     private val companionSetup = BrowserSessionHost.Setup(Mode.WATCH, null, null, "Watch this tab with Companion", "research", false)
     private var guardMode = DriveMode.STOPPED
@@ -121,7 +117,6 @@ class BrowserActivity : Activity() {
     private var incomingAddress: String? = null
     private var incomingPersonal: PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? = null
     private var personalTabs: SharedPersonalTabs? = null
-    private val releasedPersonal = linkedMapOf<GeckoSession, String?>()
     private var incomingPersonalTab: String? = null
     private var fromMini = false
     private var miniBack: AutoCloseable? = null
@@ -238,15 +233,6 @@ class BrowserActivity : Activity() {
         savedInstanceState?.getStringArrayList(STATE_HOST_REQUESTS)?.let { hostRequests.addAll(it) }
         BrowserSearch.requestId(intent)?.let { hostRequests.add(it) }
         activeBrowser = WeakReference(this)
-        driveController = DriveTaskController.create(this, pane, page, {
-            guarded?.takeIf { it.activated && guardMode == DriveMode.DRIVING }?.seat
-        }) {
-            val shell = browser
-            if (shell != null && features != null && !openingGuard && guarded == null && companionWatch == null) {
-                closeFeatures()
-                attachFeatures(shell)
-            }
-        }
         restoreBrowser()
     }
 
@@ -322,7 +308,6 @@ class BrowserActivity : Activity() {
         }
         if (::pane.isInitialized) {
             pane.setResumed(true)
-            driveController?.resume()
             deliverAccessRequest()
             deliverHostRequests()
         }
@@ -331,7 +316,6 @@ class BrowserActivity : Activity() {
     override fun onPause() {
         featureContext?.stopProvenance?.invoke()
         menuRowWhenFocused = null
-        driveController?.pause()
         if (::pane.isInitialized) pane.setResumed(false)
         super.onPause()
     }
@@ -381,7 +365,6 @@ class BrowserActivity : Activity() {
             dismissOwnerLink()
             return true
         }
-        if (driveController?.dismiss() == true) return true
         if (guarded?.seat?.view?.dismissSheet() == true) {
             if (mounting != null) pane.ownerTookOver()
             return true
@@ -401,7 +384,6 @@ class BrowserActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
-        discardReleasedPersonal()
         incomingPersonal?.cancel()
         incomingPersonal = null
         if (activeBrowser.get() === this) activeBrowser.clear()
@@ -412,8 +394,6 @@ class BrowserActivity : Activity() {
             if (!isChangingConfigurations) hostRequests.forEach(BrowserSearch::abandon)
             hostRequests.clear()
             if (::accessDelivery.isInitialized) accessDelivery.close()
-            driveController?.close()
-            driveController = null
             if (::pane.isInitialized) pane.close()
             cancelGuarded()
         } finally {
@@ -440,7 +420,6 @@ class BrowserActivity : Activity() {
     }
 
     private fun deliverHostRequests() {
-        if (!destroyed && pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage()) driveController?.deliverInbox()
         if (destroyed || openingGuard || mounting != null || parkedBrowser != null) return
         val shell = browser ?: return
         if (pane.visibleAndUnlocked() && !gateway.siteAccessObscuresPage() && personalTabs?.canDisplay != false) {
@@ -460,32 +439,6 @@ class BrowserActivity : Activity() {
         }
     }
 
-    // Kit can release a tab during close or after secure-delivery teardown. Never attach
-    // an ordinary view before the guard has been disabled and the manual shell resumed.
-    private fun receivePersonalTab(session: GeckoSession, location: URI?) {
-        if (destroyed || isFinishing) {
-            if (session.isOpen) session.close()
-            return
-        }
-        releasedPersonal[session] = location?.toASCIIString()
-        browser?.let(::attachReleasedPersonal)
-    }
-
-    private fun attachReleasedPersonal(shell: ManualTabView) {
-        val registry = personalTabs ?: return
-        if (guarded != null || !registry.canDisplay || browser !== shell) return
-        for ((session, location) in releasedPersonal.toMap()) {
-            releasedPersonal.remove(session)
-            val attached = runCatching { registry.adoptPersonal(session, location, shell) }.getOrDefault(false)
-            if (!attached && session.isOpen) session.close()
-        }
-    }
-
-    private fun discardReleasedPersonal() {
-        releasedPersonal.keys.forEach { if (it.isOpen) it.close() }
-        releasedPersonal.clear()
-    }
-
     private fun restoreBrowser() {
         if (destroyed || isFinishing || browser != null || restoringManual || openingGuard || guarded != null) return
         restoringManual = true
@@ -496,7 +449,6 @@ class BrowserActivity : Activity() {
                 restoringManual = false
                 if (destroyed || isFinishing) return@post
                 if (failure != null) {
-                    discardReleasedPersonal()
                     page.addView(TextView(this).apply { text = "The browser could not open" })
                     hostRequests.forEach(BrowserSearch::abandon)
                     hostRequests.clear()
@@ -519,7 +471,6 @@ class BrowserActivity : Activity() {
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 attachFeatures(shell)
                 shell.onPictureInPictureModeChanged(isInPictureInPictureMode)
-                attachReleasedPersonal(shell)
                 openIncomingTab()
                 openIncomingAddress()
                 deliverHostRequests()
@@ -680,20 +631,6 @@ class BrowserActivity : Activity() {
         val pending = Runnable { if (current() && pane.visibleAndUnlocked()) pane.startSetup(mode) }
         menuRowWhenFocused = pending
         main.postDelayed({ if (menuRowWhenFocused === pending) menuRowWhenFocused = null }, 1_000L)
-    }
-
-    internal fun pickTaskFile(receive: (Uri?) -> Unit) {
-        if (destroyed || isFinishing || !pane.visibleAndUnlocked()) return receive(null)
-        val id = fileRequests.begin(receive) ?: return receive(null)
-        try {
-            val types = arrayOf("application/pdf", "image/png", "image/jpeg", "image/webp", "text/plain")
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, types), id)
-        } catch (_: ActivityNotFoundException) {
-            fileRequests.deliver(id, null)
-        } catch (_: SecurityException) {
-            fileRequests.deliver(id, null)
-        }
     }
 
     internal fun pickFile(kind: CompanionFilePicker, receive: (Uri?) -> Unit) {
@@ -912,10 +849,6 @@ class BrowserActivity : Activity() {
         // A34: the v12 tokens with the v12 look on (frames native-drive-*), the warm palettes otherwise.
         val colors = V12DriveColors.forLook(v12Look, night)
         val setup = binding.setup
-        val task = driveController?.binding(setup, binding.permit.session())
-        val privateTabs = driveController?.takeIf {
-            task == null && setup.mode() == Mode.DRIVE && it.tabProfilesAvailable()
-        }
         val seat = GeckoKitSeat(this, runtime.runtime, runtime.pageMap, address, colors, policy.engine,
             { site, action -> policies.get()?.inputs(site, action) }, { target -> policies.get()?.classify(target) },
             runtime.driveGuard, policy.audit, { SessionPage.origin(it) == origin }, { false }, { _, _ -> },
@@ -926,16 +859,6 @@ class BrowserActivity : Activity() {
                 }
             }, onOwnerOpen = if (setup.mode() == Mode.DRIVE && policy.siteAccess != null) {
                 { offer -> showOwnerLink(runtime, offer) }
-            } else null, driveTask = task, privateProfiles = privateTabs?.let { it::tabProfilesAvailable },
-            personalHandoff = if (task != null && personalTabs != null) {
-                { _, session, location -> receivePersonalTab(session, location) }
-            } else null,
-            verifyPersonalScreenLock = if (task != null && personalTabs != null) {
-                { site, grant ->
-                    driveController?.verifyPersonalRead(task, site) {
-                        if (guarded?.runtime === runtime && !gateway.siteAccessObscuresPage()) grant()
-                    }
-                }
             } else null)
         val retained = RetainedSessionSeat(seat, { currentSeat ->
             policies.set(null)
@@ -967,7 +890,6 @@ class BrowserActivity : Activity() {
                 main.post {
                     if (current() && guardMode == DriveMode.DRIVING) {
                         owned.activated = true
-                        task?.activate?.invoke()
                         mounting = null
                         reply.complete(Unit)
                     }
@@ -1014,7 +936,6 @@ class BrowserActivity : Activity() {
         val pending = mounting
         mounting = null
         val old = guarded
-        driveController?.dismiss()
         guarded = null
         guardMode = DriveMode.STOPPED
         pending?.completeExceptionally(IllegalStateException("Session canceled"))

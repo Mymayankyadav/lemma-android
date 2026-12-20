@@ -96,34 +96,6 @@ class SharedPersonalTabs(
         }
     }
 
-    /** A released B52 window enters the ordinary tab list without a load, restore or second open. */
-    fun adoptPersonal(session: GeckoSession, location: String?, shell: ManualTabView): Boolean {
-        if (!canDisplay || !session.isOpen || tabs.snapshot.tabs.size >= MAX_TABS ||
-            pages.values.any { it.browser != null && it.fullView.session === session }) return false
-        // Reserve an empty background slot. Only the Kit's one-use ownership check can populate it.
-        val id = try {
-            tabs.initialize()
-            tabs.open(null, background = true) ?: return false
-        } catch (_: IOException) {
-            return false
-        }
-        var attached = false
-        try {
-            val adopted = Page(id, geckoWebAddress(location.orEmpty())?.toASCIIString() ?: startPage)
-            pages[id] = adopted
-            if (!adopted.adopt(session) || !shell.selectSharedTab(id)) return false
-            // The ordinary shell has now bound navigation controls and its GeckoView.
-            attached = adopted.fullView.session === session && adopted.browserPage.syncCurrentState()
-            return attached
-        } finally {
-            if (!attached) {
-                pages.remove(id)?.close()
-                closeTab(id)
-                shell.refreshSharedTabs()
-            }
-        }
-    }
-
     @JvmOverloads
     fun page(id: String, address: String? = null): Page? =
         entry(id, address)?.let { page -> runCatching { page.open(); page }.getOrNull() }
@@ -216,16 +188,6 @@ class SharedPersonalTabs(
         private var reusableStart = initialAddress == startPage
         internal val canReuseStartPage get() = reusableStart
         override val mediaSessionDelegate: MediaSession.Delegate get() = mediaDelegate
-
-        internal fun adopt(session: GeckoSession): Boolean {
-            val owned = profiles.adoptPersonal(renderingContext, session, this) ?: return false
-            browser = owned
-            loading = false
-            reusableStart = false
-            AndroidPasswordFilling.configure(fullView, personal = true)
-            inlineDocument = inlineMedia?.observe(session, initialAddress, playback::inlineVideo)
-            return true
-        }
 
         internal fun open(navigation: String? = null, configure: ((Page, Boolean) -> Unit)? = null) {
             if (browser != null) {

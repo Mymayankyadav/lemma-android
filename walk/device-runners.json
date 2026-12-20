@@ -10,12 +10,5 @@
     "tasks": ["A37"],
     "component": "io.github.mymayankyadav.lemma.browser.test/io.github.mymayankyadav.lemma.browser.A37ProfilesRunner",
     "verifier": "walk/a37-profiles.mjs"
-  },
-  {
-    "id": "a38-journey",
-    "tasks": ["A38"],
-    "component": "io.github.mymayankyadav.lemma.browser.test/io.github.mymayankyadav.lemma.browser.A38JourneyInstrumentation",
-    "verifier": "walk/a38-journey.mjs",
-    "needs": ["fingerprint"]
   }
 ]

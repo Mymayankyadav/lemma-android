@@ -36,10 +36,6 @@
             android:name="io.github.mymayankyadav.lemma.browser.session.A36HardSitesInstrumentation$FixtureActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
-        <activity
-            android:name="io.github.mymayankyadav.lemma.browser.A38JourneyInstrumentation$JourneyActivity"
-            android:exported="false"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
     </application>
     <!-- Keep the Gradle testInstrumentationRunner first for the manifest merger's name override. -->
     <instrumentation
@@ -53,9 +49,6 @@
         android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
     <instrumentation
         android:name="io.github.mymayankyadav.lemma.browser.A37ProfilesRunner"
-        android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
-    <instrumentation
-        android:name="io.github.mymayankyadav.lemma.browser.A38JourneyInstrumentation"
         android:targetPackage="io.github.mymayankyadav.lemma.browser.test" />
     <instrumentation
         android:name="io.github.mymayankyadav.lemma.browser.mini.MiniWatchDiagnosticRunner"

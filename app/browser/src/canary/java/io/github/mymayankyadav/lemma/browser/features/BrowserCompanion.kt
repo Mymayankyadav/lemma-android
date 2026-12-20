@@ -24,7 +24,6 @@ internal fun installCompanion(c: BrowserFeatureContext): AutoCloseable {
     })
     val host = CompanionHost(
         transport = transport,
-        driveTasks = (c.activity as? BrowserActivity)?.driveController?.companion(),
         watchPolicy = relay?.watchPolicy ?: WatchPolicy { _, _ -> false },
         watchAudit = relay?.watchAudit,
         contextDefault = {
