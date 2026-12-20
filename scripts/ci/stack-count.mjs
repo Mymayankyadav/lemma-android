@@ -87,6 +87,16 @@ async function promotion(pr, rows, selected, read) {
   return { src, comparison, before, head, lower };
 }
 
+// The stacked key of the newest generation on this head, when its recorded lower level is exactly
+// `lower` (number, head ref and head SHA). Used only by carried-focused.mjs; it writes nothing.
+export function stackedSelection(pr, rows, selected, lower) {
+  if (!selected || !same(pr.head?.sha, selected.sha) || selected.pr !== pr.number || !lower) return null;
+  const src = source(pr, rows, selected);
+  if (!src || src.n !== lower.number || !same(src.lower, lower.head?.sha) || !branch(lower.head.ref, lower.number) ||
+      src.key !== key(src.literal, lower.number, lower.head.ref, src.lower)) return null;
+  return { ...selected, key: src.key };
+}
+
 export async function landingSelection(pr, selected, rows, read = api) {
   if (!selected || !same(pr.head?.sha,selected.sha) || selected.pr !== pr.number) return null;
   if (pr.base?.ref !== integration || pr.state !== 'open') return selected;

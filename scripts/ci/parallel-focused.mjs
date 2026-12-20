@@ -312,9 +312,11 @@ export async function inspect(b, rows, read = api, pause = null) {
 
 // Keep existing serial runs readable. Once a parallel reservation exists, an old aggregate alone
 // cannot grant a merge or start a full run, even on the same commit after a body edit.
-export async function confirmed(pr, tests, rows, read = api) {
+// `chosen` is only for carried-focused.mjs, which has already proved that the head lands the
+// tested tree of its first parent and passes that parent's own selection or stacked selection.
+export async function confirmed(pr, tests, rows, read = api, chosen = null) {
   const f = rows.find(s => s.context === FOCUSED && s.creator?.login === BOT);
-  const expected = await landingSelection(pr, selection(pr, tests), rows, read);
+  const expected = chosen || await landingSelection(pr, selection(pr, tests), rows, read);
   if (!expected) return null;
   const b = reservation(rows, expected);
   if (!b) {
