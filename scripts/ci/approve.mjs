@@ -8,7 +8,8 @@
 //      once-per-PR full run has not started for H, the bot dispatches full-e2e.yml for H;
 //   4. the PR has the `ready` label and no `hold` label, is open, not a draft, targets the default branch from this repo
 //      or an integration/* branch (rules/integration-branches: no approval and no full run there; the gate and the three
-//      focused runs must pass on H unless this is a verified task documentation change);
+//      focused runs must pass on H unless this is a verified task documentation change; on an event, not the
+//      schedule, a no-change merge of the current base may carry its first parent's passes: carried-focused.mjs);
 //   5. it is a board task's PR, not a rules: PR (the Owner or Control merges those).
 // Runs from the default branch only and never checks out or runs PR code. Without CI_BOT_TOKEN it refuses to merge.
 import { DOCS_NOTE, docsCandidate, docsEvidence, docsCheck, verifiedDocs } from './docs-only.mjs';
@@ -20,6 +21,7 @@ import {
 } from './lib.mjs';
 import { parseFocused, parseChain, isIntegrationBase, isStackedBase, FOCUSED, REPEATS } from './focused.mjs';
 import { confirmed, history, selection } from './parallel-focused.mjs';
+import { carried } from './carried-focused.mjs';
 
 export const E2E = 'full-e2e';
 const STALE_E2E_MS = 2 * 3600e3; // a full run still pending after 2 hours lost its runner: one retry
@@ -149,7 +151,8 @@ async function loadContext(number, expected, read, list) {
     comments: await list(repoPath(`/issues/${number}/comments`)), checks: await checkStates(pr.head.sha, docs, list), e2e,
     docs: await docsEvidence(pr,board,read),
     focused: isIntegrationBase(pr.base.ref) && !docs ?
-      await confirmed(pr, parseFocused(pr.body)?.tests, await history(pr.head.sha, read), read) : null,
+      await confirmed(pr, parseFocused(pr.body)?.tests, await history(pr.head.sha, read), read) ||
+      (expected ? null : await carried(pr, parseFocused(pr.body)?.tests, read)) : null,
     board, boardError,
     orders: boardTaskFor(number, pr.title, board) ? await reviewerOrderIds() : new Set(),
     trailers: commitTrailers(await list(repoPath(`/pulls/${number}/commits`))),
@@ -213,7 +216,8 @@ async function handle(number, expected) {
     const before = selection({ ...ctx.pr, head: { sha: ctx.pr.headSha } }, parseFocused(ctx.pr.body)?.tests);
     const now = selection(fresh, parseFocused(fresh.body)?.tests);
     if (!before || before.key !== now?.key || fresh.base.ref !== ctx.pr.baseRef ||
-        fresh.base.sha !== ctx.pr.baseSha || !await confirmed(fresh, now.tests, await history(fresh.head.sha, read), read) ||
+        fresh.base.sha !== ctx.pr.baseSha || !(await confirmed(fresh, now.tests, await history(fresh.head.sha, read), read) ||
+          (!expected && await carried(fresh, now.tests, read))) ||
         fresh.state !== 'open' || fresh.draft || fresh.labels.some(l => l.name === 'hold') ||
         !fresh.labels.some(l => l.name === 'ready')) throw Error('PR changed during focused verification');
   }
