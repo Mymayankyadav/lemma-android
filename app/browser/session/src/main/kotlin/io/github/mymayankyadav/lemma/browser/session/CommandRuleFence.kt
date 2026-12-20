@@ -3,7 +3,6 @@ package io.github.mymayankyadav.lemma.browser.session
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Kind
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Mode
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
-import org.lemma.browser.agent.BoundDriveStep
 import org.lemma.browser.agent.DrivePolicy
 import org.lemma.browser.agent.DriveRuleInputs
 import org.lemma.browser.agent.DriveStep
@@ -16,7 +15,6 @@ import org.lemma.browser.agent.StepResult
 import org.lemma.browser.agent.StepTarget
 import org.lemma.browser.agent.classify.ClassifiedDrivePolicy
 import org.lemma.browser.agent.classify.DriveClassifier
-import org.lemma.browser.agent.tabs.DriveTabBinding
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
@@ -35,18 +33,6 @@ internal class CommandRuleFence {
     private val bound = AtomicReference<Bound?>()
     val idle: Boolean get() = bound.get() == null
     val active: Boolean get() = bound.get()?.let(::current) == true
-
-    /** Bind once to the observed tab. A later selection must produce stale_tab, never a refreshed binding. */
-    fun dispatchBoundSteps(
-        work: Work,
-        steps: List<DriveStep>,
-        binding: DriveTabBinding,
-        legacy: (List<BoundDriveStep>) -> CompletableFuture<List<StepResult>>,
-        classified: (List<BoundDriveStep>, (DriveStep, DriveStep) -> Boolean) -> CompletableFuture<List<StepResult>>,
-    ): CompletableFuture<List<StepResult>> = dispatchSteps(work, steps,
-        { batch -> legacy(batch.map { BoundDriveStep(it, binding) }) },
-        { batch, renew -> classified(batch.map { BoundDriveStep(it, binding) }, renew) },
-    )
 
     fun dispatchSteps(
         work: Work, steps: List<DriveStep>, legacy: (List<DriveStep>) -> CompletableFuture<List<StepResult>>,

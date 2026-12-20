@@ -115,13 +115,9 @@ public final class MiniBrowserHostInstrumentation {
         try {
             await(instrumentation, () -> fixture.layer != null && fixture.hasWindowFocus(), "The browser host was not installed");
             var state = new AtomicReference<JSONObject>();
-            var loadingTab = new AtomicReference<String>();
             var page = new JSONObject().put("url", pageUrl).put("mode", "float").put("from", "tutor");
             JSONObject opened = ui(instrumentation, () -> {
-                fixture.layer.setStateListener(event -> {
-                    if (event.optBoolean("loading")) loadingTab.set(event.optString("tabId"));
-                    state.set(event);
-                });
+                fixture.layer.setStateListener(state::set);
                 var result = new AtomicReference<JSONObject>();
                 fixture.layer.peek(page, result::set);
                 return result.get();
@@ -131,7 +127,7 @@ public final class MiniBrowserHostInstrumentation {
             await(instrumentation, () -> miniCard(fixture) != null && !state.get().optBoolean("loading")
                     && "Browser entry test".equals(state.get().optString("title")),
                     "The floating B39 browser did not render the loopback page");
-            assertOwnerContext(instrumentation, fixture, state, loadingTab, pageUrl, tabId);
+            assertOwnerContext(instrumentation, fixture, state, pageUrl);
             assertCaptureAndWebSheets(instrumentation, fixture, state, tabId);
             assertNativeSheet(instrumentation, fixture);
             assertAskTutor(instrumentation, fixture, "/p/example/tutor?from=mini");
@@ -144,8 +140,7 @@ public final class MiniBrowserHostInstrumentation {
     }
 
     private static void assertOwnerContext(Instrumentation instrumentation, FixtureActivity fixture,
-                                           AtomicReference<JSONObject> state, AtomicReference<String> loadingTab,
-                                           String pageUrl, String tabId) {
+                                           AtomicReference<JSONObject> state, String pageUrl) {
         GeckoView gecko = ui(instrumentation, () -> visibleGecko(fixture.content));
         require(gecko != null && ui(instrumentation, () -> gecko.getSession() != null),
                 "The fixture page has no visible GeckoView session");
@@ -174,60 +169,15 @@ public final class MiniBrowserHostInstrumentation {
         selectGeckoText(instrumentation, gecko);
         sendContext(instrumentation, fixture, destination, "Send to notes", "notes", null);
         String nextPage = pageUrl + "?after-selection";
-        GeckoSession session = ui(instrumentation, gecko::getSession);
-        instrumentation.runOnMainSync(() -> {
-            // Ignore the listener's initial replay and any loads before this single navigation.
-            // Gecko can report loading before the location changes, even between two test polls.
-            loadingTab.set(null);
-            session.loadUri(nextPage);
-        });
-        long deadline = SystemClock.uptimeMillis() + 12_000;
+        instrumentation.runOnMainSync(() -> gecko.getSession().loadUri(nextPage));
         await(instrumentation, () -> nextPage.equals(state.get().optString("url")) && !state.get().optBoolean("loading"),
-                "The browser did not load the next document in the same tab", deadline);
+                "The browser did not load the next document in the same tab");
         require("consent_required".equals(context(instrumentation, fixture).optString("error")),
                 "A grant for selected text survived browser navigation");
-
-        // Check refusal immediately above. Only the fresh Send waits for a settled destination.
-        // Changes to the captured page can dismiss an open menu, including a late title change.
-        var previous = new AtomicReference<Rect>();
-        var lastState = new AtomicReference<JSONObject>();
-        await(instrumentation, () -> {
-            JSONObject snapshot = state.get();
-            Rect bounds = tabId.equals(loadingTab.get())
-                    ? destinationOptions(fixture, snapshot, tabId, session, nextPage) : null;
-            Rect last = previous.getAndSet(bounds);
-            return lastState.getAndSet(snapshot) == snapshot && bounds != null && bounds.equals(last);
-        }, "The next document did not present focused, stable Options in the same tab", deadline);
-        JSONObject beforeMenu = state.get();
-        int losses = fixture.focusLosses;
-        try {
-            sendContext(instrumentation, fixture, destination, "Send to tutor", "tutor", null);
-        } catch (AssertionError failure) {
-            android.util.Log.w("MiniBrowserHost", "Post-navigation Send failed (focus left host="
-                    + (fixture.focusLosses != losses) + ", state event=" + (state.get() != beforeMenu)
-                    + ", destination still ready=" + ui(instrumentation, () ->
-                    destinationOptions(fixture, state.get(), tabId, session, nextPage) != null) + ")");
-            throw failure;
-        }
+        sendContext(instrumentation, fixture, destination, "Send to tutor", "tutor", null);
         JSONObject navigated = context(instrumentation, fixture);
-        require(navigated.optBoolean("ok") && nextPage.equals(navigated.optString("url")) && !navigated.has("selection")
-                        && "Browser entry test".equals(navigated.optString("title")),
+        require(navigated.optBoolean("ok") && nextPage.equals(navigated.optString("url")) && !navigated.has("selection"),
                 "An earlier Gecko selection followed a new document under a fresh Send tap");
-    }
-
-    private static Rect destinationOptions(FixtureActivity fixture, JSONObject state, String tabId,
-                                           GeckoSession session, String nextPage) {
-        if (!nextPage.equals(state.optString("url")) || state.optBoolean("loading")
-                || !"Browser entry test".equals(state.optString("title"))
-                || !tabId.equals(state.optString("tabId")) || !fixture.resumed || !fixture.hasWindowFocus()) return null;
-        GeckoView visible = visibleGecko(fixture.content);
-        if (visible == null || visible.getSession() != session) return null;
-        var options = ((MiniBrowserWorkspace) fixture.web.getParent()).options();
-        var clip = new Rect();
-        if (!options.isAttachedToWindow() || !options.hasWindowFocus() || !options.isShown()
-                || !options.isEnabled() || !options.isClickable() || !options.getLocalVisibleRect(clip)
-                || !clip.contains(options.getWidth() / 2, options.getHeight() / 2)) return null;
-        return screenBounds(options);
     }
 
     private static void selectGeckoText(Instrumentation instrumentation, GeckoView gecko) {
@@ -547,9 +497,6 @@ public final class MiniBrowserHostInstrumentation {
         Rect previous = null;
         int window = -1;
         String missing = label;
-        boolean sawRow = false;
-        boolean changedWindow = false;
-        boolean missingRoot = false;
         while (SystemClock.uptimeMillis() < deadline) {
             if (trace != null) trace.poll();
             var root = automation.getRootInActiveWindow();
@@ -557,8 +504,6 @@ public final class MiniBrowserHostInstrumentation {
                 boolean paired = companion == null || menuBounds(root, companion, null) != null;
                 missing = paired ? label : companion;
                 Rect bounds = paired ? menuBounds(root, label, trace) : null;
-                sawRow |= bounds != null;
-                changedWindow |= window != -1 && window != root.getWindowId();
                 if (bounds != null) {
                     boolean sameWindow = window == root.getWindowId();
                     if (sameWindow && bounds.equals(previous)) {
@@ -570,16 +515,13 @@ public final class MiniBrowserHostInstrumentation {
                 previous = bounds;
                 window = root.getWindowId();
             } else {
-                missingRoot = true;
                 if (trace != null) trace.reason = root == null ? "NO_ROOT" : "ROOT_STALE";
                 previous = null;
             }
             SystemClock.sleep(50);
         }
         if (trace != null) trace.timeout();
-        throw new AssertionError("Could not find the native owner menu item " + missing
-                + " (active root=" + (window != -1) + ", missing or stale root=" + missingRoot
-                + ", window changed=" + changedWindow + ", saw row=" + sawRow + ")");
+        throw new AssertionError("Could not find the native owner menu item " + missing);
     }
 
     private static Rect menuBounds(AccessibilityNodeInfo root, String label, SendTrace trace) {
@@ -751,10 +693,7 @@ public final class MiniBrowserHostInstrumentation {
     }
 
     private static void await(Instrumentation instrumentation, BooleanSupplier condition, String message) {
-        await(instrumentation, condition, message, SystemClock.uptimeMillis() + 12_000);
-    }
-
-    private static void await(Instrumentation instrumentation, BooleanSupplier condition, String message, long deadline) {
+        long deadline = SystemClock.uptimeMillis() + 12_000;
         while (SystemClock.uptimeMillis() < deadline) {
             if (ui(instrumentation, condition::getAsBoolean)) return;
             SystemClock.sleep(50);
@@ -799,7 +738,6 @@ public final class MiniBrowserHostInstrumentation {
         MiniBrowserLayer layer;
         Intent browserLaunch;
         boolean resumed;
-        volatile int focusLosses;
         private volatile SendTrace pendingSend;
 
         @Override
@@ -869,7 +807,6 @@ public final class MiniBrowserHostInstrumentation {
         @Override
         public void onWindowFocusChanged(boolean focused) {
             super.onWindowFocusChanged(focused);
-            if (!focused) focusLosses++;
             if (layer != null) layer.onWindowFocusChanged(focused);
             SendTrace trace = pendingSend;
             if (trace != null && trace.outcome == null) trace.focus(this, focused);

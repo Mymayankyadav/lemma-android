@@ -28,39 +28,26 @@ if [[ -d "$kit/agent/tabs" ]]; then tab_sources=("$kit/agent/tabs/"*.kt); fi
     "${java_sources[@]}" "$sources/java/$browser/session/BrowserSessionHost.java" \
     "$sources/java/$browser/securefill/MaskedFillTarget.java" \
     "$bridge/bridge/PolicyEditStatement.java" "$bridge/gateway/keys/PolicyEditVerifier.java"
-shell="$kit/browser-shell"
-companion="$shell/ask/src/main/java/org/lemma/browser/shell/companion"
-drive="$companion/drive"
-# B50 co-locates these four data declarations with Android Views. Read the declarations directly.
-{ head -2 "$drive/DriveTaskSetup.kt"; sed -n '/^const val DRIVE_GOAL_LIMIT/,/^\/\*\* Native, opt-in/{ /^\/\*\* Native, opt-in/!p; }' "$drive/DriveTaskSetup.kt"; } > "$classes/Draft.kt"
-{ head -2 "$drive/ResearchReportCard.kt"; sed -n '/^data class ResearchReport(/,/^}$/p' "$drive/ResearchReportCard.kt"; } > "$classes/Report.kt"
-{ head -2 "$companion/CompanionHeader.kt"; sed -n '/^sealed interface DriveTaskHeaderState/,/^}$/p' "$companion/CompanionHeader.kt"; } > "$classes/Header.kt"
-{ head -2 "$companion/CompanionTransport.kt"; grep '^import java.util.UUID' "$companion/CompanionTransport.kt"; sed -n '/^data class CompanionSendAuthority(/,/^)/p' "$companion/CompanionTransport.kt"; } > "$classes/Send.kt"
 cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
 # Match Gradle's browser-core boundary. App code cannot use internal kit declarations.
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_sources[@]}" \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
-    "$classes/"*.kt "$drive/"{DriveTaskHost,DriveTaskFiles,DriveTaskCompanionHost,DriveEvents,DecisionBinding}.kt \
-    "$shell/tabs/src/main/java/org/lemma/browser/shell/profiles/TabProfiles.kt" \
     "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins}.kt "$here/ClassifiedDispatchFixture.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
     "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt
 cp="$classes/core:$cp"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
-    "$session/../drive/"{DriveCapabilities,DriveGrants,DriveTabOpening,DriveTaskBinding,DriveThreadProjection,DriveDecisions,AndroidDriveTaskHost,DriveFileExecution,ParticipantOperations,SecurityOperations}.kt \
     "$session/"{CommandRuleFence,SessionPage,BrowserSessionTarget}.kt \
     "$session/"{GeckoKitCommands,DriveStepsV3,DriveProjection,DriveScreenshotUpload}.kt \
     "$session/../securefill/"{BrowserActReceipt,SecureFillFrame}.kt \
     "$here/../src/androidTest/java/$browser/session/OwnerLinkHost.kt" "$here/A36HardSitesOriginTest.kt" \
-    "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest,DriveResultTest,DriveDispatchTest,A38TabOpenTest,A38CapabilityTest,A38BootstrapTest}.kt
+    "$here/"{DriveStepsV3Test,DriveProjectionTest,DriveScreenshotUploadTest,DriveResultTest,DriveDispatchTest}.kt
 # The host-only golden writer uses JDK Files.writeString, absent from the platform stubs.
 kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$classes/core:$classes/kotlin:$LEMMA_JSON_JAR" \
     -d "$classes/receipt" "$here/BrowserActReceiptTest.kt"
-for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest A38TabOpenTest A38CapabilityTest A38BootstrapTest; do
+for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest; do
     args=()
-    if [[ "$suite" == A38TabOpenTest ]]; then args+=("$here/resources/drive-v7/tab_open_examples.json"); fi
-    if [[ "$suite" == A38* && -n "${A38_WIRE_OUT:-}" ]]; then args+=("$A38_WIRE_OUT"); fi
     if [[ "$suite" == DriveProjectionTest && -n "${A36_WIRE_OUT:-}" ]]; then args+=("$A36_WIRE_OUT"); fi
     kotlin -cp "$classes/kotlin:$cp" "io.github.mymayankyadav.lemma.browser.session.$suite" "${args[@]}"
 done
