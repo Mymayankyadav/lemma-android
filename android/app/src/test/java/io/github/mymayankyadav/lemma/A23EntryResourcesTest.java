@@ -37,7 +37,9 @@ public final class A23EntryResourcesTest {
 
     @Test public void manifestPermissionListIsUnchanged() throws Exception {
         assertEquals(ORIGINAL_APP_PERMISSIONS, permissions(xml(MAIN + MANIFEST)));
-        assertTrue(permissions(xml(CANARY + MANIFEST)).isEmpty());
+        // A46 (Owner, 21 Dec 2026): one foreground reading, precise or approximate as the owner grants.
+        assertEquals(Set.of("android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"),
+            permissions(xml(CANARY + MANIFEST)));
         assertEquals(Set.of("android.permission.USE_BIOMETRIC"), permissions(xml(BROWSER + "main/" + MANIFEST)));
         assertTrue(permissions(xml(BROWSER + "canary/" + MANIFEST)).isEmpty());
     }

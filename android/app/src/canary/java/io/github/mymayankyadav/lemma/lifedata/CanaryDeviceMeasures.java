@@ -58,7 +58,7 @@ public final class CanaryDeviceMeasures implements DeviceMeasures.Port, Lifecycl
     private final DeviceMeasures source = new DeviceMeasures(this);
     private AlertDialog dialog;
     private CancellationSignal pending;
-    private ActivityResultLauncher<String> permission;
+    private ActivityResultLauncher<String[]> permission;
     private boolean waitingForPermission;
     private BooleanSupplier appAccess;
     private Consumer<Boolean> choice;
@@ -106,9 +106,15 @@ public final class CanaryDeviceMeasures implements DeviceMeasures.Port, Lifecycl
 
     @Override public boolean permission(Scope request) {
         if (!scope.equals(request)) return false;
-        if (LOCATION.equals(scope.measureId())) return activity.checkSelfPermission(
-            Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        if (LOCATION.equals(scope.measureId())) return granted() != null;
         return appAccess != null && appAccess.getAsBoolean();
+    }
+
+    /** What the owner chose in the system sheet, read afresh each time. */
+    private Accuracy granted() {
+        return Accuracy.granted(
+            activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED,
+            activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED);
     }
 
     @Override public void confirm(Scope request, long timeout, Consumer<Boolean> callback) {
@@ -139,13 +145,16 @@ public final class CanaryDeviceMeasures implements DeviceMeasures.Port, Lifecycl
             if (permission(scope)) { choose(true); return; }
             if (!LOCATION.equals(scope.measureId()) || permission != null) { choose(false); return; }
             waitingForPermission = true;
+            // One system sheet offers precise or approximate. Either grant is accepted as it is; an approximate
+            // grant already passes permission() above, so it is never asked up to precise.
             permission = activity.getActivityResultRegistry().register("device-check-" + UUID.randomUUID(),
-                new ActivityResultContracts.RequestPermission(), allowed -> {
+                new ActivityResultContracts.RequestMultiplePermissions(), results -> {
                     waitingForPermission = false;
-                    if (!allowed || !permission(scope)) choose(false);
+                    if (!permission(scope)) choose(false);
                     else main.post(this::afterConsent);
                 });
-            permission.launch(Manifest.permission.ACCESS_COARSE_LOCATION);
+            permission.launch(new String[] {
+                Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
         } catch (RuntimeException unavailable) { choose(false); }
     }
 
@@ -168,25 +177,31 @@ public final class CanaryDeviceMeasures implements DeviceMeasures.Port, Lifecycl
 
     @Override public void observe(long timeout, Consumer<Match> callback) {
         LocationManager manager = activity.getSystemService(LocationManager.class);
+        Accuracy accuracy = granted();
         if (timeout <= 0 || Build.VERSION.SDK_INT < 30 || manager == null || !foreground() || !current(owner, scope)
-                || activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
-                    != PackageManager.PERMISSION_GRANTED) { callback.accept(null); return; }
+                || accuracy == null) { callback.accept(null); return; }
+        // A precise grant may use the platform's fused provider (API 31+). Otherwise the network provider, as before.
+        String provider = accuracy == Accuracy.PRECISE && Build.VERSION.SDK_INT >= 31
+            && manager.isProviderEnabled(LocationManager.FUSED_PROVIDER)
+            ? LocationManager.FUSED_PROVIDER : LocationManager.NETWORK_PROVIDER;
         CancellationSignal signal = new CancellationSignal();
         pending = signal;
         main.postDelayed(() -> { if (pending == signal) callback.accept(null); }, timeout);
-        manager.getCurrentLocation(LocationManager.NETWORK_PROVIDER, signal, activity.getMainExecutor(), fix -> {
+        manager.getCurrentLocation(provider, signal, activity.getMainExecutor(), fix -> {
             if (pending != signal || signal.isCanceled()) {
                 if (fix != null) fix.reset();
                 return;
             }
             Match match = null;
             try {
+                // The accuracy granted now: a precise grant reduced to approximate meanwhile keeps the 1 km floor.
+                Accuracy now = granted();
                 if (fix != null && fix.hasAccuracy() && fix.getElapsedRealtimeNanos() > 0 && foreground() &&
-                        current(owner, scope) && permission(scope)) {
+                        current(owner, scope) && now != null) {
                     float[] distance = new float[1];
                     Location.distanceBetween(fix.getLatitude(), fix.getLongitude(), area.north, area.east, distance);
                     match = Match.derive(distance[0], area.radius, fix.getElapsedRealtimeNanos() / 1_000_000,
-                        fix.getAccuracy());
+                        fix.getAccuracy(), accuracy == Accuracy.PRECISE ? now : Accuracy.APPROXIMATE);
                 }
             } catch (RuntimeException unavailable) {
                 // A lost permission, removed provider or invalid fix cannot become a false match.

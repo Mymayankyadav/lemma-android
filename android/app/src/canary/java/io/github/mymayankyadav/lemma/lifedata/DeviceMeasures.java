@@ -50,13 +50,33 @@ public final class DeviceMeasures implements AutoCloseable {
         @Override public String toString() { return "Device scope"; }
     }
 
+    /**
+     * The accuracy the owner chose in the one system sheet that offers both. An approximate grant is used as it is
+     * and never asked up to precise. Approximate keeps an uncertainty of at least 1 km.
+     */
+    enum Accuracy {
+        APPROXIMATE(1_000), PRECISE(1);
+        final int floorMeters;
+        Accuracy(int floorMeters) { this.floorMeters = floorMeters; }
+
+        /** Null when neither was granted. A refusal or an approximate grant leads to no second system request. */
+        static Accuracy granted(boolean precise, boolean approximate) {
+            return precise ? PRECISE : approximate ? APPROXIMATE : null;
+        }
+    }
+
     /** A native alias is bound to an approved area. Coordinates never cross this interface. */
     record Match(Boolean inside, long sampledAt, int accuracyMeters) {
         static Match derive(double distance, double radius, long sampledAt, double reportedAccuracy) {
-            if (!Double.isFinite(distance) || distance < 0 || !Double.isFinite(radius) ||
+            return derive(distance, radius, sampledAt, reportedAccuracy, Accuracy.APPROXIMATE);
+        }
+
+        static Match derive(double distance, double radius, long sampledAt, double reportedAccuracy,
+                Accuracy granted) {
+            if (granted == null || !Double.isFinite(distance) || distance < 0 || !Double.isFinite(radius) ||
                     radius < 2_000 || radius > 100_000 || !Double.isFinite(reportedAccuracy) ||
                     reportedAccuracy <= 0 || reportedAccuracy > 100_000) return null;
-            int uncertainty = (int) Math.ceil(Math.max(1_000, reportedAccuracy));
+            int uncertainty = (int) Math.ceil(Math.max(granted.floorMeters, reportedAccuracy));
             Boolean inside = null;
             if (distance + uncertainty <= radius) inside = true;
             else if (distance - uncertainty > radius) inside = false;
