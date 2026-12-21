@@ -97,6 +97,61 @@ public final class DeviceMeasuresTest {
         assertNull(Match.derive(1, 10, 0, 1400));
     }
 
+    private void assertNoPosition(JSONObject result, double... values) {
+        for (double value : values) assertFalse(result.toString().contains(Double.toString(value)));
+        for (String key : result.keySet()) assertFalse(key, key.matches("(?i).*(lat|lon|lng|coord|distance|position).*"));
+    }
+
+    @Test public void preciseGrantIsUsedAtItsOwnAccuracy() {
+        assertEquals(Accuracy.PRECISE, Accuracy.granted(true, true));
+        assertEquals(Accuracy.PRECISE, Accuracy.granted(true, false));
+        sample();
+        host.complete.accept(Match.derive(4321.5, 5000, host.elapsed - 3000, 24.2, Accuracy.PRECISE));
+        JSONObject result = replies.get(0);
+        assertEquals("complete", result.optString("coverage"));
+        assertEquals(true, result.opt("value"));
+        assertEquals(25, result.optInt("accuracy_m"));
+        assertEquals(3000, result.optLong("age_ms"));
+        assertEquals(10, result.length());
+        assertNoPosition(result, 4321.5);
+        assertEquals(1, host.prompts);
+        assertEquals(1, host.samples);
+    }
+
+    @Test public void approximateOnlyGrantIsUsedAsItIsWithoutAskingForPrecise() {
+        assertEquals(Accuracy.APPROXIMATE, Accuracy.granted(false, true));
+        sample();
+        // The same fix that a precise grant would place inside stays Unknown at approximate accuracy.
+        host.complete.accept(Match.derive(4321.5, 5000, host.elapsed - 3000, 24.2, Accuracy.APPROXIMATE));
+        JSONObject result = replies.get(0);
+        assertEquals("partial", result.optString("coverage"));
+        assertTrue(result.optBoolean("available"));
+        assertFalse(result.has("value"));
+        assertEquals(1000, result.optInt("accuracy_m"));
+        assertNoPosition(result, 4321.5);
+        assertEquals(Match.derive(9000, 5000, 7, 30), Match.derive(9000, 5000, 7, 30, Accuracy.APPROXIMATE));
+        assertEquals(1, host.prompts);
+        assertEquals(1, host.samples);
+    }
+
+    @Test public void deniedLocationGivesNoAccuracyNoGrantAndNoSample() {
+        assertNull(Accuracy.granted(false, false));
+        assertNull(Match.derive(1, 5000, 0, 30, null));
+        host.permission = false;
+        assertNull(approve(location));
+        source.read(owner, location, "invented", replies::add);
+        assertEquals("denied", replies.get(0).optString("coverage"));
+        assertFalse(replies.get(0).has("accuracy_m"));
+        assertEquals(0, host.samples);
+        // A grant withdrawn during sampling delivers no value at either accuracy.
+        host.permission = true;
+        sample();
+        host.permission = false;
+        host.complete.accept(Match.derive(1, 5000, host.elapsed, 5, Accuracy.PRECISE));
+        assertEquals("denied", replies.get(1).optString("coverage"));
+        assertFalse(replies.get(1).has("value"));
+    }
+
     @Test public void missingProviderOrFlagDoesNotAskOrSubstituteAppTime() {
         host.capable = false;
         assertFalse(source.available(LOCATION));
