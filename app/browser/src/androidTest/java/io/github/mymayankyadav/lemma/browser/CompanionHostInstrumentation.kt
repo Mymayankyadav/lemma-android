@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.ActivityManager
 import android.app.Instrumentation
 import android.content.Intent
@@ -32,6 +33,8 @@ import java.util.concurrent.FutureTask
 
 /** Exercises the installed host and a repeat mount of the same Gecko session on the device. */
 object CompanionHostInstrumentation {
+    private const val PRIVATE_MENU_TAG = "A42PrivateMenu"
+
     @JvmStatic fun run(instrumentation: Instrumentation) {
         io.github.mymayankyadav.lemma.browser.features.CompanionWireChecks.run()
         io.github.mymayankyadav.lemma.browser.features.CompanionLiveChecks.run()
@@ -163,8 +166,10 @@ object CompanionHostInstrumentation {
             awaitNode(test, privateTab)
             var menuOpened = false
             try {
-                check(awaitNode(test, menu).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-                awaitNode(test, menuTitle)
+                val menuButton = awaitNode(test, menu)
+                Log.w(PRIVATE_MENU_TAG, "menu click on window ${menuButton.windowId}")
+                check(menuButton.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                awaitMenuTitle(test, menuTitle, menu, privateTab, menuButton.windowId)
                 menuOpened = true
                 checkPrivateMenu(test)
             } finally {
@@ -180,6 +185,104 @@ object CompanionHostInstrumentation {
         } finally {
             closePrivateTask(test, activity, failure)
         }
+    }
+
+    // A42-12 (joint decision with dot-control, 21 Dec 2026; diagnostics only): at 0a6221c3 (tablet night) the menu click
+    // was accepted and the menu title still never appeared. The logs could not show why. The click, the same 20 s wait
+    // and the failure are unchanged. When the wait fails, this logs what the test can see at that moment, before any
+    // Back or cleanup, and rethrows the original failure untouched, also when a diagnostic call itself fails. It logs
+    // only window facts and whether the app's own three labels are shown: no page text, address or raw window title.
+    private fun awaitMenuTitle(
+        test: Instrumentation,
+        menuTitle: String,
+        menu: String,
+        privateTab: String,
+        clickedWindow: Int,
+    ) {
+        try {
+            val title = awaitNode(test, menuTitle)
+            Log.w(PRIVATE_MENU_TAG, "menu title shown on window ${title.windowId}")
+        } catch (missing: AssertionError) {
+            runCatching {
+                privateMenuReport(test, menuTitle, menu, privateTab, clickedWindow).forEach { line ->
+                    Log.e(PRIVATE_MENU_TAG, line)
+                }
+            }.onFailure { Log.e(PRIVATE_MENU_TAG, "diagnostics failed: ${it.javaClass.simpleName}") }
+            throw missing
+        }
+    }
+
+    private fun privateMenuReport(
+        test: Instrumentation,
+        menuTitle: String,
+        menu: String,
+        privateTab: String,
+        clickedWindow: Int,
+    ): List<String> {
+        val automation = test.uiAutomation
+        val target = test.targetContext.packageName
+        fun owner(node: AccessibilityNodeInfo?): String = when (node?.packageName?.toString()) {
+            null -> "none"
+            target -> "app"
+            else -> "other"
+        }
+        fun shows(node: AccessibilityNodeInfo?, label: String): Boolean = node != null &&
+            node.findAccessibilityNodeInfosByText(label).any {
+                it.text?.toString() == label || it.contentDescription?.toString() == label
+            }
+        fun labels(node: AccessibilityNodeInfo?): String = runCatching {
+            "menuTitle=${shows(node, menuTitle)} menuButton=${shows(node, menu)} privateTab=${shows(node, privateTab)}"
+        }.getOrElse { "labels unavailable (${it.javaClass.simpleName})" }
+        fun unavailable(cause: Throwable): String = "unavailable (${cause.javaClass.simpleName})"
+
+        val lines = mutableListOf("menu title absent after the click on window $clickedWindow")
+        lines += "active root: " + runCatching {
+            val root = automation.rootInActiveWindow
+            "window=${root?.windowId ?: "none"} owner=${owner(root)} ${labels(root)}"
+        }.getOrElse { unavailable(it) }
+        val manager = test.targetContext.getSystemService(ActivityManager::class.java)
+        // The Private activity runs in its own process, so its lifecycle state cannot be read from here.
+        lines += "Private tasks (lifecycle state unknown): " + runCatching {
+            privateTasks(checkNotNull(manager)).joinToString(" | ") { task ->
+                val info = task.taskInfo
+                val top = when (info.topActivity?.className) {
+                    null -> "none"
+                    PrivateTabsActivity::class.java.name -> "PrivateTabsActivity"
+                    BrowserActivity::class.java.name -> "BrowserActivity"
+                    else -> "other"
+                }
+                val running = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.isRunning.toString() else "unknown"
+                "top=$top activities=${info.numActivities} running=$running"
+            }.ifEmpty { "none" }
+        }.getOrElse { unavailable(it) }
+        lines += "Private process: " + runCatching {
+            checkNotNull(manager).runningAppProcesses.orEmpty()
+                .filter { it.processName.endsWith(":lemma_private") }
+                .joinToString(" | ") { "pid=${it.pid} importance=${it.importance}" }
+                .ifEmpty { "none" }
+        }.getOrElse { unavailable(it) }
+        lines += "windows: " + runCatching {
+            val flags = automation.serviceInfo.flags
+            automation.serviceInfo = automation.serviceInfo.apply {
+                this.flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            }
+            try {
+                val deadline = SystemClock.uptimeMillis() + 2_000
+                var windows = automation.windows
+                while (windows.isEmpty() && SystemClock.uptimeMillis() < deadline) {
+                    SystemClock.sleep(100)
+                    windows = automation.windows
+                }
+                windows.joinToString(" | ") { window ->
+                    val windowRoot = runCatching { window.root }.getOrNull()
+                    "id=${window.id} type=${window.type} layer=${window.layer} active=${window.isActive} " +
+                        "focused=${window.isFocused} owner=${owner(windowRoot)} ${labels(windowRoot)}"
+                }.ifEmpty { "none reported" }
+            } finally {
+                automation.serviceInfo = automation.serviceInfo.apply { this.flags = flags }
+            }
+        }.getOrElse { unavailable(it) }
+        return lines
     }
 
     // A42-11 (joint decision with dot-control, 21 Dec 2026): Back leaves the Private page, but at d94f7df7 (phone day)
