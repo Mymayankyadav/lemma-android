@@ -1,14 +1,17 @@
 name: focused-device
 # Focused device runs before the whole device run (Mayank, 17 Dec 2026), scripts/ci/focused.mjs. For a PR whose body
 # has a line `Focused tests: BrowserStateInstrumentation, BrowserEntryInstrumentation#linksPreservePersonalTabs`, once
-# `gate` is green on the head it runs browser-device.yml with just those steps three times, one after another (commit
+# `gate` is green on the head it runs browser-device.yml with just those steps three times in parallel (commit
 # status `browser-device-focused` on the head), and starts the whole browser-device run (`browser-device`) only if all
 # three pass. Nothing is cancelled: every leg runs to the end. No such line: nothing happens here.
 # Woken by gate.yml when `gate` passes, and by browser-device.yml after each chain run. Each wake reads the PR's current
 # head and the statuses on it, so an old head's run finishing changes nothing on the new head.
-# browser-device is not a merge check, so this changes nothing about merging. Runs from the default branch only and
-# never checks out or runs PR code.
+# Stacked PRs run their own three focused slots. Reuse after retargeting requires
+# the same PR, head, literal line, lower squash and a matching GitHub merge tree.
+# A stack never starts full e2e. Only the trusted main branch evaluates receipts.
 on:
+  pull_request_target:
+    types: [edited]
   workflow_dispatch:
     inputs:
       pr:
@@ -20,12 +23,42 @@ permissions:
   checks: read
   statuses: write
   actions: write
-concurrency:
-  # One evaluation at a time per PR; a queued one is replaced by a newer one, which reads the same state.
-  group: focused-device-${{ inputs.pr }}
-  cancel-in-progress: false
 jobs:
+  selection:
+    # A selector edit may arrive during a serial chain started by the old workflow.
+    # Persist every invalidation outside the coalescing evaluator. Never check out the PR.
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+      actions: write
+    steps:
+      - name: Invalidate serial evidence only when the focused line changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const { changes, pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+          const lines = body => JSON.stringify(String(body || '').split(/\r?\n/).filter(l => l.startsWith('Focused tests:')));
+          if (!changes?.body || lines(changes.body.from) === lines(pr.body)) process.exit(0);
+          const { PR, SHA, BASE, GITHUB_REPOSITORY: repo } = process.env;
+          const post = (path, ...args) => execFileSync('gh', ['api', '-X', 'POST', 'repos/' + repo + path, ...args]);
+          post('/statuses/' + SHA, '-f', 'context=focused-line-changed/' + PR, '-f', 'state=success',
+            '-f', 'description=Selection changed. Serial results cannot grant credit.');
+          post('/actions/workflows/focused-device.yml/dispatches', '-f', 'ref=' + BASE, '-f', 'inputs[pr]=' + PR);
+          JS
   focused:
+    if: github.event_name == 'workflow_dispatch'
+    # Only evaluation wakes coalesce. Every evaluation reconstructs all three child results.
+    concurrency:
+      group: focused-device-${{ inputs.pr }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -33,7 +66,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: Start the next focused run, or the whole run after three passes
+      - name: Reconcile the focused runs and start the whole run after three passes
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr }}
