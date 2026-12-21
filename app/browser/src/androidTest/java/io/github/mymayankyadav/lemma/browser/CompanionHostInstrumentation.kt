@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma.browser
 
 import android.accessibilityservice.AccessibilityService
+import android.app.ActivityManager
 import android.app.Instrumentation
 import android.content.Intent
 import android.net.Uri
@@ -157,19 +158,67 @@ object CompanionHostInstrumentation {
         val menu = activity.getString(KitR.string.page_menu)
         val menuTitle = activity.getString(KitR.string.browser_menu_title)
         onUi(test) { PrivateTabsActivity.open(activity, address) }
-        awaitNode(test, privateTab)
-        var menuOpened = false
+        var failure: Throwable? = null
         try {
-            check(awaitNode(test, menu).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            awaitNode(test, menuTitle)
-            menuOpened = true
-            checkPrivateMenu(test)
-        } finally {
-            if (menuOpened || node(test, menuTitle) != null) {
+            awaitNode(test, privateTab)
+            var menuOpened = false
+            try {
+                check(awaitNode(test, menu).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                awaitNode(test, menuTitle)
+                menuOpened = true
+                checkPrivateMenu(test)
+            } finally {
+                if (menuOpened || node(test, menuTitle) != null) {
+                    check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+                    awaitNode(test, privateTab)
+                }
                 check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-                awaitNode(test, privateTab)
             }
-            check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+        } catch (error: Throwable) {
+            failure = error
+            throw error
+        } finally {
+            closePrivateTask(test, activity, failure)
+        }
+    }
+
+    // A42-11 (joint decision with dot-control, 21 Dec 2026): Back leaves the Private page, but at d94f7df7 (phone day)
+    // the separate Private process's PrivateTabsActivity window was still being disposed, with no window holding focus,
+    // when the next suite step started. Finish only the Private task this check opened, then wait within the same 20 s
+    // until the app has no Private task left and the browser it came from has focus again. If the check itself failed,
+    // that failure is reported and a cleanup failure is attached to it, never put in its place.
+    private fun closePrivateTask(test: Instrumentation, activity: BrowserActivity, failure: Throwable?) {
+        try {
+            val manager = checkNotNull(test.targetContext.getSystemService(ActivityManager::class.java))
+            val deadline = SystemClock.uptimeMillis() + 20_000
+            while (true) {
+                val open = privateTasks(manager)
+                if (open.isEmpty()) break
+                if (SystemClock.uptimeMillis() >= deadline) {
+                    throw AssertionError("The Private task was still open 20000 ms after the Private menu check")
+                }
+                open.forEach { task -> runCatching { task.finishAndRemoveTask() } }
+                SystemClock.sleep(100)
+            }
+            while (!onUi(test) { activity.hasWindowFocus() }) {
+                if (SystemClock.uptimeMillis() >= deadline) {
+                    throw AssertionError("The browser did not get focus back within 20000 ms after the Private page")
+                }
+                SystemClock.sleep(100)
+            }
+            test.waitForIdleSync()
+        } catch (cleanup: Throwable) {
+            if (failure == null) throw cleanup
+            failure.addSuppressed(cleanup)
+        }
+    }
+
+    private fun privateTasks(manager: ActivityManager): List<ActivityManager.AppTask> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
+        val name = PrivateTabsActivity::class.java.name
+        return manager.appTasks.filter { task ->
+            val info = runCatching { task.taskInfo }.getOrNull() ?: return@filter false
+            listOf(info.baseActivity, info.topActivity, info.baseIntent?.component).any { it?.className == name }
         }
     }
 
