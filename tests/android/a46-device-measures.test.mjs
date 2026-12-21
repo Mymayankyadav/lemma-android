@@ -23,6 +23,8 @@ test('the Canary variant alone declares precise and approximate location, never 
 test('foreground single-read adapter asks once for precise or approximate and cannot register a listener or stream', () => {
   assert.equal((provider.match(/\.getCurrentLocation\(/g) ?? []).length,1)
   assert.match(provider,/getCurrentLocation\(provider, signal/)
+  // A grant ended between the check and the call gives no reading instead of a crash.
+  assert.match(provider,/getCurrentLocation\(provider, signal[^;]*;\s+\} catch \(SecurityException \w+\) \{[^}]*callback\.accept\(null\)/)
   // Fused only for a precise grant; an approximate grant keeps the network provider.
   assert.match(provider,/accuracy == Accuracy.PRECISE && Build.VERSION.SDK_INT >= 31\s+&& manager.isProviderEnabled\(LocationManager.FUSED_PROVIDER\)\s+\? LocationManager.FUSED_PROVIDER : LocationManager.NETWORK_PROVIDER/)
   // One system sheet offering both; no second request that would ask an approximate grant up to precise.
