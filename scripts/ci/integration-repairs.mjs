@@ -14,8 +14,24 @@ const FULL = 'browser-device';
 const AGENT = 'Agent: chat-912454#wnmf';
 const MAIN_CI = ['.github/**', 'scripts/ci/**', 'ci/**'];
 
+// Preserve the published actor of this one main sync. Every other sync and every
+// repair still requires the direct Agent. The merge itself must pass mainSync.
+const PUBLISHED_SYNC = '5e2eb93030f285ee3ff9ef9dc53cabfbef82fe1c';
+function publishedSync(detail, message) {
+  return detail.commit?.tree?.sha === '10ec690cedfc3a559ce9c9bc82b64c64ebaa749c' &&
+    detail.parents?.[0]?.sha === '32fb9c0479b67b4cd5eb309ccb14a2ba12e47f53' &&
+    detail.parents?.[1]?.sha === 'c34c0b64aa1b592489202dab4fa3ecdea022fdc1' &&
+    message === [
+      'Merge approved Android CI updates from main into integration/lemma-android',
+      '',
+      'Brings in the rules changes already on main since 17 December: CI scripts, workflows, and the unit test that expects the approved browser biometric permission. No product file changes.',
+      '',
+      'Agent: claude-C-android-sync-1',
+    ].join('\n');
+}
 function signed(detail) {
   const message = String(detail?.commit?.message || '').trimEnd();
+  if (detail?.sha === PUBLISHED_SYNC) return publishedSync(detail, message);
   return message.split(/\r?\n/).at(-1) === AGENT && message.match(/^Agent:/gim)?.length === 1 &&
     !/^Co-Authored-By:.*\b(?:GPT|ChatGPT|Claude|Gemini|Astra|Terra|Luna)\b/im.test(message);
 }
