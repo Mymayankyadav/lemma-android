@@ -45,6 +45,8 @@ object WorkflowAlarms {
     internal fun openRun(identity: String, route: String, current: () -> Boolean) {
         installed?.openRun(identity, route, current)
     }
+    internal fun searchAvailable(owner: String) = installed?.matches(owner) == true
+    internal fun returnToRun(owner: String, run: SearchRun) = installed?.returnToRun(owner, run) == true
 
     internal fun bind(
         host: AndroidWorkflowHost, binding: WorkflowBinding, program: WorkflowProgram,
@@ -186,6 +188,18 @@ private class PhoneAlarms(
             val intent = phone.open(route)
             if (currentOwner() && identity == owner && current()) intent.send()
         }
+    }
+
+    fun matches(expected: String) = currentOwner() && expected == owner && expected == phone.owner()
+
+    fun returnToRun(expected: String, run: SearchRun): Boolean {
+        if (!matches(expected)) return false
+        return runCatching {
+            val target = phone.open(run.returnPath)
+            if (!matches(expected)) return false
+            target.send()
+            true
+        }.getOrDefault(false)
     }
 
     fun open(row: WakeView) {

@@ -18,6 +18,6 @@ internal object WorkflowGates {
     /** The legacy adapter has no native controls to mount, so a run binds as it did before them. */
     fun withoutControls(legacyKit: Boolean): AutoCloseable? = if (legacyKit) AutoCloseable {} else null
 
-    /** One shared Companion host links the journey controls; the legacy adapter builds one per request. */
+    /** One shared Companion host links the journey controls; the legacy adapter keeps the one A48 landed. */
     fun sharedCompanion(legacyKit: Boolean) = !legacyKit
 }

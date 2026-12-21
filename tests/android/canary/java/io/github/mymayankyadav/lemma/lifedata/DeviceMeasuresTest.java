@@ -99,7 +99,10 @@ public final class DeviceMeasuresTest {
 
     private void assertNoPosition(JSONObject result, double... values) {
         for (double value : values) assertFalse(result.toString().contains(Double.toString(value)));
-        for (String key : result.keySet()) assertFalse(key, key.matches("(?i).*(lat|lon|lng|coord|distance|position).*"));
+        for (java.util.Iterator<String> keys = result.keys(); keys.hasNext();) {
+            String key = keys.next();
+            assertFalse(key, key.matches("(?i).*(lat|lon|lng|coord|distance|position).*"));
+        }
     }
 
     @Test public void preciseGrantIsUsedAtItsOwnAccuracy() {

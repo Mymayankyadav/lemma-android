@@ -18,6 +18,17 @@ test('the legacy adapter keeps discovery and binding and creates no schedule sou
   assert.match(controller, /WorkflowGates\.admissionCurrent\(legacy, ActiveJourney\.workflows\(target\.owner\) === admission\)/)
   assert.match(controller, /val source = if \(!WorkflowGates\.schedules\(legacy\)\) null/)
   assert.match(controller, /if \(source != null\) area\.addView\(scheduleRow\)/)
-  assert.match(controller, /WorkflowGates\.sharedCompanion\(InstalledJourneySources\.LEGACY_KIT\)\) companionBinding else newCompanion\(\)/)
+  assert.match(controller, /WorkflowGates\.sharedCompanion\(InstalledJourneySources\.LEGACY_KIT\)\) companionBinding else taskCompanion/)
+  assert.match(controller, /private val companionBinding by lazy\(LazyThreadSafetyMode\.NONE\) \{ createCompanion\(\)\.also\(controls::prepare\) \}/)
   assert.match(browser, /\.getOrNull\(\) \?: WorkflowGates\.withoutControls\(InstalledJourneySources\.LEGACY_KIT\)\s*if \(host\.controls == null\) \{/)
+})
+
+test('one owner binds the Companion workflow link and the search handoff follows it', () => {
+  const controller = source('app/browser/src/canary/java/'+pkg+'features/DriveTaskController.kt')
+  assert.equal(controller.match(/SelectedRunKit\.bind\(/g)?.length, 1)
+  assert.match(controller, /private val taskCompanion by lazy \{\s*createCompanion\(\)\.also \{ binding ->\s*runKit = SelectedRunKit\.bind\(binding,/)
+  assert.match(controller, /private fun runBar\(seat: WorkflowSeat\) = if \(WorkflowGates\.sharedCompanion\(InstalledJourneySources\.LEGACY_KIT\)\)\s*companion\(\) != null && ActiveJourney\.workflows\(seat\.owner\) != null\s*else runKit\?\.mounted\(seat\.task, seat\.session\) == true/)
+  assert.match(controller, /return runBar\(anchor\) && enabled\(\) &&/)
+  assert.match(controller, /if \(!enabled\(\) \|\| !runBar\(check\.seat\)\) return RunBlock\.PHONE/)
+  assert.match(controller, /WorkflowGates\.admissionCurrent\(legacy, ActiveJourney\.workflows\(check\.seat\.owner\) === admission\)/)
 })
