@@ -50,6 +50,10 @@ internal class AndroidWorkflowHost(
     private val journal = androidWorkflowJournal(context, binding, run)
     val runner = WorkflowRunner(program, binding, journal, authority, this, System::currentTimeMillis)
 
+    fun observeSchedule() {
+        WorkflowAlarms.bind(this, binding, program, journal, WorkflowAlarms.sourceFor(binding.owner))
+    }
+
     private fun <T> onOwnerThread(block: () -> T?): T? {
         if (closed) return null
         if (Looper.myLooper() == Looper.getMainLooper()) return block()
@@ -152,6 +156,7 @@ internal class AndroidWorkflowHost(
         closed = true
         runner.retire()
         runtime?.cancel(run)
+        WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.suspendForOwner()
             detached = true
@@ -162,6 +167,7 @@ internal class AndroidWorkflowHost(
         closed = true
         runner.retire()
         runtime?.cancel(run)
+        WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.stop()
             runner.syncStop()
@@ -173,6 +179,7 @@ internal class AndroidWorkflowHost(
         closed = true
         runner.retire()
         runtime?.cancel(run)
+        WorkflowAlarms.release(this)
         cancel()
         journal.erase()
     }

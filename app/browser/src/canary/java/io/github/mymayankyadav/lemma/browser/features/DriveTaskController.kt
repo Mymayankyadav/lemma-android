@@ -290,11 +290,35 @@ internal class DriveTaskController private constructor(
         val binding = companion() ?: return
         val area = surface(view) ?: return
         area.addView(button("Access and invitations", ::settings))
+        if (WorkflowAlarms.inbox(view.task.value).isNotEmpty()) {
+            area.addView(button("Workflow Inbox", ::workflowInbox))
+        }
         workflowControls(view, area)
         val group = NativeDriveThread(activity, binding, ::available)
         thread = group
         area.addView(group, LinearLayout.LayoutParams(-1, 0, 1f))
         group.render(view)
+    }
+
+    private fun workflowInbox() {
+        val view = snapshot() ?: return unavailable()
+        val area = surface(view) ?: return
+        val rows = WorkflowAlarms.inbox(view.task.value)
+        val list = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val format = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+        if (rows.isEmpty()) list.addView(TextView(activity).apply { text = "Nothing is waiting." })
+        rows.forEach { row ->
+            val detail = buildString {
+                append(row.reason.label)
+                row.earliest?.let { append("\nEarliest possible wake · ").append(format.format(java.util.Date(it))) }
+                append("\nWindow ends · ").append(format.format(java.util.Date(row.cutoff)))
+                append("\nOpen in Lemma")
+            }
+            list.addView(button(detail) {
+                if (snapshot()?.task == view.task) WorkflowAlarms.open(row)
+            })
+        }
+        area.addView(ScrollView(activity).apply { addView(list) })
     }
 
     private fun selected(view: DriveTaskSnapshot): WorkflowSeat? {
