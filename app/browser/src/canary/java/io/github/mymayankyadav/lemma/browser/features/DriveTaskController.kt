@@ -17,6 +17,8 @@ import io.github.mymayankyadav.lemma.browser.drive.*
 import io.github.mymayankyadav.lemma.browser.drive.wake.NativeSchedule
 import io.github.mymayankyadav.lemma.browser.drive.wake.ScheduleView
 import io.github.mymayankyadav.lemma.browser.journey.ActiveJourney
+import io.github.mymayankyadav.lemma.browser.journey.InstalledJourneySources
+import io.github.mymayankyadav.lemma.browser.journey.WorkflowGates
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowChoice
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDeviceSession
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDiscovery
@@ -174,10 +176,13 @@ internal class DriveTaskController private constructor(
     private fun snapshot() = if (enabled()) host.snapshot() else null
 
     internal val controls = io.github.mymayankyadav.lemma.browser.journey.InstalledWorkflowKit()
-    fun companion() = if (!enabled()) null else companionBinding
+    fun companion(): DriveTaskCompanionHost? = if (!enabled()) null
+        else if (WorkflowGates.sharedCompanion(InstalledJourneySources.LEGACY_KIT)) companionBinding else newCompanion()
 
     // Companion, the native thread and the active seat must observe the same link.
-    private val companionBinding by lazy(LazyThreadSafetyMode.NONE) {
+    private val companionBinding by lazy(LazyThreadSafetyMode.NONE) { newCompanion().also(controls::prepare) }
+
+    private fun newCompanion(): DriveTaskCompanionHost =
         DriveTaskCompanionHost(host, ::snapshot, { task ->
             if (host.live(task)) {
                 val stopSeat = seat()?.driveTask?.task == task.value
@@ -192,8 +197,7 @@ internal class DriveTaskController private constructor(
                     main.execute { done(file?.takeIf { enabled() }) }
                 }
             }
-        }, ::settings, enabled = true).also(controls::prepare)
-    }
+        }, ::settings, enabled = true)
 
     private fun choice(): BrowserSessionPane.TaskChoice? {
         val current = snapshot()?.takeIf { it.sessionRef == null } ?: return null
@@ -383,9 +387,12 @@ internal class DriveTaskController private constructor(
             return
         }
         val target = selected(view) ?: return
-        val admission = ActiveJourney.workflows(target.owner) ?: return
+        val legacy = InstalledJourneySources.LEGACY_KIT
+        val admission = ActiveJourney.workflows(target.owner)
+        if (!WorkflowGates.discovery(legacy, admission != null)) return
         fun valid(participant: String?) = onOwnerThread {
-            if (ActiveJourney.workflows(target.owner) !== admission) return@onOwnerThread false
+            if (!WorkflowGates.admissionCurrent(legacy, ActiveJourney.workflows(target.owner) === admission))
+                return@onOwnerThread false
             val fresh = snapshot() ?: return@onOwnerThread false
             selected(fresh) == target && (participant == null || fresh.participants.singleOrNull {
                 it.ref.value == participant && it.role == ParticipantRole.MAIN && it.live(Instant.now())
@@ -393,15 +400,17 @@ internal class DriveTaskController private constructor(
         }
         val port = channel.workflowPort(target)
         val discovery = WorkflowDiscovery(target, port, ::valid)
-        val source = schedule?.takeIf { it.seat == target && it.enabled() } ?: run {
-            clearSchedule()
-            NativeSchedule(target, port, ::valid, SystemClock::elapsedRealtime).also { schedule = it }
-        }
+        // The legacy adapter never creates a schedule source, as before the journey controls.
+        val source = if (!WorkflowGates.schedules(legacy)) null
+            else schedule?.takeIf { it.seat == target && it.enabled() } ?: run {
+                clearSchedule()
+                NativeSchedule(target, port, ::valid, SystemClock::elapsedRealtime).also { schedule = it }
+            }
         val scheduleRow = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        area.addView(scheduleRow)
+        if (source != null) area.addView(scheduleRow)
         worker.execute {
-            val status = source.discover()
-            main.execute {
+            val status = source?.discover()
+            if (source != null) main.execute {
                 if (schedule === source && valid(null)) {
                     // Install the entire signed batch before reconciling any missed or overlapping slots.
                     WorkflowAlarms.schedules(source, status?.tickets.orEmpty())

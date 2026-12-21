@@ -45,6 +45,7 @@ import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
 import io.github.mymayankyadav.lemma.browser.journey.InstalledJourneySources
 import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess
+import io.github.mymayankyadav.lemma.browser.journey.WorkflowGates
 import io.github.mymayankyadav.lemma.browser.local.AndroidLocalFiles
 import io.github.mymayankyadav.lemma.browser.local.resource.LocalTabPort
 import io.github.mymayankyadav.lemma.browser.local.resource.MediaKind
@@ -973,7 +974,7 @@ class BrowserActivity : Activity() {
         workflow = host
         host.controls = runCatching {
             current()?.mountWorkflowControls(controller.controls, companion, runtime, host, target)
-        }.getOrNull()
+        }.getOrNull() ?: WorkflowGates.withoutControls(InstalledJourneySources.LEGACY_KIT)
         if (host.controls == null) {
             workflow = null
             host.close()

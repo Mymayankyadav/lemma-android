@@ -21,6 +21,9 @@ import org.lemma.browser.shell.resources.WebResourceTabs
 
 /** Register history erasure even when collection is off. Personal viewing has its own grant. */
 object InstalledJourneySources {
+    /** Build-time: the journey gates apply with this adapter set, whatever its runtime check says. */
+    const val LEGACY_KIT = false
+
     private fun active(): JourneyAccess.Grant? {
         val session = LocalSites.installed?.active() ?: return null
         return JourneyAccess.active(session.owner, session.session, SystemClock.elapsedRealtime())
