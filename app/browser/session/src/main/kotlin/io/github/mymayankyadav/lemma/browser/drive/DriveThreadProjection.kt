@@ -186,7 +186,12 @@ internal class DriveThreadProjection(
         val tab = binding.getString("tab_ref")
         if (row.getString("task") != task.value || binding.getInt("generation") != generation ||
             row.getBoolean("transient") != (profile == TabProfileKind.PRIVATE) || !bound(tab, profile)) return
-        val card = card(row, "drive-decision-v1")
+        val candidate = if (row.has("candidate")) {
+            if (row.opt("tier") != "screen_lock") return
+            runCatching { WorkflowSave.read(row) }.getOrNull() ?: return
+        } else null
+        val card = card(row, "drive-decision-v1").copy(candidate = candidate)
+        val consequence = candidate?.summary ?: row.getString("consequence")
         val review = row.getString("review")
         // Kit permanently retires the sequence of any non-waiting decision. A held
         // proposal has no decision yet. Its sole controls belong to the Security card.
@@ -202,9 +207,9 @@ internal class DriveThreadProjection(
         val site = binding.getString("site")
         val field = binding.getString("field")
         val request = DecisionRequest(task, DecisionRef(card.ref), card.revision, card.digest,
-            row.getString("tier").wire(), row.getString("consequence"), tab, profile, binding.getInt("tab_version"),
+            row.getString("tier").wire(), consequence, tab, profile, binding.getInt("tab_version"),
             site, field, row.text("file"), binding.opt("file_version")?.let { binding.getInt("file_version") },
-            null, card.expiresAt, row.getString("consequence"), row.getBoolean("transient"),
+            null, card.expiresAt, consequence, row.getBoolean("transient"),
             row.getString("effect").wire(), state, binding.text("file_ref"), session)
         val scope = scope(id, tab, profile)
         events += DriveTaskEvent.Decision(scope, request)
