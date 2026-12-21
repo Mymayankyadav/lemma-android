@@ -30,6 +30,11 @@ BASE_APP_PERMISSIONS = {
 # The only permission the browser host's own manifest may declare; it must already be one of the app's.
 BROWSER_HOST_PERMISSIONS = {'android.permission.USE_BIOMETRIC'}
 assert BROWSER_HOST_PERMISSIONS <= BASE_APP_PERMISSIONS
+# A46 (Owner, 21 Dec 2026): the Canary app may take one foreground location reading, approximate or precise.
+CANARY_APP_PERMISSIONS = {
+    'android.permission.ACCESS_COARSE_LOCATION',
+    'android.permission.ACCESS_FINE_LOCATION',
+}
 
 
 def attributes(element, child, attribute='name'):
@@ -191,7 +196,9 @@ class BrowserManifestTest(unittest.TestCase):
                     # so the merged app keeps the exact same permission list; nothing else may appear here.
                     self.assertLessEqual(set(permissions), BROWSER_HOST_PERMISSIONS)
                 else:
-                    expected = BASE_APP_PERMISSIONS if file == checkout / 'android/app/src/main/AndroidManifest.xml' else set()
+                    app = checkout / 'android/app/src'
+                    expected = (BASE_APP_PERMISSIONS if file == app / 'main/AndroidManifest.xml'
+                                else CANARY_APP_PERMISSIONS if file == app / 'canary/AndroidManifest.xml' else set())
                     self.assertEqual(expected, set(permissions))
                 self.assertEqual(len(permissions), len(set(permissions)), 'Duplicate permission declaration')
                 self.assertNotIn('android.permission.SYSTEM_ALERT_WINDOW', permissions)
