@@ -5,12 +5,14 @@ import android.app.Instrumentation
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
+import io.github.mymayankyadav.lemma.browser.features.SearchRunHandoff
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuAskRequest
 import org.lemma.browser.shell.MenuContext
@@ -53,6 +55,9 @@ object CompanionHostInstrumentation {
                 }
                 Log.w("A41Companion", "C3")
                 onUi(instrumentation) {
+                    // A48: a Personal page alone is never a selected, authorized Drive task.
+                    check(!SearchRunHandoff.open(activity, "fixture-owner", "test-task",
+                        "aabbccdd-0000-4000-8000-000000000001"))
                     val shell = wrapper.browser
                     val panel = wrapper.findViewById<View>(KitR.id.companion_panel)
                     check(shell.findViewById<View>(KitR.id.browser_ask).performClick())
@@ -184,6 +189,21 @@ object CompanionHostInstrumentation {
     // also after a failure, and log rather than hide the step's own failure if it does not go.
     private fun endPrivateProcess(test: Instrumentation) {
         onUi(test) { PrivateTabsActivity.stop(test.targetContext) }
+        test.waitForIdleSync()
+        // The stop broadcast runs in another process. Confirm its activity has left the stack,
+        // including finishing records. Never log the activity list.
+        test.uiAutomation.waitForIdle(150, 3_000)
+        val target = test.targetContext.packageName
+        val records = ParcelFileDescriptor.AutoCloseInputStream(test.uiAutomation.executeShellCommand(
+            "dumpsys activity activities $target")).bufferedReader().useLines { lines ->
+            lines.filter { "ActivityRecord{" in it && target in it }.toList()
+        }
+        check(records.any { BrowserActivity::class.java.name in it }) {
+            "Could not confirm the host activity before Private cleanup"
+        }
+        check(records.none { PrivateTabsActivity::class.java.name in it }) {
+            "The Private activity is still finishing"
+        }
         if (!BrowserIdle.endProcesses("CompanionHost cleanup", ":lemma_private")) {
             Log.e("A41Companion", "CompanionHost cleanup: the Private browser process was still running after 20000 ms")
         }

@@ -25,9 +25,9 @@ if [[ ${2:-} == --wake ]]; then
 fi
 kotlinc -jvm-target 17 -cp "$cp" -d "$out/tests.jar" "$out/"*.kt "${wake[@]}" \
   "$drive/"{DriveEvents,DecisionBinding}.kt "$kit/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/TabProfiles.kt" \
-  "$here/../src/main/kotlin/$package/drive/workflow/"*.kt "$here/../src/main/kotlin/$package/drive/"{NativeWorkflowSession,WorkflowSave,SecurityOperations,ParticipantOperations,DriveCapabilities}.kt "$here/"A42*.kt \
+  "$here/../src/main/kotlin/$package/drive/workflow/"*.kt "$here/../src/main/kotlin/$package/drive/"{NativeWorkflowSession,WorkflowSave,SecurityOperations,ParticipantOperations,DriveCapabilities}.kt "$here/"A42*.kt "$here/A48SearchRunTest.kt" \
   "$root/app/browser/src/canary/java/$package/features/DriveInboxRoute.kt" "$here/"{A38SecurityOperationsTest,A38InboxRouteTest}.kt
-for test in workflow.A42VectorTest workflow.A42RunnerTest workflow.A42DriveGateTest workflow.A42NativeSessionTest A42CandidateTest A38SecurityOperationsTest A38InboxRouteTest; do
+for test in workflow.A42VectorTest workflow.A42RunnerTest workflow.A42DriveGateTest workflow.A42NativeSessionTest workflow.A48SearchRunTest A42CandidateTest A38SecurityOperationsTest A38InboxRouteTest; do
   kotlin -cp "$out/tests.jar:$LEMMA_JSON_JAR" "io.github.mymayankyadav.lemma.browser.drive.$test"
 done
 if [[ ${2:-} == --wake ]]; then

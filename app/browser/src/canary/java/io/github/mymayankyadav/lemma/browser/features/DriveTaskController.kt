@@ -13,6 +13,9 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
 import io.github.mymayankyadav.lemma.browser.drive.*
+import io.github.mymayankyadav.lemma.browser.drive.workflow.RunBlock
+import io.github.mymayankyadav.lemma.browser.drive.workflow.SearchRun
+import io.github.mymayankyadav.lemma.browser.drive.workflow.SearchRunCheck
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowChoice
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDeviceSession
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDiscovery
@@ -30,6 +33,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
+import org.lemma.browser.agent.tabs.DriveObservationBinding
+import org.lemma.browser.agent.tabs.DriveTabBinding
+import org.lemma.browser.agent.tabs.DriveTabProfile
 import org.lemma.browser.shell.companion.drive.*
 
 /** One authenticated activity. No task, authority, private event or URI is saved across processes. */
@@ -73,6 +79,32 @@ internal class DriveTaskController private constructor(
     private var panel: LinearLayout? = null
     private var session: NativeWorkflowSession? = null
     private var refreshControls: AutoCloseable? = null
+    private var searchSeat: WorkflowSeat? = null
+    private var pendingSearch: SearchRunCheck? = null
+    private var reviewSearch: SearchRunCheck? = null
+    private var returnSearch: SearchRunCheck? = null
+    private var pausedSearch = false
+    private var runKit: SelectedRunKit? = null
+    private var leaseDeadline = 0L
+    private val taskCompanion by lazy {
+        createCompanion().also { binding ->
+            runKit = SelectedRunKit.bind(binding, object : SelectedRunKit.Editor {
+                override fun current() = selectedRun()
+                override fun stop() { session?.let(::stopRun) }
+                override fun pause(paused: Boolean) { session?.pause(paused) }
+                override fun open() { returnToSearch() }
+            })
+        }
+    }
+    // Keep local cancellation reachable if the channel or projection disappears before Stop.
+    private val localStop = Button(activity).apply {
+        text = "Stop paused run"
+        isAllCaps = false
+        filterTouchesWhenObscured = true
+        isSaveEnabled = false
+        visibility = View.GONE
+        setOnClickListener { if (canStopLocally()) session?.let(::stopRun) }
+    }
     private var visibilityKey: List<DriveLiveTab> = emptyList()
     private var thread: NativeDriveThread? = null
     private var displayed: DriveTaskRef? = null
@@ -99,6 +131,8 @@ internal class DriveTaskController private constructor(
             }
         }
         (page.parent as LinearLayout).addView(header, 1)
+        (page.parent as LinearLayout).addView(localStop, 2)
+        SearchRunHandoff.attach(this)
         pane.taskHost(::choice) { approval.promptShowing && !closed }
     }
 
@@ -133,6 +167,8 @@ internal class DriveTaskController private constructor(
     }
 
     fun pause() {
+        if (returnSearch != null && session != null) pausedSearch = true
+        localStop.visibility = View.GONE
         verifiedRead.cancel()
         handler.removeCallbacks(poll)
         present = false
@@ -152,6 +188,23 @@ internal class DriveTaskController private constructor(
                 remount()
             }
             if (reported && present && !reporting && channel.enabled() && activity.hasWindowFocus()) {
+                val view = snapshot()
+                searchSeat = view?.let(::selected)
+                val active = seat()
+                val ref = view?.sessionRef
+                if (active == null || ref == null || active.driveTask?.session?.toString() != ref) {
+                    runKit?.close()
+                } else {
+                    companion()
+                    runKit?.attach(active.view, view.task, ref)
+                }
+                if (pane.visibleAndUnlocked()) {
+                    if (pausedSearch) {
+                        pausedSearch = false
+                        workflowStatus(RunBlock.LOCK.message)
+                    }
+                    deliverSearchRun()
+                } else localStop.visibility = View.GONE
                 verifiedRead.onFocus()
                 seat()?.observeTaskTab()
                 if (SystemClock.elapsedRealtime() - lastPoll >= 3_000L) {
@@ -159,6 +212,7 @@ internal class DriveTaskController private constructor(
                     host.refresh()
                 }
             }
+            localStop.visibility = if (canStopLocally()) View.VISIBLE else View.GONE
             handler.postDelayed(this, 250L)
         }
     }
@@ -168,7 +222,9 @@ internal class DriveTaskController private constructor(
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
 
-    fun companion() = if (!enabled()) null else DriveTaskCompanionHost(host, ::snapshot, { task ->
+    fun companion() = if (!enabled()) null else taskCompanion
+
+    private fun createCompanion() = DriveTaskCompanionHost(host, ::snapshot, { task ->
         if (host.live(task)) {
             val stopSeat = seat()?.driveTask?.task == task.value
             host.stop(task)
@@ -337,6 +393,157 @@ internal class DriveTaskController private constructor(
         }.getOrNull()
     }
 
+    internal fun searchAvailable(): Boolean {
+        val anchor = searchSeat ?: return false
+        return runKit?.mounted(anchor.task, anchor.session) == true && enabled() &&
+            channel.tabProfilesAvailable() && WorkflowAlarms.searchAvailable(anchor.owner) &&
+            channel.connection.phone().owner().toString() == anchor.owner
+    }
+
+    internal fun offerSearchRun(owner: String, link: SearchRun, show: () -> Boolean): Boolean {
+        val anchor = searchSeat ?: return false
+        if (!searchAvailable()) return false
+        if (owner != anchor.owner || link.task != anchor.task) {
+            Toast.makeText(activity.applicationContext,
+                if (owner != anchor.owner) RunBlock.OWNER.message else RunBlock.STALE.message, Toast.LENGTH_LONG).show()
+            return false
+        }
+        // Repeat navigation can only redisplay an outstanding review, never attach another writer.
+        val active = pendingSearch ?: reviewSearch
+        if (active != null && active.link == link && active.seat == anchor &&
+            active.refusal(owner, anchor, true, SystemClock.elapsedRealtime()) == null) return show()
+        if (active != null) return false
+        if (session?.current() == true && session?.device?.run != link.run) return false
+        pendingSearch = SearchRunCheck(link, anchor, SystemClock.elapsedRealtime())
+        val opened = runCatching(show).getOrDefault(false)
+        if (!opened) pendingSearch = null
+        return opened
+    }
+
+    private fun refusal(check: SearchRunCheck): RunBlock? {
+        if (!enabled() || runKit?.mounted(check.seat.task, check.seat.session) != true) return RunBlock.PHONE
+        val fresh = snapshot()?.let(::selected)
+        return check.refusal(channel.connection.phone().owner().toString(), fresh,
+            activity.hasWindowFocus() && pane.visibleAndUnlocked(), SystemClock.elapsedRealtime())
+    }
+
+    /** A42's authenticated list is read-only. Only the owner's subsequent tap may select an existing run. */
+    private fun deliverSearchRun() {
+        val check = pendingSearch ?: return
+        pendingSearch = null
+        refusal(check)?.let { workflowStatus(it.message); return }
+        val view = snapshot() ?: return
+        val area = surface(view) ?: return
+        reviewSearch = check
+        val line = TextView(activity).apply {
+            text = RunBlock.CHECK.message
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            isSaveEnabled = false
+        }
+        area.addView(line)
+        fun valid(participant: String?) = onOwnerThread {
+            val fresh = snapshot() ?: return@onOwnerThread false
+            selected(fresh) == check.seat && fresh.participants.singleOrNull {
+                (participant == null || it.ref.value == participant) && it.role == ParticipantRole.MAIN &&
+                    it.live(Instant.now())
+            } != null
+        }
+        val discovery = WorkflowDiscovery(check.seat, channel.workflowPort(check.seat), ::valid)
+        worker.execute {
+            val offered = runCatching { check.match(discovery.list()) }.getOrNull()
+            main.execute response@{
+                if (panel !== area || reviewSearch !== check) return@response
+                val issue = refusal(check)
+                if (issue != null || offered == null || !valid(null)) {
+                    line.text = (issue ?: RunBlock.STALE).message
+                    return@response
+                }
+                returnSearch = check
+                val bound = session?.takeIf { it.current() }
+                if (bound != null) {
+                    if (bound.device.run == offered.run) openThread() else line.text = RunBlock.STALE.message
+                    return@response
+                }
+                line.text = offered.plan + " · " + offered.state.replace('_', ' ')
+                val webReview = !offered.canResume && offered.state in setOf("paused", "needs_owner")
+                val label = when {
+                    offered.canResume -> "Resume"
+                    webReview -> "Review in Workflows"
+                    offered.state == "needs_reconciliation" -> "Check receipt"
+                    else -> "Open run"
+                }
+                area.addView(button(label) {
+                    if (panel !== area || reviewSearch !== check) return@button
+                    if (webReview) { returnToSearch(); return@button }
+                    refusal(check)?.let { line.text = it.message; return@button }
+                    reviewSearch = null
+                    line.text = RunBlock.CHECK.message
+                    worker.execute {
+                        val fresh = runCatching { check.fresh(offered, discovery.list()) }.getOrNull()
+                        main.execute tap@{
+                            if (panel !== area || returnSearch !== check) return@tap
+                            val block = refusal(check)
+                            if (block != null || fresh == null || !valid(null)) {
+                                line.text = (block ?: RunBlock.STALE).message
+                            } else selectRun(area, check.seat, discovery, fresh)
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    fun returnToSearch(): Boolean {
+        val target = returnSearch ?: return false
+        if (!pane.visibleAndUnlocked() || !activity.hasWindowFocus()) return false
+        if (!WorkflowAlarms.returnToRun(target.seat.owner, target.link)) {
+            workflowStatus(RunBlock.STALE.message)
+            return false
+        }
+        returnSearch = null
+        pendingSearch = null
+        dismiss()
+        return true
+    }
+
+    private fun selectedRun(): SelectedRunKit.State? {
+        val search = returnSearch ?: return null
+        val runtime = session ?: return null
+        val device = runtime.device
+        val binding = device.binding
+        if (search.link.run != device.run || !searchAvailable() || !activity.hasWindowFocus() ||
+            !pane.visibleAndUnlocked() || SystemClock.elapsedRealtime() >= leaseDeadline ||
+            snapshot()?.let(::selected) != search.seat || !runtime.observationsAvailable()) return null
+        val state = device.projection() ?: return null
+        val tab = DriveTabBinding(binding.tab, binding.tabVersion, DriveTabProfile.PERSONAL)
+        val observation = DriveObservationBinding(binding.task, state.node, state.resource, binding.generation,
+            tab, leaseDeadline)
+        val phase = when {
+            state.ownerPaused || state.state == "paused" -> "PAUSED"
+            state.state == "running" -> "RUNNING"
+            state.state in setOf("waiting", "pending", "needs_owner", "needs_reconciliation") -> "WAITING"
+            else -> return null
+        }
+        return SelectedRunKit.State(search.link.run, device.run, device.participant, binding.session,
+            observation, device.program.id + " · " + state.node, phase, state.version, state.epoch, state.ownerPaused)
+    }
+
+    private fun canStopLocally(): Boolean {
+        val search = returnSearch ?: return false
+        val bound = session ?: return false
+        return search.link.run == bound.device.run && activity.hasWindowFocus() && pane.visibleAndUnlocked() &&
+            WorkflowAlarms.searchAvailable(bound.device.binding.owner) && selectedRun() == null
+    }
+
+    private fun stopRun(bound: NativeWorkflowSession) {
+        if (session !== bound) return
+        session = null
+        localStop.visibility = View.GONE
+        activity.releaseWorkflow(bound.device.run, true)
+        workflowStatus("Stopped locally. Check the run for remote confirmation.")
+        dismiss()
+    }
+
     private fun workflowStatus(message: String) {
         if (available()) Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
     }
@@ -356,14 +563,7 @@ internal class DriveTaskController private constructor(
                 controls.addView(button(if (state.ownerPaused) "Resume run" else "Pause run") {
                     if (bound.device.projection() === state) bound.pause(!state.ownerPaused)
                 })
-                controls.addView(button("Stop run") {
-                    if (session === bound) {
-                        session = null
-                        activity.releaseWorkflow(bound.device.run, true)
-                        workflowStatus("Stopped locally. Check the run for remote confirmation.")
-                        dismiss()
-                    }
-                })
+                controls.addView(button("Stop run") { stopRun(bound) })
             }
             refreshControls = bound.invalidated(::render)
             render()
@@ -453,6 +653,7 @@ internal class DriveTaskController private constructor(
             return
         }
         session = runtime
+        leaseDeadline = SystemClock.elapsedRealtime() + (device.binding.expiresAt - System.currentTimeMillis())
         runtime.attach(runner)
     }
 
@@ -530,6 +731,7 @@ internal class DriveTaskController private constructor(
 
     fun dismiss(): Boolean {
         val area = panel ?: return false
+        reviewSearch = null
         refreshControls?.close()
         refreshControls = null
         approval.cancel()
@@ -543,6 +745,11 @@ internal class DriveTaskController private constructor(
     }
 
     override fun close() {
+        SearchRunHandoff.detach(this)
+        pendingSearch = null
+        returnSearch = null
+        runKit?.close()
+        runKit = null
         session?.let { it.cancel(it.device.run) }
         session = null
         closed = true
