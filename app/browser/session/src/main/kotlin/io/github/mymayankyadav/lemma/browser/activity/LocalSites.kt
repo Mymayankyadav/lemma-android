@@ -1,11 +1,14 @@
 package io.github.mymayankyadav.lemma.browser.activity
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
 import android.app.KeyguardManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
@@ -35,8 +38,16 @@ object LocalSites {
     @Volatile internal var installed: SiteDevice? = null
         private set
 
+    /** The app's main process alone holds the totals. Every other process of the app stays without an owner. */
     @JvmStatic @Synchronized fun install(app: Application, version: LongSupplier) {
-        if (installed == null) installed = SiteDevice(app, version)
+        if (installed == null && mainProcess(app)) installed = SiteDevice(app, version)
+    }
+
+    private fun mainProcess(app: Application): Boolean {
+        val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Application.getProcessName()
+        else app.getSystemService(ActivityManager::class.java)?.runningAppProcesses
+            ?.firstOrNull { it.pid == Process.myPid() }?.processName
+        return name != null && name == app.applicationInfo.processName
     }
 
     @JvmStatic fun ownerChanged(owner: String?, session: String?, until: Long, version: Long) {

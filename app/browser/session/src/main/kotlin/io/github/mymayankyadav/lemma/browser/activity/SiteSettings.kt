@@ -211,13 +211,17 @@ object SiteMeasures {
         if (device == null || user == null || scope == null || user.owner != owner ||
             user.session != sessionId || !device.enabled()) return result.apply { complete(null) }
         val generation = device.readGeneration()
-        activity.runOnUiThread {
-            if (generation != device.readGeneration() || !activity.live(device, user) || !activity.hasWindowFocus()) {
+        // The alias alone tells the owner nothing. Name the chosen site in this local dialog, and nowhere else.
+        device.submit(user) { ledger -> ledger.status().firstOrNull { it.alias == scope.alias }?.selectedHost ?: "" }
+            .whenComplete { chosen, _ -> activity.runOnUiThread {
+            if (chosen == null || generation != device.readGeneration() || !activity.live(device, user) ||
+                !activity.hasWindowFocus()) {
                 result.complete(null)
                 return@runOnUiThread
             }
             val action = if (share) "Share summary once" else "Allow local read"
-            val message = scope.alias + " · " + scope.measure.id + " (" + scope.measure.unit + ")\n" +
+            val site = if (chosen.isEmpty()) scope.alias else chosen + " · " + scope.alias
+            val message = site + " · " + scope.measure.id + " (" + scope.measure.unit + ")\n" +
                 scope.start + " to " + scope.end + " exclusive · " + scope.zone.id + " · " + scope.window +
                 "\n" + scope.purpose + " · " + scope.placement + "\nBinding " + scope.binding +
                 "\nExpires " + java.util.Date(expiresAt)
@@ -241,7 +245,7 @@ object SiteMeasures {
             dialog.setOwnerActivity(activity)
             dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             device.show(dialog) { if (!submitted) result.complete(null) }
-        }
+        } }
         return result
     }
 

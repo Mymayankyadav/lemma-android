@@ -374,6 +374,110 @@ internal class A45SiteLedgerTest {
         check(count() == 0L)
     }
 
+    @Test fun theSameAccountAnnouncedAgainEndsLeasesAndMarksUnobservedTime() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0))
+        val grant = allow()
+        advance(5000); check(ledger.heartbeat(first, eligible))
+        val issued = ledger.revision
+        ledger.session(owner)
+        check(ledger.revision > issued)
+        check(!ledger.heartbeat(first, eligible) && !checkNotNull(vault.read()).has("open"))
+        check(ledger.read(owner, scope(), grant).strictLong("value") == 1L)
+        // A window in the background was not observing, so its silence marks nothing.
+        val background = window(); ledger.blur(background)
+        advance(60_000); ledger.session(owner)
+        check(!ledger.resume(background, eligible, now.elapsed))
+        check(count() == 1L && total() == SiteSummary(1, 0, false))
+        val second = window()
+        advance(5000); check(ledger.heartbeat(second, eligible))
+        advance(60_000); ledger.session(owner)
+        check(!ledger.heartbeat(second, eligible))
+        hidden(read(), "partial")
+        check(total() == SiteSummary(1, 0, true))
+    }
+
+    @Test fun unobservedTimeAcrossMidnightMarksBothDays() {
+        check(ledger.consent(site)); advance(DAY_MS - 15_000)
+        val late = window()
+        advance(5000); check(ledger.heartbeat(late, eligible))
+        advance(70_000); ledger.session(owner)
+        hidden(read(), "partial")
+        hidden(read(scope(day = date.plusDays(1))), "partial")
+        advance(DAY_MS)
+        check(count(scope(day = date.plusDays(2))) == 0L)
+    }
+
+    @Test fun aReadingsVersionNamesOnlyItsOwnPeriodAndMeasure() {
+        check(ledger.consent(Selection(8, "other.invalid", utc, false, true, true)))
+        val first = start(); add(first, LocalSignal.Visit(7, 0)); add(first, LocalSignal.Visit(8, 0)); ledger.close(first)
+        advance(DAY_MS)
+        val past = allow()
+        val before = ledger.read(owner, scope(), past)
+        val other = read(scope().copy(alias = "site_8"))
+        check(other.strictLong("value") == 1L && other.getString("version") != before.getString("version"))
+        val second = window(); add(second, LocalSignal.Visit(7, now.elapsed))
+        val from = now.elapsed; advance(1000); add(second, LocalSignal.Active(7, from, now.elapsed))
+        val after = ledger.read(owner, scope(), past)
+        check(after.strictLong("value") == 1L && after.getString("version") == before.getString("version"))
+        val today = scope(day = date.plusDays(1))
+        val current = allow(today)
+        val one = ledger.read(owner, today, current)
+        check(one.strictLong("value") == 1L && one.getString("version") != before.getString("version"))
+        val active = read(scope(Measure.ACTIVE, date.plusDays(1)))
+        check(active.strictLong("value") == 1L && active.getString("version") != one.getString("version"))
+        val more = now.elapsed; advance(3000); add(second, LocalSignal.Active(7, more, now.elapsed))
+        check(count(scope(Measure.ACTIVE, date.plusDays(1))) == 4L)
+        check(ledger.read(owner, today, current).getString("version") == one.getString("version"))
+        advance(1000); add(second, LocalSignal.Visit(7, now.elapsed))
+        val two = ledger.read(owner, today, current)
+        check(two.strictLong("value") == 2L && two.getString("version") != one.getString("version"))
+        check(ledger.read(owner, today, current).getString("version") == two.getString("version"))
+        check(Regex("[0-9a-f]{32}").matches(two.getString("version")))
+        ledger.close(second); ledger = fresh()
+        check(read(today).getString("version") == two.getString("version"))
+    }
+
+    @Test fun unreadableTotalsAreRemovedAndNeverAdopted() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0)); ledger.close(first)
+        val path = root.resolve("site-totals-v1")
+        val bytes = Files.readAllBytes(path)
+        bytes[bytes.lastIndex] = (bytes.last() + 1).toByte()
+        Files.write(path, bytes)
+        val next = SiteLedger(vault, { now }, { enabled }, { installed })
+        check(runCatching { next.session(owner) }.isFailure)
+        check(next.identity() == null && !vault.hasLocalData())
+        next.session(owner)
+        check(next.identity() == owner && next.status().isEmpty())
+    }
+
+    @Test fun aKeyFaultKeepsTheTotalsForTheNextAttempt() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0)); ledger.close(first)
+        var fault = true
+        val guarded = SiteVault(root) { if (fault) throw java.security.KeyStoreException("unavailable") else key }
+        val next = SiteLedger(guarded, { now }, { enabled }, { installed })
+        check(runCatching { next.session(owner) }.isFailure)
+        check(next.identity() == null && next.status().isEmpty() && Files.size(root.resolve("site-totals-v1")) > 0L)
+        fault = false
+        next.session(owner)
+        check(next.identity() == owner && next.status().single().today == SiteSummary(1, 0, false))
+    }
+
+    @Test fun eraseEmptiesTheFileAndAnEmptyLeftoverIsNoData() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0))
+        // A second name for the same file shows what the erase leaves on disk behind the removed name.
+        val aside = Files.createTempDirectory("a45-aside")
+        try {
+            val kept = Files.createLink(aside.resolve("kept"), root.resolve("site-totals-v1"))
+            check(Files.size(kept) > 0L)
+            ledger.erase()
+            check(Files.size(kept) == 0L)
+        } finally { aside.toFile().deleteRecursively() }
+        check(!vault.hasLocalData() && Files.list(root).use { it.count() } == 0L)
+        Files.write(root.resolve("site-totals-v1"), ByteArray(0))
+        check(vault.read() == null && !vault.hasLocalData())
+        check(fresh().status().isEmpty())
+    }
+
     @Test fun denyAddressesCredentialsAndInvalidHostnamesAtSelection() {
         for (input in listOf("https://sample.invalid", "a:123", "owner@host", "host/secret", "host?key", "host#x",
             "*.invalid", "x..com", "new-tab.lemma.invalid", "256.0.1.1")) {

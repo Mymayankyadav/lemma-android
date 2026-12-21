@@ -1,6 +1,10 @@
 package io.github.mymayankyadav.lemma.browser.activity.ledger
 
+import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.util.UUID
+import javax.crypto.AEADBadTagException
 import org.json.JSONObject
 import kotlin.math.abs
 
@@ -31,22 +35,49 @@ internal class SiteLedger(
     /** A process restart restores one account. A live owner change erases the previous account first. */
     fun session(next: SiteOwner?) {
         if (next == null) { erase(); owner = null; return }
-        if (next == owner) return
+        if (next == owner) { retire(); return }
         if (owner != null && owner?.owner != next.owner) erase()
         fence()
-        owner = next
         val now = clock()
-        val row = vault.read()
-        sources.clear()
-        if (row != null) {
-            if (row.getString("owner") != vault.ownerKey(next.owner)) vault.erase()
-            else {
-                sources.putAll(vault.restore(row, now))
-                save()
+        val restored = try {
+            val row = vault.read()
+            when {
+                row == null -> null
+                row.getString("owner") != vault.ownerKey(next.owner) -> { vault.erase(); null }
+                else -> vault.restore(row, now)
             }
+        } catch (failure: Exception) {
+            // Adopt nobody on this attempt. A file that fails its integrity or format checks belongs to no
+            // known owner, so remove it. A storage or key-store fault leaves it for the next attempt.
+            owner = null
+            sources.clear()
+            val fault = failure is IOException || failure is ProviderException ||
+                failure is GeneralSecurityException && failure !is AEADBadTagException
+            if (!fault) vault.erase()
+            throw failure
+        }
+        owner = next
+        sources.clear()
+        if (restored != null) {
+            sources.putAll(restored)
+            save()
         }
         anchor = now
         last = now
+    }
+
+    /** The same account announced again ends every window lease. Time past a lease's last heartbeat was not observed. */
+    private fun retire() {
+        if (windows.isEmpty()) return
+        val now = sample()
+        val lapsed = windows.values.filter { it.visible && now.elapsed - it.last > MAX_GAP_MS }.minOfOrNull { it.last }
+        if (lapsed != null) {
+            val from = checkNotNull(anchor).let { it.wall + (lapsed - it.elapsed) }
+            sources.values.filter { it.pausedAt == null }.forEach { it.gap(from, now.wall, now) }
+        }
+        revision++
+        windows.clear()
+        save()
     }
 
     fun consent(site: Selection): Boolean {
@@ -82,7 +113,6 @@ internal class SiteLedger(
             record.gap(checkNotNull(record.pausedAt), now.wall, now)
             record.pausedAt = null
         }
-        record.changed()
         save()
         return true
     }
@@ -147,7 +177,7 @@ internal class SiteLedger(
         if (open.isEmpty()) return
         val now = sample()
         fence()
-        for (source in open) { source.pausedAt = now.wall; source.changed() }
+        for (source in open) source.pausedAt = now.wall
         save()
     }
 
