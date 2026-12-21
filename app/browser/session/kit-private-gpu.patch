@@ -1,0 +1,15 @@
+diff --git a/browser-core/src/main/java/org/lemma/browser/core/BrowserRuntime.kt b/browser-core/src/main/java/org/lemma/browser/core/BrowserRuntime.kt
+index d0a29bf6..f84479a0 100644
+--- a/browser-core/src/main/java/org/lemma/browser/core/BrowserRuntime.kt
++++ b/browser-core/src/main/java/org/lemma/browser/core/BrowserRuntime.kt
+@@ -278,6 +278,10 @@ internal object BrowserRuntime {
+             // GeckoView 145 has one app-wide utility service. Use the isolated content
+             // decoder in Strict so the service stays available to the Personal runtime.
+             appendLine("  media.utility-process.enabled: false")
++            // BB113: the GPU service is app-wide too. A child service serves only the runtime that started
++            // it and answers any other "busy", and GeckoView's process manager retries a busy start without
++            // a pause or a limit. Strict composites in its own process, so the GPU service stays with Personal.
++            appendLine("  layers.gpu-process.enabled: false")
+             if (debuggable) appendLine("  urlclassifier.features.socialtracking.blacklistHosts: localhost")
+         }
+     }
