@@ -27,11 +27,13 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
+import org.json.JSONObject;
 import org.lemma.browser.shell.ManualTabView;
 import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoView;
@@ -62,7 +64,8 @@ public final class BrowserStateInstrumentation {
     public static void run(Instrumentation instrumentation) throws Exception {
         try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
             var inputSeen = new AtomicBoolean();
-            Thread fixture = new Thread(() -> serve(server, inputSeen), "browser-state-fixture");
+            var sample = new RestoredDraft();
+            Thread fixture = new Thread(() -> serve(server, inputSeen, sample), "browser-state-fixture");
             fixture.setDaemon(true);
             fixture.start();
             String origin = "http://127.0.0.1:" + server.getLocalPort();
@@ -95,6 +98,7 @@ public final class BrowserStateInstrumentation {
                             + " elapsedMs=" + (SystemClock.uptimeMillis() - suspendStart));
                     require(findShell(activity) == shell, "Suspension discarded the manual shell");
                     require(tabId.equals(shell.selectedPersonalTab().getId()), "Suspension replaced the selected tab");
+                    sample.arm();
                     shell.resumeAfterSession();
                     return null;
                 });
@@ -105,8 +109,13 @@ public final class BrowserStateInstrumentation {
                 require(onMain(() -> findShell(activity) == shell && tabId.equals(shell.selectedPersonalTab().getId())),
                         "Resume changed the shell or selected tab");
                 var restoredEditor = focusEditor(instrumentation, restored, null);
-                await(() -> DRAFT.equals(editorText(restoredEditor)) ? Boolean.TRUE : null,
-                        "The restored form lost the unsaved draft");
+                try {
+                    await(() -> DRAFT.equals(editorText(restoredEditor)) ? Boolean.TRUE : null,
+                            "The restored form lost the unsaved draft");
+                } catch (AssertionError failure) {
+                    Log.w("BrowserState", "restoredFixtureEquals=" + sample.result());
+                    throw failure;
+                }
 
                 onMain(() -> {
                     session.goBack();
@@ -359,7 +368,56 @@ public final class BrowserStateInstrumentation {
         return null;
     }
 
-    private static void serve(ServerSocket server, AtomicBoolean inputSeen) {
+    /** One independent observation on the replacement page. The editor check never waits for it. */
+    private static final class RestoredDraft {
+        private final String path = "/restored-" + UUID.randomUUID() + "/";
+        private boolean armed, served, ambiguous;
+        private Boolean matches;
+        private long receivedAt;
+
+        synchronized void arm() { armed = true; }
+
+        synchronized String page() {
+            if (!armed) return DRAFT_PAGE;
+            if (served) {
+                ambiguous = true;
+                return DRAFT_PAGE;
+            }
+            served = true;
+            // Only a document served after the old session closed knows this run's path.
+            // Sample once near the existing 20 s read deadline. Never send the value.
+            return DRAFT_PAGE + """
+                    <script>
+                      addEventListener('pageshow', () => {
+                        const timer = setTimeout(() => {
+                          if (document.visibilityState !== 'visible' || window !== top || location.pathname !== '/draft') return;
+                          const same = document.getElementById('draft').value === EXPECTED;
+                          fetch('REPORT' + same, {mode: 'same-origin', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer'});
+                        }, 19000);
+                        addEventListener('pagehide', () => clearTimeout(timer), {once: true});
+                      }, {once: true});
+                    </script>
+                    """.replace("REPORT", path).replace("EXPECTED", JSONObject.quote(DRAFT));
+        }
+
+        synchronized boolean receive(String request) {
+            if (armed && request.startsWith("GET /previous ")) ambiguous = true;
+            if (!served || !request.startsWith("GET " + path)) return false;
+            boolean yes = request.startsWith("GET " + path + "true ");
+            if (matches != null || (!yes && !request.startsWith("GET " + path + "false "))) ambiguous = true;
+            matches = yes;
+            receivedAt = SystemClock.uptimeMillis();
+            return true;
+        }
+
+        synchronized String result() {
+            // A cached document, reload, duplicate signal or early sample cannot identify the failed read.
+            return ambiguous || matches == null || SystemClock.uptimeMillis() - receivedAt > 3_000
+                    ? "unknown" : matches.toString();
+        }
+    }
+
+    private static void serve(ServerSocket server, AtomicBoolean inputSeen, RestoredDraft sample) {
         while (!server.isClosed()) {
             try (Socket socket = server.accept()) {
                 socket.setSoTimeout(2_000);
@@ -369,13 +427,14 @@ public final class BrowserStateInstrumentation {
                 for (String line = request.readLine(); line != null && !line.isEmpty(); line = request.readLine()) {
                     // Consume this request's headers before replying.
                 }
-                if (firstLine.startsWith("GET /draft-input ")) {
-                    inputSeen.set(true);
+                boolean edited = firstLine.startsWith("GET /draft-input ");
+                if (edited || sample.receive(firstLine)) {
+                    if (edited) inputSeen.set(true);
                     socket.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
                             .getBytes(StandardCharsets.US_ASCII));
                     continue;
                 }
-                String markup = firstLine.startsWith("GET /draft ") ? DRAFT_PAGE : "<!doctype html><title>Previous entry</title>";
+                String markup = firstLine.startsWith("GET /draft ") ? sample.page() : "<!doctype html><title>Previous entry</title>";
                 byte[] page = markup.getBytes(StandardCharsets.UTF_8);
                 var response = socket.getOutputStream();
                 response.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n"

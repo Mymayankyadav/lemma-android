@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
@@ -33,6 +34,7 @@ object CompanionHostInstrumentation {
     @JvmStatic fun run(instrumentation: Instrumentation) {
         io.github.mymayankyadav.lemma.browser.features.CompanionWireChecks.run()
         io.github.mymayankyadav.lemma.browser.features.CompanionLiveChecks.run()
+        Log.w("A41Companion", "C1")
         ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { server ->
             val address = "http://127.0.0.1:${server.localPort}/a26-companion"
             Thread({
@@ -43,11 +45,13 @@ object CompanionHostInstrumentation {
                 .setAction(Intent.ACTION_VIEW).setData(Uri.parse(address)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val activity = instrumentation.startActivitySync(intent) as BrowserActivity
             try {
+                Log.w("A41Companion", "C2")
                 val wrapper = await(instrumentation, "Companion did not mount on the selected personal page") {
                     BrowserEntryInstrumentation.find(activity.findViewById(android.R.id.content), CompanionBrowser::class.java) {
                         it.browser.selectedPersonalTab()?.address == address
                     }
                 }
+                Log.w("A41Companion", "C3")
                 onUi(instrumentation) {
                     val shell = wrapper.browser
                     val panel = wrapper.findViewById<View>(KitR.id.companion_panel)
@@ -59,6 +63,7 @@ object CompanionHostInstrumentation {
                     check(send.isShown) { "Toolbar Ask must offer Send to Claude without an attached chat (A34, B45)" }
                     check(!send.isEnabled) { "Send must stay disabled while there is nothing to send (B47 Part D)" }
                     check(wrapper.back() && !panel.isShown)
+                    Log.w("A41Companion", "C4")
 
                     val selection = MenuContext(MenuTarget.SELECTION, isPrivate = false, url = address, quote = "Local quote")
                     check(!shell.menuRegistry.perform(MenuIds.SelectionAsk, selection.copy(isPrivate = true)))
@@ -66,11 +71,15 @@ object CompanionHostInstrumentation {
                     check(shell.menuRegistry.perform(MenuIds.SelectionAsk, selection))
                     check(panel.isShown) { "The selection Ask action must open the same Companion" }
                     check(wrapper.back())
+                    Log.w("A41Companion", "C5")
                     borrowedShellRestoresItsSlot(activity, wrapper)
+                    Log.w("A41Companion", "C6")
                     coldPersonalTabKeepsItsIdentity(activity, address)
+                    Log.w("A41Companion", "C7")
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     privatePageOffersNoCompanion(instrumentation, activity, address)
+                    Log.w("A41Companion", "C8")
                 }
             } finally {
                 onUi(instrumentation) { activity.finish() }
@@ -147,20 +156,36 @@ object CompanionHostInstrumentation {
         val privateTab = activity.getString(KitR.string.browser_new_private_tab)
         val menu = activity.getString(KitR.string.page_menu)
         val menuTitle = activity.getString(KitR.string.browser_menu_title)
-        onUi(test) { PrivateTabsActivity.open(activity, address) }
-        awaitNode(test, privateTab)
-        var menuOpened = false
         try {
-            check(awaitNode(test, menu).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            awaitNode(test, menuTitle)
-            menuOpened = true
-            checkPrivateMenu(test)
-        } finally {
-            if (menuOpened || node(test, menuTitle) != null) {
+            onUi(test) { PrivateTabsActivity.open(activity, address) }
+            awaitNode(test, privateTab)
+            var menuOpened = false
+            try {
+                check(awaitNode(test, menu).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                awaitNode(test, menuTitle)
+                menuOpened = true
+                checkPrivateMenu(test)
+            } finally {
+                if (menuOpened || node(test, menuTitle) != null) {
+                    check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+                    awaitNode(test, privateTab)
+                }
                 check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-                awaitNode(test, privateTab)
             }
-            check(test.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+        } finally {
+            endPrivateProcess(test)
+        }
+    }
+
+    // BACK closes the Private window but leaves the :lemma_private process running with its own GeckoRuntime.
+    // GeckoView has one app-wide service for each non-content child process (the GPU process among them); a
+    // second runtime that asks for one is answered busy and retries without a pause, so the later steps of the
+    // shard (A37Profiles, MiniKit, A35MiniV12) ran beside that flood. End the process as A37's cleanup does,
+    // also after a failure, and log rather than hide the step's own failure if it does not go.
+    private fun endPrivateProcess(test: Instrumentation) {
+        onUi(test) { PrivateTabsActivity.stop(test.targetContext) }
+        if (!BrowserIdle.endProcesses("CompanionHost cleanup", ":lemma_private")) {
+            Log.e("A41Companion", "CompanionHost cleanup: the Private browser process was still running after 20000 ms")
         }
     }
 

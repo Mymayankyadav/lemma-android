@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.mini
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.app.Instrumentation
@@ -7,6 +8,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.graphics.Rect
@@ -65,6 +67,31 @@ object MiniKitInstrumentation {
         } catch (_: ClassNotFoundException) {
             return // The Control-approved main Kit pin predates B39.
         }
+        withAdapter(instrumentation) { activity, adapter, controller, sample ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ui(instrumentation) { sample.mark("before Drive") }
+                letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
+                ui(instrumentation) { sample.mark("after Drive") }
+            }
+            personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
+            searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
+            closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
+            opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
+        }
+    }
+
+    internal fun runWatchDiagnostic(instrumentation: Instrumentation) {
+        // A diagnostic without the pinned Mini implementation must never report success.
+        Class.forName("org.lemma.browser.shell.mini.MiniBrowserView")
+        withAdapter(instrumentation) { activity, adapter, controller, _ ->
+            MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
+        }
+    }
+
+    private fun withAdapter(
+        instrumentation: Instrumentation,
+        body: (MiniBrowserHostInstrumentation.FixtureActivity, MiniBrowserKit, Any, BrowserIdle.DrawSample) -> Unit,
+    ) {
         val context = instrumentation.targetContext
         val activity = instrumentation.startActivitySync(Intent(context, MiniBrowserHostInstrumentation.FixtureActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MiniBrowserHostInstrumentation.FixtureActivity
@@ -79,18 +106,7 @@ object MiniKitInstrumentation {
             }
             draws = sample
             MiniAdapterContractInstrumentation.run(instrumentation, activity, adapter, controller)
-            // Exercise Watch before starting the guarded process. Keep both owner flows
-            // ahead of the six-tab eviction test and the shared omnibox's IME transition.
-            MiniWatchCompanionInstrumentation.run(instrumentation, activity, adapter, controller)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ui(instrumentation) { sample.mark("before Drive") }
-                letClaudeDriveHandsOff(instrumentation, activity, adapter, controller)
-                ui(instrumentation) { sample.mark("after Drive") }
-            }
-            personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
-            searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
-            closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
-            opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
+            body(activity, adapter, controller, sample)
         } finally {
             try {
                 ui(instrumentation, activity::finish)
@@ -375,11 +391,11 @@ object MiniKitInstrumentation {
                 })
             }
             val obscuredPrompt = withMenuMotion(instrumentation, adapter.view()) {
-                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage, opening = 1)
             }
             drivePromptYieldsToWorkspaceSheet(instrumentation, activity, handoff, obscuredPrompt)
             val dialog = withMenuMotion(instrumentation, adapter.view()) {
-                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage)
+                openDrivePrompt(instrumentation, activity, adapter, controller, handoff, tab, guardedPage, opening = 2)
             }
             check(requests.get() == 0) { "Drive authorization happened before the native owner confirmation" }
             ui(instrumentation) {
@@ -661,7 +677,7 @@ object MiniKitInstrumentation {
 
     private fun openDrivePrompt(instrumentation: Instrumentation,
         activity: MiniBrowserHostInstrumentation.FixtureActivity, adapter: MiniBrowserKit, controller: Any,
-        handoff: MiniDriveHandoff, tab: String, guardedPage: String): AlertDialog {
+        handoff: MiniDriveHandoff, tab: String, guardedPage: String, opening: Int): AlertDialog {
         fun samePage(): Boolean {
             val snapshot = checkNotNull(B39.call(controller, "getSnapshot"))
             val current = PersonalBrowserSession.registry(activity).knownPage(tab)
@@ -687,6 +703,7 @@ object MiniKitInstrumentation {
             state = "selected=$selected eligible=$eligible stopped=$stopped fragment=$fragment network=$network ${card.detail}"
             sample
         }
+        val menuStart = SystemClock.elapsedRealtime()
         tapDrivePoint(instrumentation, floatArrayOf(target.hit.exactCenterX(), target.hit.exactCenterY()))
         val label = activity.resources.getIdentifier("mini_let_claude_drive", "string", activity.packageName)
         check(label != 0)
@@ -695,7 +712,7 @@ object MiniKitInstrumentation {
         var sawRow = false
         var sawFocus = false
         val rowReply = ui(instrumentation) { WorkspaceReply<Pair<View, List<Float>>>(activity, target.document) }
-        val point = await(instrumentation, "The shipped Let Claude drive menu item did not appear", { state }) {
+        val point = await(instrumentation, "Drive menu row not ready on opening $opening", { state }) {
             // Follow the Kit's live look. Only the menu owned by this mini can supply the row.
             val menus = checkNotNull(declared(adapter.view(), "menus"))
             val v12 = MiniLook.enabled(activity)
@@ -708,16 +725,31 @@ object MiniKitInstrumentation {
             }
             sawMenu = sawMenu || root != null
             sawRow = sawRow || row != null
+            val hadFocus = sawFocus
             sawFocus = sawFocus || row?.hasWindowFocus() == true
             val sameDocument = card.sameDocument(target.document)
             val unchanged = samePage()
             if (!v12 && root != null) check(popup?.animationStyle == 0) {
                 "The shipped Drive popup did not use the Kit's reduced motion setting"
             }
-            state = "v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
+            // A new connection always advances the epoch, even at the same workspace URL.
+            // This gesture can never become valid again. Record the first mismatching sample.
+            val ready = card.workspaceReady()
+            val elapsed = SystemClock.elapsedRealtime() - menuStart
+            check(sameDocument) {
+                val firstFocus = when {
+                    hadFocus -> "earlier"
+                    sawFocus -> "sameSample"
+                    else -> "unseen"
+                }
+                "Drive menu workspace changed (opening=$opening elapsedMs=$elapsed firstFocus=$firstFocus " +
+                    "sawMenu=$sawMenu sawRow=$sawRow samePage=$unchanged ready=$ready " +
+                    "resumed=${activity.resumed} ownerFocus=${activity.hasWindowFocus()})"
+            }
+            state = "elapsedMs=$elapsed ready=$ready v12=$v12 popup=${popup?.isShowing == true} sheet=${sheet?.isShowing == true} " +
                 "focused=${root?.hasWindowFocus() == true} row=${row != null} ownerFocus=${activity.hasWindowFocus()} " +
                 "sawMenu=$sawMenu sawRow=$sawRow sawFocus=$sawFocus sameDocument=$sameDocument samePage=$unchanged"
-            if (!sameDocument || !card.workspaceReady() || !unchanged || row == null || !row.isShown ||
+            if (!ready || !unchanged || row == null || !row.isShown ||
                 !row.isEnabled || !row.isClickable || row.width <= 0 || row.height <= 0) {
                 rowReply.observed(null)
                 return@await null
@@ -834,5 +866,29 @@ object MiniKitInstrumentation {
         val result = AtomicReference<Result<T>>()
         instrumentation.runOnMainSync { result.set(runCatching(action)) }
         return result.get().getOrThrow()
+    }
+}
+
+/** Explicit, non-gating Watch diagnostic. Never a BrowserEntry suite step. */
+class MiniWatchDiagnosticRunner : Instrumentation() {
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        start()
+    }
+
+    override fun onStart() {
+        val result = Bundle()
+        val code = try {
+            check(targetContext.packageName == "io.github.mymayankyadav.lemma.browser.test")
+            MiniKitInstrumentation.runWatchDiagnostic(this)
+            result.putString(REPORT_KEY_STREAMRESULT, "MINI_WATCH_DIAGNOSTIC_PASS (non-gating)\n")
+            Activity.RESULT_OK
+        } catch (failure: Throwable) {
+            if (failure !is Exception && failure !is AssertionError) throw failure
+            result.putString(REPORT_KEY_STREAMRESULT,
+                "MINI_WATCH_DIAGNOSTIC_FAIL (non-gating) ${failure.javaClass.name} at ${failure.stackTrace.firstOrNull()}\n")
+            Activity.RESULT_CANCELED
+        }
+        finish(code, result)
     }
 }
