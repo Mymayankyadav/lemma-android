@@ -72,6 +72,19 @@ public final class CanaryLemmaApplication extends LemmaApplication
         restore(CanaryMailModule::onSessionChanged);
     }
 
+    /**
+     * Native entry point for one authenticated goal or active workflow signal. The installed host
+     * supplies the live feature check and exact revision/alias/step check, never page arguments.
+     * Close on Stop, logout or withdrawal. A paused surface discards its grant automatically.
+     */
+    @androidx.annotation.MainThread
+    public DeviceMeasures deviceMeasures(androidx.activity.ComponentActivity activity, DeviceMeasures.Identity owner,
+            DeviceMeasures.Scope scope, String selectedApp, CanaryDeviceMeasures.Area area,
+            BooleanSupplier feature, BooleanSupplier current) {
+        if (activity.getApplication() != this) throw new IllegalArgumentException("Wrong application");
+        return new CanaryDeviceMeasures(activity, owner, scope, selectedApp, area, feature, current).source();
+    }
+
     @Override public String healthOwnerId() { return health == null ? null : health.healthOwnerId(); }
 
     @Override public void upsertHealthDay(String owner, HealthHost.Day day) throws IOException {

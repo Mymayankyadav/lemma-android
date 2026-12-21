@@ -71,6 +71,40 @@ public final class UsageConsentTest {
         assertEquals(Set.of("fixture.app"), settings.apps());
     }
 
+    @Test public void onlyOneLocalDayVersionSurvivesUploadCorrectionAndLogout() {
+        Map<String, Object> storage = new HashMap<>();
+        SharedPreferences prefs = preferences(storage);
+        UsageConsent consent = new UsageConsent(prefs, "fixture-owner");
+        LocalDate day = LocalDate.of(2020, 1, 1);
+        java.time.ZoneId zone = java.time.ZoneId.of("UTC");
+        consent.setEnabled(true, day);
+        consent.setApps(Set.of("fixture.app"));
+        UsageConsent.setCollectionOwner(prefs, "fixture-owner", day);
+        var access = new UsageSettings(consent, () -> true).appAccess("fixture.app");
+        assertTrue(access.getAsBoolean());
+        var ledger = consent.pendingDays(consent.epoch(), consent.apps());
+        var rows = java.util.List.of(new UsageHost.Row(UsageHost.Dimension.APP, "fixture.app", 17));
+        assertTrue(ledger.save(day, rows, "same-events", zone));
+        AppTotals before = consent.totals("fixture.app", day, day.plusDays(1), zone);
+        assertEquals(1020, before.seconds());
+        assertTrue(ledger.acknowledge(day, day, rows));
+        assertEquals(before, consent.totals("fixture.app", day, day.plusDays(1), zone));
+        assertEquals(null, consent.totals("fixture.app", day, day.plusDays(1), java.time.ZoneId.of("Asia/Kolkata")));
+        assertEquals(null, consent.totals("another.app", day, day.plusDays(1), zone));
+        var correction = java.util.List.of(new UsageHost.Row(UsageHost.Dimension.APP, "fixture.app", 11));
+        assertTrue(ledger.save(day, correction, "same-events", zone));
+        assertTrue(ledger.save(day, correction, "same-events", zone));
+        assertEquals(660, consent.totals("fixture.app", day, day.plusDays(1), zone).seconds());
+        consent.setApps(Set.of());
+        assertEquals(null, consent.totals("fixture.app", day, day.plusDays(1), zone));
+        assertFalse(access.getAsBoolean());
+        UsageConsent.setCollectionOwner(prefs, "other-owner", day);
+        consent.setApps(Set.of("fixture.app"));
+        assertFalse(access.getAsBoolean());
+        assertFalse(storage.keySet().stream().anyMatch(key -> key.startsWith("zone.")));
+        assertEquals(null, consent.totals("fixture.app", day, day.plusDays(1), zone));
+    }
+
     static SharedPreferences preferences(Map<String, Object> values) {
         return (SharedPreferences) Proxy.newProxyInstance(SharedPreferences.class.getClassLoader(),
             new Class<?>[]{SharedPreferences.class}, (proxy, method, args) -> switch (method.getName()) {

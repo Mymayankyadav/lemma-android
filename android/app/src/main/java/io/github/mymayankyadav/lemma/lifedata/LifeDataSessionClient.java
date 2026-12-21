@@ -58,6 +58,14 @@ public final class LifeDataSessionClient {
         }
     }
 
+    /** The device host may validate an identity without exporting a token or session claims. */
+    public boolean currentIdentity(String owner, String sessionId) {
+        SessionStore.Session session = currentSession();
+        JSONObject claims = firstPartyClaims(session);
+        return claims != null && session.ownerId.equals(owner) && sessionId != null &&
+            sessionId.equals(claims.optString("session_id"));
+    }
+
     public String ownerId() {
         SessionStore.Session session = currentSession();
         return session == null ? null : session.ownerId;

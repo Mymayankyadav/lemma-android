@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_goal">Goal · %1$s</string>
+    <string name="device_run">Workflow step · %1$s</string>
+    <string name="device_location_prompt">Check once whether you are within %1$d metres of %2$s? Android will then ask whether to share a precise or an approximate location while this screen is open. An approximate choice is used as it is. Only the match or an unknown result, its age, uncertainty and expiry can leave this check. Access ends in at most one minute. A later check will ask again.</string>
+    <string name="device_app_prompt">Use the screen-time total for %1$s from %2$s up to, but excluding, %3$s in %4$s? This uses your existing daily totals. Access ends when this screen closes or the grant expires.</string>
+    <string name="device_allow_once">Check once</string>
+    <string name="device_allow_total">Allow total</string>
+    <string name="device_deny">Do not allow</string>
+</resources>
