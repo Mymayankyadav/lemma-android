@@ -349,3 +349,66 @@ test('main sync rejects changed application files, stale or missing trees, confl
     await rejected(x, change);
   }
 });
+
+// The published commit metadata. The fixture models the trees around it.
+const published = {
+  sha: '5e2eb93030f285ee3ff9ef9dc53cabfbef82fe1c',
+  tree: '10ec690cedfc3a559ce9c9bc82b64c64ebaa749c',
+  parents: ['32fb9c0479b67b4cd5eb309ccb14a2ba12e47f53', 'c34c0b64aa1b592489202dab4fa3ecdea022fdc1'],
+  message: 'Merge approved Android CI updates from main into integration/lemma-android\n\n' +
+    'Brings in the rules changes already on main since 17 December: CI scripts, workflows, and the unit test ' +
+    'that expects the approved browser biometric permission. No product file changes.\n\n' +
+    'Agent: claude-C-android-sync-1',
+};
+function publishedSync(change = () => {}, record = structuredClone(published)) {
+  change(record);
+  const { sha: id, tree: root, parents: [before, main], message } = record;
+  const x = fixture(), s = x.sync();
+  const replace = (from, to) => {
+    const value = x.responses.get(from);
+    x.responses.delete(from);
+    x.responses.set(to, value);
+    return value;
+  };
+  // Give the modeled sync, its two parents and its tree the published identities.
+  Object.assign(replace(`/commits/${s.id}`, `/commits/${id}`), { sha: id, parents: record.parents.map(p => ({ sha: p })),
+    commit: { tree: { sha: root }, message } });
+  replace(`/git/trees/${s.after.sha}?recursive=1`, `/git/trees/${root}?recursive=1`).sha = root;
+  replace(`/compare/${anchor}...${s.main}`, `/compare/${before}...${main}`).base_commit.sha = before;
+  replace(`/git/commits/${s.main}`, `/git/commits/${main}`).sha = main;
+  s.ref.object.sha = main;
+  const read = async (method, url) => {
+    assert.equal(method, 'GET');
+    const key = url.slice(repoPath('').length);
+    assert.ok(x.responses.has(key), `Unexpected read ${key}`);
+    return x.responses.get(key);
+  };
+  const check = () => checkRepairSequence({ commits: [{ sha: id }], board: x.board, componentIds: ['A35', 'A41'],
+    anchor: before, anchorTree, read });
+  return { ...s, id, check };
+}
+
+test('the published 5e2eb930 sync keeps its original actor, and no other commit can use it', async () => {
+  assert.deepEqual(await publishedSync().check(), { repairs: [], syncs: [published.sha] });
+  for (const change of [
+    r => r.sha = sha(999), r => r.tree = sha(999), r => r.parents[0] = sha(999), r => r.parents[1] = sha(999),
+    r => r.parents.pop(), r => r.message = agent, r => r.message += '\nAgent: claude-C-android-sync-1',
+    r => r.message = r.message.replace('sync-1', 'sync-2'), r => r.message = 'Co-Authored-By: GPT\n' + r.message,
+  ]) {
+    const result = await publishedSync(change).check();
+    assert.match(result.issue ?? '', /Agent trailer/, String(change));
+  }
+});
+
+test('the published sync must still carry the exact approved main changes', async () => {
+  for (const change of [
+    s => s.after.tree.find(e => e.path === app).sha = sha(999),
+    s => s.after.tree.push(file('walk/extra.json', 209)),
+    s => s.incoming.tree.push(file('app/browser/App.kt', 209)),
+    s => s.ref.object.sha = sha(998),
+  ]) {
+    const x = publishedSync();
+    change(x);
+    assert.match((await x.check()).issue ?? '', /approved-main sync/, String(change));
+  }
+});
