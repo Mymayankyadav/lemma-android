@@ -417,6 +417,7 @@ class BrowserActivity : Activity() {
             return true
         }
         if (localFiles?.back() == true) return true
+        if (driveController?.returnToSearch() == true) return true
         if (driveController?.dismiss() == true) return true
         if (guarded?.seat?.view?.dismissSheet() == true) {
             if (mounting != null) pane.ownerTookOver()

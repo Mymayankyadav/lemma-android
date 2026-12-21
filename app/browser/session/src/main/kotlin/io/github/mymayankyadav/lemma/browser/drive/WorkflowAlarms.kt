@@ -59,6 +59,8 @@ object WorkflowAlarms {
     internal fun refresh() { installed?.refresh() }
     internal fun inbox(task: String) = installed?.inbox(task).orEmpty()
     internal fun open(row: WakeView) { installed?.open(row) }
+    internal fun searchAvailable(owner: String) = installed?.matches(owner) == true
+    internal fun returnToRun(owner: String, run: SearchRun) = installed?.returnToRun(owner, run) == true
 
     internal fun bind(
         host: AndroidWorkflowHost, binding: WorkflowBinding, program: WorkflowProgram,
@@ -190,6 +192,18 @@ private class PhoneAlarms(
 
     fun inbox(task: String): List<WakeView> =
         if (currentOwner()) views.filter { it.task == task } else emptyList()
+
+    fun matches(expected: String) = currentOwner() && expected == owner && expected == phone.owner()
+
+    fun returnToRun(expected: String, run: SearchRun): Boolean {
+        if (!matches(expected)) return false
+        return runCatching {
+            val target = phone.open(run.returnPath)
+            if (!matches(expected)) return false
+            target.send()
+            true
+        }.getOrDefault(false)
+    }
 
     fun open(row: WakeView) {
         if (!currentOwner() || row !in views) return
