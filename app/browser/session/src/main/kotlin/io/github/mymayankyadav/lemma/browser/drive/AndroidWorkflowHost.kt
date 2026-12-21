@@ -6,6 +6,7 @@ import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import io.github.mymayankyadav.lemma.browser.drive.workflow.*
+import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitCommands
 import io.github.mymayankyadav.lemma.browser.session.GeckoKitSeat
@@ -47,6 +48,15 @@ internal class AndroidWorkflowHost(
     @Volatile private var closed = false
     @Volatile var detached = false
         private set
+    var controls: AutoCloseable? = null
+
+    private fun releaseControls() {
+        val prior = controls ?: return
+        controls = null
+        if (Looper.myLooper() == Looper.getMainLooper()) runCatching { prior.close() }
+        else main.post { runCatching { prior.close() } }
+    }
+
     private val journal = androidWorkflowJournal(context, binding, run)
     val runner = WorkflowRunner(program, binding, journal, authority, this, System::currentTimeMillis)
 
@@ -155,7 +165,10 @@ internal class AndroidWorkflowHost(
         if (closed) return
         closed = true
         runner.retire()
+        // A terminal or detached seat cannot keep a workflow measurement alive.
+        JourneyAccess.stopWorkflow(binding.owner)
         runtime?.cancel(run)
+        releaseControls()
         WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.suspendForOwner()
@@ -166,7 +179,9 @@ internal class AndroidWorkflowHost(
     fun stop() {
         closed = true
         runner.retire()
+        JourneyAccess.stopWorkflow(binding.owner)
         runtime?.cancel(run)
+        releaseControls()
         WorkflowAlarms.release(this)
         CompletableFuture.runAsync {
             runner.stop()
@@ -179,8 +194,8 @@ internal class AndroidWorkflowHost(
         closed = true
         runner.retire()
         runtime?.cancel(run)
+        releaseControls()
         WorkflowAlarms.release(this)
-        cancel()
         journal.erase()
     }
 }

@@ -218,6 +218,19 @@ class GeckoKitSeat(
         }
     }
 
+    internal fun mountWorkflowControls(
+        kit: io.github.mymayankyadav.lemma.browser.journey.InstalledWorkflowKit,
+        companion: org.lemma.browser.shell.companion.drive.DriveTaskCompanionHost,
+        runtime: io.github.mymayankyadav.lemma.browser.drive.WorkflowRuntime,
+        host: io.github.mymayankyadav.lemma.browser.drive.AndroidWorkflowHost,
+        target: io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowBinding,
+    ): AutoCloseable? {
+        val task = driveTask ?: return null
+        if (closed || ownerOpening || !task.current() || task.task != target.task ||
+            task.session.toString() != target.session || task.generation.toLong() != target.generation) return null
+        return kit.mount(companion, seat, runtime, host, target)
+    }
+
     val view get() = seat.view
 
     internal fun showModeSwitch() = seat.showModeSwitch()

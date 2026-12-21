@@ -21,6 +21,8 @@ internal class SiteLedger(
     private var owner: SiteOwner? = null
     private val sources = linkedMapOf<Long, SiteBuckets>()
     private val grants = mutableMapOf<String, SiteAccess>()
+    /** Erase-only rights. A session replacement or feature loss ends every read, never the owner's removal. */
+    private val removals = mutableMapOf<String, SiteAccess>()
     private class Attendance(var started: Long, var last: Long, var visible: Boolean = true)
     private val windows = mutableMapOf<Long, Attendance>()
     private var anchor: SiteClock? = null
@@ -85,6 +87,7 @@ internal class SiteLedger(
             sources.values.any { it.choice.hostname == site.hostname }) return false
         val now = sample()
         fence()
+        removals.values.removeAll { it.scope.alias == site.name }
         sources[site.alias] = SiteBuckets(site, now.wall)
         save()
         return true
@@ -120,6 +123,7 @@ internal class SiteLedger(
     fun revoke(alias: String): Boolean {
         val record = source(alias) ?: return false
         fence()
+        removals.values.removeAll { it.scope.alias == alias }
         sources.remove(record.choice.alias)
         save()
         return true
@@ -128,6 +132,7 @@ internal class SiteLedger(
     /** A history deletion clears even paused sources, pending reads and local matching preferences. */
     fun erase() {
         fence()
+        removals.clear()
         sources.clear()
         vault.erase()
     }
@@ -234,7 +239,9 @@ internal class SiteLedger(
         if (expires <= now.wall || expires - now.wall > 31 * DAY_MS || item.pausedAt != null ||
             scope.zone != item.choice.zone || !item.choice.includes(scope.measure) || grants.size >= 128) return null
         val grant = UUID.randomUUID().toString()
-        grants[grant] = SiteAccess(user, scope, expires, now.elapsed + (expires - now.wall), now.boot, share)
+        val access = SiteAccess(user, scope, expires, now.elapsed + (expires - now.wall), now.boot, share)
+        grants[grant] = access
+        removals[grant] = access
         return grant
     }
 
@@ -249,10 +256,15 @@ internal class SiteLedger(
         return if (user == owner && available()) result else blocked("denied")
     }
 
+    /** Only the current session of the approving account, with the exact scope, before the grant expires.
+     * A replaced session of the same account may erase but cannot read. */
     fun remove(user: SiteOwner, scope: SiteScope, grant: String, erase: Boolean): Boolean {
-        val access = grants[grant] ?: return false
-        if (owner != user || access.owner != user || access.scope != scope) return false
+        if (owner != user || grant !in removals) return false
+        val now = sample()
+        val access = removals[grant] ?: return false
+        if (access.owner.owner != user.owner || access.scope != scope || !access.live(now)) return false
         grants.remove(grant)
+        removals.remove(grant)
         return !erase || revoke(scope.alias)
     }
 
@@ -270,6 +282,7 @@ internal class SiteLedger(
         if (origin == null) anchor = now
         last = now
         grants.values.removeAll { !it.live(now) }
+        removals.values.removeAll { !it.live(now) }
         var pruned = false
         sources.values.forEach { if (it.prune(now)) pruned = true }
         if (pruned) save()

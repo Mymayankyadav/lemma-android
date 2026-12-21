@@ -20,7 +20,7 @@ import org.junit.Test;
 
 public final class LifePhoneDataFacadeTest {
     private static final List<String> PHONE_DATA_METHODS = List.of("healthStatus", "healthRequest", "usageStatus",
-        "openUsageAccess", "usageSet", "mailImapStatus", "mailImapConnect");
+        "openUsageAccess", "usageSet", "mailImapStatus", "mailImapConnect", "localMeasure");
 
     private static final class Backend implements PhoneDataProvider {
         final List<String> methods = new ArrayList<>();

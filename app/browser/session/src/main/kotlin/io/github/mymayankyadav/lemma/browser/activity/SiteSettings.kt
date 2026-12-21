@@ -135,6 +135,68 @@ object SiteMeasures {
     @JvmStatic fun available(id: String): Boolean =
         Measure.entries.any { it.id == id } && LocalSites.installed?.enabled() == true
 
+    /** A rule alias is independent of the phone's site names. Always let the owner select a source. */
+    @JvmStatic fun choose(
+        activity: Activity, owner: String, sessionId: String, requested: JSONObject,
+    ): CompletableFuture<JSONObject?> {
+        val result = CompletableFuture<JSONObject?>()
+        val device = LocalSites.installed
+        val user = device?.active()
+        if (device == null || user == null || user.owner != owner || user.session != sessionId ||
+            !device.enabled()) return result.apply { complete(null) }
+        val generation = device.readGeneration()
+        fun current() = generation == device.readGeneration() && activity.live(device, user) && device.enabled()
+        device.submit(user) { it.status() }.whenComplete { items, _ ->
+            activity.runOnUiThread {
+                if (items == null || !current() || !activity.hasWindowFocus()) {
+                    result.complete(null)
+                    return@runOnUiThread
+                }
+                val eligible = items.filter { item ->
+                    !item.paused && item.zone == requested.opt("zone") && when (requested.opt("measure_id")) {
+                        Measure.VISITS.id -> item.visits
+                        Measure.ACTIVE.id -> item.active
+                        else -> false
+                    }
+                }
+                if (eligible.isEmpty()) {
+                    Toast.makeText(activity, "Choose a site and time zone in Website activity first.", Toast.LENGTH_LONG).show()
+                    result.complete(null)
+                    return@runOnUiThread
+                }
+                var choice: LocalStatus? = null
+                var submitted = false
+                val dialog = AlertDialog.Builder(activity).setTitle("Choose a site for " + requested.opt("alias"))
+                    .setSingleChoiceItems(eligible.map { it.selectedHost + " · " + it.alias }.toTypedArray(), -1) {
+                        _, index -> choice = eligible[index]
+                    }
+                    .setNegativeButton("Cancel", null).setPositiveButton("Continue", null).create()
+                dialog.setOwnerActivity(activity)
+                dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
+                        filterTouchesWhenObscured = true
+                        setOnClickListener {
+                            val selected = choice ?: return@setOnClickListener
+                            if (submitted || !current() || !hasWindowFocus()) return@setOnClickListener
+                            submitted = true
+                            dialog.dismiss()
+                            val local = JSONObject(requested.toString()).put("alias", selected.alias)
+                            fun afterFocus(left: Int) {
+                                if (!current() || left == 0) result.complete(null)
+                                else if (activity.hasWindowFocus()) result.complete(local)
+                                else activity.window.decorView.postDelayed({ afterFocus(left - 1) }, 50L)
+                            }
+                            activity.window.decorView.post { afterFocus(20) }
+                        }
+                    }
+                }
+                device.show(dialog) { if (!submitted) result.complete(null) }
+            }
+        }
+        return result
+    }
+
     @JvmStatic fun approve(
         activity: Activity, owner: String, sessionId: String, requested: JSONObject, expiresAt: Long,
     ) = confirm(activity, owner, sessionId, requested, expiresAt, false)
@@ -191,6 +253,15 @@ object SiteMeasures {
         activity: Activity, owner: String, sessionId: String, requested: JSONObject, grant: String,
     ) = project(activity, owner, sessionId, requested, grant, false)
 
+    /** A named shared placement always requires its own native consent and single-use grant. */
+    @JvmStatic fun approveShare(
+        activity: Activity, owner: String, sessionId: String, requested: JSONObject, expiresAt: Long,
+    ) = confirm(activity, owner, sessionId, requested, expiresAt, true)
+
+    @JvmStatic fun readShare(
+        activity: Activity, owner: String, sessionId: String, requested: JSONObject, grant: String,
+    ) = project(activity, owner, sessionId, requested, grant, true)
+
     @JvmStatic fun share(
         activity: Activity, owner: String, sessionId: String, requested: JSONObject, expiresAt: Long,
     ): CompletableFuture<JSONObject> = confirm(activity, owner, sessionId, requested, expiresAt, true).thenCompose {
@@ -219,8 +290,8 @@ object SiteMeasures {
                     }
                 }
             }
-            // The one-time sharing dialog may still own focus as the native grant completes.
-            if (!share || activity.hasWindowFocus()) deliver()
+            // The consent dialog may still own focus as the native grant completes.
+            if (activity.hasWindowFocus()) deliver()
             else {
                 val view = activity.window.decorView
                 val observer = view.viewTreeObserver

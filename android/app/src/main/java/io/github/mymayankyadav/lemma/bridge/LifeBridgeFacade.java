@@ -90,7 +90,7 @@ public class LifeBridgeFacade extends Plugin {
                 resolveBrowserSearch(bridge, method, call);
             case SITE_ACCESS_LIST, SITE_ACCESS_REVOKE -> resolveSiteAccess(bridge, method, call);
             case "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
-                    "mailImapStatus", "mailImapConnect" -> resolvePhoneData(bridge, method, call);
+                    "mailImapStatus", "mailImapConnect", "localMeasure" -> resolvePhoneData(bridge, method, call);
             case "phoneDataOpen" -> resolvePhoneDataOpen(bridge, call);
             default -> call.resolve(failure("unsupported"));
         }
@@ -833,6 +833,11 @@ public class LifeBridgeFacade extends Plugin {
     @PluginMethod
     public void mailImapConnect(PluginCall call) {
         invoke("mailImapConnect", call);
+    }
+
+    @PluginMethod
+    public void localMeasure(PluginCall call) {
+        invoke("localMeasure", call);
     }
 
     @PluginMethod
