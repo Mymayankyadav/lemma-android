@@ -182,7 +182,7 @@ object CompanionHostInstrumentation {
             return null
         }
         repeat(20) {
-            val sheet = checkNotNull(test.uiAutomation.rootInActiveWindow)
+            val sheet = privateRoot(test)
             for (label in listOf("Ask about this page", "Draw to ask")) {
                 check(sheet.findAccessibilityNodeInfosByText(label).none {
                     it.text?.toString() == label || it.contentDescription?.toString() == label
@@ -192,6 +192,21 @@ object CompanionHostInstrumentation {
             test.uiAutomation.waitForIdle(150, 3_000)
         }
         error("Could not inspect the end of the Private menu")
+    }
+
+    // rootInActiveWindow is null while the active window's accessibility connection is not ready, as it was at
+    // ac9e81c2 (tablet day) while the Private process's Gecko content process was still starting. node() treats that
+    // as "not yet" and waits; the menu check now waits the same 20 s for the app's own window instead of failing on
+    // the first null. A root from another package never counts, so the check is no weaker than before.
+    private fun privateRoot(test: Instrumentation): AccessibilityNodeInfo {
+        val deadline = SystemClock.uptimeMillis() + 20_000
+        do {
+            test.uiAutomation.rootInActiveWindow
+                ?.takeIf { it.packageName?.toString() == test.targetContext.packageName }
+                ?.let { return it }
+            SystemClock.sleep(100)
+        } while (SystemClock.uptimeMillis() < deadline)
+        throw AssertionError("The Private menu's window had no accessibility root for 20000 ms")
     }
 
     private fun node(test: Instrumentation, label: String): AccessibilityNodeInfo? {
