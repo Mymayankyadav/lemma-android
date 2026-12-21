@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
+import io.github.mymayankyadav.lemma.browser.features.SearchRunHandoff
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuAskRequest
 import org.lemma.browser.shell.MenuContext
@@ -57,6 +58,9 @@ object CompanionHostInstrumentation {
                 }
                 Log.w("A41Companion", "C3")
                 onUi(instrumentation) {
+                    // A48: a Personal page alone is never a selected, authorized Drive task.
+                    check(!SearchRunHandoff.open(activity, "fixture-owner", "test-task",
+                        "aabbccdd-0000-4000-8000-000000000001"))
                     val shell = wrapper.browser
                     val panel = wrapper.findViewById<View>(KitR.id.companion_panel)
                     check(shell.findViewById<View>(KitR.id.browser_ask).performClick())

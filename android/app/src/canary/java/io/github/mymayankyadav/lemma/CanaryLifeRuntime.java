@@ -10,7 +10,9 @@ import android.os.Build;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
 import com.google.firebase.messaging.FirebaseMessaging;
+import io.github.mymayankyadav.lemma.bridge.SearchRunAdapter;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.features.SearchRunHandoff;
 import io.github.mymayankyadav.lemma.browser.drive.WorkflowAlarms;
 import io.github.mymayankyadav.lemma.browser.drive.WorkflowPhone;
 import io.github.mymayankyadav.lemma.browser.features.CompanionCore;
@@ -57,6 +59,12 @@ public final class CanaryLifeRuntime {
         LemmaMessagingService.installLifeReceiver(AndroidLifeGateway::onMessage, this::refreshNotificationToken);
         LookupPhoneRuntime.install(gateway, io);
         if (app instanceof android.app.Application application) {
+            SearchRunAdapter.install(new SearchRunAdapter.Host() {
+                @Override public boolean available() { return SearchRunHandoff.available(); }
+                @Override public boolean open(String owner, String task, String run) {
+                    return SearchRunHandoff.open(app, owner, task, run);
+                }
+            });
             WorkflowAlarms.install(application, new WorkflowPhone() {
                 @Override public String owner() {
                     var session = SessionStore.load(app);
