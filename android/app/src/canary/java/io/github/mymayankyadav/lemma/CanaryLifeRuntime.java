@@ -11,6 +11,8 @@ import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
 import com.google.firebase.messaging.FirebaseMessaging;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.drive.WorkflowAlarms;
+import io.github.mymayankyadav.lemma.browser.drive.WorkflowPhone;
 import io.github.mymayankyadav.lemma.browser.features.CompanionCore;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
@@ -54,6 +56,19 @@ public final class CanaryLifeRuntime {
         CompanionCore.install(this::session);
         LemmaMessagingService.installLifeReceiver(AndroidLifeGateway::onMessage, this::refreshNotificationToken);
         LookupPhoneRuntime.install(gateway, io);
+        if (app instanceof android.app.Application application) {
+            WorkflowAlarms.install(application, new WorkflowPhone() {
+                @Override public String owner() {
+                    var session = SessionStore.load(app);
+                    return session == null ? null : session.ownerId;
+                }
+                @Override public long version() { return SessionStore.version(); }
+                @Override public PendingIntent open(String route) { return Links.pending(app, route, 40917); }
+                @Override public boolean publicRead(String grant, String recipe) {
+                    return LookupService.permitsWorkflowRead(grant, recipe);
+                }
+            });
+        }
         if (gateway.notificationsConfigured()) tokens.start(Duration.ofMinutes(15));
     }
 
@@ -65,6 +80,7 @@ public final class CanaryLifeRuntime {
 
     public void sessionChanged() {
         if (gateway == null) return;
+        WorkflowAlarms.sessionChanged();
         io.execute(() -> {
             gateway.sessionChanged();
             refreshNotificationToken();
