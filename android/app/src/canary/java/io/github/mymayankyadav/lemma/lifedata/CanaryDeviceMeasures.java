@@ -187,7 +187,7 @@ public final class CanaryDeviceMeasures implements DeviceMeasures.Port, Lifecycl
         CancellationSignal signal = new CancellationSignal();
         pending = signal;
         main.postDelayed(() -> { if (pending == signal) callback.accept(null); }, timeout);
-        manager.getCurrentLocation(provider, signal, activity.getMainExecutor(), fix -> {
+        Consumer<Location> once = fix -> {
             if (pending != signal || signal.isCanceled()) {
                 if (fix != null) fix.reset();
                 return;
@@ -209,7 +209,13 @@ public final class CanaryDeviceMeasures implements DeviceMeasures.Port, Lifecycl
                 if (fix != null) fix.reset();
             }
             callback.accept(match);
-        });
+        };
+        try {
+            manager.getCurrentLocation(provider, signal, activity.getMainExecutor(), once);
+        } catch (SecurityException revoked) {
+            // The owner can end the grant after the check above. That is no reading, never a match.
+            callback.accept(null);
+        }
     }
 
     @Override public void cancel() {
