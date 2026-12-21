@@ -40,6 +40,11 @@ import io.github.mymayankyadav.lemma.browser.features.DriveTaskController
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
+import io.github.mymayankyadav.lemma.browser.local.AndroidLocalFiles
+import io.github.mymayankyadav.lemma.browser.local.resource.LocalTabPort
+import io.github.mymayankyadav.lemma.browser.local.resource.MediaKind
+import io.github.mymayankyadav.lemma.browser.local.resource.PickerAdmission
+import io.github.mymayankyadav.lemma.browser.local.resource.PickerReplies
 import io.github.mymayankyadav.lemma.browser.mini.PersonalBrowserSession
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionHost
 import io.github.mymayankyadav.lemma.browser.session.BrowserSessionPane
@@ -113,6 +118,7 @@ class BrowserActivity : Activity() {
     private var started = false
     private var menuRowWhenFocused: Runnable? = null
     private lateinit var fileRequests: BrowserFileRequests
+    private var localFiles: AndroidLocalFiles? = null
     private var parkedBrowser: ManualTabView? = null
     private var guarded: Guarded? = null
     private var workflow: AndroidWorkflowHost? = null
@@ -314,6 +320,11 @@ class BrowserActivity : Activity() {
         featureContext?.mediaForeground?.invoke(true)
     }
 
+    override fun onLowMemory() {
+        localFiles?.releasePreviews()
+        super.onLowMemory()
+    }
+
     override fun onStop() {
         started = false
         featureContext?.mediaForeground?.invoke(false)
@@ -329,6 +340,7 @@ class BrowserActivity : Activity() {
         }
         if (::pane.isInitialized) {
             pane.setResumed(true)
+            localFiles?.foreground(hasWindowFocus() && pane.visibleAndUnlocked())
             driveController?.resume()
             deliverAccessRequest()
             deliverHostRequests()
@@ -336,6 +348,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        localFiles?.foreground(false)
         workflow?.close()
         featureContext?.stopProvenance?.invoke()
         menuRowWhenFocused = null
@@ -350,6 +363,7 @@ class BrowserActivity : Activity() {
         if (!isTopResumedActivity) featureContext?.stopProvenance?.invoke()
         if (::pane.isInitialized) {
             pane.setTopResumed(isTopResumedActivity)
+            localFiles?.foreground(isTopResumedActivity && hasWindowFocus() && pane.visibleAndUnlocked())
             if (isTopResumedActivity) {
                 deliverAccessRequest()
                 deliverHostRequests()
@@ -359,6 +373,7 @@ class BrowserActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        localFiles?.foreground(hasFocus && ::pane.isInitialized && pane.visibleAndUnlocked())
         if (!hasFocus) workflow?.close()
         if (hasFocus && ::pane.isInitialized) main.post {
             deliverAccessRequest()
@@ -373,6 +388,7 @@ class BrowserActivity : Activity() {
         super.onPictureInPictureModeChanged(inPictureInPicture, configuration)
         if (!::pane.isInitialized) return
         if (inPictureInPicture) {
+            localFiles?.foreground(false)
             workflow?.close()
             featureContext?.stopProvenance?.invoke()
             pane.enteredPictureInPicture()
@@ -392,6 +408,7 @@ class BrowserActivity : Activity() {
             dismissOwnerLink()
             return true
         }
+        if (localFiles?.back() == true) return true
         if (driveController?.dismiss() == true) return true
         if (guarded?.seat?.view?.dismissSheet() == true) {
             if (mounting != null) pane.ownerTookOver()
@@ -590,6 +607,8 @@ class BrowserActivity : Activity() {
     }
 
     internal fun closeFeatures() {
+        localFiles?.close()
+        localFiles = null
         menuRowWhenFocused = null
         fileRequests.abandon()
         featureContext = null
@@ -695,6 +714,36 @@ class BrowserActivity : Activity() {
         main.postDelayed({ if (menuRowWhenFocused === pending) menuRowWhenFocused = null }, 1_000L)
     }
 
+    /** B54 supplies the installed local switcher capability. Never pass these grants to task upload. */
+    internal fun bindLocalFiles(
+        tabs: LocalTabPort, workflows: () -> Boolean, owner: () -> Boolean, expiresAtElapsed: Long,
+    ): AndroidLocalFiles? {
+        val admission = PickerAdmission(workflows, tabs::available, owner)
+        if (destroyed || isFinishing || !started || !hasWindowFocus() || features == null ||
+            !pane.visibleAndUnlocked() || openingGuard || guarded != null || gateway.siteAccessObscuresPage() ||
+            android.os.SystemClock.elapsedRealtime() >= expiresAtElapsed || !admission.enabled()) return null
+        localFiles?.close()
+        return AndroidLocalFiles(this, tabs, admission, expiresAtElapsed, ::pickLocalFile).also {
+            localFiles = it
+            it.foreground(true)
+        }
+    }
+
+    private fun pickLocalFile(receive: (Uri?, Int) -> Unit) {
+        if (destroyed || isFinishing || !pane.visibleAndUnlocked()) return receive(null, 0)
+        val id = fileRequests.beginLocal(receive) ?: return receive(null, 0)
+        try {
+            val types = MediaKind.entries.flatMap { it.types }.toTypedArray()
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, types).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), id)
+        } catch (_: ActivityNotFoundException) {
+            fileRequests.deliver(id, null)
+        } catch (_: SecurityException) {
+            fileRequests.deliver(id, null)
+        }
+    }
+
     internal fun pickTaskFile(receive: (Uri?) -> Unit) {
         if (destroyed || isFinishing || !pane.visibleAndUnlocked()) return receive(null)
         val id = fileRequests.begin(receive) ?: return receive(null)
@@ -740,7 +789,9 @@ class BrowserActivity : Activity() {
     @Deprecated("Platform Activity result delivery")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        fileRequests.deliver(requestCode, data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" })
+        val grantFlags = if (data != null && (data.clipData?.itemCount ?: 0) <= 1)
+            data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION else 0
+        fileRequests.deliver(requestCode, data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" }, grantFlags)
     }
 
     private fun openIncomingTab() {
@@ -1135,31 +1186,12 @@ class BrowserActivity : Activity() {
 
 /** A late result from a parked shell or a destroyed Activity cannot claim a new mount's callback. */
 internal class BrowserFileRequests(firstCode: Int) {
-    var nextCode = firstCode
-        private set
-    private var pendingCode: Int? = null
-    private var receiver: ((Uri?) -> Unit)? = null
-
-    fun begin(receive: (Uri?) -> Unit): Int? {
-        if (pendingCode != null) return null
-        val code = nextCode
-        nextCode = if (code == 0xffff) FIRST else code + 1
-        pendingCode = code
-        receiver = receive
-        return code
-    }
-
-    fun deliver(code: Int, uri: Uri?) {
-        if (code != pendingCode) return
-        val receive = receiver
-        abandon()
-        receive?.invoke(uri)
-    }
-
-    fun abandon() {
-        pendingCode = null
-        receiver = null
-    }
+    private val replies = PickerReplies<Uri>(firstCode, FIRST)
+    val nextCode get() = replies.nextCode
+    fun begin(receive: (Uri?) -> Unit) = replies.begin(receive)
+    fun beginLocal(receive: (Uri?, Int) -> Unit) = replies.beginLocal(receive)
+    fun deliver(code: Int, uri: Uri?, grantFlags: Int = 0) = replies.deliver(code, uri, grantFlags)
+    fun abandon() = replies.abandon()
 
     companion object {
         // The lower range includes the Kit browser-role request (0x4B32).
