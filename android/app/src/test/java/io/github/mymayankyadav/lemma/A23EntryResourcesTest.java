@@ -38,7 +38,7 @@ public final class A23EntryResourcesTest {
     @Test public void manifestPermissionListIsUnchanged() throws Exception {
         assertEquals(ORIGINAL_APP_PERMISSIONS, permissions(xml(MAIN + MANIFEST)));
         assertTrue(permissions(xml(CANARY + MANIFEST)).isEmpty());
-        assertTrue(permissions(xml(BROWSER + "main/" + MANIFEST)).isEmpty());
+        assertEquals(Set.of("android.permission.USE_BIOMETRIC"), permissions(xml(BROWSER + "main/" + MANIFEST)));
         assertTrue(permissions(xml(BROWSER + "canary/" + MANIFEST)).isEmpty());
     }
 

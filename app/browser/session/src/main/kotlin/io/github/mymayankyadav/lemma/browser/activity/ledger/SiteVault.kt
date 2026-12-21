@@ -30,6 +30,8 @@ internal class SiteVault(root: Path, private val key: () -> SecretKey) {
     fun read(): JSONObject? {
         Files.deleteIfExists(temporary)
         if (!Files.exists(file)) return null
+        // An erase empties the file before it unlinks it. A leftover empty file is a finished erase.
+        if (Files.size(file) == 0L) { Files.delete(file); return null }
         require(Files.size(file) in 28L..MAX_BYTES)
         val bytes = Files.readAllBytes(file)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -48,7 +50,7 @@ internal class SiteVault(root: Path, private val key: () -> SecretKey) {
             choices.put(JSONObject().put("alias", site.alias).put("host", site.hostname)
                 .put("subdomains", site.subdomains).put("visits", site.visits).put("active", site.active)
                 .put("zone", site.zone.id).put("enabled", record.enabledAt).put("paused", record.pausedAt)
-                .put("version", record.version))
+                .put("seed", record.seed))
             val rows = record.totals()
             for (i in 0 until rows.length()) totals.put(rows.getJSONObject(i))
         }
@@ -83,9 +85,9 @@ internal class SiteVault(root: Path, private val key: () -> SecretKey) {
             val choice = Selection(source.strictLong("alias"), source.getString("host"),
                 ZoneId.of(source.getString("zone")), source.getBoolean("subdomains"),
                 source.getBoolean("visits"), source.getBoolean("active"))
-            val version = UUID.fromString(source.getString("version")).toString()
+            val seed = UUID.fromString(source.getString("seed")).toString()
             val record = SiteBuckets(choice, source.strictLong("enabled"),
-                if (source.has("paused")) source.strictLong("paused") else null, version)
+                if (source.has("paused")) source.strictLong("paused") else null, seed)
             check(records.put(choice.alias, record) == null)
         }
         val totals = row.getJSONArray("totals")
@@ -103,9 +105,12 @@ internal class SiteVault(root: Path, private val key: () -> SecretKey) {
         return records
     }
 
+    /** Empty the file on disk before unlinking it. After a power loss the name may return, the totals cannot. */
     fun erase() {
         Files.deleteIfExists(temporary)
-        Files.deleteIfExists(file)
+        if (!Files.exists(file)) return
+        FileChannel.open(file, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { it.force(true) }
+        Files.delete(file)
     }
 
     private companion object { const val MAX_BYTES = 512L * 1024 }

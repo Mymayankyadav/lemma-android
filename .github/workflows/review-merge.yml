@@ -2,8 +2,12 @@ name: review-merge
 # Rules v4 merge bot (scripts/ci/approve.mjs, lemma-control gate/SPEC.md). CI merges, agents do not. Re-evaluates a PR
 # on Ready and verdict comments, when the PR gate finishes, when ready or hold changes, and when full-e2e reports. It
 # dispatches full-e2e.yml once the approvals are in, and squash-merges with CI_BOT_TOKEN when every rule holds.
+# The schedule recovers one missed integration wake at most. It never dispatches tests. It runs as the account that
+# last changed the cron line, so that line must come from a commit by an account GitHub knows.
 # Runs from the default branch only and never checks out or runs PR code.
 on:
+  schedule:
+    - cron: '7-52/15 * * * *'
   issue_comment:
     types: [created]
   workflow_run:
@@ -24,7 +28,7 @@ permissions:
   statuses: write
   actions: write
 concurrency:
-  group: review-merge-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr || github.event.workflow_run.head_sha }}
+  group: review-merge-${{ github.event.issue.number || github.event.pull_request.number || inputs.pr || github.event.workflow_run.head_sha || github.event_name }}
   cancel-in-progress: true
 jobs:
   review-merge:
@@ -34,7 +38,7 @@ jobs:
         startsWith(github.event.comment.body, 'Rework') || startsWith(github.event.comment.body, 'Spec question') ||
         startsWith(github.event.comment.body, 'Fixed'))) ||
       (github.event_name == 'pull_request_target' && (github.event.label.name == 'ready' || github.event.label.name == 'hold')) ||
-      github.event_name == 'workflow_run' || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_run' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

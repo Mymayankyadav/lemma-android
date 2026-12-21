@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser.activity.ledger
 
+import java.security.MessageDigest
 import java.time.LocalDate
 import java.util.UUID
 import org.json.JSONArray
@@ -10,9 +11,10 @@ internal class DayTotal(
     var visits: Long = 0, var millis: Long = 0, var partial: Boolean = false,
 )
 
+/** The seed is a local random value fixed for the life of the selection. It never leaves the phone on its own. */
 internal class SiteBuckets(
     val choice: Selection, val enabledAt: Long, var pausedAt: Long? = null,
-    var version: String = UUID.randomUUID().toString(),
+    val seed: String = UUID.randomUUID().toString(),
 ) {
     val days = sortedMapOf<LocalDate, DayTotal>()
     private val zone get() = choice.zone
@@ -38,7 +40,6 @@ internal class SiteBuckets(
         if (!choice.visits || stamp < enabledAt || !visits.add(window to at)) return
         val bucket = days.getOrPut(day(stamp, zone), ::DayTotal)
         bucket.visits++
-        changed()
     }
 
     fun active(from: Long, until: Long, wallBase: Long) {
@@ -76,7 +77,6 @@ internal class SiteBuckets(
             days.getOrPut(date, ::DayTotal).millis += next - at
             at = next
         }
-        changed()
     }
 
     /** Gaps and pause spans carry no measured duration. Never iterate years after a clock correction. */
@@ -85,8 +85,7 @@ internal class SiteBuckets(
         var date = maxOf(day(minOf(start, end), zone), today.minusDays(RETAIN_CLOSED_DAYS))
         val last = minOf(day(maxOf(start, end - 1), zone), today)
         while (date <= last) {
-            val item = days.getOrPut(date, ::DayTotal)
-            if (!item.partial) { item.partial = true; changed() }
+            days.getOrPut(date, ::DayTotal).partial = true
             date = date.plusDays(1)
         }
     }
@@ -105,7 +104,14 @@ internal class SiteBuckets(
             date = date.plusDays(1)
         }
         if (scope.measure == Measure.ACTIVE) value /= 1000
-        return measured(scope.measure, value, now.wall, version)
+        return measured(scope.measure, value, now.wall, version(scope, value))
+    }
+
+    /** Names one answer for one measure and period. Activity outside that period, or in the other measure, leaves it unchanged. */
+    private fun version(scope: SiteScope, value: Long): String {
+        val answer = listOf(seed, scope.measure.id, scope.start, scope.end, zone.id, value).joinToString("|")
+        return MessageDigest.getInstance("SHA-256").digest(answer.toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(32)
     }
 
     /** The local owner can see provisional counts with a visible coverage warning. Broker reads stay strict. */
@@ -115,8 +121,6 @@ internal class SiteBuckets(
         return SiteSummary(row?.visits ?: 0L, (row?.millis ?: 0L) / 1000,
             pausedAt != null || row?.partial == true || date.midnight(zone) < enabledAt)
     }
-
-    fun changed() { version = UUID.randomUUID().toString() }
 
     fun totals() = JSONArray().apply {
         for ((date, item) in days) {
