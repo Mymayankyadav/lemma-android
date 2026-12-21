@@ -1,31 +1,39 @@
 package io.github.mymayankyadav.lemma;
 
+import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Process;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import io.github.mymayankyadav.lemma.bridge.ShareFilePolicy;
+import io.github.mymayankyadav.lemma.bridge.ShareInbox;
+import io.github.mymayankyadav.lemma.bridge.ShareIntakeAdapter;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/**
- * N123 · N4 "Share to Lemma": text and links, or PDF/.tex/.md files. Files are copied into the app's cache (at most
- * 50 MB each, five at a time) so the web layer can read them; each file remains until the web layer acknowledges copying it.
- */
+/** One queue for share-sheet intents and user-initiated Storage Access Framework results. */
 public final class ShareIntake {
     private ShareIntake() {}
 
-    static final long MAX_BYTES = 50L * 1024 * 1024;
-    private static final List<JSONObject> pending = new ArrayList<>();
+    static final long MAX_BYTES = ShareFilePolicy.MAX_BYTES;
+    private static final ShareInbox inbox = new ShareInbox();
 
     /** Whether a file is something Lemma can add as a source. Pure. */
     public static boolean acceptedFile(String name, String mime) {
@@ -54,87 +62,191 @@ public final class ShareIntake {
         return base.length() > 120 ? base.substring(base.length() - 120) : base;
     }
 
-    /** Capture a share intent; true when it was one. */
+    static String owner(Context context) {
+        SessionStore.Session current = SessionStore.load(context);
+        if (current == null || current.ownerId.isEmpty()) return "";
+        String session = current.authSessionId();
+        return session.isEmpty() ? "" : new JSONArray().put(current.ownerId).put(session).toString();
+    }
+
+    static boolean unlocked(Activity activity) {
+        KeyguardManager keyguard = activity.getSystemService(KeyguardManager.class);
+        return activity instanceof MainActivity host && host.acceptsShares() && keyguard != null
+            && !keyguard.isDeviceLocked() && !keyguard.isKeyguardLocked();
+    }
+
+    static void clear() { inbox.clear(); }
+    static void lock() { inbox.lock(); }
+    static boolean hasFiles() { return inbox.hasFiles(); }
+
+    /** Saved state carries just a boolean. A process restart never replays a previous grant. */
+    static void recover(Context context) {
+        if (!inbox.hasFiles()) inbox.offer(owner(context), "share", Collections.singletonList(""), "",
+            0, "", "", SystemClock.elapsedRealtime());
+    }
+
     public static boolean capture(Context context, Intent intent) {
-        if (intent == null) return false;
-        String action = intent.getAction();
-        if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return false;
-        try {
-            List<Uri> uris = new ArrayList<>();
-            if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
-                ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-                if (list != null) uris.addAll(list);
-            } else {
-                Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-                if (uri != null) uris.add(uri);
-            }
-            JSONObject item;
-            if (uris.isEmpty()) {
-                CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-                String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
-                item = new JSONObject().put("kind", "text").put("text", text == null ? "" : text.toString()).put("subject", subject == null ? "" : subject);
-            } else {
-                item = new JSONObject().put("kind", "file").put("files", copy(context, uris, intent.getType()));
-            }
-            synchronized (pending) {
-                pending.add(item);
-            }
-            LemmaNativePlugin.signal("shareReceived");
-        } catch (Exception e) {
-            // An unreadable share is dropped; the app shows nothing new.
-        }
+        if (intent == null || !(Intent.ACTION_SEND.equals(intent.getAction())
+                || Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()))) return false;
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return true;
+        if (enqueue(context, intent, false, owner(context))) LemmaNativePlugin.signal("shareReceived");
         return true;
     }
 
-    public static JSONArray take() {
-        JSONArray out = new JSONArray();
-        synchronized (pending) {
-            for (JSONObject item : pending) out.put(item);
-            pending.clear();
+    static void picked(Context context, Intent intent, String owner) {
+        if (intent != null && !owner.isEmpty() && owner.equals(owner(context))) enqueue(context, intent, true, owner);
+    }
+
+    private static boolean enqueue(Context context, Intent intent, boolean picker, String owner) {
+        var locations = new ArrayList<String>();
+        String text = "", subject = "", type = "";
+        int droppedCount = 0;
+        try {
+            type = intent.getType();
+            if (picker && intent.getData() != null) add(context, locations, intent.getData());
+            if (!picker && intent.hasExtra(Intent.EXTRA_STREAM)) {
+                Object value = intent.getExtras().get(Intent.EXTRA_STREAM);
+                if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()) && value instanceof ArrayList<?> values) {
+                    droppedCount = Math.max(0, values.size() - ShareFilePolicy.LIMIT);
+                    for (Object element : values) {
+                        add(context, locations, element instanceof Uri uri ? uri : null);
+                        if (locations.size() > ShareFilePolicy.LIMIT) break;
+                    }
+                } else add(context, locations, value instanceof Uri uri ? uri : null);
+            }
+            ClipData clip = intent.getClipData();
+            if (clip != null) {
+                droppedCount = Math.max(droppedCount, clip.getItemCount() - ShareFilePolicy.LIMIT);
+                for (int i = 0; i < clip.getItemCount() && locations.size() <= ShareFilePolicy.LIMIT; i++) {
+                    ClipData.Item item = clip.getItemAt(i);
+                    if (item.getIntent() != null) add(context, locations, null);
+                    else if (item.getUri() != null) add(context, locations, item.getUri());
+                }
+            }
+            if (locations.isEmpty()) {
+                if (picker || Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) locations.add("");
+                else {
+                    CharSequence body = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                    String title = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+                    text = body == null ? "" : body.toString();
+                    subject = title == null ? "" : title;
+                }
+            }
+        } catch (RuntimeException malformed) {
+            locations.clear();
+            locations.add("denied");
+        }
+        return inbox.offer(owner, picker ? "picker" : "share", locations, type, droppedCount, text, subject,
+            SystemClock.elapsedRealtime());
+    }
+
+    private static void add(Context context, List<String> locations, Uri uri) {
+        if (uri == null || !permitted(context, uri)) locations.add("denied");
+        else if (!locations.contains(uri.toString())) locations.add(uri.toString());
+    }
+
+    private static boolean permitted(Context context, Uri uri) {
+        return ShareFilePolicy.contentSource(uri.toString(), context.getPackageName() + ".fileprovider")
+            && context.checkUriPermission(uri, Process.myPid(), Process.myUid(),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static JSONArray take(Context context, String owner, boolean selection, boolean picker) throws JSONException {
+        JSONArray out = selection && !picker ? inbox.outstanding(owner) : new JSONArray();
+        for (ShareInbox.Batch batch : inbox.take(owner, picker)) {
+            if (batch.locations().isEmpty()) {
+                out.put(new JSONObject().put("kind", "text").put("text", batch.text()).put("subject", batch.subject()));
+                continue;
+            }
+            JSONArray files = new JSONArray();
+            for (String location : batch.locations()) {
+                JSONObject item = describe(context, batch, location, selection);
+                if (item != null) files.put(item);
+            }
+            out.put(selection ? ShareIntakeAdapter.batch(batch.id(), files, batch.droppedCount())
+                : new JSONObject().put("kind", "file").put("files", files));
         }
         return out;
     }
 
-    public static void ack(Context context,JSONArray paths){
-        File dir=new File(context.getCacheDir(),"shared");
-        for(int i=0;i<paths.length();i++)try{
-            File file=new File(paths.optString(i)).getCanonicalFile();
-            if(dir.getCanonicalFile().equals(file.getParentFile()))file.delete();
-        }catch(java.io.IOException ignored){}
+    private static JSONObject describe(Context context, ShareInbox.Batch batch, String location, boolean selection)
+            throws JSONException {
+        String name = "shared", mime = "";
+        long size = -1;
+        try {
+            Uri uri = Uri.parse(location);
+            if (!permitted(context, uri)) throw new IOException("Unavailable");
+            ContentResolver resolver = context.getContentResolver();
+            String hint = resolver.getType(uri);
+            try (Cursor c = resolver.query(uri, new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
+                    null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int display = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    int bytes = c.getColumnIndex(OpenableColumns.SIZE);
+                    if (display >= 0 && !c.isNull(display)) name = safeName(c.getString(display));
+                    if (bytes >= 0 && !c.isNull(bytes)) size = c.getLong(bytes);
+                }
+            }
+            mime = ShareFilePolicy.type(name, hint == null ? batch.hint() : hint);
+            if (!selection) {
+                if (mime.isEmpty() || size > MAX_BYTES) return null;
+                return legacyCopy(context, uri, name, mime, size);
+            }
+            if (size > MAX_BYTES) return inbox.issue(batch, "", name, mime, size, "denied");
+            if (mime.isEmpty()) return inbox.issue(batch, "", name, "application/octet-stream", size, "denied");
+            if (size < 0) {
+                try (var descriptor = resolver.openAssetFileDescriptor(uri, "r")) {
+                    if (descriptor != null) size = descriptor.getLength();
+                }
+                if (size > MAX_BYTES) return inbox.issue(batch, "", name, mime, size, "denied");
+            }
+            if (size <= 0 || !batch.owner().equals(owner(context))) throw new IOException("Unavailable");
+            return inbox.issue(batch, location, name, mime, size, "ready");
+        } catch (IOException | RuntimeException denied) {
+            return selection ? inbox.issue(batch, "", name, mime, size, location.isEmpty() ? "expired" : "denied") : null;
+        }
     }
 
-    private static JSONArray copy(Context context, List<Uri> uris, String type) throws Exception {
+    static InputStream read(Context context, String ref) throws IOException {
+        return inbox.consume(owner(context), ref, location -> {
+            Uri uri = Uri.parse(location);
+            if (!permitted(context, uri)) throw new IOException("Grant expired");
+            return context.getContentResolver().openInputStream(uri);
+        });
+    }
+
+    static void discard(String owner, String id, List<String> refs) { inbox.revoke(owner, id, refs); }
+
+    /** Only a pre-intake web client asks for the original cache descriptor. */
+    private static JSONObject legacyCopy(Context context, Uri uri, String name, String mime, long size)
+            throws IOException, JSONException {
         File dir = new File(context.getCacheDir(), "shared");
-        dir.mkdirs();
-        ContentResolver resolver = context.getContentResolver();
-        JSONArray files = new JSONArray();
-        for (Uri uri : uris.subList(0, Math.min(5, uris.size()))) {
-            String name = "shared", mime = resolver.getType(uri);
-            long size = -1;
-            try (Cursor c = resolver.query(uri, new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
-                if (c != null && c.moveToFirst()) {
-                    if (!c.isNull(0)) name = c.getString(0);
-                    if (!c.isNull(1)) size = c.getLong(1);
-                }
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cache unavailable");
+        File target = new File(dir, UUID.randomUUID() + "-" + name);
+        long written = 0;
+        try (InputStream in = ShareFilePolicy.open(context.getContentResolver().openInputStream(uri), mime, size);
+             OutputStream out = new FileOutputStream(target)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+                written += read;
             }
-            if (mime == null) mime = type;
-            if ((!acceptedFile(name, mime) && !acceptedMoneyFile(name, mime)) || size > MAX_BYTES) continue;
-            File target = new File(dir, UUID.randomUUID() + "-" + safeName(name));
-            long written = 0;
-            try (InputStream in = resolver.openInputStream(uri); OutputStream out = new FileOutputStream(target)) {
-                if (in == null) continue;
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = in.read(buffer)) != -1) {
-                    written += read;
-                    if (written > MAX_BYTES) break;
-                    out.write(buffer, 0, read);
-                }
-            }
-            if (written > MAX_BYTES || written == 0) {target.delete(); continue;}
-            files.put(new JSONObject().put("path", target.getAbsolutePath()).put("name", safeName(name))
-                .put("mime", mime == null ? "" : mime).put("size", written));
+        } catch (IOException | RuntimeException failure) {
+            target.delete();
+            throw failure;
         }
-        return files;
+        return new JSONObject().put("path", target.getAbsolutePath()).put("name", name)
+            .put("mime", mime).put("size", written);
+    }
+
+    public static void ack(Context context, JSONArray paths) {
+        File dir = new File(context.getCacheDir(), "shared");
+        for (int i = 0; i < paths.length(); i++) {
+            try {
+                File file = new File(paths.optString(i)).getCanonicalFile();
+                if (dir.getCanonicalFile().equals(file.getParentFile())) file.delete();
+            } catch (IOException ignored) {}
+        }
     }
 }

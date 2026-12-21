@@ -1,6 +1,9 @@
 package io.github.mymayankyadav.lemma;
 
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.net.Uri;
@@ -8,19 +11,30 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
+import android.view.WindowManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
 import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.Plugin;
 import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
+import io.github.mymayankyadav.lemma.bridge.ShareIntakeAdapter;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -36,7 +50,66 @@ public class MainActivity extends BridgeActivity {
     private MiniBrowserLayer miniBrowser;
     private final CompletableFuture<Boolean> miniBrowserReady = new CompletableFuture<>();
     private UUID pendingWatchAttachment;
-    private boolean resumed;
+    private volatile boolean resumed;
+    private static final String HAD_SHARE = "lemma.share.pending";
+    private final BroadcastReceiver shareLock = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) ShareIntake.lock();
+        }
+    };
+
+    boolean acceptsShares() { return resumed && !isFinishing() && !isDestroyed(); }
+
+    private boolean sharePreviewProtected;
+
+    void protectSharePreview() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            setRecentsScreenshotEnabled(false);
+            sharePreviewProtected = true;
+        } else if ((getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) == 0) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            sharePreviewProtected = true;
+        }
+    }
+
+    @Override public void onSaveInstanceState(Bundle state) {
+        state.putBoolean(HAD_SHARE, ShareIntake.hasFiles());
+        super.onSaveInstanceState(state);
+    }
+
+    private void installShareReader() {
+        ContextCompat.registerReceiver(this, shareLock, new IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED);
+        getBridge().setWebViewClient(new BridgeWebViewClient(getBridge()) {
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                String ref = null;
+                for (var entry : request.getRequestHeaders().entrySet()) {
+                    if (ShareIntakeAdapter.HEADER.equalsIgnoreCase(entry.getKey())) ref = entry.getValue();
+                }
+                String url = request.getUrl().toString();
+                if (ref == null && !url.startsWith(ShareIntakeAdapter.ENDPOINT)) {
+                    return super.shouldInterceptRequest(view, request);
+                }
+                // A request carrying this header must never fall through to the network or a redirect.
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Cache-Control", "no-store");
+                headers.put("X-Content-Type-Options", "nosniff");
+                headers.put("Cross-Origin-Resource-Policy", "same-origin");
+                if (view == getBridge().getWebView() && ShareIntake.unlocked(MainActivity.this)
+                        && ShareIntakeAdapter.allowsRead(url, request.getMethod(), ref,
+                            request.isForMainFrame(), request.isRedirect(), request.getRequestHeaders())) {
+                    try {
+                        InputStream stream = ShareIntake.read(MainActivity.this, ref);
+                        if (stream != null) return new WebResourceResponse("application/octet-stream", null,
+                            200, "OK", headers, stream);
+                    } catch (IOException | RuntimeException unavailable) { /* Grant is no longer usable. */ }
+                }
+                return new WebResourceResponse("application/octet-stream", null, 410, "Gone", headers,
+                    new ByteArrayInputStream(new byte[0]));
+            }
+        });
+    }
+
     /** lemma-android #46: Back reaches a floating mini browser before Capacitor's App plugin handles it. */
     private final OnBackPressedCallback miniBack = new OnBackPressedCallback(true) {
         @Override
@@ -60,7 +133,9 @@ public class MainActivity extends BridgeActivity {
         applyTextZoom(getResources().getConfiguration());
         keepRunningOnBack();
         Channels.create(this);
-        ShareIntake.capture(this, getIntent());
+        installShareReader();
+        if (savedInstanceState == null) ShareIntake.capture(this, getIntent());
+        else if (savedInstanceState.getBoolean(HAD_SHARE)) ShareIntake.recover(this);
         pendingWatchAttachment = MiniWatchNotice.takeRequest(getIntent());
         takeMenuMini(getIntent());
         prepareMiniBrowser();
@@ -76,6 +151,15 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         resumed = true;
+        if (ShareIntake.hasFiles()) protectSharePreview();
+        else if (sharePreviewProtected) {
+            if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(true);
+            else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                AndroidAppSecurity.restoreSecureWindow(this);
+            }
+            sharePreviewProtected = false;
+        }
         // The App plugin re-adds its Back callback at every start; re-adding this one after it keeps it first.
         miniBack.remove();
         getOnBackPressedDispatcher().addCallback(miniBack);
@@ -88,6 +172,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         resumed = false;
+        if (ShareIntake.hasFiles()) protectSharePreview();
         consumeMenuMini();
         if (miniBrowser != null) miniBrowser.onPause();
         // A28: before the browser or a native screen opens, copy the app's look (Beta testing turns on v12).
@@ -125,6 +210,7 @@ public class MainActivity extends BridgeActivity {
         miniBrowserReady.complete(false);
         if (miniBrowser != null) miniBrowser.close();
         miniBrowser = null;
+        unregisterReceiver(shareLock);
         AndroidAppSecurity.cancelAppLock(this);
         super.onDestroy();
     }
