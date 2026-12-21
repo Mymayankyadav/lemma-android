@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserProvenanceMount
@@ -173,6 +174,12 @@ object A26MediaInstrumentation {
                         if (activity.title.toString() != "A26 media ready" || shell.selectedPersonalTab()?.address != fixture.address) {
                             null
                         } else shell.menuRegistry.actions(context).singleOrNull { it.id == "media.page-options" }
+                    }
+                    // A platform list sheet gives each row its accessibility click only if accessibility
+                    // was already on when the row was created (AbsListView.obtainView). Connect first.
+                    checkNotNull(instrumentation.uiAutomation)
+                    await(instrumentation, "accessibility on before the media sheet opens") {
+                        true.takeIf { activity.getSystemService(AccessibilityManager::class.java).isEnabled }
                     }
                     ui(instrumentation) { options.handler(context) }
                     val save = awaitNode(instrumentation,
