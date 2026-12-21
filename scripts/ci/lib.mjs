@@ -27,11 +27,11 @@ export async function api(method, path, body, { token = process.env.GITHUB_TOKEN
   return data;
 }
 /** All pages of a list endpoint (per_page=100&page=N; --paginate style links are not trusted). */
-export async function paginate(path, opts) {
+export async function paginate(path, opts, read = api) {
   const out = [];
   for (let page = 1; page <= 30; page++) {
     const sep = path.includes('?') ? '&' : '?';
-    const list = await api('GET', `${path}${sep}per_page=100&page=${page}`, undefined, opts);
+    const list = await read('GET', `${path}${sep}per_page=100&page=${page}`, undefined, opts);
     const items = Array.isArray(list) ? list : list?.check_runs || list?.statuses || [];
     out.push(...items);
     if (items.length < 100) break;
