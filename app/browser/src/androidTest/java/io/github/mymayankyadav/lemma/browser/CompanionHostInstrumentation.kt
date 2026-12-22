@@ -35,13 +35,17 @@ import org.lemma.browser.shell.companion.drive.ParticipantRole
 import org.lemma.browser.shell.companion.drive.ParticipantsSheet
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.mozilla.geckoview.GeckoView
+import java.io.Closeable
 import java.io.File
 import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.time.Instant
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 /** Exercises the installed host and a repeat mount of the same Gecko session on the device. */
 object CompanionHostInstrumentation {
@@ -101,7 +105,7 @@ object CompanionHostInstrumentation {
                 revokeStartsWithItsSheetClosed(instrumentation, activity)
                 Log.w("A41Companion", "C7R")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    privatePageOffersNoCompanion(instrumentation, activity, address)
+                    PrivatePage().use { privatePageOffersNoCompanion(instrumentation, activity, it) }
                     Log.w("A41Companion", "C8")
                 }
             } finally {
@@ -235,15 +239,59 @@ object CompanionHostInstrumentation {
         }
     }
 
-    private fun privatePageOffersNoCompanion(test: Instrumentation, activity: BrowserActivity, address: String) {
+    // #144: the Kit closes an open menu when a document starts. The menu button exists before that, so a click could come
+    // too early and lose its menu. This page asks for an image as soon as its document is there, and the click waits for
+    // that request. If it never comes, the click happens as before and the log says so. The checks and the 20 s waits
+    // are unchanged.
+    private class PrivatePage : Closeable {
+        private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        private val started = CountDownLatch(1)
+        val address = "http://127.0.0.1:${server.localPort}/a26-private"
+
+        init {
+            background("a26-private-page") {
+                while (true) {
+                    val socket = runCatching { server.accept() }.getOrNull() ?: break
+                    background("a26-private-request") { runCatching { socket.use(::answer) } }
+                }
+            }
+        }
+
+        private fun background(name: String, work: () -> Unit) = Thread(work, name).apply { isDaemon = true }.start()
+
+        private fun answer(socket: Socket) {
+            socket.soTimeout = 10_000
+            val lines = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
+            val path = lines.readLine()?.split(' ')?.getOrNull(1) ?: return
+            while (!lines.readLine().isNullOrEmpty()) Unit
+            val image = path == "/a26-private-started"
+            val page = if (image) "" else
+                "<title>Private fixture</title><p>Local quote</p><img src=\"/a26-private-started\" alt=\"\">"
+            val status = if (image) "204 No Content" else "200 OK"
+            socket.getOutputStream().write(("HTTP/1.1 $status\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n" +
+                "Content-Length: ${page.length}\r\nConnection: close\r\n\r\n$page").toByteArray(Charsets.US_ASCII))
+            if (image) started.countDown()
+        }
+
+        fun awaitStart(test: Instrumentation) {
+            val seen = started.await(20, TimeUnit.SECONDS)
+            Log.w(PRIVATE_MENU_TAG, if (seen) "private document started" else "no private document seen")
+            runCatching { test.uiAutomation.waitForIdle(500, 5_000) }
+        }
+
+        override fun close() = server.close()
+    }
+
+    private fun privatePageOffersNoCompanion(test: Instrumentation, activity: BrowserActivity, page: PrivatePage) {
         // The actual private Activity owns a separate process. Interact with its public UI there.
         val privateTab = activity.getString(KitR.string.browser_new_private_tab)
         val menu = activity.getString(KitR.string.page_menu)
         val menuTitle = activity.getString(KitR.string.browser_menu_title)
-        onUi(test) { PrivateTabsActivity.open(activity, address) }
+        onUi(test) { PrivateTabsActivity.open(activity, page.address) }
         var failure: Throwable? = null
         try {
             awaitNode(test, privateTab)
+            page.awaitStart(test)
             var menuOpened = false
             try {
                 val menuButton = awaitNode(test, menu)
