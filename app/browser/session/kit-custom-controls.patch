@@ -1,0 +1,57 @@
+diff --git a/agent/classify/DriveClassifier.kt b/agent/classify/DriveClassifier.kt
+index c6b2f38..3848126 100644
+--- a/agent/classify/DriveClassifier.kt
++++ b/agent/classify/DriveClassifier.kt
+@@ -170,10 +170,11 @@ class DriveClassifier(
+     }
+ 
+     private companion object {
+-        val actionableRoles = setOf("button", "link", "menuitem", "img", "tab", "switch", "checkbox")
++        /** A page map calls a control without a role of its own `clickable`. */
++        val actionableRoles = setOf("button", "link", "menuitem", "img", "tab", "switch", "checkbox", "clickable")
+         val editableRoles = setOf("textbox", "searchbox", "spinbutton", "combobox")
+         // Match explicit widget labels only. A paragraph about verification or an ordinary code field is not a challenge.
+-        val challengeRoles = actionableRoles + editableRoles + setOf("clickable", "radio", "slider", "frame", "region")
++        val challengeRoles = actionableRoles + editableRoles + setOf("radio", "slider", "frame", "region")
+         val challengeName = Regex(
+             "(?:(?:complete|solve|enter) (?:the )?)?(?:(?:re|h|fun) ?)?captcha(?: code| challenge| verification| image)?|" +
+                 "(?:(?:i am|i m|im) )?not a robot|human (?:verification|check)|" +
+diff --git a/agent/classify/ReviewReferences.kt b/agent/classify/ReviewReferences.kt
+index 806b124..75650b9 100644
+--- a/agent/classify/ReviewReferences.kt
++++ b/agent/classify/ReviewReferences.kt
+@@ -66,13 +66,7 @@ internal class ReviewReferences {
+             bound.all { pin -> pin.context.tabId == current.context.tabId && pin.context.page == current.context.page } &&
+                 refs.all { it.snapshotId.substringBefore(':') == current.id.substringBefore(':') && it.ref in current.entries }
+         } ?: return step
+-        // Preparation uses tag names for links/selects; maps publish type only for input/button.
+-        if (refs.indices.any { index ->
+-            val observed = latest.entries.getValue(refs[index].ref)
+-            val pinned = bound[index].fields
+-            observed.ref != pinned.ref || observed.role != pinned.role || observed.name != pinned.name ||
+-                observed.type.isNotEmpty() && observed.type != pinned.type
+-        }) return null
++        if (refs.indices.any { index -> !latest.entries.getValue(refs[index].ref).describes(bound[index].fields) }) return null
+         fun updated(ref: ElementRef) = ElementRef(latest.id, ref.ref)
+         return when (step) {
+             is DriveStep.Click -> step.copy(target = updated(step.target))
+@@ -84,6 +78,19 @@ internal class ReviewReferences {
+         }
+     }
+ 
++    private fun ReviewReference.describes(prepared: ReviewReference): Boolean = ref == prepared.ref && when {
++        // Preparation uses tag names for links/selects; maps publish type only for input/button.
++        role == prepared.role && name == prepared.name && (type.isEmpty() || type == prepared.type) -> true
++        // B48: a page map calls a control without a role of its own `clickable`, and a review map calls it a button.
++        // Preparation describes what a tap on it does: a plain button, or for a label the input that it names.
++        role != "clickable" && !(role == "button" && type == "button") -> false
++        prepared.role == "button" -> role == "clickable" && prepared.type == "button" && name == prepared.name
++        else -> prepared.role in labelledRoles && name.isNotEmpty() &&
++            (name == prepared.name || prepared.name.startsWith("$name, "))
++    }
++
++    private val labelledRoles = setOf("checkbox", "radio", "switch", "textbox", "searchbox", "spinbutton", "combobox", "slider")
++
+     private fun DriveStep.refs(): List<ElementRef> = when (this) {
+         is DriveStep.Click -> listOf(target)
+         is DriveStep.Type -> listOf(target)

@@ -14,10 +14,20 @@ import org.json.JSONObject;
 
 /** Process-local handoff. The owner key includes the signed-in session, not just the account. */
 public final class ShareInbox {
-    public record Batch(String id, String owner, String source, List<String> locations,
-                        String hint, int droppedCount, String text, String subject, long generation) {}
+    /** The streams are the addresses exactly as sent, for a web client without file intake. Null when it has none. */
+    public record Batch(String id, String owner, String source, List<String> locations, List<String> streams,
+                        String hint, int droppedCount, String text, String subject, long generation) {
+        private Batch at(long generation) {
+            return new Batch(id, owner, source, locations, streams, hint, droppedCount, text, subject, generation);
+        }
+    }
+
+    /** One answer for the web layer, with the batches it was read from. */
+    public record Answer(long generation, List<Batch> batches, JSONArray items) {}
 
     private final List<Batch> pending = new ArrayList<>();
+    // Taken for reading, but not in the web layer yet.
+    private final Map<String, Batch> reading = new LinkedHashMap<>();
     private final Map<String, Access> grants = new LinkedHashMap<>();
     private Batch last;
     private long lastAt;
@@ -25,13 +35,18 @@ public final class ShareInbox {
 
     public synchronized boolean offer(String owner, String source, List<String> locations, String hint,
                                       int droppedCount, String text, String subject, long now) {
+        return offer(owner, source, locations, null, hint, droppedCount, text, subject, now);
+    }
+
+    public synchronized boolean offer(String owner, String source, List<String> locations, List<String> streams,
+                                      String hint, int droppedCount, String text, String subject, long now) {
         var files = new ArrayList<>(locations.subList(0, Math.min(ShareFilePolicy.LIMIT, locations.size())));
         // Android mirrors EXTRA_STREAM in ClipData and can redeliver a new Intent on resume.
         // A deliberate new pick has its own activity result and bypasses share redelivery checks.
         if ("share".equals(source) && last != null && now - lastAt < 2000
                 && owner.equals(last.owner()) && files.equals(last.locations())
                 && text.equals(last.text()) && subject.equals(last.subject())) return false;
-        Batch item = new Batch(UUID.randomUUID().toString(), owner, source, files, hint,
+        Batch item = new Batch(UUID.randomUUID().toString(), owner, source, files, streams, hint,
             Math.max(droppedCount, locations.size() - files.size()), text, subject, generation);
         if ("share".equals(source)) {
             last = item;
@@ -47,12 +62,47 @@ public final class ShareInbox {
             if (owner.equals(item.owner()) && (!picker || "picker".equals(item.source()))) result.add(item);
         }
         pending.removeAll(result);
+        for (Batch item : result) reading.put(item.id(), item);
         return result;
+    }
+
+    /** A web client without file intake gets each Android share once, also one that arrived before sign-in. */
+    public synchronized List<Batch> takeStreams(String owner) {
+        List<Batch> result = new ArrayList<>();
+        for (Batch item : pending) {
+            if (item.streams() != null && (item.owner().isEmpty() || owner.equals(item.owner()))) result.add(item);
+        }
+        pending.removeAll(result);
+        return result;
+    }
+
+    public synchronized long generation() { return generation; }
+
+    /** Hand over an answer that no lock has overtaken. Otherwise its batches wait for the next request. */
+    public synchronized JSONArray deliver(Answer answer, boolean allowed) {
+        if (!allowed || answer.generation() != generation) {
+            restore(answer.batches());
+            return new JSONArray();
+        }
+        for (Batch item : answer.batches()) reading.remove(item.id());
+        return answer.items();
+    }
+
+    /** Batches that never reached the web layer go back ahead of newer shares. Their references end. */
+    public synchronized void restore(List<Batch> batches) {
+        List<Batch> waiting = new ArrayList<>();
+        for (Batch item : batches) {
+            if (reading.remove(item.id()) == null) continue;
+            grants.values().removeIf(access -> item.id().equals(access.id));
+            waiting.add(item.at(generation));
+        }
+        pending.addAll(0, waiting);
     }
 
     public synchronized boolean hasFiles() {
         if (!grants.isEmpty()) return true;
         for (Batch item : pending) if (!item.locations().isEmpty()) return true;
+        for (Batch item : reading.values()) if (!item.locations().isEmpty()) return true;
         return false;
     }
 
@@ -96,6 +146,8 @@ public final class ShareInbox {
             if (access == null || !"ready".equals(access.status) || owner.isEmpty() || !owner.equals(access.owner)) {
                 return null;
             }
+            // Only the web layer can redeem a reference, so it has this delivery.
+            reading.remove(access.id);
             access.status = "expired";
             location = access.location;
             access.location = "";
@@ -131,21 +183,19 @@ public final class ShareInbox {
         }
     }
 
-    /** Already exposed selections stop working at lock. A new delivery received while locked stays queued. */
+    /** Already exposed selections stop working at lock. A delivery that is new or still being read stays queued. */
     public synchronized void lock() {
         generation++;
         last = null;
         for (Access item : grants.values()) item.close();
         grants.clear();
-        for (int i = 0; i < pending.size(); i++) {
-            Batch batch = pending.get(i);
-            pending.set(i, new Batch(batch.id(), batch.owner(), batch.source(), batch.locations(), batch.hint(),
-                batch.droppedCount(), batch.text(), batch.subject(), generation));
-        }
+        restore(new ArrayList<>(reading.values()));
+        pending.replaceAll(batch -> batch.at(generation));
     }
 
     public synchronized void clear() {
         pending.clear();
+        reading.clear();
         lock();
     }
 

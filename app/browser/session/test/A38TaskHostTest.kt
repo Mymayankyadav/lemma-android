@@ -102,6 +102,8 @@ object A38TaskHostTest {
         binding.activate()
         binding.activate()
         check(binding.current() && operations.count { it == "session_start" } == 1)
+        // The panel accepts only a snapshot of the live task's own generation.
+        check(host.snapshot()?.generation == binding.generation.toLong())
         val tab = DriveTabBinding("t1", 7, DriveTabProfile.PRIVATE)
         binding.observe(tab, "https://one.example.org:443/sensitive?a=b", listOf(tab))
         val live = checkNotNull(host.snapshot()).liveTabs.single()
@@ -250,10 +252,20 @@ object A38TaskHostTest {
             return id
         }
         val failures = mutableListOf<String>()
+        // The Kit's own check, as the thread runs it before it draws a question.
+        fun route(question: DriveTaskEvent.Question, view: DriveTaskSnapshot): RolePicker.QuestionRoute? {
+            val now = Instant.now()
+            return RolePicker.questionRoute(question, view, DriveTaskState().also { it.update(view, now) }, now)
+        }
+        fun shown(id: String): Boolean {
+            val view = checkNotNull(host.snapshot())
+            return view.events.filterIsInstance<DriveTaskEvent.Question>().any { it.ref == id && route(it, view) != null }
+        }
         fun expect(name: String, id: String, visible: Boolean, send: Boolean, tab: DriveTabBinding? = null,
                    whileQueued: () -> Unit = {}) {
             val questions = checkNotNull(host.snapshot()).events.filterIsInstance<DriveTaskEvent.Question>()
             if (questions.any { it.ref == id } != visible) failures += "$name card"
+            if (shown(id) != visible) failures += "$name thread"
             val before = sent.size
             defer = true
             host.send(task, "Monday", listOf(author), id)
@@ -292,6 +304,13 @@ object A38TaskHostTest {
         expect("background stale", ask(privateTab, 1, 11), false, false)
         expect("background current", ask(privateTab, 1, 7), true, true, privateTab)
         expect("personal current", ask(selected, 1, 11), true, true, selected)
+        val view = checkNotNull(host.snapshot())
+        val open = view.events.filterIsInstance<DriveTaskEvent.Question>().last()
+        check(route(open, view) != null)
+        // A later generation or document of the same tab does not adopt the open question.
+        val moved = view.liveTabs.map { if (it.ref == "t2") it.copy(version = 12) else it }
+        if (route(open, view.copy(generation = 2)) != null) failures += "old generation thread"
+        if (route(open, view.copy(liveTabs = moved)) != null) failures += "old document thread"
         expect("native change", ask(privateTab, 1, 7), true, false) { seatCurrent = false }
         seatCurrent = true
         expect("document change", ask(selected, 1, 11), true, false) {

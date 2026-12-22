@@ -131,6 +131,10 @@ internal class DriveThreadProjection(
     private fun scope(id: Long, tab: String? = null, profile: TabProfileKind? = null, ends: Instant? = null) =
         DriveEventScope(task, id, profile == TabProfileKind.PRIVATE, tab, profile, session, ends)
 
+    /** The thread shows a question only with the document it was asked on, never the tab's latest one. */
+    private fun DriveEventScope.on(document: QuestionDocument?) =
+        copy(generation = document?.generation?.toLong(), tabVersion = document?.tabVersion)
+
     private fun fromEvent(row: JSONObject) {
         if (row.getString("task") != task.value) return
         val profile = row.text("profile")?.profile()
@@ -153,7 +157,7 @@ internal class DriveThreadProjection(
                     val target = live.singleOrNull { it.ref == tab } ?: return
                     documents[scope.sequence] = original(row, target) ?: return
                 }
-                events += DriveTaskEvent.Question(scope, body.getString("id"), from ?: return,
+                events += DriveTaskEvent.Question(scope.on(documents[scope.sequence]), body.getString("id"), from ?: return,
                     body.getString("question"), body.getJSONArray("choices").objects().map { it.getString("label") },
                     body.getBoolean("allow_text"), false, ends)
             }
@@ -253,7 +257,7 @@ internal class DriveThreadProjection(
                 (!binding.has("file_ref") || tab.fileVersions[binding.getString("file_ref")] == binding.getInt("file_version"))
         } ?: return
         val document = original(binding, current) ?: return
-        val scope = scope(id, current.ref, current.profile, row.ends())
+        val scope = scope(id, current.ref, current.profile, row.ends()).on(document)
         val candidate = row.text("candidate")?.let(::ParticipantRef) ?: return
         val appointment = card(row, APPOINTMENT)
         val nomination = NominationRef(appointment.ref)

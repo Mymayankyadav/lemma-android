@@ -58,7 +58,8 @@ internal class AndroidWorkflowHost(
     }
 
     private val journal = androidWorkflowJournal(context, binding, run)
-    val runner = WorkflowRunner(program, binding, journal, authority, this, System::currentTimeMillis)
+    val runner = WorkflowRunner(program, binding, journal, authority, this,
+        androidWorkflowStops(context, binding.owner), System::currentTimeMillis)
 
     fun observeSchedule() {
         WorkflowAlarms.bind(this, binding, program, journal, WorkflowAlarms.sourceFor(binding.owner))
@@ -186,6 +187,7 @@ internal class AndroidWorkflowHost(
         CompletableFuture.runAsync {
             runner.stop()
             runner.syncStop()
+            WorkflowAlarms.sendStops()
         }
     }
 
@@ -202,6 +204,11 @@ internal class AndroidWorkflowHost(
 
 internal fun androidWorkflowJournal(context: Context, binding: WorkflowBinding, run: String): WorkflowJournal =
     androidWorkflowJournal(context, binding.owner, binding.device, run)
+
+/** Stays under the owner's own key. Another account can neither read nor send it. */
+internal fun androidWorkflowStops(context: Context, owner: String) = WorkflowStops(
+    androidWorkflowJournal(context, owner, "native-phone", "stop-queue-v1"),
+) { androidWorkflowJournal(context, owner, it.device, it.run) }
 
 internal fun androidWorkflowJournal(context: Context, owner: String, device: String, run: String): WorkflowJournal {
     val alias = "lemma.a42.v1." + fingerprint((owner + "\n" + device).toByteArray())

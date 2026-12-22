@@ -49,6 +49,8 @@ internal interface WorkflowDevicePort {
     fun signed(operation: String, args: JSONObject, current: () -> Boolean): JSONObject?
     fun ownerPause(run: String, epoch: Long, version: Long, paused: Boolean, current: () -> Boolean): Boolean
     fun ownerStop(run: String, epoch: Long): Boolean
+    /** The owner stopped this run and Core has not confirmed it yet. Such a run is never offered again. */
+    fun stopping(run: String): Boolean = false
 }
 
 internal class WorkflowDiscovery(
@@ -67,22 +69,22 @@ internal class WorkflowDiscovery(
         val items = reply.rows("runs").map(WorkflowChoice::read)
         require(items.size <= 100 && items.distinctBy { it.run }.size == items.size)
         if (!current()) return emptyList()
-        offered = items.toList()
-        return items
+        offered = items.filterNot { port.stopping(it.run) }
+        return offered
     }
 
     /** Only a tap on a row returned by this discovery may spend it. A stale tap needs a fresh list. */
     fun resume(choice: WorkflowChoice): Boolean {
         val selected = offered.singleOrNull { it === choice }
         offered = emptyList()
-        return selected != null && selected.canResume && nativeCurrent(null) &&
+        return selected != null && selected.canResume && !port.stopping(choice.run) && nativeCurrent(null) &&
             port.ownerPause(choice.run, choice.epoch, choice.version, false) { nativeCurrent(null) }
     }
 
     fun select(choice: WorkflowChoice, journal: () -> JSONObject?): WorkflowDeviceSession? {
         val selected = offered.singleOrNull { it === choice }
         offered = emptyList()
-        if (selected == null || !nativeCurrent(null) || choice.ownerPaused ||
+        if (selected == null || port.stopping(choice.run) || !nativeCurrent(null) || choice.ownerPaused ||
             choice.state == "paused") return null
         val request = seat.arguments().put("run_id", choice.run).put("epoch", choice.epoch).put("version", choice.version)
         val row = port.signed("workflow_context", request) { nativeCurrent(null) } ?: return null

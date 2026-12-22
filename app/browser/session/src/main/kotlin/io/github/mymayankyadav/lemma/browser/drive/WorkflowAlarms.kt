@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,6 +24,8 @@ interface WorkflowPhone {
     fun version(): Long
     fun open(route: String): PendingIntent
     fun publicRead(grant: String, recipe: String): Boolean
+    /** True once Core confirms that this owner's run has ended. */
+    fun stopRun(owner: String, task: String, run: String): Boolean
 }
 
 /** Single inexact process alarm. If Android drops the process, the next application start restores
@@ -40,6 +44,9 @@ object WorkflowAlarms {
     internal fun withdraw(source: ScheduleSource) { installed?.withdraw(source) }
     internal fun cancel(owner: String, key: String) { installed?.cancel(owner, key) }
     internal fun refresh() { installed?.refresh() }
+    /** Sends each Stop again that Core has not confirmed. It never opens, resumes or advances a run. */
+    internal fun sendStops() { installed?.sendStops() }
+    internal fun stopping(owner: String, run: String) = installed?.stopping(owner, run) == true
     internal fun inbox(task: String) = installed?.inbox(task).orEmpty()
     internal fun open(row: WakeView) { installed?.open(row) }
     internal fun openRun(identity: String, route: String, current: () -> Boolean) {
@@ -86,6 +93,8 @@ private class PhoneAlarms(
     @Volatile private var foreground = false
     @Volatile private var views = emptyList<WakeView>()
     private var queue: WakeScheduler? = null
+    private val stopListener: AlarmManager.OnAlarmListener = AlarmManager.OnAlarmListener { sendStops() }
+    private var stops: Pair<String, WorkflowStops>? = null
 
     fun attach() {
         app.registerActivityLifecycleCallbacks(this)
@@ -105,6 +114,13 @@ private class PhoneAlarms(
         }
         if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(changes, events, Context.RECEIVER_NOT_EXPORTED)
         else app.registerReceiver(changes, events)
+        // When the network returns, a waiting Stop is sent without waiting for its next delay.
+        runCatching {
+            app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) = sendStops()
+                })
+        }
         sessionChanged()
     }
 
@@ -160,7 +176,27 @@ private class PhoneAlarms(
     }
 
     fun withdraw(prior: ScheduleSource) = update { if (source === prior) source = null }
-    fun refresh() = update()
+    fun refresh() {
+        update()
+        sendStops()
+    }
+
+    fun sendStops(): Unit = worker.execute {
+        alarms?.cancel(stopListener)
+        val identity = owner?.takeIf { currentOwner() } ?: return@execute
+        val pending = stops?.takeIf { it.first == identity }?.second
+            ?: androidWorkflowStops(app, identity).also { stops = identity to it }
+        val delay = runCatching {
+            pending.send(SystemClock.elapsedRealtime()) {
+                currentOwner() && phone.stopRun(identity, it.task, it.run)
+            }
+        }.getOrNull() ?: return@execute
+        alarms?.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + delay,
+            "lemma-workflow-stop", stopListener, main)
+    }
+
+    fun stopping(identity: String, run: String) =
+        runCatching { androidWorkflowStops(app, identity).waiting(run) }.getOrDefault(true)
 
     fun cancel(identity: String, key: String) = update { if (owner == identity) it.cancel(key) }
 

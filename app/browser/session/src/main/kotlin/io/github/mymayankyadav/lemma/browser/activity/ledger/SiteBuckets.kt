@@ -18,6 +18,9 @@ internal class SiteBuckets(
 ) {
     val days = sortedMapOf<LocalDate, DayTotal>()
     private val zone get() = choice.zone
+    /** The day of the last use, and the day on which the device clock was set back until that day comes again. */
+    var seen: LocalDate = day(enabledAt, zone)
+    var interrupted: LocalDate? = null
     private data class Span(val from: Long, val until: Long)
     private val spans = mutableListOf<Span>()
     private val visits = mutableSetOf<Pair<Long, Long>>()
@@ -28,7 +31,42 @@ internal class SiteBuckets(
         spans.removeAll { it.until <= limit }
         visits.removeAll { it.second < limit }
         val today = clock.date(zone)
-        return days.keys.removeAll { it < today.minusDays(RETAIN_CLOSED_DAYS) || it > today }
+        val changed = follow(today)
+        val ahead = days.tailMap(today.plusDays(1)).keys.drop(RETAIN_CLOSED_DAYS.toInt() + 1).toSet()
+        return days.keys.removeAll { it < today.minusDays(RETAIN_CLOSED_DAYS) || it in ahead } || changed
+    }
+
+    /** A clock that was set back does not end later days. Their rows wait for the date to return, and every
+     * day that the wrong clock touched, or whose row had already expired, stays incomplete. */
+    private fun follow(today: LocalDate): Boolean {
+        val first = today.minusDays(RETAIN_CLOSED_DAYS)
+        var changed = today != seen
+        if (today < seen) {
+            changed = incomplete(seen, seen) || changed
+            changed = incomplete(first, minOf(today, seen.minusDays(RETAIN_CLOSED_DAYS + 1))) || changed
+            interrupted = seen
+        }
+        seen = today
+        val since = interrupted ?: return changed
+        if (today >= since) {
+            incomplete(maxOf(since, first), today)
+            interrupted = null
+            return true
+        }
+        // This day may already have been counted once. Beyond the retention limit no kept day is touched again.
+        return since <= today.plusDays(RETAIN_CLOSED_DAYS) && incomplete(today, today) || changed
+    }
+
+    private fun incomplete(from: LocalDate, last: LocalDate): Boolean {
+        var date = from
+        var changed = false
+        while (date <= last) {
+            val row = days.getOrPut(date, ::DayTotal)
+            changed = changed || !row.partial
+            row.partial = true
+            date = date.plusDays(1)
+        }
+        return changed
     }
 
     fun resetRecent() {
@@ -82,12 +120,8 @@ internal class SiteBuckets(
     /** Gaps and pause spans carry no measured duration. Never iterate years after a clock correction. */
     fun gap(start: Long, end: Long, now: SiteClock) {
         val today = now.date(zone)
-        var date = maxOf(day(minOf(start, end), zone), today.minusDays(RETAIN_CLOSED_DAYS))
-        val last = minOf(day(maxOf(start, end - 1), zone), today)
-        while (date <= last) {
-            days.getOrPut(date, ::DayTotal).partial = true
-            date = date.plusDays(1)
-        }
+        incomplete(maxOf(day(minOf(start, end), zone), today.minusDays(RETAIN_CLOSED_DAYS)),
+            minOf(day(maxOf(start, end - 1), zone), today))
     }
 
     fun read(scope: SiteScope, now: SiteClock): JSONObject {

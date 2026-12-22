@@ -36,6 +36,7 @@ object A32BrowserLookInstrumentation {
         val chrome = BrowserChromePreferences(context)
         BrowserEntryInstrumentation.resetFixturePersonalTabs(context)
         chrome.v12Look = true
+        val video = instrumentation.context.assets.open("a26/lecture.mp4").use { it.readBytes() }
         var activity: BrowserActivity? = null
         try {
             activity = instrumentation.startActivitySync(Intent(context, BrowserActivity::class.java)
@@ -44,9 +45,11 @@ object A32BrowserLookInstrumentation {
             atRest(instrumentation, activity, "The v12 browser showed the pane or Picture in picture at rest")
             menuRows(instrumentation, activity, shell)
             watchSetup(instrumentation, activity, shell)
-            driveSession(instrumentation, activity, shell)
-            switchingTheLook(instrumentation, activity, shell, chrome)
-            pictureInPicture(instrumentation, activity, shell)
+            A26MediaLoopback(video).use { fixture ->
+                driveSession(instrumentation, activity, shell, fixture)
+                switchingTheLook(instrumentation, activity, shell, chrome)
+                pictureInPicture(instrumentation, activity, shell)
+            }
         } finally {
             activity?.let { opened -> instrumentation.runOnMainSync { opened.finish() } }
             instrumentation.waitForIdleSync()
@@ -110,7 +113,8 @@ object A32BrowserLookInstrumentation {
     }
 
     /** Drive from the Menu, through page selection, to a session that the fixture's missing Life runtime ends. */
-    private fun driveSession(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView) {
+    private fun driveSession(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView,
+                             fixture: A26MediaLoopback) {
         instrumentation.runOnMainSync {
             val pane = pane(activity)
             check(shell.menuRegistry.perform(MenuIds.LetClaudeDrive, PAGE)) { "The Drive row did not run" }
@@ -120,11 +124,12 @@ object A32BrowserLookInstrumentation {
             check(label(pane, "Open an HTTPS page in this browser") != null) { "Blank-page Start skipped page selection" }
             check(label(pane, NOTICE) == null) { "The notifications line showed outside the setup form" }
         }
-        val selected = "https://example.invalid/a32-session"
-        instrumentation.targetContext.startActivity(link(instrumentation, selected))
-        await(instrumentation, "The browser did not select $selected") {
-            BrowserEntryInstrumentation.find(content(activity), ManualTabView::class.java) { true }
-                ?.selectedPersonalTab()?.address == selected
+        val selected = fixture.address
+        BrowserEntryInstrumentation.openFixture(instrumentation, activity, fixture, link(instrumentation, selected)) {
+            await(instrumentation, "The browser did not select $selected") {
+                BrowserEntryInstrumentation.find(content(activity), ManualTabView::class.java) { true }
+                    ?.selectedPersonalTab()?.address == selected
+            }
         }
         await(instrumentation, "The selected page did not return to the Drive setup") {
             val pane = pane(activity)

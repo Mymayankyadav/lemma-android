@@ -65,6 +65,8 @@ internal class NativeHarness(val pageReady: Boolean = false) : WorkflowDevicePor
     var mutate: (JSONObject) -> Unit = {}
     var active = ""
     var fallback = false
+    var offline = false
+    var stops: WorkflowStops? = null
     private fun choice() = RunStamp(run, 1, 0, version).event("run").put("plan_id", program.text("plan_id"))
         .put("state", if (paused) "paused" else checkpoint.text("state")).put("owner_paused", paused).put("can_resume", paused)
     private fun date(value: Long) = Instant.ofEpochMilli(value).toString()
@@ -158,16 +160,19 @@ internal class NativeHarness(val pageReady: Boolean = false) : WorkflowDevicePor
 
     override fun ownerStop(run: String, epoch: Long): Boolean {
         check(run == this.run && epoch == 0L)
+        if (offline) return false
         fallback = true
         return true
     }
+
+    override fun stopping(run: String) = stops?.waiting(run) == true
 
     fun select() = discovery.select(discovery.list().single(), journal::read)
     fun start(mount: Boolean = pageReady, beforeAttach: (NativeWorkflowSession) -> Unit = {}) {
         device = checkNotNull(select())
         runtime = NativeWorkflowSession(device, direct, direct, { _, task -> timers.add(task) },
             { now }, { reports.add(it) }, {}, { now })
-        runner = WorkflowRunner(device.program, device.binding, journal, device, this) { now }
+        runner = WorkflowRunner(device.program, device.binding, journal, device, this, stops) { now }
         if (mount) runtime.observationPort(true)
         beforeAttach(runtime)
         runtime.attach(runner)

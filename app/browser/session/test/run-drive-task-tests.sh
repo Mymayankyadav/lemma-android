@@ -29,7 +29,7 @@ mapfile -d '' -t gateway < <(find "$root/gateway/keys/src/main/java" "$root/gate
 mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
 cp="$classes/java:$LEMMA_JSON_JAR:$android"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "$classes/"*.kt \
-    "$drive/"{DriveTaskHost,DriveTaskFiles,DriveTaskCompanionHost,DriveEvents,DecisionBinding}.kt \
+    "$drive/"{DriveTaskHost,DriveTaskFiles,DriveTaskCompanionHost,DriveEvents,DecisionBinding,DriveTaskState,RolePicker}.kt \
     "$shell/tabs/src/main/java/org/lemma/browser/shell/profiles/TabProfiles.kt" \
     "${rule_sources[@]}" "$host/../session/SessionPage.kt" "$kit/agent/tabs/"*.kt \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease}.kt \

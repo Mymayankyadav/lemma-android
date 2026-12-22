@@ -63,7 +63,7 @@ internal class DriveDeviceChannel(
         return send(Channel.TASK, id, body) { enabled() && current() }.opt("value") == true
     }
 
-    fun workflowPort(seat: WorkflowSeat): WorkflowDevicePort {
+    fun workflowPort(seat: WorkflowSeat, stopping: (run: String) -> Boolean): WorkflowDevicePort {
         check(identity.first.toString() == seat.owner && connection.keys().device().toString() == seat.device)
         return object : WorkflowDevicePort {
             override fun signed(operation: String, args: JSONObject, current: () -> Boolean): JSONObject? {
@@ -88,6 +88,8 @@ internal class DriveDeviceChannel(
             override fun ownerStop(run: String, epoch: Long) =
                 CompanionRequest().stopWorkflow(core, identity.first, identity.second, seat.task,
                     UUID.fromString(run), epoch)
+
+            override fun stopping(run: String) = stopping.invoke(run)
         }
     }
 

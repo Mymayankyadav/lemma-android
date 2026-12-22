@@ -284,7 +284,7 @@ internal class AndroidDriveTaskHost(
     @Synchronized private fun observeStatus(task: DriveTaskRef, status: JSONObject): DriveThreadProjection {
         check(live(task))
         val base = DriveTaskSnapshot(task, title, DriveTaskHeaderState.Planning, files,
-            sessionRef = active?.toString(), liveTabs = currentTabs())
+            sessionRef = active?.toString(), liveTabs = currentTabs(), generation = activeGeneration?.toLong())
         if (active != null) check(activeGeneration == status.getInt("generation"))
         val projection = DriveThreadProjection(base, status, Instant.now(), classified, caseProgress, decisionSequences)
         if (projection.progress != caseProgress) {

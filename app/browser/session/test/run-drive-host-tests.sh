@@ -42,7 +42,7 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
     "$classes/"*.kt "$drive/"{DriveTaskHost,DriveTaskFiles,DriveTaskCompanionHost,DriveEvents,DecisionBinding}.kt \
     "$shell/tabs/src/main/java/org/lemma/browser/shell/profiles/TabProfiles.kt" \
-    "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins}.kt "$here/ClassifiedDispatchFixture.kt" \
+    "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins,ReviewReferences}.kt "$here/ClassifiedDispatchFixture.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
     "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt
@@ -58,6 +58,8 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
 # The host-only golden writer uses JDK Files.writeString, absent from the platform stubs.
 kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$classes/core:$classes/kotlin:$LEMMA_JSON_JAR" \
     -d "$classes/receipt" "$here/BrowserActReceiptTest.kt"
+kotlinc -jvm-target 17 -Xfriend-paths="$classes/core" -cp "$cp" -d "$classes/controls" "$here/A36CustomControlTest.kt"
+kotlin -cp "$classes/controls:$cp" io.github.mymayankyadav.lemma.browser.session.A36CustomControlTest
 for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest A38TabOpenTest A38CapabilityTest A38BootstrapTest; do
     args=()
     if [[ "$suite" == A38TabOpenTest ]]; then args+=("$here/resources/drive-v7/tab_open_examples.json"); fi

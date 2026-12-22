@@ -30,6 +30,7 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import io.github.mymayankyadav.lemma.bridge.ShareInbox;
 import io.github.mymayankyadav.lemma.bridge.ShareIntakeAdapter;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -730,13 +731,13 @@ public class LemmaNativePlugin extends Plugin {
         // Keep provider queries and legacy cache copies off the UI thread.
         getBridge().execute(() -> {
             try {
-                JSONArray items = ShareIntake.take(getContext(), owner, intake, picker);
+                var answer = intake ? ShareIntake.take(getContext(), owner, picker)
+                    : new ShareInbox.Answer(0, List.of(), ShareIntake.takeCopies(getContext(), owner));
                 getBridge().executeOnMainThread(() -> {
-                    if (!owner.equals(ShareIntake.owner(getContext()))
-                            || intake && (!current.getAsBoolean() || !ShareIntake.unlocked(getActivity()))) {
-                        emptyShare(call);
-                        return;
-                    }
+                    boolean allowed = owner.equals(ShareIntake.owner(getContext()))
+                        && (!intake || current.getAsBoolean() && ShareIntake.unlocked(getActivity()));
+                    // A selection that cannot be handed over now, for example after a lock, stays in the queue.
+                    JSONArray items = intake ? ShareIntake.deliver(answer, allowed) : allowed ? answer.items() : new JSONArray();
                     if (intake && items.length() > 0 && getActivity() instanceof MainActivity host) {
                         host.protectSharePreview();
                     }
