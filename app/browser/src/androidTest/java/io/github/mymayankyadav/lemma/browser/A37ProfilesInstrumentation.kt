@@ -28,6 +28,9 @@ import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import org.lemma.browser.shell.MenuContext
+import org.lemma.browser.shell.MenuIds
+import org.lemma.browser.shell.MenuTarget
 import org.lemma.browser.shell.PrivateCompanionEvent
 import org.lemma.browser.shell.PrivateCompanionService
 import org.lemma.browser.shell.PrivateCompanionTab
@@ -38,6 +41,7 @@ import org.lemma.browser.shell.companion.PrivateCompanionRelay
 import org.lemma.browser.shell.features.DownloadController
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
+import org.lemma.browser.shell.profiles.TabProfileKind
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -115,8 +119,8 @@ object A37ProfilesInstrumentation {
                     test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?seed") == true) }
                     screen.visible("A37 signed in")
                 } else {
-                    // The shell registers link routes when constructed. A live preference change
-                    // updates the toolbar but leaves the original Personal menu in legacy mode.
+                    screen.linkRowsFollowTheSwitch(prefs, url)
+                    // The registered-host journey below starts in a browser that opened with the setting on.
                     val disabledTab = screen.finishDisabledHost(url + "?read")
                     prefs.privateByDefault = true
                     val launcher = Intent(context, BrowserActivity::class.java).setAction(Intent.ACTION_MAIN)
@@ -529,6 +533,40 @@ object A37ProfilesInstrumentation {
             id
         }
 
+        /** A52: the switch changes the link rows and the Menu of this open browser and leaves its page alone. */
+        fun linkRowsFollowTheSwitch(prefs: BrowserChromePreferences, url: String) {
+            val before = selectedPersonalId(url + "?read")
+            val shell = checkNotNull(BrowserActivity.personalShell())
+            val link = MenuContext(MenuTarget.LINK, isPrivate = false, linkUrl = url)
+            for (on in listOf(true, false, true, false)) {
+                prefs.privateByDefault = on
+                await("link rows with new tabs in Private ${if (on) "on" else "off"}") {
+                    var kinds = emptySet<TabProfileKind?>()
+                    test.runOnMainSync {
+                        kinds = shell.menuRegistry.actions(link).filter { it.id == MenuIds.OpenLinkNewTab ||
+                            it.id == MenuIds.OpenLinkPrivateTab }.map { it.destination }.toSet()
+                    }
+                    true.takeIf { kinds == if (on) setOf(TabProfileKind.PERSONAL, TabProfileKind.PRIVATE) else setOf(null) }
+                }
+            }
+            check(BrowserActivity.personalShell() === shell && selectedPersonalId(url + "?read") == before) {
+                "The switch replaced the open browser or its page"
+            }
+            visible("A37 signed out")
+        }
+
+        /** A52: with the switch on, a link on Lemma's own screens still opens Personal, and Android keeps no address. */
+        private fun ownLink(address: String) {
+            check(BrowserEntry.open(test.targetContext, address)) { "Lemma's own link did not start the browser" }
+            selectedPersonalId(address)
+            visible(PERSONAL)
+            visible("A37 signed in")
+            test.runOnMainSync {
+                check(activity.intent.action == Intent.ACTION_MAIN && activity.intent.data == null &&
+                    activity.intent.extras?.isEmpty != false) { "The Intent kept the address of an own link" }
+            }
+        }
+
         fun finishDisabledHost(address: String): String {
             val id = selectedPersonalId(address)
             test.runOnMainSync { activity.finish() }
@@ -687,6 +725,7 @@ object A37ProfilesInstrumentation {
             check(fresh !in setOf(disabledTab, initial, seeded, transferred, replacement))
             done("switch")
             savePrivateImage(url)
+            ownLink(url + "?read&own")
         }
 
         @android.annotation.TargetApi(29)

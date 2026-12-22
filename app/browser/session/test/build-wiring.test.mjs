@@ -155,6 +155,21 @@ test('the Menu always leads to Drive, and the row opens the setup of the star', 
     assert.match(patch, /\+    fun openDriveTasks\(\): Boolean \{\n[\s\S]*\+        if \(expanded && !showingDriveTask\) showDriveSetup\(\)/);
 });
 
+test('the Private switch reaches the browser, and both ways into the browser decide a link with one function', () => {
+    const main = 'app/browser/src/main/java/io/github/mymayankyadav/lemma/browser';
+    const canary = 'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser';
+    const activity = read(`${canary}/BrowserActivity.kt`);
+    assert.match(activity, /shell\.setBrowserSettingsHost\(BrowserSettingsHost\(privateByDefaultAvailable = true\)\)/);
+    assert.match(activity, /if \(BrowserLinks\.opensPrivate\(BrowserLinks\.newTabsPrivate\(this\), Build\.VERSION\.SDK_INT, incomingFromLemma\)\) \{\n\s+PersonalHandoffReceiver\.openPrivate\(this, address\)\n\s+\} else shell\.openPersonalLink\(address\)/);
+    // The address of a VIEW always counts as another app's, whatever else the Intent carries.
+    assert.match(activity, /val own = if \(launch\.standalone\(\)\) null else BrowserLinks\.takeOwn\(/);
+    assert.match(activity, /incomingFromLemma = own != null/);
+    assert.equal(activity.match(/incomingFromLemma = /g).length, 2);
+    assert.match(read(`${main}/BrowserEntry.java`), /BrowserLinks\.opensPrivate\(BrowserLinks\.newTabsPrivate\(context\), Build\.VERSION\.SDK_INT, false\)/);
+    const patch = read('app/browser/session/kit-private-default.patch');
+    assert.match(patch, /\+    val privateByDefaultAvailable: Boolean = false,/);
+});
+
 test('the actual staging archive includes the three installed AF1 members', () => {
     const command = source.match(/git -C "\$repo" archive "\$android_source" ([\s\S]*?)\| tar -xf/);
     assert.ok(command, 'the shipping archive command must remain inspectable');
@@ -176,6 +191,7 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/kit-go-open.patch',
         'app/browser/session/kit-task-sheets.patch',
         'app/browser/session/kit-drive-entry.patch',
+        'app/browser/session/kit-private-default.patch',
         'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessBinding.kt',

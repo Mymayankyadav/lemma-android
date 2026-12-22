@@ -9,7 +9,10 @@ android {
     defaultConfig {
         minSdk 26
         testInstrumentationRunner 'io.github.mymayankyadav.lemma.browser.BrowserEntryInstrumentation'
+        // Whether a new installation opens new tabs in Private. Every build that ships has it off (A52).
+        buildConfigField 'boolean', 'NEW_TABS_PRIVATE', 'false'
     }
+    buildFeatures { buildConfig = true }
     testOptions {
         targetSdk = rootProject.ext.targetSdkVersion
     }
