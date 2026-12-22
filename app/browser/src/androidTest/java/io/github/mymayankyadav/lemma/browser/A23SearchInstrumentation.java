@@ -2,6 +2,7 @@ package io.github.mymayankyadav.lemma.browser;
 
 import android.app.ActivityManager;
 import android.app.Instrumentation;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -28,9 +29,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.json.JSONObject;
 import org.lemma.browser.shell.ManualTabView;
 import org.lemma.browser.shell.PrivateTabsActivity;
+import org.lemma.browser.shell.PrivateWindowActivity;
 import org.lemma.browser.shell.history.Bookmark;
 import org.lemma.browser.shell.history.HistoryDatabase;
 import org.lemma.browser.shell.history.HistoryEntry;
@@ -101,9 +104,12 @@ final class A23SearchInstrumentation {
                 }, "Native search did not read the Personal tabs, bookmark and visit");
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    require(visibleNode(instrumentation, privateTab) != null, "The Private browser closed before the search ended");
+                    require(visibleNode(instrumentation, privateTab) != null && privateWindowOpen(context),
+                            "The Private browser closed before the search ended");
                     instrumentation.runOnMainSync(() -> PrivateTabsActivity.stop(activity));
-                    await(() -> !privateTaskOpen(context) && focused(instrumentation, activity), "The Private fixture did not close");
+                    await(() -> !privateWindowOpen(context) && focused(instrumentation, activity),
+                            () -> "The Private fixture did not close: Private window open=" + privateWindowOpen(context)
+                                    + ", Personal focus=" + focused(instrumentation, activity));
                 }
             } finally {
                 close(instrumentation, activity);
@@ -124,13 +130,19 @@ final class A23SearchInstrumentation {
         require(BrowserIdle.endProcesses("A23 search", ":lemma_private"), "The Private browser process did not end");
     }
 
-    private static boolean privateTaskOpen(Context context) {
-        String name = PrivateTabsActivity.class.getName();
+    /**
+     * Private has a window in a task of its own or in the browser's task. This test opens one window of each side, so the
+     * first and the last window of a task are all it can hold. Android keeps the entry of a task whose windows have all
+     * finished, with the Intent that opened it, so the entry alone does not count.
+     */
+    private static boolean privateWindowOpen(Context context) {
+        var names = Set.of(PrivateTabsActivity.class.getName(), PrivateWindowActivity.class.getName());
         for (var task : context.getSystemService(ActivityManager.class).getAppTasks()) {
             try {
                 var info = task.getTaskInfo();
-                if (info.baseIntent.getComponent() != null && name.equals(info.baseIntent.getComponent().getClassName())
-                        || info.topActivity != null && name.equals(info.topActivity.getClassName())) return true;
+                for (var window : new ComponentName[] {info.baseActivity, info.topActivity}) {
+                    if (window != null && names.contains(window.getClassName())) return true;
+                }
             } catch (IllegalArgumentException ended) {
                 // This task ended after the list was made.
             }
@@ -229,12 +241,16 @@ final class A23SearchInstrumentation {
     }
 
     private static void await(BooleanSupplier predicate, String failure) {
+        await(predicate, () -> failure);
+    }
+
+    private static void await(BooleanSupplier predicate, Supplier<String> failure) {
         long deadline = SystemClock.uptimeMillis() + 20_000;
         do {
             if (predicate.getAsBoolean()) return;
             SystemClock.sleep(100);
         } while (SystemClock.uptimeMillis() < deadline);
-        throw new AssertionError(failure);
+        throw new AssertionError(failure.get());
     }
 
     private static void serve(ServerSocket server, CountDownLatch privateStarted) {
