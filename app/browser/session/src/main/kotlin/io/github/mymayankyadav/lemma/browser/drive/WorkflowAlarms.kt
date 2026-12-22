@@ -16,6 +16,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import io.github.mymayankyadav.lemma.browser.drive.wake.*
 import io.github.mymayankyadav.lemma.browser.drive.workflow.*
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
 /** App-owned links always target MainActivity. No browser activity, approval or Lookup is started by a wake. */
@@ -26,6 +27,8 @@ interface WorkflowPhone {
     fun publicRead(grant: String, recipe: String): Boolean
     /** True once Core confirms that this owner's run has ended. */
     fun stopRun(owner: String, task: String, run: String): Boolean
+    /** True once Core confirms that this owner's whole task has ended. */
+    fun stopTask(owner: String, task: String): Boolean
 }
 
 /** Single inexact process alarm. If Android drops the process, the next application start restores
@@ -47,6 +50,10 @@ object WorkflowAlarms {
     /** Sends each Stop again that Core has not confirmed. It never opens, resumes or advances a run. */
     internal fun sendStops() { installed?.sendStops() }
     internal fun stopping(owner: String, run: String) = installed?.stopping(owner, run) == true
+    /** Keeps the owner's Stop for a whole task, sends it now and again until Core confirms it. */
+    internal fun stopTask(owner: String, task: String, attempted: (StopAttempt) -> Unit) {
+        installed?.stopTask(owner, task, attempted) ?: attempted(StopAttempt.LOST)
+    }
     internal fun inbox(task: String) = installed?.inbox(task).orEmpty()
     internal fun open(row: WakeView) { installed?.open(row) }
     internal fun openRun(identity: String, route: String, current: () -> Boolean) {
@@ -188,11 +195,23 @@ private class PhoneAlarms(
             ?: androidWorkflowStops(app, identity).also { stops = identity to it }
         val delay = runCatching {
             pending.send(SystemClock.elapsedRealtime()) {
-                currentOwner() && phone.stopRun(identity, it.task, it.run)
+                if (it.wholeTask) currentOwner() && phone.stopTask(identity, it.task)
+                else currentOwner() && phone.stopRun(identity, it.task, it.run)
             }
         }.getOrNull() ?: return@execute
         alarms?.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + delay,
             "lemma-workflow-stop", stopListener, main)
+    }
+
+    // Neither the browser's worker nor a waiting reminder may delay the first attempt.
+    fun stopTask(identity: String, task: String, attempted: (StopAttempt) -> Unit) {
+        CompletableFuture.runAsync {
+            val result = runCatching {
+                androidWorkflowStops(app, identity).begin(PendingStop(task)) { phone.stopTask(identity, it.task) }
+            }.getOrDefault(StopAttempt.LOST)
+            main.post { attempted(result) }
+            if (result == StopAttempt.WAITING) sendStops()
+        }
     }
 
     fun stopping(identity: String, run: String) =

@@ -14,6 +14,33 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 
+private fun taskStatement(device: UUID, id: UUID, op: String, task: String?, args: JSONObject): JSONObject {
+    val body = JSONObject().put("device_id", device.toString()).put("statement_id", id.toString())
+        .put("expires_at", Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(60).toString()).put("op", op).put("args", args)
+    if (task != null) body.put("task", task)
+    return body
+}
+
+/** The owner's Stop for a whole task. A Stop also withdraws the owner intent on this phone, so this needs only the
+ * same signed-in account and its enrolled device key. Core accepts it after a capability change too. */
+object DriveTaskStop {
+    @JvmStatic fun send(context: Context, gateway: AndroidLifeGateway, owner: String, task: String): Boolean {
+        val core = CompanionCore.access ?: return false
+        val session = core.current()?.takeIf { it.owner().toString() == owner } ?: return false
+        fun current() = core.current(session.owner(), session.sessionId()) != null
+        return runCatching {
+            check(gateway.hasNotificationEnrollment())
+            val connection = gateway.connect()
+            check(connection.phone().owner() == session.owner() && connection.phone().authSession() == session.sessionId())
+            val id = UUID.randomUUID()
+            val exact = taskStatement(connection.keys().device(), id, "stop", task, JSONObject()).toString()
+            val der = DriveDeviceSigner.sign(context, gateway, connection, Channel.TASK, id, exact, ::current)
+            CompanionRequest().drive(core, session.owner(), session.sessionId(),
+                JSONObject().put("drive_json", exact).put("signature_der_base64", der), ::current).opt("value") == true
+        }.getOrDefault(false)
+    }
+}
+
 /** One account, enrollment, authorization fence and serial worker for the entire native task. */
 internal class DriveDeviceChannel(
     private val context: Context,
@@ -48,11 +75,10 @@ internal class DriveDeviceChannel(
     override fun invoke(op: String, task: String?, args: JSONObject): Any? {
         check(enabled() && (op == "create") == (task == null))
         val id = UUID.randomUUID()
-        val body = JSONObject().put("device_id", connection.keys().device().toString()).put("statement_id", id.toString())
-            .put("expires_at", Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(60).toString()).put("op", op).put("args", args)
-        if (task != null) body.put("task", task)
-        return send(Channel.TASK, id, body).get("value")
+        return send(Channel.TASK, id, taskStatement(connection.keys().device(), id, op, task, args)).get("value")
     }
+
+    val owner get() = identity.first.toString()
 
     override fun classifySave(task: String, args: JSONObject, current: () -> Boolean): Boolean {
         if (!enabled() || !current()) return false

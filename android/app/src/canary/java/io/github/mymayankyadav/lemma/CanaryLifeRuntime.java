@@ -16,6 +16,7 @@ import io.github.mymayankyadav.lemma.browser.features.SearchRunHandoff;
 import io.github.mymayankyadav.lemma.browser.drive.WorkflowAlarms;
 import io.github.mymayankyadav.lemma.browser.drive.WorkflowPhone;
 import io.github.mymayankyadav.lemma.browser.features.CompanionCore;
+import io.github.mymayankyadav.lemma.browser.features.DriveTaskStop;
 import io.github.mymayankyadav.lemma.browser.journey.WorkflowRoute;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
@@ -83,6 +84,9 @@ public final class CanaryLifeRuntime {
                 }
                 @Override public boolean stopRun(String owner, String task, String run) {
                     return CompanionCore.stopWorkflow(owner, task, run);
+                }
+                @Override public boolean stopTask(String owner, String task) {
+                    return DriveTaskStop.send(app, gateway, owner, task);
                 }
             });
         }

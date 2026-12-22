@@ -1,7 +1,7 @@
 // LEMMA_BROWSER_KIT_REPOSITORY=/path/to/lemma-browser node --test app/browser/session/test/installed-network-guard.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -373,6 +373,42 @@ test('installed network guard', async t => {
     assert.equal(guard.audits().at(-1).ownerOpen, undefined);
     await drive(guard);
     await expectDecision(guard, direct('flag-off'), false, 'unclassified-get');
+  });
+
+  await t.test('an approved go loads its address once, and the page it opened stays guarded', async () => {
+    let ticket;
+    const guard = bridge(event => {
+      const allow = event.action === 'a20.owner-open' && event.ownerOpen.tabId === ticket?.tabId &&
+        event.ownerOpen.address === ticket.address;
+      if (allow) ticket = undefined;
+      return { id: event.id, epoch: event.epoch, decision: allow ? 'allow' : 'blocked' };
+    });
+    const native = (address, requestId) => request('/', {
+      url: address, frameId: 0, requestId, originUrl: undefined, documentUrl: undefined,
+    });
+    await drive(guard, { siteAccess: true });
+    // Each spelling Claude can send must reach the native ticket in the form that the ticket expects.
+    for (const { go, sent } of JSON.parse(readFileSync(new URL('resources/go-addresses.json', import.meta.url), 'utf8'))) {
+      const address = new URL(go).href;
+      assert.equal(address, sent);
+      ticket = { tabId: 1, address: sent };
+      await expectDecision(guard, native(address, `go-${sent}`), true, 'owner-open');
+      await expectDecision(guard, native(address, `again-${sent}`), false, 'rule-block');
+    }
+    const trails = url('/trails');
+    ticket = { tabId: 1, address: trails };
+    await expectDecision(guard, native(trails, 'go'), true, 'owner-open');
+    // A new ticket for the same page must not admit what the page itself asks for.
+    ticket = { tabId: 1, address: trails };
+    const fromPage = { frameId: 0, originUrl: trails, documentUrl: trails };
+    for (const type of ['stylesheet', 'script', 'image', 'font', 'xmlhttprequest']) {
+      await expectDecision(guard, request('/asset', { ...fromPage, type }), false, 'unclassified-get');
+      await expectDecision(guard, request('/trails', { ...fromPage, type }), false, 'unclassified-get');
+    }
+    await expectDecision(guard, request('/trails', { ...fromPage, type: 'sub_frame', frameId: 3 }), false, 'unclassified-get');
+    await expectDecision(guard, request('/trails', fromPage), false, 'unclassified-get');
+    await expectDecision(guard, request('/trails', { ...fromPage, method: 'POST' }), false, 'rule-block');
+    assert.deepEqual(ticket, { tabId: 1, address: trails }, 'the page cannot spend the ticket');
   });
 
   await t.test('a guarded order cannot inherit exact owner-open authority', async () => {

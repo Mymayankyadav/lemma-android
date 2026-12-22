@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.browser
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.ActivityManager
+import android.app.Dialog
 import android.app.Instrumentation
 import android.content.Intent
 import android.net.Uri
@@ -12,6 +13,7 @@ import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
 import android.widget.LinearLayout
 import io.github.mymayankyadav.lemma.browser.features.SearchRunHandoff
 import org.lemma.browser.shell.ManualTabView
@@ -25,10 +27,15 @@ import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.CompanionHost
 import org.lemma.browser.shell.companion.companionTabs
+import org.lemma.browser.shell.companion.drive.DriveParticipant
+import org.lemma.browser.shell.companion.drive.ParticipantRef
+import org.lemma.browser.shell.companion.drive.ParticipantRole
+import org.lemma.browser.shell.companion.drive.ParticipantsSheet
 import org.mozilla.geckoview.GeckoView
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.time.Instant
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
 
@@ -85,6 +92,8 @@ object CompanionHostInstrumentation {
                     coldPersonalTabKeepsItsIdentity(activity, address)
                     Log.w("A41Companion", "C7")
                 }
+                revokeStartsWithItsSheetClosed(instrumentation, activity)
+                Log.w("A41Companion", "C7R")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     privatePageOffersNoCompanion(instrumentation, activity, address)
                     Log.w("A41Companion", "C8")
@@ -156,6 +165,29 @@ object CompanionHostInstrumentation {
             (shell.parent as? ViewGroup)?.removeView(shell)
             page.removeView(column)
             page.addView(shell, slot, pageLayout)
+        }
+    }
+
+    /** The screen lock of a Revoke needs this window's focus, so its sheet must be gone when the action starts. */
+    private fun revokeStartsWithItsSheetClosed(test: Instrumentation, activity: BrowserActivity) {
+        val worker = DriveParticipant(ParticipantRef("fixture-worker"), "Fixture", ParticipantRole.WORKER, emptyList(), null)
+        val revoked = mutableListOf<Pair<ParticipantRef, Boolean>>()
+        val sheet = onUi(test) {
+            lateinit var shown: Dialog
+            shown = ParticipantsSheet.show(activity, listOf(worker), Instant::now, { it == worker },
+                { revoked += it to shown.isShowing }, null)
+            shown
+        }
+        try {
+            val button = await(test, "The Participants sheet did not take the focus") {
+                sheet.window?.decorView?.takeIf { it.hasWindowFocus() }
+                    ?.let { BrowserEntryInstrumentation.find(it, Button::class.java) { button -> button.text == "Revoke" } }
+            }
+            onUi(test) { check(!activity.hasWindowFocus() && button.performClick()) }
+            check(revoked == listOf(worker.ref to false)) { "Revoke must start once, with its sheet closed" }
+            await(test, "The browser window did not get its focus back") { true.takeIf { activity.hasWindowFocus() } }
+        } finally {
+            onUi(test) { sheet.dismiss() }
         }
     }
 

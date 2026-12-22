@@ -9,6 +9,12 @@ import test from 'node:test';
 // Runs the real ShareIntake on the host. The Android types it touches are replaced by these stand-ins.
 const root = resolve(import.meta.dirname, '../..');
 const main = join(root, 'android/app/src/main/java/io/github/mymayankyadav/lemma');
+function sessionSection() {
+  const plugin = readFileSync(join(main, 'LemmaNativePlugin.java'), 'utf8');
+  const from = plugin.indexOf('    // ---- session ---'), to = plugin.indexOf('    // ---- Money: ', from);
+  assert(from > 0 && to > from, 'The session section of LemmaNativePlugin moved');
+  return plugin.slice(from, to);
+}
 const standIns = {
   'android/app/Activity.java': 'package android.app; public class Activity extends android.content.Context { public Activity() { super(""); } public <T> T getSystemService(Class<T> type) { return null; } }',
   'android/app/KeyguardManager.java': 'package android.app; public class KeyguardManager { public boolean isDeviceLocked() { return false; } public boolean isKeyguardLocked() { return false; } }',
@@ -30,6 +36,8 @@ const standIns = {
   'android/content/Context.java': `package android.content; import android.net.Uri; import java.io.File;
     public class Context { public final ContentResolver resolver = new ContentResolver(); private final String cache; public Context(String cache) { this.cache = cache; }
     public ContentResolver getContentResolver() { return resolver; } public File getCacheDir() { return new File(cache); } public String getPackageName() { return "app"; }
+    public Preferences getSharedPreferences(String name, int mode) { return new Preferences(); } public static final int MODE_PRIVATE = 0; public void revokeUriPermission(Uri uri, int flags) {}
+    public static class Preferences { public Preferences edit() { return this; } public Preferences clear() { return this; } public void apply() {} }
     public int checkUriPermission(Uri uri, int pid, int uid, int flags) { var file = resolver.files.get(uri.toString()); return file != null && file.readable ? 0 : -1; } }`,
   'android/content/Intent.java': `package android.content; import java.util.*;
     public class Intent { public static final String ACTION_SEND = "send", ACTION_SEND_MULTIPLE = "send-multiple", EXTRA_STREAM = "stream", EXTRA_TEXT = "text", EXTRA_SUBJECT = "subject";
@@ -44,15 +52,32 @@ const standIns = {
     public record Cursor(String name, long size) implements AutoCloseable { public void close() {} public boolean moveToFirst() { return true; }
     public int getColumnIndex(String column) { return column.equals("name") ? 0 : 1; } public boolean isNull(int column) { return false; }
     public String getString(int column) { return name; } public long getLong(int column) { return size; } }`,
-  'android/net/Uri.java': 'package android.net; public record Uri(String value) { public static Uri parse(String value) { return new Uri(value); } public String toString() { return value; } }',
+  // The authority is what follows the slashes, decoded, as in Android.
+  'android/net/Uri.java': `package android.net; public record Uri(String value) { public static Uri parse(String value) { return new Uri(value); }
+    public String toString() { return value; } public String getScheme() { int end = value.indexOf(':'); return end < 0 ? null : value.substring(0, end); }
+    public String getAuthority() { int start = value.indexOf("://"); return start < 0 ? null
+      : java.net.URLDecoder.decode(value.substring(start + 3).split("[/?#]", 2)[0].replace("+", "%2B"), java.nio.charset.StandardCharsets.UTF_8); } }`,
   'android/os/Process.java': 'package android.os; public class Process { public static int myPid() { return 1; } public static int myUid() { return 1; } }',
   'android/os/SystemClock.java': 'package android.os; public class SystemClock { private static long now; public static long elapsedRealtime() { return now += 10_000; } }',
   'android/provider/OpenableColumns.java': 'package android.provider; public class OpenableColumns { public static final String DISPLAY_NAME = "name", SIZE = "size"; }',
-  'io/github/mymayankyadav/lemma/LemmaNativePlugin.java': 'package io.github.mymayankyadav.lemma; class LemmaNativePlugin { static void signal(String event) {} }',
+  // The real setSession, clearSession and clearAccountSurfaces, so that a sign-in here clears what it clears in the app.
+  'io/github/mymayankyadav/lemma/LemmaNativePlugin.java': `package io.github.mymayankyadav.lemma; import android.content.*; import android.net.Uri; import java.io.File;
+    class LemmaNativePlugin { static void signal(String event) {} private final Context context; LemmaNativePlugin(Context context) { this.context = context; }
+    Context getContext() { return context; } void clearMoneyUnlock() {} @interface PluginMethod {}
+    ${sessionSection()} }`,
+  'io/github/mymayankyadav/lemma/Surfaces.java': `package io.github.mymayankyadav.lemma; import android.content.Context; import android.net.Uri; import java.io.File; import java.util.*;
+    class PluginCall { final Map<String, Object> data = new HashMap<>(); boolean resolved; PluginCall with(String name, Object value) { data.put(name, value); return this; }
+      String getString(String name, String other) { return data.containsKey(name) ? (String) data.get(name) : other; } Long getLong(String name, Long other) { return other; }
+      void resolve() { resolved = true; } void reject(String message) { throw new AssertionError(message); } }
+    class TimerController { static void clear(Context context) {} } class Reminders { static void reset(Context context) {} } class MoneyIntake { static void clear(Context context) {} }
+    class CalendarSync { static void removeAll(Context context) {} } class PendingActions { static void adoptUnowned(Context context, String owner, String device) {} }
+    class Exports { static final String DIR = "exports"; static boolean clearCache(File directory, java.util.function.Consumer<File> revoke) { return true; } }
+    class FileProvider { static Uri getUriForFile(Context context, String authority, File file) { return null; } }`,
   'io/github/mymayankyadav/lemma/MainActivity.java': 'package io.github.mymayankyadav.lemma; class MainActivity extends android.app.Activity { boolean acceptsShares() { return true; } }',
-  'io/github/mymayankyadav/lemma/SessionStore.java': `package io.github.mymayankyadav.lemma; class SessionStore { static String owner = "";
-    static Session load(android.content.Context context) { return owner.isEmpty() ? null : new Session(owner); }
-    static class Session { final String ownerId; Session(String owner) { ownerId = owner; } String authSessionId() { return "session"; } } }`,
+  'io/github/mymayankyadav/lemma/SessionStore.java': `package io.github.mymayankyadav.lemma; import android.content.Context; class SessionStore { static Session session;
+    static Session load(Context context) { return session; } static void save(Context context, Session next) { session = next; } static void clear(Context context) { session = null; }
+    static class Session { final String ownerId, accessToken; Session(String url, String key, String token, long expiresAt, String owner, String device) { ownerId = owner; accessToken = token; }
+    String authSessionId() { return accessToken; } } }`,
 };
 
 function jsonJar() {
@@ -105,6 +130,34 @@ test('without file intake a share arrives as Android sent it', () => {
   assert.deepEqual(out.link, [{kind: 'text', text: 'https://example.test/page', subject: 'Page'}]);
   assert.deepEqual(files(out.beforeSignIn[0]), [{name: 'handout.pdf', mime: 'application/pdf', size: 13}]);
   assert.deepEqual(out.again, []);
+});
+
+test('a share waits through sign-in for its own account', () => {
+  assert.deepEqual(out.accounts, {signedOut: 'A note | handout.pdf', sameAccount: 'handout.pdf', renewed: 'handout.pdf',
+    otherAccount: '', otherAccountHolds: false, switched: '', switchedHolds: false});
+  assert.deepEqual(out.accountsWithIntake, {signedOut: 'A note | handout.pdf ready', sameAccount: 'handout.pdf ready',
+    renewed: 'handout.pdf ready', otherAccount: '', otherAccountHolds: false, switched: '', switchedHolds: false});
+  assert.equal(out.endedReference, true);
+  assert.deepEqual(out.overtaken, []);
+  assert.equal(out.afterOvertaken, 'handout.pdf');
+  assert.equal(out.lockedCopy, 'handout.pdf');
+  assert.deepEqual(out.lockedCopyAgain, []);
+});
+
+test('without file intake any address that Android can open is delivered, except a file of Lemma itself', () => {
+  assert.deepEqual(out.addresses, {
+    'content://95@docs/item/9': 'handout.pdf, handout.pdf', 'content://docs/chapter one.pdf': 'handout.pdf, handout.pdf',
+    'content://docs/a[1].pdf': 'handout.pdf, handout.pdf', 'content://docs/100%.pdf': 'handout.pdf, handout.pdf',
+    'content://docs/chapter#2': 'handout.pdf, handout.pdf', 'content://docs': 'handout.pdf, handout.pdf',
+    'content://app.fileprovider/export': '', 'content://0@app.fileprovider/export': '', 'content://app%2Efileprovider/export': '',
+    'content://10%40app.fileprovider/export': '', 'content://App.FileProvider/export': '',
+    'content://app.fileprovider/export#1': '', 'file:///data/export': ''});
+});
+
+test('a share that Android restarts Lemma with is not lost', () => {
+  assert.deepEqual(out.restart, {files: 'handout.pdf, statement.csv', filesHold: false, text: 'A note', textHold: false,
+    unknown: '', unknownHold: false, filesWithIntake: 'shared expired', textWithIntake: 'A note', unknownWithIntake: 'shared expired',
+    alive: 'handout.pdf, statement.csv'});
 });
 
 test('a file that ClipData repeats is delivered once, also when it cannot be read', () => {

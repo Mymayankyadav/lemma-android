@@ -8,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -17,7 +18,9 @@ public final class ShareInbox {
     /** The streams are the addresses exactly as sent, for a web client without file intake. Null when it has none. */
     public record Batch(String id, String owner, String source, List<String> locations, List<String> streams,
                         String hint, int droppedCount, String text, String subject, long generation) {
-        private Batch at(long generation) {
+        private Batch at(long generation) { return with(owner, generation); }
+
+        private Batch with(String owner, long generation) {
             return new Batch(id, owner, source, locations, streams, hint, droppedCount, text, subject, generation);
         }
     }
@@ -73,7 +76,18 @@ public final class ShareInbox {
             if (item.streams() != null && (item.owner().isEmpty() || owner.equals(item.owner()))) result.add(item);
         }
         pending.removeAll(result);
+        // Such a client cannot ask for a file again, so a share that lost its addresses ends here.
+        pending.removeIf(item -> item.streams() == null && "share".equals(item.source()) && owner.equals(item.owner()));
+        for (Batch item : result) reading.put(item.id(), item);
         return result;
+    }
+
+    /** Copies are made once, so a lock does not hold them back. After an account change the shares wait again. */
+    public synchronized JSONArray deliverStreams(Answer answer, boolean allowed) {
+        restore(answer.batches());
+        if (!allowed) return new JSONArray();
+        for (Batch item : answer.batches()) pending.removeIf(waiting -> item.id().equals(waiting.id()));
+        return answer.items();
     }
 
     public synchronized long generation() { return generation; }
@@ -98,6 +112,9 @@ public final class ShareInbox {
         }
         pending.addAll(0, waiting);
     }
+
+    /** Whether anything, text included, has not reached the web layer yet. */
+    public synchronized boolean waiting() { return !pending.isEmpty() || !reading.isEmpty(); }
 
     public synchronized boolean hasFiles() {
         if (!grants.isEmpty()) return true;
@@ -191,6 +208,19 @@ public final class ShareInbox {
         grants.clear();
         restore(new ArrayList<>(reading.values()));
         pending.replaceAll(batch -> batch.at(generation));
+    }
+
+    /** A share waits for the account it was sent to. One that arrived signed out goes to the next account. */
+    public synchronized void signIn(String owner, Predicate<String> sameAccount) {
+        lock();
+        List<Batch> kept = new ArrayList<>();
+        for (Batch item : pending) {
+            if (item.owner().isEmpty() || sameAccount.test(item.owner())) {
+                kept.add(owner.isEmpty() ? item : item.with(owner, item.generation()));
+            }
+        }
+        clear();
+        for (Batch item : kept) pending.add(item.at(generation));
     }
 
     public synchronized void clear() {

@@ -105,6 +105,12 @@ internal class OwnerOperationGate(private val now: () -> Instant = Instant::now)
         return sent.add(attempt)
     }
 
+    /** Core did not confirm a send. Only a Revoke may be sent again, because it can only remove access. Older
+     * claims on the same card stay closed. */
+    @Synchronized fun unconfirmed(ticket: Ticket) {
+        if (ticket.action == "revoke") sent.remove(ticket.attempt())
+    }
+
     @Synchronized fun release(ticket: Ticket) {
         val attempt = ticket.attempt()
         if (pending[attempt] === ticket) pending.remove(attempt)

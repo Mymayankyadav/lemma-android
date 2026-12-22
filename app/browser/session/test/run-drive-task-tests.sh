@@ -36,11 +36,12 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "$classes/"*.kt \
     "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
     "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
-    "$host/../securefill/DriveOwnerApproval.kt" "$host/workflow/"*.kt "$host/"{WorkflowSave,DriveFileExecution,DriveDecisions,DriveCapabilities,DriveGrants,DriveTaskBinding,DriveThreadProjection,DriveStaging,AndroidDriveTaskHost,ParticipantOperations,SecurityOperations}.kt "$features/"{DriveDeviceChannel,CompanionRequest,DriveInboxRoute}.kt "$here/"{A38SecurityOperationsTest,A38CaseReleaseTest,A38TaskHostTest,A38DecisionTest,A38InboxRouteTest,A38FileExecutionTest}.kt
+    "$host/../securefill/DriveOwnerApproval.kt" "$host/workflow/"*.kt "$host/"{WorkflowSave,DriveFileExecution,DriveDecisions,DriveCapabilities,DriveGrants,DriveTaskBinding,DriveThreadProjection,DriveStaging,AndroidDriveTaskHost,ParticipantOperations,SecurityOperations}.kt "$features/"{DriveDeviceChannel,CompanionRequest,DriveInboxRoute}.kt "$here/"{A38SecurityOperationsTest,A38CaseReleaseTest,A38TaskHostTest,A38DecisionTest,A38InboxRouteTest,A38FileExecutionTest,A51OwnerActionsTest}.kt
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38SecurityOperationsTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38CaseReleaseTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38TaskHostTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38DecisionTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38InboxRouteTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38FileExecutionTest
+kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A51OwnerActionsTest
 bash "$here/run-a38-prompt-tests.sh" "$kit"

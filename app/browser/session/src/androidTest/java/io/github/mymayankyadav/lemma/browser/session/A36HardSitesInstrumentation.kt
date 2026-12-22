@@ -31,6 +31,7 @@ import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.guard.DrivePolicy
 import org.lemma.browser.guard.NetworkAudit
+import org.lemma.browser.guard.RequestRoute
 import org.lemma.browser.rules.ActionClass
 import org.lemma.browser.rules.Origin
 import org.lemma.browser.rules.Preset
@@ -79,6 +80,8 @@ class A36HardSitesInstrumentation : Instrumentation() {
             document.querySelector('#ready').textContent = 'Unexpected second effect';
           };
           document.querySelector('#ready').textContent = 'Waiting for details';
+          // The guard blocks this image. The `go` that opened the page still counts as done.
+          document.body.insertAdjacentHTML('beforeend', '<img alt="" src="/photo.png">');
         }
     """
 
@@ -131,7 +134,9 @@ class A36HardSitesInstrumentation : Instrumentation() {
             rules.evaluate(request, site, session, relaxation)
         }, { false }, ::visible)
         InstalledRuleEvaluation.bindOriginInputs(engine, ::inputs)
-        val policy = DrivePolicy(engine, checkNotNull(inputs(from, ActionClass.READ)).request)
+        // The booking scene shows one frame from the second origin. The guard admits exactly that address.
+        val policy = DrivePolicy(engine, checkNotNull(inputs(from, ActionClass.READ)).request,
+            safeRequests = listOf(RequestRoute("GET", http.destination.toASCIIString())))
         val runtime = ui {
             GeckoRuntime.create(activity.applicationContext, GeckoRuntimeSettings.Builder()
                 .arguments(arrayOf("-profile", http.profile.absolutePath)).build())

@@ -1,0 +1,75 @@
+diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt
+index a3f2c59..c2abcb2 100644
+--- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt
++++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt
+@@ -57,8 +57,11 @@ internal class DriveThread(
+         })
+     }
+ 
++    /** The thread's own sheet takes the window focus that [available] asks for. */
++    private fun present() = available() || sheet?.window?.decorView?.hasWindowFocus() == true
++
+     private fun current(): DriveTaskSnapshot? =
+-        if (!available()) null else runCatching { binding.snapshot() }.getOrNull()
++        if (!present()) null else runCatching { binding.snapshot() }.getOrNull()
+             ?.takeIf { it.task == task && it.sessionRef == session }
+ 
+     private fun currentEvent(event: DriveTaskEvent): Boolean =
+@@ -109,23 +112,23 @@ internal class DriveThread(
+         val live = current() ?: return
+         val latest = live.events.lastOrNull { (it is DriveTaskEvent.SecurityCase || it is DriveTaskEvent.SecurityStatus) && currentEvent(it) }
+         val content = if (latest == null) driveCard(context).apply { line("No active Security review.") }
+-            else securityCard(latest)
++            else securityCard(latest) { sheet?.dismiss() }
+         sheet?.dismiss()
+         sheet = org.lemma.browser.shell.chrome.v12SheetDialog(activity, org.lemma.browser.shell.chrome.V12Tokens.palette(activity),
+             "Security", "Close", content, secure = true).also { it.show() }
+     }
+ 
+-    private fun securityCard(event: DriveTaskEvent): LinearLayout {
++    private fun securityCard(event: DriveTaskEvent, claimed: () -> Unit = {}): LinearLayout {
+         fun canAct(): Boolean = currentEvent(event) && when (event) {
+             is DriveTaskEvent.SecurityCase -> event.preview.ref !in cases
+             is DriveTaskEvent.SecurityStatus -> event.appointment?.ref !in appointments
+             else -> true
+         }
+-        fun claim(): Boolean = canAct() && when (event) {
++        fun claim(): Boolean = (canAct() && when (event) {
+             is DriveTaskEvent.SecurityCase -> cases.add(event.preview.ref)
+             is DriveTaskEvent.SecurityStatus -> event.appointment?.let { appointments.add(it.ref) } ?: false
+             else -> false
+-        }
++        }).also { if (it) claimed() }
+         val taskRef = event.scope.task
+         val caseRef = when (event) {
+             is DriveTaskEvent.SecurityCase -> event.preview.ref
+diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt
+index d3df8f5..33068ce 100644
+--- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt
++++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt
+@@ -12,14 +12,22 @@ object ParticipantsSheet {
+              current: (DriveParticipant) -> Boolean, revoke: (ParticipantRef) -> Unit,
+              replaceSecurity: ((ParticipantRef) -> Unit)?): Dialog {
+         val body = driveCard(activity)
++        lateinit var sheet: Dialog
++        // The host's screen lock needs the browser window, so the sheet closes before the action starts.
++        fun act(participant: DriveParticipant, action: (ParticipantRef) -> Unit) {
++            if (!current(participant)) return
++            sheet.dismiss()
++            action(participant.ref)
++        }
+         RolePicker.eligible(participants, now()).forEach { participant ->
+             body.line(RolePicker.label(participant), true)
+             body.line(participant.scope.joinToString().ifBlank { "No access" })
+             body.line(participant.endsAt?.let { timeLeft(now(), it) } ?: "Until Stop")
+-            body.control("Revoke") { if (current(participant)) revoke(participant.ref) }
++            body.control("Revoke") { act(participant, revoke) }
+             if (participant.role == ParticipantRole.SECURITY && replaceSecurity != null)
+-                body.control("Replace") { if (current(participant)) replaceSecurity(participant.ref) }
++                body.control("Replace") { act(participant, replaceSecurity) }
+         }
+-        return v12SheetDialog(activity, V12Tokens.palette(activity), "Participants", "Close", body, secure = true).also { it.show() }
++        sheet = v12SheetDialog(activity, V12Tokens.palette(activity), "Participants", "Close", body, secure = true)
++        return sheet.also { it.show() }
+     }
+ }
