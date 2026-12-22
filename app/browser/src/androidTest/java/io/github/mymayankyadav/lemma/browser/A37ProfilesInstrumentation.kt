@@ -343,13 +343,15 @@ object A37ProfilesInstrumentation {
             press(Rect().also(visible(label)::getBoundsInScreen), long)
 
         private fun press(bounds: Rect, long: Boolean = false) {
-            check(!bounds.isEmpty)
+            check(!bounds.isEmpty) { "The target to press has no size" }
             val down = SystemClock.uptimeMillis()
             fun touch(action: Int) {
                 val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
                     bounds.exactCenterX(), bounds.exactCenterY(), 0)
                 event.source = InputDevice.SOURCE_TOUCHSCREEN
-                try { check(test.uiAutomation.injectInputEvent(event, true)) } finally { event.recycle() }
+                try {
+                    check(test.uiAutomation.injectInputEvent(event, true)) { "Android refused the touch at $bounds" }
+                } finally { event.recycle() }
             }
             touch(MotionEvent.ACTION_DOWN)
             try {
@@ -415,7 +417,7 @@ object A37ProfilesInstrumentation {
         private fun write(node: AccessibilityNodeInfo, text: String) {
             check(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }))
+            })) { "The field did not take the text \"$text\"" }
         }
 
         private fun byId(id: Int, label: String) = find(label) {
@@ -435,7 +437,7 @@ object A37ProfilesInstrumentation {
         }
 
         private fun pressById(id: Int, label: String) {
-            check(byId(id, label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            check(byId(id, label).performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "The $label did not take the click" }
         }
 
         private class StarRow(val mode: AccessibilityNodeInfo, val star: AccessibilityNodeInfo) {
@@ -452,7 +454,9 @@ object A37ProfilesInstrumentation {
         private fun checkBesideStar(profile: String, row: StarRow) {
             val mode = row.mode
             val star = row.star
-            check(mode.contentDescription?.toString() == profile)
+            check(mode.contentDescription?.toString() == profile) {
+                "The profile switch says ${mode.contentDescription}, not $profile"
+            }
             check(mode.windowId == star.windowId) { "A37 profile switch and star are in different windows" }
             val modeBounds = row.modeBounds
             val starBounds = row.starBounds
@@ -505,7 +509,7 @@ object A37ProfilesInstrumentation {
             val bitmap = checkNotNull(test.uiAutomation.takeScreenshot()) { "No A37 device screenshot" }
             try {
                 File(activity.filesDir, "a37-walk/$name.png").outputStream().use {
-                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) { "The picture $name was not written" }
                 }
             } finally { bitmap.recycle() }
         }
@@ -522,6 +526,12 @@ object A37ProfilesInstrumentation {
             val notes = find("Field notes") { it.isEditable && it.viewIdResourceName == "notes" }
             write(notes, value)
             visible("A37 note edited")
+        }
+
+        private fun openPersonal(address: String, label: String) {
+            var opened: Boolean? = null
+            test.runOnMainSync { opened = BrowserActivity.personalShell()?.openPersonalAddress(address) }
+            check(opened == true) { "Personal did not open $label: ${if (opened == null) "no browser" else "refused"}" }
         }
 
         private fun selectedPersonalId(address: String): String = await("selected Personal notebook") {
@@ -578,17 +588,32 @@ object A37ProfilesInstrumentation {
             return id
         }
 
-        private fun blankPersonalId(label: String): String {
-            // The host can regain focus before the Private source confirms the reserved blank.
+        /** The selected Personal tab: its id, and whether it shows a page. Null without a browser or a tab. */
+        private fun selectedTab(): Pair<String, Boolean>? {
+            var tab: Pair<String, Boolean>? = null
+            test.runOnMainSync {
+                val shell = BrowserActivity.personalShell()
+                tab = shell?.selectedOrdinaryTabId()?.let { it to (shell.selectedPersonalTab() != null) }
+            }
+            return tab
+        }
+
+        private fun blankPersonalId(label: String, known: Set<String>): String {
+            // The host can regain focus before the Private source confirms the reserved blank. Until then an
+            // older blank can still be selected, so wait for one that this step has not seen.
+            var seen: Pair<String, Boolean>? = null
+            fun selected() = seen?.let { (id, page) ->
+                "${if (id in known) "the earlier" else "the new"} tab $id with ${if (page) "a page" else "no page"}"
+            } ?: "no tab"
+            val id = await(label, { ": Personal selected ${selected()}" }) {
+                seen = selectedTab()
+                seen?.takeUnless { (id, page) -> page || id in known }?.first
+            }
             visible(PERSONAL)
             byId(KitR.id.new_tab_search, label)
-            var id: String? = null
-            test.runOnMainSync {
-                val shell = checkNotNull(BrowserActivity.personalShell())
-                check(shell.selectedPersonalTab() == null)
-                id = shell.selectedOrdinaryTabId()
-            }
-            return checkNotNull(id)
+            seen = selectedTab()
+            check(seen == id to false) { "At $label Personal left the new blank $id and selected ${selected()}" }
+            return id
         }
 
         /** A37 checks the registered-host layout. Only the self-targeting test APK owns this
@@ -596,9 +621,11 @@ object A37ProfilesInstrumentation {
         @android.annotation.TargetApi(29)
         private fun withPrivateProfileHost(observe: () -> Unit) {
             val context = test.targetContext
-            check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) { "The profile host needs Android 10" }
             check(context.packageName == "io.github.mymayankyadav.lemma.browser.test" &&
-                Application.getProcessName() == context.packageName)
+                Application.getProcessName() == context.packageName) {
+                "The profile host runs in ${Application.getProcessName()} of ${context.packageName}"
+            }
             val opened = AtomicInteger()
             val closed = AtomicInteger()
             val sends = AtomicInteger()
@@ -638,15 +665,15 @@ object A37ProfilesInstrumentation {
                 }
                 true.takeIf { ready }
             }
-            test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?read") == true) }
+            openPersonal(url + "?read", "the first Personal page")
             val initial = selectedPersonalId(url + "?read")
-            check(initial != disabledTab)
+            check(initial != disabledTab) { "The first Personal page reused the tab of the earlier browser" }
             visible("A37 signed out")
-            test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?seed") == true) }
+            openPersonal(url + "?seed", "the signed-in Personal page")
             visible(PERSONAL)
             visible("A37 signed in")
             val seeded = selectedPersonalId(url + "?seed")
-            check(seeded != initial && seeded != disabledTab)
+            check(seeded != initial && seeded != disabledTab) { "The signed-in page reused an earlier tab: $seeded" }
             besideStar(PERSONAL)
             picture("a37-switch-personal")
             press("Open field map")
@@ -657,9 +684,13 @@ object A37ProfilesInstrumentation {
             test.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             visible("Field notebook")
             visible(PERSONAL)
-            test.runOnMainSync { checkNotNull(BrowserActivity.personalShell()).openTabSwitcher() }
+            var listed = false
+            test.runOnMainSync { listed = BrowserActivity.personalShell()?.openTabSwitcher() != null }
+            check(listed) { "No Personal browser for its tab list" }
             withPrivateProfileHost {
-                test.runOnMainSync { check(activity.findViewById<View>(KitR.id.tab_switcher_add).performClick()) }
+                var pressed: Boolean? = null
+                test.runOnMainSync { pressed = activity.findViewById<View>(KitR.id.tab_switcher_add)?.performClick() }
+                check(pressed == true) { "The plus of the tab list: ${if (pressed == null) "missing" else "no click"}" }
                 visible(PRIVATE)
                 byId(KitR.id.new_tab_search, "blank Private tab from Personal plus")
                 navigate(url + "?read")
@@ -685,7 +716,8 @@ object A37ProfilesInstrumentation {
             done("transfer")
             // Retain the original isolated writer regression in addition to the real Private network journey below.
             writerRegression()
-            check(selectedPersonalId(url + "?read") == transferred)
+            val kept = selectedPersonalId(url + "?read")
+            check(kept == transferred) { "Saving an image changed the Personal tab from $transferred to $kept" }
             press("Read my notebook", long = true)
             visible("Open in new tab, Personal")
             visible("Open in new tab in group, Personal")
@@ -704,11 +736,13 @@ object A37ProfilesInstrumentation {
             find("preserved edit") { it.isEditable && it.text?.toString() == "Keep my note" }
             press(PRIVATE)
             press("Switch to Personal")
-            val replacement = blankPersonalId("blank Personal replacement")
-            check(replacement !in setOf(disabledTab, initial, seeded, transferred))
+            val before = setOf(disabledTab, initial, seeded, transferred)
+            val replacement = blankPersonalId("blank Personal replacement", before)
+            check(replacement !in before) { "The switch to Personal reused the tab $replacement" }
 
-            test.runOnMainSync { check(BrowserActivity.personalShell()?.openPersonalAddress(url + "?read") == true) }
+            openPersonal(url + "?read", "the Personal page to edit")
             visible("A37 signed in")
+            val edited = selectedPersonalId(url + "?read")
             editedNote("Keep my Personal note")
             press(PERSONAL)
             press("Stay")
@@ -721,8 +755,10 @@ object A37ProfilesInstrumentation {
                 besideStar(PRIVATE)
             }
             press(PRIVATE)
-            val fresh = blankPersonalId("fresh Personal after replacement")
-            check(fresh !in setOf(disabledTab, initial, seeded, transferred, replacement))
+            // The page has moved to Private, so Personal shows the replacement, a blank, until the new one comes.
+            val used = before + replacement + edited
+            val fresh = blankPersonalId("fresh Personal after replacement", used)
+            check(fresh !in used) { "The second switch to Personal reused the tab $fresh" }
             done("switch")
             savePrivateImage(url)
             ownLink(url + "?read&own")
