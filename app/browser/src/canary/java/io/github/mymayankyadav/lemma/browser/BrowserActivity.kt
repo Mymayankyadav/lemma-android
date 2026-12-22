@@ -91,6 +91,7 @@ import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
 import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.shell.profiles.PersonalHandoff
+import org.lemma.browser.shell.settings.BrowserSettingsHost
 import org.mozilla.geckoview.GeckoSession
 import java.lang.ref.WeakReference
 import java.net.URI
@@ -143,6 +144,7 @@ class BrowserActivity : Activity() {
     private var restoringManual = false
     private var destroyed = false
     private var incomingAddress: String? = null
+    private var incomingFromLemma = false
     private var incomingPersonal: PersonalOpen<PersonalHandoff.ReceivedPersonalOpen>? = null
     private var personalTabs: SharedPersonalTabs? = null
     private val releasedPersonal = linkedMapOf<GeckoSession, String?>()
@@ -174,6 +176,7 @@ class BrowserActivity : Activity() {
             return
         }
 
+        BrowserLinks.newTabsPrivate(this) // Before the Kit reads the setting.
         PersonalHandoff.registerHost(this, PersonalHandoffReceiver.component(this))
 
         // A one-use handoff was minted by an already enabled live mini host. Finish that
@@ -257,7 +260,7 @@ class BrowserActivity : Activity() {
         applyLook()
         setContentView(root)
         if (savedInstanceState == null) {
-            if (launch.standalone()) incomingAddress = launch.address()
+            takeLink(launch)
             accessDelivery.request(BrowserEntry.accessRequest(intent))
         }
         savedInstanceState?.getStringArrayList(STATE_HOST_REQUESTS)?.let { hostRequests.addAll(it) }
@@ -310,11 +313,10 @@ class BrowserActivity : Activity() {
                 openIncomingTab()
             }
         }
-        if (launch.standalone()) {
+        if (takeLink(launch)) {
             incomingPersonal?.cancel()
             incomingPersonal = null
             pane.ownerTookOver()
-            incomingAddress = launch.address()
             openIncomingAddress()
         }
         BrowserSearch.requestId(intent)?.let {
@@ -562,6 +564,7 @@ class BrowserActivity : Activity() {
                     } ?: ManualTabView.personal(this, START_PAGE, { PersonalHandoffReceiver.openPrivate(this, START_PAGE) }, controls)
                 }
                 browser = shell
+                shell.setBrowserSettingsHost(BrowserSettingsHost(privateByDefaultAvailable = true))
                 if (v12Look) takePictureInPictureRow(shell)
                 takeDriveTasksRow(shell)
                 shell.workspaceDestination = workspaceDestination()
@@ -934,13 +937,22 @@ class BrowserActivity : Activity() {
         return true
     }
 
+    /** Any app can send a VIEW. A link of Lemma's own waits in this process instead. */
+    private fun takeLink(launch: BrowserIntent): Boolean {
+        val own = if (launch.standalone()) null else BrowserLinks.takeOwn(SystemClock.elapsedRealtime())
+        incomingAddress = launch.address() ?: own ?: return false
+        incomingFromLemma = own != null
+        return true
+    }
+
     private fun openIncomingAddress() {
         if (openingGuard || mounting != null || parkedBrowser != null) return
         val address = incomingAddress ?: return
         val shell = browser ?: return
         incomingAddress = null
-        if (PersonalHandoffReceiver.enabled(this)) PersonalHandoffReceiver.openPrivate(this, address)
-        else shell.openExternalAddress(address)
+        if (BrowserLinks.opensPrivate(BrowserLinks.newTabsPrivate(this), Build.VERSION.SDK_INT, incomingFromLemma)) {
+            PersonalHandoffReceiver.openPrivate(this, address)
+        } else shell.openPersonalLink(address)
     }
 
     private fun networkPolicy(policy: BrowserSessionPolicy, origin: Origin): DrivePolicy {

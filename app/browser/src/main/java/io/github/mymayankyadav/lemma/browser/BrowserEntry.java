@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -64,14 +65,21 @@ public final class BrowserEntry {
         } else {
             String address = BrowserIntent.webAddress(url);
             if (address == null) return false;
-            intent.setAction(Intent.ACTION_VIEW);
-            intent.setData(Uri.parse(address));
+            if (BrowserLinks.opensPrivate(BrowserLinks.newTabsPrivate(context), Build.VERSION.SDK_INT, false)) {
+                // As a VIEW it would look like a link from another app, and open Private.
+                BrowserLinks.keepOwn(address, SystemClock.elapsedRealtime());
+                intent.setAction(Intent.ACTION_MAIN);
+            } else {
+                intent.setAction(Intent.ACTION_VIEW);
+                intent.setData(Uri.parse(address));
+            }
         }
 
         try {
             context.startActivity(intent);
             return true;
         } catch (ActivityNotFoundException unavailable) {
+            BrowserLinks.takeOwn(SystemClock.elapsedRealtime());
             return false;
         }
     }

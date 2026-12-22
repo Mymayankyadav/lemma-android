@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import {summaryMarkdown} from '../screens/catalogue.mjs';
-import {clicksAfter, controlKey, controlsOf, coveredAfter, describeAction, describeHow, fakeSessionArgs, freshRow, labelKey,
+import {NEVER, clicksAfter, controlKey, controlsOf, coveredAfter, describeAction, describeHow, fakeSessionArgs, freshRow, labelKey,
   pluginOf, runScreens, timerState, touchesPrivate, walkOrder, withHelpers} from '../screens/pass.mjs';
 import {parseDump} from '../screens/findings.mjs';
 
@@ -65,6 +65,11 @@ test('discovery leaves out what the catalogue already names', () => {
   assert.ok(tabs.has('show as list'));
   const media = coveredAfter(doc, byId('browser-media-menu'));
   assert.ok(media.has('picture-in-picture'));
+});
+
+test('discovery never turns on Private for new tabs, which would send the walk\'s next links there', () => {
+  for (const label of ['Open new tabs in Private', 'Open new tabs in Private, Off']) assert.match(label, NEVER);
+  for (const label of ['New Private tab', 'Private tabs', 'Tab groups']) assert.doesNotMatch(label, NEVER);
 });
 
 test('controlsOf reads the labelled controls outside a page', () => {

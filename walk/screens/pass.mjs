@@ -19,8 +19,9 @@ export const withHelpers = expression =>
   `(() => { if (!(window.__walk && window.__walk.version === 1)) {\n${helperSource}\n}\nreturn (${expression}); })()`;
 const q = JSON.stringify;
 const short = error => String(error?.message ?? error).split('\n')[0].slice(0, 300);
-/** Rows of a menu the walk never presses on its own: on top of the crawl's list, the browser's quick delete. */
-const NEVER = /last 15 minutes|quick delete|close all|close tab|delete|clear|forget|sign out|stop/i;
+/** Rows of a menu the walk never presses on its own: on top of the crawl's list, the browser's quick delete, and the
+ *  setting that would open the walk's own links in Private from then on. */
+export const NEVER = /last 15 minutes|quick delete|close all|close tab|delete|clear|forget|sign out|stop|open new tabs in private/i;
 /** The kit opens at most 24 tabs and a link (VIEW) opens a new one: the walk closes them all after this many. */
 const TABS_BEFORE_CLEANUP = 12;
 const healthPermissions = ['READ_STEPS', 'READ_SLEEP', 'READ_EXERCISE', 'READ_HEALTH_DATA_HISTORY'];
