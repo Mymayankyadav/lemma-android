@@ -168,6 +168,97 @@ public final class ShareSelectionTest {
         assertFalse(inbox.hasFiles());
     }
 
+    private static ShareInbox.Answer answer(ShareInbox inbox, List<ShareInbox.Batch> batches) {
+        return new ShareInbox.Answer(inbox.generation(), batches, new JSONArray().put("selection"));
+    }
+
+    @Test public void lockWhileAProviderAnswersKeepsTheSelection() throws Exception {
+        inbox.offer(A, "share", List.of(LOCATION, "content://docs.local/second"), "application/pdf", 0, "", "", 0);
+        var taken = inbox.take(A, false);
+        var started = answer(inbox, taken);
+        issue(taken.get(0));
+        inbox.offer(A, "share", List.of("content://docs.local/later"), "application/pdf", 0, "", "", 5000);
+        assertTrue(inbox.hasFiles());
+        inbox.lock();
+        assertNull(inbox.issue(taken.get(0), LOCATION, "chapter.pdf", "application/pdf", PDF.length, "ready"));
+        assertTrue(inbox.hasFiles());
+        assertEquals(0, inbox.deliver(started, true).length());
+        assertEquals(0, inbox.outstanding(A).length());
+        assertTrue(inbox.take(B, false).isEmpty());
+        var again = inbox.take(A, false);
+        assertEquals(2, again.size());
+        assertEquals(taken.get(0).id(), again.get(0).id());
+        assertEquals(taken.get(0).locations(), again.get(0).locations());
+        issue(again.get(0));
+        assertEquals(1, inbox.deliver(answer(inbox, again), true).length());
+        assertTrue(inbox.take(A, false).isEmpty());
+        assertEquals(1, inbox.outstanding(A).length());
+        // Once the web layer has a selection, a lock ends it.
+        inbox.lock();
+        assertFalse(inbox.hasFiles());
+        assertTrue(inbox.take(A, false).isEmpty());
+    }
+
+    @Test public void anAnswerThatCannotBeHandedOverWaitsUnlessTheOwnerSignsOut() throws Exception {
+        share(0);
+        inbox.offer(A, "share", List.of(), "text/plain", 0, "A note", "", 3000);
+        var taken = inbox.take(A, false);
+        issue(taken.get(0));
+        assertEquals(0, inbox.deliver(answer(inbox, taken), false).length());
+        assertEquals(0, inbox.outstanding(A).length());
+        var again = inbox.take(A, false);
+        assertEquals(List.of("", "A note"), again.stream().map(ShareInbox.Batch::text).toList());
+        inbox.clear();
+        assertFalse(inbox.hasFiles());
+        inbox.restore(again);
+        assertTrue(inbox.take(A, false).isEmpty());
+    }
+
+    @Test public void clipDataMirrorsNeitherRepeatAFileNorCountAsDropped() {
+        String denied = "content://docs.local/denied";
+        List<String> asked = new java.util.ArrayList<>();
+        assertEquals(List.of("denied", LOCATION), ShareFilePolicy.selection(
+            List.of(denied, LOCATION, denied, LOCATION), address -> asked.add(address) && !denied.equals(address)));
+        assertEquals(List.of(denied, LOCATION), asked);
+        // Two entries without an address are two files that cannot be read.
+        assertEquals(List.of("denied", "denied"),
+            ShareFilePolicy.selection(java.util.Arrays.asList(null, null), address -> true));
+        var six = ShareFilePolicy.selection(List.of("1", "2", "3", "4", "5", "6", "1", "6"), address -> true);
+        inbox.offer(A, "share", six, "*/*", 0, "", "", 0);
+        assertEquals(1, inbox.take(A, false).get(0).droppedCount());
+    }
+
+    @Test public void aClientWithoutFileIntakeGetsTheStreamsAsSent() {
+        List<String> sent = List.of(LOCATION, LOCATION);
+        inbox.offer("", "share", List.of("denied"), sent, "application/pdf", 0, "", "", 0);
+        inbox.offer(B, "share", List.of(LOCATION), sent, "application/pdf", 0, "", "", 1);
+        inbox.offer(A, "picker", List.of(LOCATION), "application/pdf", 0, "", "", 2);
+        assertEquals(List.of(sent), inbox.takeStreams(A).stream().map(ShareInbox.Batch::streams).toList());
+        assertTrue(inbox.takeStreams(A).isEmpty());
+        assertEquals("picker", inbox.take(A, false).get(0).source());
+    }
+
+    @Test public void aCopiedFileKeepsTheTypeItsProviderReported() throws Exception {
+        java.io.File dir = java.nio.file.Files.createTempDirectory("shared").toFile();
+        try {
+            byte[] csv = "date,amount\n1,2\n".getBytes(StandardCharsets.UTF_8);
+            JSONObject file = ShareIntake.copy(dir, "statement.csv", "application/vnd.ms-excel", csv.length,
+                () -> new ByteArrayInputStream(csv));
+            assertEquals("statement.csv", file.getString("name"));
+            assertEquals("application/vnd.ms-excel", file.getString("mime"));
+            assertEquals(csv.length, file.getLong("size"));
+            assertArrayEquals(csv, java.nio.file.Files.readAllBytes(java.nio.file.Path.of(file.getString("path"))));
+            assertNull(ShareIntake.copy(dir, "page.svg", "image/svg+xml", 1, () -> { throw new AssertionError(); }));
+            assertNull(ShareIntake.copy(dir, "book.pdf", "application/pdf", ShareIntake.MAX_BYTES + 1,
+                () -> { throw new AssertionError(); }));
+            assertNull(ShareIntake.copy(dir, "empty.pdf", null, 0, () -> new ByteArrayInputStream(new byte[0])));
+            assertEquals(1, dir.list().length);
+        } finally {
+            for (java.io.File file : dir.listFiles()) file.delete();
+            dir.delete();
+        }
+    }
+
     @Test public void rejectionsCarryOnlyStableCodesAndOverflowSurvivesRedelivery() throws Exception {
         inbox.offer(A, "share", List.of(LOCATION), "application/pdf", 3, "", "", 1);
         var batch = inbox.take(A, false).get(0);

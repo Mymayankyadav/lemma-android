@@ -5,7 +5,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.function.Predicate;
 
 /** Rules shared by the system picker and Android shares. Provider metadata is only a hint. */
 public final class ShareFilePolicy {
@@ -29,6 +34,18 @@ public final class ShareFilePolicy {
         } catch (IllegalArgumentException | NullPointerException invalid) {
             return false;
         }
+    }
+
+    /** Android repeats EXTRA_STREAM in ClipData. One address is one file, also when Lemma cannot read it. */
+    public static List<String> selection(List<String> addresses, Predicate<String> readable) {
+        List<String> files = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String address : addresses) {
+            if (address != null && !seen.add(address)) continue;
+            // The rest are only counted, so the provider is not asked about them.
+            files.add(files.size() < LIMIT && address != null && readable.test(address) ? address : "denied");
+        }
+        return files;
     }
 
     /** A named, unsupported MIME cannot be overridden by a misleading file extension. */

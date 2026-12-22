@@ -478,6 +478,95 @@ internal class A45SiteLedgerTest {
         check(fresh().status().isEmpty())
     }
 
+    private fun restart(day: LocalDate) {
+        now = SiteClock(day.midnight(utc) + 3_600_000, 0, now.boot + 1)
+        ledger = fresh()
+    }
+
+    @Test fun aClockSetBackKeepsLaterDaysAndNeverReadsThemAsZero() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0)); ledger.close(first)
+        advance(DAY_MS)
+        val second = window(); add(second, LocalSignal.Visit(7, now.elapsed))
+        advance(1000); add(second, LocalSignal.Visit(7, now.elapsed))
+        ledger.close(second)
+        // The app starts with the wrong date, counts there, stops, and starts again with the right one.
+        restart(date.minusDays(3))
+        val wrong = window(); add(wrong, LocalSignal.Visit(7, 0)); ledger.close(wrong)
+        hidden(read(scope(day = date.minusDays(3))), "partial")
+        restart(date.plusDays(3))
+        check(count() == 1L)
+        val rows = checkNotNull(vault.read()).getJSONArray("totals")
+        val kept = (0 until rows.length()).map(rows::getJSONObject).associateBy { it.getString("day") }
+        check(kept.getValue(date.plusDays(1).toString()).getLong("visits") == 2L)
+        // The clock went back on the second day. Nothing says what happened from then until the restart.
+        for (day in 1L..3L) hidden(read(scope(day = date.plusDays(day))), "partial")
+        hidden(read(scope().copy(window = "rolling", end = date.plusDays(3))), "partial")
+        advance(DAY_MS)
+        check(count(scope(day = date.plusDays(4))) == 0L)
+    }
+
+    @Test fun aDayThatTheWrongClockReachesAgainIsNotComplete() {
+        check(ledger.consent(site))
+        for (day in 0 until 5) {
+            val open = window(); add(open, LocalSignal.Visit(7, now.elapsed)); ledger.close(open)
+            advance(DAY_MS)
+        }
+        ledger.close(window())
+        restart(date.plusDays(2)); advance(DAY_MS)
+        val again = window(); add(again, LocalSignal.Visit(7, now.elapsed)); ledger.close(again)
+        restart(date.plusDays(6))
+        check(count() == 1L && count(scope(day = date.plusDays(1))) == 1L && count(scope(day = date.plusDays(4))) == 1L)
+        for (day in listOf(2L, 3L, 5L, 6L)) hidden(read(scope(day = date.plusDays(day))), "partial")
+    }
+
+    @Test fun aClockSetForwardAndBackLeavesNoCompleteZeroAndCountingGoesOn() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0)); ledger.close(first)
+        advance(DAY_MS); ledger.close(window())
+        // Two months ahead the closed days expire. They cannot come back as days without a visit.
+        restart(date.plusDays(60))
+        restart(date.plusDays(1))
+        for (day in 0L..1L) hidden(read(scope(day = date.plusDays(day))), "partial")
+        advance(DAY_MS)
+        val next = window(); add(next, LocalSignal.Visit(7, now.elapsed)); ledger.close(next)
+        check(count(scope(day = date.plusDays(2))) == 1L)
+        restart(date.plusDays(3))
+        check(count(scope(day = date.plusDays(2))) == 1L && count(scope(day = date.plusDays(3))) == 0L)
+    }
+
+    @Test fun aRunningAppKeepsLaterDaysWhenItsClockIsCorrected() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0)); ledger.close(first)
+        now = now.copy(wall = now.wall - 2 * DAY_MS)
+        check(total() == SiteSummary(0, 0, true))
+        now = now.copy(wall = now.wall + 2 * DAY_MS)
+        check(total() == SiteSummary(1, 0, true))
+        hidden(read(), "partial")
+    }
+
+    @Test fun repeatedClockChangesKeepTheLedgerBounded() {
+        check(ledger.consent(site))
+        for (round in 0 until 6) {
+            // Each round uses 40 days of its own, always before the round it follows.
+            restart(date.plusYears(6L - round))
+            for (day in 0 until 40) {
+                val open = window(); add(open, LocalSignal.Visit(7, now.elapsed)); ledger.close(open)
+                advance(DAY_MS)
+            }
+            check(checkNotNull(vault.read()).getJSONArray("totals").length() <= 2 * (RETAIN_CLOSED_DAYS.toInt() + 1))
+        }
+        hidden(read(scope(day = date.plusYears(6))), "partial")
+        advance(40 * DAY_MS); ledger.status()
+        val rows = checkNotNull(vault.read()).getJSONArray("totals")
+        check((0 until rows.length()).none { rows.getJSONObject(it).getString("day") < now.date(utc).minusDays(31).toString() })
+    }
+
+    @Test fun totalsSavedBeforeTheLastDayWasRecordedStillLoad() {
+        val first = start(); add(first, LocalSignal.Visit(7, 0)); ledger.close(first)
+        val saved = checkNotNull(vault.read())
+        saved.getJSONArray("selection").getJSONObject(0).remove("seen")
+        val restored = vault.restore(saved, now).getValue(7)
+        check(restored.seen == date && restored.interrupted == null && restored.days.getValue(date).visits == 1L)
+    }
+
     @Test fun denyAddressesCredentialsAndInvalidHostnamesAtSelection() {
         for (input in listOf("https://sample.invalid", "a:123", "owner@host", "host/secret", "host?key", "host#x",
             "*.invalid", "x..com", "new-tab.lemma.invalid", "256.0.1.1")) {

@@ -142,6 +142,9 @@ object A38CaseReleaseTest {
         val security = events.filterIsInstance<DriveTaskEvent.SecurityStatus>().single()
         check(question.clarification && question.securityNomination == security.appointment!!.ref)
         check(security.participant!!.live(Instant.now()) && security.participant!!.ref == question.from)
+        val thread = checkNotNull(host.snapshot())
+        checkNotNull(RolePicker.questionRoute(question, thread,
+            DriveTaskState().also { it.update(thread, Instant.now()) }, Instant.now())) { "Security question is not in the thread" }
         check(cases().isEmpty())
         val held = request.getJSONObject("binding")
         for (field in listOf("generation", "tab_version")) {

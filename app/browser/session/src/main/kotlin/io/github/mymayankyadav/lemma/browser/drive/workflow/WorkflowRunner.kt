@@ -49,6 +49,7 @@ internal class WorkflowRunner(
     private val journal: WorkflowJournal,
     private val core: WorkflowAuthority,
     private val drive: WorkflowDrive,
+    private val stops: WorkflowStops? = null,
     private val clock: () -> Long,
 ) {
     private val interpreter = WorkflowInterpreter(program)
@@ -427,6 +428,8 @@ internal class WorkflowRunner(
     fun stop(): Boolean {
         stopped = true
         lease = null
+        // Written first, so that a lost reply or process cannot lose the Stop.
+        runCatching { stops?.add(PendingStop(binding.task, binding.device, run)) }
         while (true) {
             val row = read() ?: return false
             val cp = cursor(row)
@@ -447,10 +450,13 @@ internal class WorkflowRunner(
         // A tap can retire a freshly selected device after its initial claim but before start()
         // wins the journal lock. Do not leave that authenticated service lease running.
         val row = read() ?: return stopped && runCatching { core.withdrawInitial(run) }.getOrDefault(false)
+            .also { if (it) confirmStop() }
         val cp = cursor(row)
         if (!row.optBoolean("stop_pending") || cp.status != "stopped") return false
         if (!runCatching { core.stop(run, cp.stamp.epoch - 1) }.getOrDefault(false)) return false
         row.remove("stop_pending")
-        return journal.replace(row.number("serial"), row)
+        return journal.replace(row.number("serial"), row).also { if (it) confirmStop() }
     }
+
+    private fun confirmStop() { runCatching { stops?.confirm(PendingStop(binding.task, binding.device, run)) } }
 }

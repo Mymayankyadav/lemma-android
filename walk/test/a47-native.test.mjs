@@ -43,6 +43,9 @@ test('the installed promise uses the workspace guard, native selection and scope
       'source.approve(', 'source.read(', 'source.remove(', 'siteGrants.clear()', 'source.close()']) {
     assert.ok(manager.includes(hook), hook)
   }
+  // A renewed token is announced like any other change, so the bindings learn which session is stored now.
+  assert.match(manager, /user = stored\(\);\s*main\.post\(\(\) -> \{\s*siteGrants\.clear\(\);\s*siteGrants\.follow\(user\);\s*retire\(\);/)
+  assert.match(manager, /return sessions\.siteIdentity\(\);/)
   assert.match(site, /fun approveShare\([\s\S]*?\) = confirm\(activity, owner, sessionId, requested, expiresAt, true\)/)
   assert.match(site, /fun readShare\([\s\S]*?\) = project\(activity, owner, sessionId, requested, grant, true\)/)
   for (const hook of ['settings.apps()', 'settings.access()', 'FLAG_SECURE', 'setSaveEnabled(false)',

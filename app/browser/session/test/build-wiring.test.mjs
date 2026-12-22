@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,6 +108,23 @@ test('the pane routes physical Stop through payment cleanup and the session Stop
     assert.match(pane, /stop = button\("Stop", \(\) -> OwnerPaymentSignals\.stop\(activity, host::stop\)\)/);
 });
 
+test('a Stop that Core has not confirmed is sent again by the same owner on every reconcile', () => {
+    const alarms = read(`${browserKotlin}/drive/WorkflowAlarms.kt`);
+    const host = read(`${browserKotlin}/drive/AndroidWorkflowHost.kt`);
+    const core = read('app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser/features/CompanionRequest.kt');
+    const phone = read('android/app/src/canary/java/io/github/mymayankyadav/lemma/CanaryLifeRuntime.java');
+    // Process start, session changes, unlock and return to the app all end in refresh.
+    assert.match(alarms, /fun refresh\(\) \{\s*update\(\)\s*sendStops\(\)\s*\}/);
+    assert.match(alarms, /override fun onAvailable\(network: Network\) = sendStops\(\)/);
+    assert.match(alarms, /androidWorkflowStops\(app, identity\)\.waiting\(run\) \}\.getOrDefault\(true\)/);
+    assert.match(alarms, /val identity = owner\?\.takeIf \{ currentOwner\(\) \} \?: return@execute/);
+    assert.match(alarms, /currentOwner\(\) && phone\.stopRun\(identity, it\.task, it\.run\)/);
+    assert.match(host, /androidWorkflowStops\(context, binding\.owner\), System::currentTimeMillis\)/);
+    assert.match(host, /runner\.syncStop\(\)\s*WorkflowAlarms\.sendStops\(\)/);
+    assert.match(phone, /return CompanionCore\.stopWorkflow\(owner, task, run\);/);
+    assert.match(core, /core\.current\(\)\?\.takeIf \{ it\.owner\(\)\.toString\(\) == owner \} \?: return false/);
+});
+
 test('the actual staging archive includes the three installed AF1 members', () => {
     const command = source.match(/git -C "\$repo" archive "\$android_source" ([\s\S]*?)\| tar -xf/);
     assert.ok(command, 'the shipping archive command must remain inspectable');
@@ -125,6 +142,7 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/kit-site-access-visibility.patch',
         'app/browser/session/kit-site-access-navigation.patch',
         'app/browser/session/kit-owner-open.patch',
+        'app/browser/session/kit-custom-controls.patch',
         'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessBinding.kt',
@@ -144,6 +162,17 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/lookup/src/main/java/io/github/mymayankyadav/lemma/lookup/LookupService.java',
         'app/lookup/src/main/AndroidManifest.xml',
     ]) assert.ok(entries.has(path), `shipping archive omitted ${path}`);
+});
+
+test('Kit preparation applies every session patch once, and custom controls keep both of their parts', () => {
+    const preparer = read(`${session}/prepare-kit.sh`);
+    const applied = [...preparer.matchAll(/"\$browser\/(kit-[a-z-]+\.patch)"/g)].map(match => match[1]);
+    const present = readdirSync(join(root, session)).filter(name => /^kit-.*\.patch$/.test(name));
+    assert.deepEqual([...applied].sort(), present.sort());
+    // A click on a custom control and the page review of its words belong together.
+    const patch = read(`${session}/kit-custom-controls.patch`);
+    assert.match(patch, /^\+.*val actionableRoles = setOf\([^)\n]*"clickable"\)$/m);
+    assert.match(patch, /^\+.*prepared\.role == "button" -> role == "clickable" && prepared\.type == "button" && name == prepared\.name$/m);
 });
 
 test('current Kit preparation is reproducible and refuses modified guarded sources', {
@@ -181,6 +210,10 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         assert.match(installed, /val keepCheckout = ownerPaymentPrompt\(\)/);
         const payment = readFileSync(join(checkout, 'agent/payment/DrivePaymentBoundary.kt'), 'utf8');
         assert.match(payment, /tab != null && ownerWindowCurrent\(\) && publishedCheckout\(\)\?\.tab === tab/);
+        const classifier = readFileSync(join(checkout, 'agent/classify/DriveClassifier.kt'), 'utf8');
+        assert.match(classifier, /val actionableRoles = setOf\([^)\n]*"clickable"\)/);
+        const references = readFileSync(join(checkout, 'agent/classify/ReviewReferences.kt'), 'utf8');
+        assert.match(references, /!latest\.entries\.getValue\(refs\[index\]\.ref\)\.describes\(bound\[index\]\.fields\)/);
         const coreBuild = readFileSync(join(checkout, 'browser-core/build.gradle'), 'utf8');
         assert.match(coreBuild, /apply from: new File\(projectDir\.parentFile, 'secure-fill\/build.gradle'\)/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');

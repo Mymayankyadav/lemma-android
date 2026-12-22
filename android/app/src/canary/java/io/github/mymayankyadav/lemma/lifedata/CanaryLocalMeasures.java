@@ -40,8 +40,19 @@ final class CanaryLocalMeasures {
         JourneyAccess.observe(() -> main.post(this::retire));
     }
 
+    /** The store also announces a renewed token. It ends reads, but the same session can still remove. */
     void sessionChanged() {
-        main.post(() -> { siteGrants.clear(); retire(); });
+        LifeDataSessionClient.SiteIdentity user = stored();
+        main.post(() -> {
+            siteGrants.clear();
+            siteGrants.follow(user);
+            retire();
+        });
+    }
+
+    private LifeDataSessionClient.SiteIdentity stored() {
+        try { return sessions.siteIdentity(); }
+        catch (RuntimeException unavailable) { return null; }
     }
 
     private void retire() {

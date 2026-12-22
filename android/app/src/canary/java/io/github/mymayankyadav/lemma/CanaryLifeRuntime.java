@@ -81,6 +81,9 @@ public final class CanaryLifeRuntime {
                 @Override public boolean publicRead(String grant, String recipe) {
                     return LookupService.permitsWorkflowRead(grant, recipe);
                 }
+                @Override public boolean stopRun(String owner, String task, String run) {
+                    return CompanionCore.stopWorkflow(owner, task, run);
+                }
             });
         }
         if (gateway.notificationsConfigured()) tokens.start(Duration.ofMinutes(15));

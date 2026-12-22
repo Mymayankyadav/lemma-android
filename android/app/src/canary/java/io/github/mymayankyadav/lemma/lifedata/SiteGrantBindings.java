@@ -12,8 +12,9 @@ final class SiteGrantBindings {
         @Override public String toString() { return "Local site grant"; }
     }
     private final Map<String, Link> links = new HashMap<>();
-    /** Links of a replaced session. They can only erase, once, for the same account. */
+    /** Links from before the last session change. They can only erase, once, for the same account. */
     private final Map<String, Link> retired = new HashMap<>();
+    private String session;
 
     boolean put(LocalMeasureRequest request, DeviceMeasures.Scope scope, String selected, String token,
                 long generation, long now) {
@@ -43,12 +44,14 @@ final class SiteGrantBindings {
         return local(request, link);
     }
 
-    /** The replacement session of the same account. The session that was replaced cannot use it. */
+    /** The same session after a renewed token, or the replacement session of the same account.
+     * The session that was replaced cannot use it. */
     private JSONObject erase(LocalMeasureRequest request, DeviceMeasures.Scope scope, long now) {
         Link link = retired.get(request.grant());
         DeviceMeasures.Identity user = request.identity();
-        if (link == null || !user.owner().equals(link.user().owner()) ||
-                user.sessionId().equals(link.user().sessionId()) || !scope.equals(link.scope()) ||
+        if (link == null || !user.owner().equals(link.user().owner()) || !scope.equals(link.scope()) ||
+                (session == null ? user.sessionId().equals(link.user().sessionId())
+                    : !user.sessionId().equals(session)) ||
                 link.expires() <= now) return null;
         retired.remove(request.grant());
         return local(request, link);
@@ -63,5 +66,12 @@ final class SiteGrantBindings {
     void clear() {
         links.forEach((token, link) -> { if (retired.size() < 128) retired.putIfAbsent(token, link); });
         links.clear();
+        session = null;
+    }
+
+    /** Follows clear() with the session that is stored now. A sign-out or another account keeps nothing. */
+    void follow(LifeDataSessionClient.SiteIdentity user) {
+        retired.values().removeIf(link -> user == null || !link.user().owner().equals(user.owner()));
+        session = user == null ? null : user.sessionId();
     }
 }

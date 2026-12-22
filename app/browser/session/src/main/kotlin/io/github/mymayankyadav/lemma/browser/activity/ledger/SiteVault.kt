@@ -50,7 +50,8 @@ internal class SiteVault(root: Path, private val key: () -> SecretKey) {
             choices.put(JSONObject().put("alias", site.alias).put("host", site.hostname)
                 .put("subdomains", site.subdomains).put("visits", site.visits).put("active", site.active)
                 .put("zone", site.zone.id).put("enabled", record.enabledAt).put("paused", record.pausedAt)
-                .put("seed", record.seed))
+                .put("seed", record.seed).put("seen", record.seen.toString())
+                .put("interrupted", record.interrupted?.toString()))
             val rows = record.totals()
             for (i in 0 until rows.length()) totals.put(rows.getJSONObject(i))
         }
@@ -88,6 +89,8 @@ internal class SiteVault(root: Path, private val key: () -> SecretKey) {
             val seed = UUID.fromString(source.getString("seed")).toString()
             val record = SiteBuckets(choice, source.strictLong("enabled"),
                 if (source.has("paused")) source.strictLong("paused") else null, seed)
+            if (source.has("seen")) record.seen = LocalDate.parse(source.getString("seen"))
+            if (source.has("interrupted")) record.interrupted = LocalDate.parse(source.getString("interrupted"))
             check(records.put(choice.alias, record) == null)
         }
         val totals = row.getJSONArray("totals")

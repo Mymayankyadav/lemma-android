@@ -5,6 +5,7 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
+import {adbFailure, adbPath} from './adb.mjs';
 
 export const runner = 'a38-journey';
 export const component = 'io.github.mymayankyadav.lemma.browser.test/' +
@@ -72,7 +73,7 @@ export function phaseArguments(name, token, testPin) {
   return ['-e', 'phase', name, '-e', 'token', token, '-e', 'lemmaScreenLockPin', testPin, component];
 }
 
-export function run(directory, adb = 'adb') {
+export function run(directory, adb = adbPath()) {
   const {INSTRUMENT_OUTPUT: input, ANDROID_SERIAL: serial, DEVICE_MODE: mode,
     LEMMA_SCREEN_LOCK_PIN: pin, ...childEnv} = process.env;
   assert(input && serial, 'A38 requires a device serial and raw INSTRUMENT_OUTPUT');
@@ -81,7 +82,7 @@ export function run(directory, adb = 'adb') {
   function phase(name) {
     const call = spawnSync(adb, ['-s', serial, 'shell', 'am', 'instrument', '-w', '-r',
       ...phaseArguments(name, token, pin)], {env: childEnv, timeout: 120_000, encoding: 'utf8'});
-    assert(!call.error && call.status === 0, 'A38 could not launch ' + name);
+    assert(!call.error && call.status === 0, `A38 could not launch ${name} (${adbFailure(call)})`);
     assert(!call.stdout.includes(token) && !call.stderr.includes(token), 'Transient fixture leaked');
     return call.stdout;
   }

@@ -3,6 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {adbFailure, adbPath} from './adb.mjs';
 
 export const scenes = ['switch', 'plus', 'popup', 'badges', 'transfer', 'save'];
 // The signed-in popup precedes leaving Personal. The override takes the user
@@ -51,7 +52,7 @@ export function verifyCatalogue(checks) {
   }
 }
 
-export function run(outDir, adb = 'adb') {
+export function run(outDir, adb = adbPath()) {
   mkdirSync(outDir, {recursive: true});
   assert(process.env.INSTRUMENT_OUTPUT, 'INSTRUMENT_OUTPUT must name the raw registered-runner output');
   const output = readFileSync(process.env.INSTRUMENT_OUTPUT, 'utf8').replaceAll('\r\n', '\n');
@@ -61,7 +62,8 @@ export function run(outDir, adb = 'adb') {
   for (const name of captures) {
     const screenshot = spawnSync(adb, ['exec-out', 'run-as', 'io.github.mymayankyadav.lemma.browser.test',
       'cat', `files/a37-walk/${name}.png`], {timeout: 15_000, maxBuffer: 20 * 1024 * 1024});
-    assert(!screenshot.error && screenshot.status === 0, `Cannot read native screenshot ${name}`);
+    assert(!screenshot.error && screenshot.status === 0,
+      `Cannot read native screenshot ${name} (${adbFailure(screenshot)})`);
     assert(screenshot.stdout.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
       `Invalid native screenshot ${name}`);
     writeFileSync(resolve(outDir, `${name}.png`), screenshot.stdout);

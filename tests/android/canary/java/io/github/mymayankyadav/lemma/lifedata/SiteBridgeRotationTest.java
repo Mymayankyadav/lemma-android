@@ -2,7 +2,11 @@ package io.github.mymayankyadav.lemma.lifedata;
 
 import static org.junit.Assert.*;
 
+import io.github.mymayankyadav.lemma.SessionStore;
+import io.github.mymayankyadav.lemma.browser.activity.ledger.SiteOwner;
 import io.github.mymayankyadav.lemma.lifedata.SiteLedgerRotationTest.Fixture;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Set;
 import org.json.JSONObject;
 import org.junit.Rule;
@@ -119,5 +123,99 @@ public final class SiteBridgeRotationTest {
         assertTrue(reply.getBoolean("removed"));
         f.assertErasedAfterReopen();
         assertNull(resolve(links, remove, ROTATED));
+    }
+
+    /** What the app's own session client reports after the store saved this token. */
+    private static LifeDataSessionClient.SiteIdentity stored(String owner, String session, long expires)
+            throws Exception {
+        String claims = new JSONObject().put("iss", "https://yemqnhnztlbyxmjxidis.supabase.co/auth/v1")
+                .put("sub", owner).put("role", "authenticated").put("aud", "authenticated")
+                .put("is_anonymous", false).put("session_id", session).put("exp", expires / 1000).toString();
+        String token = "e30." + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(claims.getBytes(StandardCharsets.UTF_8)) + ".signature";
+        SessionStore.Session saved = new SessionStore.Session("https://yemqnhnztlbyxmjxidis.supabase.co",
+                "publishable", token, expires, owner, "device");
+        var user = new LifeDataSessionClient(() -> saved, () -> Fixture.NOW, (uri, key, access, body) -> {
+            throw new AssertionError("No request is sent");
+        }).siteIdentity();
+        assertNotNull(user);
+        assertEquals(owner, user.owner());
+        return user;
+    }
+
+    /** The two steps of CanaryLocalMeasures.sessionChanged. */
+    private static void announce(SiteGrantBindings links, LifeDataSessionClient.SiteIdentity user) {
+        links.clear();
+        links.follow(user);
+    }
+
+    private static LocalMeasureRequest removal(Fixture f, String owner, String session) throws Exception {
+        return request("remove", owner, session, requested(f), f.grant);
+    }
+
+    @Test public void renewedTokensOfTheSameSessionKeepRemovalAndEndReads() throws Exception {
+        Fixture f = new Fixture(root.newFolder().toPath());
+        SiteGrantBindings links = bound(f);
+        assertLiveRead(f, links);
+        for (int hour = 1; hour <= 3; hour++) {
+            announce(links, stored(Fixture.OWNER, Fixture.OLD, Fixture.NOW + hour * 3_600_000L));
+            f.ledger.session(new SiteOwner(Fixture.OWNER, Fixture.OLD));
+        }
+        assertNull(resolve(links, request("read", Fixture.OWNER, Fixture.OLD, requested(f), f.grant), INITIAL));
+        assertNull(resolve(links, removal(f, Fixture.OTHER, Fixture.OLD), ROTATED));
+        assertNull(resolve(links, removal(f, Fixture.OWNER, Fixture.CURRENT), ROTATED));
+        assertNull(resolve(links, request("remove", Fixture.OWNER, Fixture.OLD,
+                requested(f).put("binding", "b".repeat(64)), f.grant), ROTATED));
+        f.assertStored();
+
+        LocalMeasureRequest remove = removal(f, Fixture.OWNER, Fixture.OLD);
+        JSONObject local = resolve(links, remove, ROTATED);
+        assertExactSource(f, remove, local);
+        assertTrue(f.remove(Fixture.OWNER, Fixture.OLD, local, remove.grant(), remove.erase()));
+        f.assertErasedAfterReopen();
+        assertNull(resolve(links, remove, ROTATED));
+    }
+
+    @Test public void renewedTokenDoesNotReviveAReplacedSession() throws Exception {
+        Fixture f = new Fixture(root.newFolder().toPath());
+        SiteGrantBindings links = bound(f);
+        announce(links, stored(Fixture.OWNER, Fixture.OLD, Fixture.NOW + 3_600_000L));
+        announce(links, stored(Fixture.OWNER, Fixture.CURRENT, Fixture.NOW + 3_600_000L));
+        announce(links, stored(Fixture.OWNER, Fixture.CURRENT, Fixture.NOW + 7_200_000L));
+        f.rotate();
+        assertNull(resolve(links, removal(f, Fixture.OWNER, Fixture.OLD), ROTATED));
+        LocalMeasureRequest remove = removal(f, Fixture.OWNER, Fixture.CURRENT);
+        assertExactSource(f, remove, resolve(links, remove, ROTATED));
+    }
+
+    @Test public void signOutOrAnotherAccountKeepsNothing() throws Exception {
+        for (var user : new LifeDataSessionClient.SiteIdentity[]{null,
+                stored(Fixture.OTHER, Fixture.CURRENT, Fixture.NOW + 3_600_000L)}) {
+            Fixture f = new Fixture(root.newFolder().toPath());
+            SiteGrantBindings links = bound(f);
+            announce(links, user);
+            // The ledger erases the totals and every right to remove them at the same event.
+            f.ledger.session(user == null ? null : new SiteOwner(user.owner(), user.sessionId()));
+            f.rotate();
+            assertTrue(f.ledger.status().isEmpty());
+            assertFalse(f.remove(Fixture.OWNER, Fixture.CURRENT, f.scope(), f.grant, true));
+            assertNull(resolve(links, removal(f, Fixture.OTHER, Fixture.CURRENT), ROTATED));
+            announce(links, stored(Fixture.OWNER, Fixture.OLD, Fixture.NOW + 3_600_000L));
+            for (String session : new String[]{Fixture.OLD, Fixture.CURRENT}) {
+                assertNull(resolve(links, removal(f, Fixture.OWNER, session), ROTATED));
+            }
+        }
+    }
+
+    @Test public void anUnusableTokenDoesNotEndTheRemovalOfItsSession() throws Exception {
+        Fixture f = new Fixture(root.newFolder().toPath());
+        SiteGrantBindings links = bound(f);
+        var lapsed = stored(Fixture.OWNER, Fixture.OLD, Fixture.NOW);
+        assertNull(lapsed.sessionId());
+        announce(links, lapsed);
+        assertNull(resolve(links, removal(f, Fixture.OWNER, Fixture.OLD), ROTATED));
+        announce(links, stored(Fixture.OWNER, Fixture.OLD, Fixture.NOW + 3_600_000L));
+        LocalMeasureRequest remove = removal(f, Fixture.OWNER, Fixture.OLD);
+        assertExactSource(f, remove, resolve(links, remove, ROTATED));
     }
 }

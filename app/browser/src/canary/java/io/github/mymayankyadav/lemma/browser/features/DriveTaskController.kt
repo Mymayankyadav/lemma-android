@@ -471,7 +471,7 @@ internal class DriveTaskController private constructor(
                     it.live(Instant.now())
             } != null
         }
-        val discovery = WorkflowDiscovery(check.seat, channel.workflowPort(check.seat), ::valid)
+        val discovery = WorkflowDiscovery(check.seat, workflowPort(check.seat), ::valid)
         worker.execute {
             val offered = runCatching { check.match(discovery.list()) }.getOrNull()
             main.execute response@{
@@ -558,6 +558,9 @@ internal class DriveTaskController private constructor(
             WorkflowAlarms.searchAvailable(bound.device.binding.owner) && selectedRun() == null
     }
 
+    private fun workflowPort(seat: WorkflowSeat) =
+        channel.workflowPort(seat) { run -> WorkflowAlarms.stopping(seat.owner, run) }
+
     private fun stopRun(bound: NativeWorkflowSession) {
         if (session !== bound) return
         session = null
@@ -605,7 +608,7 @@ internal class DriveTaskController private constructor(
                 it.ref.value == participant && it.role == ParticipantRole.MAIN && it.live(Instant.now())
             } != null)
         }
-        val port = channel.workflowPort(target)
+        val port = workflowPort(target)
         val discovery = WorkflowDiscovery(target, port, ::valid)
         // The legacy adapter never creates a schedule source, as before the journey controls.
         val source = if (!WorkflowGates.schedules(legacy)) null

@@ -22,6 +22,15 @@ object CompanionCore {
     @JvmStatic fun install(sessions: Supplier<CoreAccess.AppSession>) {
         access = CoreAccess(sessions, Clock.systemUTC())
     }
+
+    /** Sends the owner's Stop with the current session of the same account, on the caller's worker. */
+    @JvmStatic fun stopWorkflow(owner: String, task: String, run: String): Boolean {
+        val core = access ?: return false
+        val session = core.current()?.takeIf { it.owner().toString() == owner } ?: return false
+        return runCatching {
+            CompanionRequest().endWorkflow(core, session.owner(), session.sessionId(), task, UUID.fromString(run)) != null
+        }.getOrDefault(false)
+    }
 }
 
 /** Each owner gesture has its own revocable request. Redirects and alternate origins are never followed. */
@@ -73,11 +82,15 @@ internal class CompanionRequest {
         return status == 200 && body.trim() == "true"
     }
 
-    fun stopWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID, epoch: Long): Boolean {
+    fun stopWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID, epoch: Long): Boolean =
+        endWorkflow(core, owner, auth, task, run) == epoch + 1
+
+    /** Core answers with the run's epoch once the run has ended, also when it had ended before. */
+    fun endWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID): Long? {
         val input = JSONObject().put("p_task", task).put("p_run", run.toString())
         val (status, body) = post(core, owner, auth, "/rest/v1/rpc/workflow_stop", input,
             { core.current(owner, auth) != null })
-        return status == 200 && body.trim().toLongOrNull() == epoch + 1
+        return if (status == 200) body.trim().toLongOrNull() else null
     }
 
     private fun post(core: CoreAccess, owner: UUID, auth: UUID, path: String, json: JSONObject,

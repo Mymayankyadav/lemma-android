@@ -357,33 +357,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                                 && label(content, "Watch and Drive need a Lemma update") == null,
                         "Blank-page Start reached Core or discarded the setup");
             });
-            // A failed DNS load has no actionable tab address. Learn the existing fixture's exact
-            // ephemeral leaf in a detached session. Only ACTION_VIEW can change the selected tab.
             String selected = fixture.getAddress();
-            var probe = new AtomicReference<GeckoSession>();
-            try {
-                runOnMainSync(() -> {
-                    var session = new GeckoSession(new GeckoSessionSettings.Builder().contextId("personal").build());
-                    probe.set(session);
-                    session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {});
-                    session.setContentDelegate(new GeckoSession.ContentDelegate() {
-                        @Override public void onTitleChange(GeckoSession source, String title) {
-                            if (!"A26 media ready".equals(title) || source != probe.get()) return;
-                            source.setContentDelegate(null);
-                            getTargetContext().startActivity(linkIntent(selected));
-                        }
-                    });
-                    session.open(InstalledDriveRuntime.INSTANCE.personalRuntime(activity));
-                    session.setActive(true);
-                    fixture.load(session);
-                });
-                awaitAddress(activity, selected);
-            } finally {
-                runOnMainSync(() -> {
-                    var session = probe.getAndSet(null);
-                    if (session != null && session.isOpen()) session.close();
-                });
-            }
+            openFixture(this, activity, fixture, linkIntent(selected), () -> awaitAddress(activity, selected));
             awaitUi(() -> {
                 View content = activity.findViewById(android.R.id.content);
                 var pane = find(content, BrowserSessionPane.class, view -> true);
@@ -521,6 +496,36 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
     private static void internationalLinksPreserveTheirOrigin() {
         String address = BrowserIntent.webAddress("https://faß.example/lesson");
         require("https://xn--fa-hia.example/lesson".equals(address), "The link changed to a different origin");
+    }
+
+    /** A failed DNS load has no actionable tab address. Learn the existing fixture's exact ephemeral leaf in a
+     * detached session, then send the link. Only ACTION_VIEW can change the selected tab. */
+    static void openFixture(Instrumentation instrumentation, Activity activity, A26MediaLoopback fixture, Intent link,
+            Runnable awaitSelected) {
+        var probe = new AtomicReference<GeckoSession>();
+        try {
+            instrumentation.runOnMainSync(() -> {
+                var session = new GeckoSession(new GeckoSessionSettings.Builder().contextId("personal").build());
+                probe.set(session);
+                session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {});
+                session.setContentDelegate(new GeckoSession.ContentDelegate() {
+                    @Override public void onTitleChange(GeckoSession source, String title) {
+                        if (!"A26 media ready".equals(title) || source != probe.get()) return;
+                        source.setContentDelegate(null);
+                        instrumentation.getTargetContext().startActivity(link);
+                    }
+                });
+                session.open(InstalledDriveRuntime.INSTANCE.personalRuntime(activity));
+                session.setActive(true);
+                fixture.load(session);
+            });
+            awaitSelected.run();
+        } finally {
+            instrumentation.runOnMainSync(() -> {
+                var session = probe.getAndSet(null);
+                if (session != null && session.isOpen()) session.close();
+            });
+        }
     }
 
     private Intent linkIntent(String address) {
