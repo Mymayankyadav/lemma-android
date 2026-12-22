@@ -1,0 +1,63 @@
+// A54: the browser is one window with a Personal and a Private side. These checks hold the installed browser to the
+// steps that A54OneWindowTest runs on the host, and keep the list of what may start its window complete.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const read = (path) => readFileSync(join(root, path), 'utf8');
+const browser = 'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser';
+const main = 'app/browser/src/main/java/io/github/mymayankyadav/lemma/browser';
+const activity = read(`${browser}/BrowserActivity.kt`);
+const body = (source, start) => {
+    const from = source.indexOf(start);
+    assert.notEqual(from, -1, `${start} is missing`);
+    return source.slice(from, source.indexOf('\n    }\n', from));
+};
+
+test('every start of the browser window by name is in Lemma, and a new one has to be added here', () => {
+    const files = execFileSync('git', ['ls-files', '-co', '--exclude-standard', 'android/app/src', 'app/browser/src/main',
+        'app/browser/src/canary', 'app/browser/src/community', 'app/browser/session/src'], { cwd: root, encoding: 'utf8' })
+        .split('\n').filter(file => /\.(java|kt)$/.test(file) && !/\/(test|androidTest)\//.test(file));
+    const starts = files.flatMap(file => read(file).split('\n')
+        .filter(line => /Intent\([^)]*BrowserActivity(::class\.java|\.class)/.test(line)).map(() => file.split('/').at(-1)));
+    assert.deepEqual(starts.sort(), ['BrowserActivity.kt', 'BrowserActivity.kt', 'BrowserEntry.java', 'BrowserEntry.java',
+        'BrowserRequest.java', 'BrowserSearch.kt', 'PersonalBrowserSession.kt', 'PersonalHandoffReceiver.kt']);
+    // The two of BrowserActivity clear its own Intent. They start nothing.
+    assert.equal(activity.match(/setIntent\([^\n]*Intent\(this, BrowserActivity::class\.java\)\.setAction\(Intent\.ACTION_MAIN\)/g).length, 2);
+});
+
+test('a start reaches the open window, and only the entrance answers to other apps', () => {
+    for (const file of ['BrowserSearch.kt', 'PersonalHandoffReceiver.kt']) assert.match(read(`${browser}/${file}`), /BrowserEntry\.start\(/);
+    assert.match(read(`${browser}/mini/PersonalBrowserSession.kt`), /BrowserWindows\.start\(activity, intent\)/);
+    const entrance = read(`${main}/BrowserEntrance.java`);
+    assert.match(entrance, /BrowserIntent\.parse\(/);
+    assert.doesNotMatch(entrance, /getExtras|getStringExtra|putExtras\(getIntent|getClipData|\bLog\b/);
+    assert.match(read('android/app/src/canary/res/xml/shortcuts.xml'), /BrowserEntrance"/);
+});
+
+test('the browser window takes, checks and reports its requests as the host test does', () => {
+    const create = body(activity, 'override fun onCreate(');
+    assert.match(create, /val request = BrowserWindows\.created\(thisWindow, intent, rebuilt = savedInstanceState != null\) \?: return/);
+    assert.doesNotMatch(create.slice(create.indexOf('BrowserWindows.created(') + 60), /\bintent\b/,
+        'after that onCreate reads the request, not the Intent that Android delivered');
+    const again = body(activity, 'override fun onNewIntent(');
+    assert.match(again, /val request = BrowserWindows\.startedAgain\(intent\)\n\s+val launch = parseLaunch\(request\) \?: return/);
+    assert.doesNotMatch(again.slice(again.indexOf('startedAgain(intent)') + 20), /\bintent\b/);
+    for (const step of [/PersonalHandoffReceiver\.take\(/, /PersonalBrowserSession\.takeFull\(request\)/,
+        /BrowserSearch\.requestId\(request\)/, /BrowserEntry\.accessRequest\(request\)/]) assert.match(activity, step);
+    assert.match(body(activity, 'private fun parseLaunch('), /BrowserIntent\.parse\(/);
+    assert.match(body(activity, 'override fun finish('), /BrowserWindows\.closed\(thisWindow\)/);
+    assert.match(body(activity, 'override fun onDestroy('), /BrowserWindows\.closed\(thisWindow\)/);
+});
+
+test('the browser asks the Kit for one window and leaves both sides together', () => {
+    assert.match(activity, /if \(!oneWindow\) oneWindow = true/);
+    assert.match(activity, /private fun leave\(\) = \(browser \?: parkedBrowser\)\?\.leaveBrowser\(\) \?: finish\(\)/);
+    const patch = read('app/browser/session/kit-one-window.patch');
+    assert.match(patch, /^\+.*class PrivateWindowActivity : PrivateTabsActivity\(\)/m);
+    assert.match(patch, /^\+.*b60_one_window/m);
+});

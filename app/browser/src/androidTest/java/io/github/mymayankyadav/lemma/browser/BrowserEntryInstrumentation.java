@@ -4,10 +4,12 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.database.sqlite.SQLiteDatabase;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
@@ -48,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import org.lemma.browser.core.InstalledDriveRuntime;
 import org.lemma.browser.shell.ManualTabView;
+import org.lemma.browser.shell.profiles.PersonalHandoff;
 import org.lemma.browser.shell.tabs.TabDatabase;
 import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoSessionSettings;
@@ -390,23 +393,30 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         PackageManager packages = getTargetContext().getPackageManager();
         String appId = getTargetContext().getPackageName();
         // Owner, 11 Dec 2026 (lemma-android #47): one Lemma icon. The alias is no launcher entry, but it still opens
-        // the browser when started explicitly (the dock and the long-press shortcut open BrowserActivity).
+        // the browser when started explicitly (the dock and the long-press shortcut open BrowserEntrance).
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(appId);
         require(packages.queryIntentActivities(launcher, 0).stream().noneMatch(resolved ->
-            BrowserActivity.class.getName().equals(resolved.activityInfo.targetActivity)
-                || BrowserActivity.class.getName().equals(resolved.activityInfo.name)), "The browser has a launcher icon");
+            List.of(BrowserActivity.class.getName(), BrowserEntrance.class.getName()).stream().anyMatch(name ->
+                name.equals(resolved.activityInfo.targetActivity) || name.equals(resolved.activityInfo.name))),
+            "The browser has a launcher icon");
         Intent alias = new Intent(Intent.ACTION_MAIN).setClassName(appId, appId + ".LemmaBrowserLauncher");
         var aliasResolved = packages.resolveActivity(alias, 0);
-        require(aliasResolved != null && BrowserActivity.class.getName().equals(aliasResolved.activityInfo.targetActivity)
+        require(aliasResolved != null && BrowserEntrance.class.getName().equals(aliasResolved.activityInfo.targetActivity)
             && "Lemma Browser".contentEquals(aliasResolved.loadLabel(packages)), "Browser alias did not resolve");
 
         for (String scheme : new String[] {"http", "https"}) {
             Intent link = linkIntent(scheme + "://example.invalid/");
             var resolved = packages.resolveActivity(link, PackageManager.MATCH_DEFAULT_ONLY);
-            require(resolved != null && BrowserActivity.class.getName().equals(resolved.activityInfo.name),
-                scheme + " link did not resolve to BrowserActivity");
-            require((appId + ".browser").equals(resolved.activityInfo.taskAffinity), "Wrong browser task affinity");
+            require(resolved != null && BrowserEntrance.class.getName().equals(resolved.activityInfo.name),
+                scheme + " link did not resolve to BrowserEntrance");
+            // A54: the entrance has no task of its own. The window that it starts has the browser's.
+            require(resolved.activityInfo.taskAffinity == null || resolved.activityInfo.taskAffinity.isEmpty(),
+                "The entrance has a task of its own");
         }
+        var window = packages.resolveActivity(new Intent().setClassName(appId, BrowserActivity.class.getName()), 0);
+        require(window != null && (appId + ".browser").equals(window.activityInfo.taskAffinity), "Wrong browser task affinity");
+        require(window.activityInfo.launchMode == ActivityInfo.LAUNCH_SINGLE_TOP, "The browser window is not singleTop");
+        require("android.permission.DUMP".equals(window.activityInfo.permission), "Other apps can start the browser window");
     }
 
     private void linksPreservePersonalTabs() throws IOException {
@@ -430,7 +440,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         String warm = origin + "/warm";
         String encoded = origin + "/encoded?query=one%20two#details";
 
-        BrowserActivity initial = (BrowserActivity) startActivitySync(linkIntent(original));
+        BrowserActivity initial = openLink(original);
         try {
             awaitAddress(initial, original);
         } finally {
@@ -438,7 +448,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             BrowserIdle.await(this, "Personal links after first launch");
         }
 
-        BrowserActivity restored = (BrowserActivity) startActivitySync(linkIntent(cold));
+        BrowserActivity restored = openLink(cold);
         try {
             require(restored != initial, "Cold link reused the finished activity");
             awaitAddress(restored, cold);
@@ -453,6 +463,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             String privateSnapshot = new String(Files.readAllBytes(tabs), StandardCharsets.UTF_8);
             require(!privateSnapshot.contains("?query=") && !privateSnapshot.contains("#details"),
                 "The browser persisted a query or fragment from the external URL");
+            startsByNameReachTheWindow(restored, origin + "/named");
         } finally {
             closeBeforeReset(restored, "Personal links after cold and warm launches");
         }
@@ -533,6 +544,41 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 var session = probe.getAndSet(null);
                 if (session != null && session.isOpen()) session.close();
             });
+        }
+    }
+
+    /** Sends a link as another app does. The entrance passes it on, so the window that opens is awaited by its name. */
+    private BrowserActivity openLink(String address) {
+        ActivityMonitor window = addMonitor(BrowserActivity.class.getName(), null, false);
+        try {
+            getTargetContext().startActivity(linkIntent(address));
+            Activity opened = waitForMonitorWithTimeout(window, 20_000);
+            require(opened instanceof BrowserActivity, "The link did not open the browser window");
+            return (BrowserActivity) opened;
+        } finally {
+            removeMonitor(window);
+        }
+    }
+
+    /** A54: adb starts the window by name, as the phone walk does. It reaches the open window and hands it nothing else. */
+    private void startsByNameReachTheWindow(BrowserActivity open, String address) throws IOException {
+        String start = "am start -W -n " + getTargetContext().getPackageName() + "/" + BrowserActivity.class.getName();
+        shell(start + " -a " + Intent.ACTION_VIEW + " -d " + address);
+        awaitAddress(open, address);
+        for (String forged : new String[] {" -a " + PersonalHandoff.ACTION, " -a " + PersonalHandoff.ACTION + " --es org.lemma.browser.personalHandoff x",
+                " -a " + Intent.ACTION_VIEW + " -d content://example.invalid/x", " --es " + BrowserRequest.KEY + " x"}) {
+            shell(start + forged);
+            awaitAddress(open, address);
+            require(!open.isFinishing(), "A forged start closed the browser window");
+        }
+    }
+
+    private void shell(String command) throws IOException {
+        try (var output = new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(command))) {
+            var bytes = new ByteArrayOutputStream();
+            for (int next = output.read(); next != -1; next = output.read()) bytes.write(next);
+            String text = bytes.toString(StandardCharsets.UTF_8.name());
+            require(!text.contains("Exception") && !text.contains("Error"), "adb could not start the browser window");
         }
     }
 

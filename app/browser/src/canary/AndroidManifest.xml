@@ -26,6 +26,14 @@
             android:noHistory="true"
             android:persistableMode="persistNever"
             android:theme="@android:style/Theme.NoDisplay" />
+        <!-- A54: the Kit's Private window (B60) shares the browser window's task, name and icon. It stays in Recents:
+             once it is the first window of the task, hiding it would hide the whole browser. -->
+        <activity
+            android:name="org.lemma.browser.shell.PrivateWindowActivity"
+            android:enabled="@bool/lemma_browser_enabled"
+            android:icon="@mipmap/lemma_browser_launcher"
+            android:label="@string/lemma_browser_name"
+            android:taskAffinity="${applicationId}.browser" />
         <activity
             android:name="io.github.mymayankyadav.lemma.browser.securefill.SmsConsentActivity"
             android:enabled="@bool/lemma_browser_enabled"

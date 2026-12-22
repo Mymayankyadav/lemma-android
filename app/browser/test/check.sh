@@ -18,3 +18,5 @@ javac --release 17 -d "$classes" \
 java -cp "$classes" io.github.mymayankyadav.lemma.browser.BrowserEntryShardsTest
 python3 -B "$browser/test/manifest_test.py" "$@"
 python3 -B "$browser/test/packaged_manifest_test.py"
+# A54: one task for both profiles, and one way in from outside.
+python3 -B "$browser/test/one_window_manifest_test.py"

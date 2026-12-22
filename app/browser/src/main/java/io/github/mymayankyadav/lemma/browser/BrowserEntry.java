@@ -14,6 +14,9 @@ import java.util.function.Consumer;
 public final class BrowserEntry {
     private static final String ACCESS_REQUEST = "io.github.mymayankyadav.lemma.life.ACCESS_REQUEST";
 
+    /** How the open browser window takes a start, or null while there is none. */
+    private static volatile Consumer<Intent> window;
+
     private BrowserEntry() {}
 
     public static boolean isAvailable(Context context) {
@@ -76,11 +79,36 @@ public final class BrowserEntry {
         }
 
         try {
-            context.startActivity(intent);
+            start(context, intent);
             return true;
         } catch (ActivityNotFoundException unavailable) {
             BrowserLinks.takeOwn(SystemClock.elapsedRealtime());
             return false;
         }
+    }
+
+    /**
+     * Every start of the browser window from Lemma goes through here. An open window brings itself forward, also from
+     * behind a Private window in the same task. Without one, Android opens it.
+     */
+    static void start(Context context, Intent intent) {
+        // With an identity of its own, a start is never answered by showing the task as the owner left it.
+        if (Build.VERSION.SDK_INT >= 29) intent.setIdentifier(UUID.randomUUID().toString());
+        Consumer<Intent> open = window;
+        if (open != null) open.accept(intent);
+        else context.startActivity(intent);
+    }
+
+    static boolean hasWindow() {
+        return window != null;
+    }
+
+    /** From the browser window, on the main thread. */
+    static void windowOpened(Consumer<Intent> bringForward) {
+        window = bringForward;
+    }
+
+    static void windowClosed(Consumer<Intent> bringForward) {
+        if (window == bringForward) window = null;
     }
 }
