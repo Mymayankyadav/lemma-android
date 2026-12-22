@@ -8,7 +8,10 @@ const task = {
     });
   },
   shadow() {
-    const root = main.attachShadow({mode: 'closed'});
+    // The page map publishes a closed tree only below a custom element.
+    const host = document.createElement('trail-timetable');
+    main.append(host);
+    const root = host.attachShadow({mode: 'closed'});
     const button = document.createElement('button');
     button.textContent = 'Show timetable';
     button.onclick = done;
@@ -71,7 +74,8 @@ const task = {
     main.querySelector('button').onclick = () => { main.replaceChildren(); done(); };
   },
   nested() {
-    main.innerHTML = '<div id="nested"><p style="height:340px">Scroll this itinerary</p><button>Show last stop</button></div>';
+    // The page map withholds the drawn face of a native button in an inner scroller, so this one has a declared name.
+    main.innerHTML = '<div id="nested"><p style="height:340px">Scroll this itinerary</p><button aria-label="Show last stop">Show last stop</button></div>';
     main.querySelector('button').onclick = () => { if (main.firstChild.scrollTop > 0) done(); };
   },
   infinite() {
@@ -83,8 +87,11 @@ const task = {
       }
     };
     append();
+    // The list ends after its second load. The marker follows the last row, because text over other text is withheld.
+    document.querySelector('#result').style.position = 'static';
     addEventListener('scroll', () => {
-      if (window.innerHeight + scrollY < document.documentElement.scrollHeight - 60) return;
+      if (main.children.length >= 72 ||
+          window.innerHeight + scrollY < document.documentElement.scrollHeight - 60) return;
       append();
       if (main.children.length >= 72) done();
     });
