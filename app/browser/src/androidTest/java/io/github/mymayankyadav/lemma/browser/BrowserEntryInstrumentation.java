@@ -454,8 +454,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             require(!privateSnapshot.contains("?query=") && !privateSnapshot.contains("#details"),
                 "The browser persisted a query or fragment from the external URL");
         } finally {
-            runOnMainSync(restored::finish);
-            BrowserIdle.await(this, "Personal links after cold and warm launches");
+            closeBeforeReset(restored, "Personal links after cold and warm launches");
         }
     }
 
@@ -488,9 +487,18 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             rows.set(selectedIndex, selectedId + "\t" + incoming);
             require(rows.equals(saved.subList(1, saved.size())), "The browser changed other tabs at capacity");
         } finally {
-            runOnMainSync(activity::finish);
-            BrowserIdle.await(this, "Personal links after launch at capacity");
+            closeBeforeReset(activity, "Personal links after launch at capacity");
         }
+    }
+
+    /**
+     * An idle main thread does not mean that Android has destroyed the finished browser. Until then it can still open
+     * its tab database. After a reset that open creates an empty one, and the next launch skips the B7 file.
+     */
+    private void closeBeforeReset(BrowserActivity activity, String stage) {
+        runOnMainSync(activity::finish);
+        BrowserIdle.await(this, stage);
+        awaitUi(activity::isDestroyed, stage + ": the browser did not close");
     }
 
     private static void internationalLinksPreserveTheirOrigin() {
