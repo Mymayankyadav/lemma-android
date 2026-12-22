@@ -191,6 +191,9 @@ public final class BrowserStateInstrumentation {
                 var page = tab = setUp(instrumentation, () -> registry.create(previous));
                 require(page != null && onMain(() -> full.selectSharedTab(page.getId())), "The shared tab did not open");
                 GeckoView first = awaitPage(full, previous);
+                // A shared tab names its address before Gecko has loaded it. A second load now would replace this page, not follow it.
+                await(() -> onMain(() -> "Draft fixture".equals(page.getTitle()) && !page.getLoading() ? Boolean.TRUE : null),
+                        "The page before the form did not load");
                 var original = onMain(first::getSession);
                 onMain(() -> {
                     original.loadUri(form);
@@ -219,7 +222,7 @@ public final class BrowserStateInstrumentation {
                                 + " reached=" + form.equals(page.getAddress()) + " loading=" + page.getLoading()), failure);
                     }
                     require(onMain(() -> page.getFullView().getSession()) != session, "The shared tab reused its closed session" + at);
-                    Log.i("BrowserState", "shared draft kept round=" + round + " ms=" + (SystemClock.uptimeMillis() - resumed));
+                    Log.w("BrowserState", "shared draft kept round=" + round + " ms=" + (SystemClock.uptimeMillis() - resumed));
                 }
 
                 GeckoView restored = awaitPage(full, form);
@@ -230,7 +233,14 @@ public final class BrowserStateInstrumentation {
                     page.getFullView().getSession().goBack();
                     return null;
                 });
-                awaitPage(full, previous);
+                try {
+                    awaitPage(full, previous);
+                } catch (AssertionError failure) {
+                    // One entry means that the earlier page is gone, two mean that Back itself did not work.
+                    var history = onMain(() -> page.getBrowserPage().captureState()).get(5, TimeUnit.SECONDS);
+                    throw new AssertionError(failure.getMessage() + ": history entries=" + history.size()
+                            + " index=" + history.getCurrentIndex(), failure);
+                }
             } finally {
                 var closing = shell;
                 var opened = tab;
