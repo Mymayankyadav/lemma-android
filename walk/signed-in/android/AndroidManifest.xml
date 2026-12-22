@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The instrumentation test APK of the walk only (test-apk.init.gradle). Nothing here reaches the app's own manifest. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Gradle sets its own runner on the first entry; the walk's entries below name theirs. -->
+    <instrumentation
+        android:name="androidx.test.runner.AndroidJUnitRunner"
+        android:targetPackage="io.github.mymayankyadav.lemma.canary" />
+    <!-- An ordinary app of its own: it runs in the test APK's process, with no part of Lemma installed or started. -->
+    <instrumentation
+        android:name="io.github.mymayankyadav.lemma.walk.WalkProbeInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.canary.test" />
+    <!-- Draws the app's own windows from inside its processes; it changes no window, setting or lock. -->
+    <instrumentation
+        android:name="io.github.mymayankyadav.lemma.walk.WalkDrawingInstrumentation"
+        android:targetPackage="io.github.mymayankyadav.lemma.canary"
+        android:targetProcesses="io.github.mymayankyadav.lemma.canary,io.github.mymayankyadav.lemma.canary:lemma_private" />
+</manifest>

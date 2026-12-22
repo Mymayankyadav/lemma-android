@@ -1,0 +1,20 @@
+// Makes the app's instrumentation test APK the walk's own, for this one Gradle run (walk/signed-in/apk.sh): it holds the
+// walk's helpers and none of the app's instrumentation tests, so a change in those cannot stop the walk.
+// Without this script no build contains the helpers: not the app, not a release, and not any other check's test APK.
+def helpers = new File(gradle.startParameter.projectProperties['signedInWalk'] ?: '')
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.plugins.withId('com.android.application') {
+            project.androidComponents.finalizeDsl { android ->
+                if (!new File(helpers, 'AndroidManifest.xml').isFile()) {
+                    throw new GradleException('-PsignedInWalk must name walk/signed-in/android')
+                }
+                android.sourceSets.getByName('androidTest').java.setSrcDirs([])
+                def tests = android.sourceSets.getByName('androidTestCanary')
+                tests.java.setSrcDirs([new File(helpers, 'java')])
+                tests.assets.setSrcDirs([])
+                tests.manifest.srcFile(new File(helpers, 'AndroidManifest.xml'))
+            }
+        }
+    }
+}

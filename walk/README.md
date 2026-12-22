@@ -287,3 +287,69 @@ Each `check.nativeEvidence` and matching screen’s `nativeEvidence` name the re
 browser-device result for the same head, device and mode settles the nine `a36-<scene>` checks.
 The verifier compares every ID, passed status and marker pair with the catalogue. The generic
 phone walk may identify the native runner. An HTTP response or a fresh VIEW cannot prove an effect.
+
+## The signed-in walk
+
+`signed-in/` walks the app as a signed-in person (A53). The ordinary walk uses the example workspace, which has no server:
+Drive tasks, workflows, Money, the Inbox and the phone's enrolment are missing there or drawn as errors. This walk has all
+of them, for one made-up person, Asha Rao (`asha.rao@walk.test`). There is no account and nothing of it outside the
+machine it runs on.
+
+How it works: the app is not changed. On the runner, core's own database, sign-in service and functions run in Docker
+(`supabase start`) with core's migrations. A small proxy answers HTTPS for the app's server name with a certificate made
+for that run. On the emulator, that name means the runner, and that run's authority is trusted. The app signs in through its
+own "Continue with Google"; the proxy stands in for Google's page only, and the local sign-in service gives the app its
+code. The phone then enrols itself through the app's native code, with a screen lock and the emulator's test fingerprint.
+
+| File | What it does |
+| --- | --- |
+| `job.sh` | Everything in order on a Linux machine with Docker and `/dev/kvm`; it stops what it started |
+| `apk.sh` | Builds the walk's two packages: the debug walk build with the web app of the given core commit, and the instrumentation test APK with `android/` |
+| `stack.mjs`, `certs.mjs`, `proxy.mjs` | The disposable server, that run's certificate and the front door |
+| `seed.mjs`, `seed/` | The made-up person's data; the same rows on every run, dated around today |
+| `phone.mjs`, `check.mjs` | A stand-in phone that checks the stack before an emulator starts |
+| `runner.mjs` | The account that owns the emulator reaches the runner and nothing else |
+| `emulator.mjs` | Closes the emulator, proves it from inside, then installs the app |
+| `walk.mjs`, `device.mjs`, `page.mjs` | Opens the app, signs in and takes the pictures |
+| `screens.json`, `screens.mjs` | The list of screens and the words it may use |
+| `test/` | `node --test 'walk/signed-in/test/*.test.mjs'`; no device, Docker or network |
+
+**Closed first, app second.** The stack, the emulator's account on the runner and the emulator itself each get a barrier
+before the program behind it starts, and each barrier is looked at from the inside: the app's server name must answer with
+this run's code, and every address outside must be refused. On the emulator this is done as root, by an ordinary app (its own
+network code and a WebView) and, once the app is installed but before it is first opened, as the app's own user. The first
+thing that is not so ends the job with one line that starts `signed-in walk:`. `walk.mjs` starts only with that proof, and
+looks at the emulator's firewall again before each screen.
+
+**The pictures.** Each entry of `signed-in/screens.json` is walked in the light and in the dark look. `needs` names earlier
+entries it goes on from. A step has one word:
+
+| Word | Meaning |
+| --- | --- |
+| `hash`, `click`, `select`, `show` | In the app's page: open a route, press a control by name, choose from a list, bring a text into view |
+| `page` | Open a page of the fixture site in the browser |
+| `menu` | Open the browser's Menu and tap that row |
+| `tap`, `see`, `scroll`, `press` | A native control: tap it, wait for it, scroll to it, press it long |
+| `type`, `key`, `wait` | Type into a field, press `back`, `enter` or `home`, wait some milliseconds |
+| `finger` | Touch the emulator's fingerprint sensor |
+| `task` | `fill`: an assistant joins the task that was just made on the phone, writes, adds files, and another asks to join |
+| `shot` | Take a picture: `id`, `name`, and `of` when the window is protected |
+
+A control is `{"id": …}`, `{"name": …}` or both; `a|b` is either, and `~` in front of a name means "contains". There are no
+positions, so a changed layout does not need a changed list.
+
+Windows that Android protects (private tabs, a new task, participants) are black in a screenshot, and stay so in every build.
+For these, `"of": "app"` or `"of": "private"` asks a helper in the test APK, which runs inside the app's own process, to let
+the app's views draw themselves into a file. The picture carries a strip that says so, and the walk reports a problem if the
+window is not protected. The helper is in no app: `apk.sh` fails if it finds it there.
+
+**By hand**, on a Linux machine with Docker, KVM, the Android SDK and the Supabase CLI 2.122.0:
+
+```
+bash walk/signed-in/apk.sh --core ../lemma --out build/signed-in-apk
+bash walk/signed-in/job.sh --core ../lemma --apk build/signed-in-apk --only today,drive-thread
+```
+
+The results are in `build/signed-in/shots`: the pictures, `report.json`, `summary.md` and `logcat.txt`. Drive requests end
+after half an hour, so the seed makes them again before each look. The emulator's clock is not moved, because the server
+accepts a phone's signed reports only within five minutes of its own time.
