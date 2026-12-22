@@ -363,3 +363,18 @@ test('collector is bounded, refuses links and unrecognised records, and never ov
   symlinkSync(path('evidence'),path('build/instrument'));
   capture(); assert.ok(!existsSync(path('evidence/device-health.tsv')));
 });
+
+test('the fingerprint watcher gets the emulator time as one value', () => {
+  const lines = tests.split('\n').filter(l => l.trim().startsWith('since='));
+  assert.equal(lines.length, 1);
+  const root = mkdtempSync(join(tmpdir(), 'since-'));
+  try {
+    // adb joins its arguments with spaces and the device's shell splits them again.
+    writeFileSync(join(root, 'adb'), '#!/bin/sh\n[ "$1 $2 $3" = "-s emulator-5554 shell" ] || exit 9\nshift 3\nexec sh -c "$*"\n', { mode: 0o755 });
+    const run = spawnSync('bash', ['-c', `set -euo pipefail\nadb=${join(root, 'adb')}\n${lines[0].trim()}\nprintf %s "$since"`], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /^\d\d-\d\d \d\d:\d\d:\d\d\.000$/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
