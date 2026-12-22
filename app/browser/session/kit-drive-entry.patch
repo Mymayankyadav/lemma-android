@@ -1,0 +1,21 @@
+diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
+index eddc011..81817e5 100644
+--- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
++++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/CompanionBrowser.kt
+@@ -758,6 +758,16 @@ class CompanionBrowser private constructor(
+         dialog.show()
+     }
+ 
++    /** The host's Drive tasks row: the open task when there is one, otherwise the setup of the + menu.
++     * False when this star has no Drive tasks or cannot open now. */
++    fun openDriveTasks(): Boolean {
++        if (host.driveTasks?.enabled != true || !composerV12 || closed || !ownerCanListen()) return false
++        openWith("", defaultContext = false)
++        // A photo shared to the star waits for its own send or discard first.
++        if (expanded && !showingDriveTask) showDriveSetup()
++        return expanded
++    }
++
+     private fun showDriveSetup() {
+         val binding = driveHost ?: return
+         if (closed || !expanded || !ownerCanListen() || showingDriveTask) return

@@ -85,7 +85,12 @@ object A32BrowserLookInstrumentation {
             check(("Picture-in-picture" in rows) == supported) { "The Menu's Picture-in-picture row does not follow the device" }
             check("Watch with Claude" in rows && "Let Claude drive" in rows) { "The Menu has no Watch or Drive row" }
             check(shell.menuRegistry.actions(PRIVATE).none { it.label in ROWS }) { "A private tab offered a v12 session row" }
+            check("Drive tasks" in rows) { "The Menu has no Drive tasks row" }
+            check(!shell.menuRegistry.isAvailable(MenuIds.DriveTasks, PRIVATE)) { "A private tab offered Drive tasks" }
+            // This fixture has no Life runtime, so the row only says that Drive is not available.
+            check(shell.menuRegistry.perform(MenuIds.DriveTasks, PAGE)) { "The Drive tasks row did not run" }
         }
+        atRest(instrumentation, activity, "The Drive tasks row changed the browser without Drive")
     }
 
     private fun watchSetup(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView) {
@@ -164,7 +169,8 @@ object A32BrowserLookInstrumentation {
             label(pane, "Watch with Claude") is Button && label(pane, "Let Claude drive") is Button &&
                 label(pane, NOTICE)?.parent === pane &&
                 (label(content(activity), PICTURE_IN_PICTURE_BUTTON) is Button) == supported &&
-                !shell.menuRegistry.isAvailable(MenuIds.WatchWithClaude, PAGE)
+                !shell.menuRegistry.isAvailable(MenuIds.WatchWithClaude, PAGE) &&
+                !shell.menuRegistry.isAvailable(MenuIds.DriveTasks, PAGE)
         }
         chrome.v12Look = true
         atRest(instrumentation, activity, "Turning the look on again kept the earlier controls")

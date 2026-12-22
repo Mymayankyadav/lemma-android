@@ -40,6 +40,7 @@ import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowProgram
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowRunner
 import io.github.mymayankyadav.lemma.browser.features.CompanionPersonalWatch
 import io.github.mymayankyadav.lemma.browser.features.DriveTaskController
+import io.github.mymayankyadav.lemma.browser.features.DriveTasksRow
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatures
 import io.github.mymayankyadav.lemma.browser.features.LemmaCaptures
@@ -158,6 +159,7 @@ class BrowserActivity : Activity() {
     }
     private var pictureInPictureButton: View? = null
     private var pictureInPictureRow: ManualTabView? = null
+    private var driveTasksRow: ManualTabView? = null
     private var sessionRows: MenuHost? = null
     private val watchRow: (MenuContext) -> Unit = { openMenuSetup(Mode.WATCH) }
     private val driveRow: (MenuContext) -> Unit = { openMenuSetup(Mode.DRIVE) }
@@ -561,6 +563,7 @@ class BrowserActivity : Activity() {
                 }
                 browser = shell
                 if (v12Look) takePictureInPictureRow(shell)
+                takeDriveTasksRow(shell)
                 shell.workspaceDestination = workspaceDestination()
                 page.removeAllViews()
                 page.addView(shell, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -743,6 +746,15 @@ class BrowserActivity : Activity() {
         }
     }
 
+    /** The v12 Menu has no Let Claude drive row, so its Drive tasks row leads to Drive from any page. */
+    private fun takeDriveTasksRow(shell: ManualTabView) {
+        if (driveTasksRow === shell) return
+        driveTasksRow = shell
+        DriveTasksRow({ v12Look }, ::afterMenu, {
+            browser === shell && driveController?.openTasks(shell.parent) == true
+        }) { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }.register(shell.menuRegistry)
+    }
+
     /**
      * A32: with the v12 look the Menu's Watch with Claude and Let Claude drive rows stand in for the pane's buttons.
      * They show on the mounted Personal shell exactly while a tap on those buttons would open setup.
@@ -762,17 +774,19 @@ class BrowserActivity : Activity() {
     }
 
     /** The kit dismisses its menu dialog just before it runs a row, so the setup waits for this window's focus. */
-    private fun openMenuSetup(mode: Mode) {
+    private fun openMenuSetup(mode: Mode) = afterMenu { pane.startSetup(mode) }
+
+    private fun afterMenu(action: () -> Unit) {
         val shell = browser ?: return
         val mount = features ?: return
         fun current() = !destroyed && !isFinishing && features === mount && browser === shell
         if (!current()) return
         if (pane.visibleAndUnlocked()) {
-            pane.startSetup(mode)
+            action()
             return
         }
         if (hasWindowFocus()) return
-        val pending = Runnable { if (current() && pane.visibleAndUnlocked()) pane.startSetup(mode) }
+        val pending = Runnable { if (current() && pane.visibleAndUnlocked()) action() }
         menuRowWhenFocused = pending
         main.postDelayed({ if (menuRowWhenFocused === pending) menuRowWhenFocused = null }, 1_000L)
     }

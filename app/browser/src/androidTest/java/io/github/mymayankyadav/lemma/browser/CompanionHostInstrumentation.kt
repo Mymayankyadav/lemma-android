@@ -28,11 +28,15 @@ import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.CompanionHost
 import org.lemma.browser.shell.companion.companionTabs
 import org.lemma.browser.shell.companion.drive.DriveParticipant
+import org.lemma.browser.shell.companion.drive.DriveTaskCompanionHost
+import org.lemma.browser.shell.companion.drive.DriveTaskHost
 import org.lemma.browser.shell.companion.drive.ParticipantRef
 import org.lemma.browser.shell.companion.drive.ParticipantRole
 import org.lemma.browser.shell.companion.drive.ParticipantsSheet
+import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.mozilla.geckoview.GeckoView
 import java.io.File
+import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.time.Instant
@@ -92,6 +96,8 @@ object CompanionHostInstrumentation {
                     coldPersonalTabKeepsItsIdentity(activity, address)
                     Log.w("A41Companion", "C7")
                 }
+                driveTasksOpenTheSetup(instrumentation, activity)
+                Log.w("A41Companion", "C7D")
                 revokeStartsWithItsSheetClosed(instrumentation, activity)
                 Log.w("A41Companion", "C7R")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -165,6 +171,41 @@ object CompanionHostInstrumentation {
             (shell.parent as? ViewGroup)?.removeView(shell)
             page.removeView(column)
             page.addView(shell, slot, pageLayout)
+        }
+    }
+
+    /** The host's Drive tasks row reaches the setup without the + menu. A star without Drive tasks refuses. */
+    private fun driveTasksOpenTheSetup(test: Instrumentation, activity: BrowserActivity) {
+        val chrome = BrowserChromePreferences(activity)
+        val look = chrome.v12Look
+        val shell = onUi(test) {
+            chrome.v12Look = true
+            checkNotNull(BrowserEntryInstrumentation.find(activity.findViewById(android.R.id.content),
+                ManualTabView::class.java) { it.isShown })
+        }
+        fun star(host: CompanionHost) = onUi(test) {
+            CompanionBrowser.mountExisting(activity, shell, host)
+            shell.parent as CompanionBrowser
+        }
+        try {
+            val plain = star(CompanionHost())
+            onUi(test) {
+                check(!plain.openDriveTasks()) { "A star without Drive tasks opened them" }
+                plain.close()
+            }
+            val operations = Proxy.newProxyInstance(DriveTaskHost::class.java.classLoader,
+                arrayOf(DriveTaskHost::class.java)) { _, method, _ -> error("The setup called " + method.name) } as DriveTaskHost
+            val drive = star(CompanionHost(driveTasks = DriveTaskCompanionHost(operations, { null }, {}, {}, {}, enabled = true)))
+            await(test, "The browser window has no focus") { true.takeIf { activity.hasWindowFocus() } }
+            onUi(test) { check(drive.openDriveTasks()) { "Drive tasks did not open" } }
+            await(test, "The setup did not open over the browser") { true.takeIf { !activity.hasWindowFocus() } }
+            onUi(test) { check(drive.hide()) }
+            await(test, "The setup stayed after the star closed") { true.takeIf { activity.hasWindowFocus() } }
+        } finally {
+            onUi(test) {
+                (shell.parent as? CompanionBrowser)?.close()
+                chrome.v12Look = look
+            }
         }
     }
 

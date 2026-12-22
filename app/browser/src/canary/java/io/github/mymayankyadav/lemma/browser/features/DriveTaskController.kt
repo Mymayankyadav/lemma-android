@@ -43,6 +43,7 @@ import org.json.JSONObject
 import org.lemma.browser.agent.tabs.DriveObservationBinding
 import org.lemma.browser.agent.tabs.DriveTabBinding
 import org.lemma.browser.agent.tabs.DriveTabProfile
+import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.drive.*
 
 /** One authenticated activity. No task, authority, private event or URI is saved across processes. */
@@ -260,6 +261,9 @@ internal class DriveTaskController private constructor(
     fun tabProfilesAvailable() = !closed && !reporting && channel.tabProfilesAvailable()
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
+
+    /** The Menu's Drive tasks row opens what the star's + menu opens. False while Drive cannot start here. */
+    fun openTasks(star: Any?): Boolean = available() && star is CompanionBrowser && star.openDriveTasks()
 
     internal val controls = io.github.mymayankyadav.lemma.browser.journey.InstalledWorkflowKit()
     fun companion(): DriveTaskCompanionHost? = if (!enabled()) null
