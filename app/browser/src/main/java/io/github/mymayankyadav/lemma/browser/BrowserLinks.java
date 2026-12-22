@@ -30,6 +30,8 @@ final class BrowserLinks {
     }
 
     static boolean newTabsPrivate(Context context, boolean firstValue) {
+        // Before Android 10 there is no switch, so there is nothing to read or to store.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
         SharedPreferences chrome = context.getSharedPreferences(KIT_PREFERENCES, Context.MODE_PRIVATE);
         // The Kit reads the same setting and knows no other default than off.
         if (firstValue && !chrome.contains(KIT_KEY)) chrome.edit().putBoolean(KIT_KEY, true).apply();

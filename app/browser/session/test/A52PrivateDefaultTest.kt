@@ -102,6 +102,8 @@ object A52PrivateDefaultTest {
 
     private fun earlierAndroid() {
         Build.VERSION.SDK_INT = 28
+        val fresh = Phone()
+        check(!BrowserLinks.newTabsPrivate(fresh, true) && fresh.saved.isEmpty()) { "A preview stored a setting that has no switch" }
         val phone = Phone(on = true)
         check(BrowserEntry.open(phone, PAGE) && phone.started.single().getAction() == Intent.ACTION_VIEW)
         check(BrowserLinks.takeOwn(START) == null)
