@@ -1,5 +1,5 @@
 diff --git a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
-index 03fe0d89..7140fd00 100644
+index 59fd447b..d0e2d50c 100644
 --- a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
 +++ b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
 @@ -7,6 +7,7 @@ import android.content.Context
@@ -10,7 +10,30 @@ index 03fe0d89..7140fd00 100644
  import org.mozilla.geckoview.AllowOrDeny
  import org.mozilla.geckoview.GeckoResult
  import org.mozilla.geckoview.GeckoSession
-@@ -66,6 +67,7 @@ class BrowserPage private constructor(
+@@ -23,6 +24,7 @@ class BrowserPage private constructor(
+     initialLocation: String?,
+     transferred: GeckoSession? = null,
+     private val adoptedState: PersonalState? = null,
++    restoring: Boolean = false,
+ ) : AutoCloseable {
+     /** Only ordinary chrome metadata. A parked window can still navigate while the host resumes. */
+     internal class PersonalState : GeckoSession.NavigationDelegate, GeckoSession.ContentDelegate, GeckoSession.ProgressDelegate {
+@@ -99,8 +101,12 @@ class BrowserPage private constructor(
+             override fun onTitle(title: String) = onTitle(title)
+         })
+ 
+-    internal constructor(context: Context, profile: BrowserProfile, uri: String, events: Events) :
+-        this(context, profile, events, uri)
++    /**
++     * With [restoring] the session opens without a load, for a caller that restores a state at once. GeckoView gives the
++     * restored form to the next page that the session reports. A first about:blank could still be on its way and take it.
++     */
++    internal constructor(context: Context, profile: BrowserProfile, uri: String, events: Events, restoring: Boolean = false) :
++        this(context, profile, events, uri, restoring = restoring)
+ 
+     private val session = transferred ?: BrowserRuntime.newSession(context, profile)
+     private val geckoView = GeckoView(context).apply {
+@@ -111,6 +117,7 @@ class BrowserPage private constructor(
      }
      val view: View get() = geckoView
      private var closed = false
@@ -18,7 +41,7 @@ index 03fe0d89..7140fd00 100644
      private var popupHandoffs = 0
      val desktopSite: Boolean
          get() = session.settings.userAgentMode == GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
-@@ -93,6 +95,12 @@ class BrowserPage private constructor(
+@@ -140,6 +147,12 @@ class BrowserPage private constructor(
                  }
              }
              session.progressDelegate = object : GeckoSession.ProgressDelegate {
@@ -31,7 +54,15 @@ index 03fe0d89..7140fd00 100644
                  override fun onPageStart(session: GeckoSession, url: String) {
                      if (!closed) events.onPageStart(url)
                  }
-@@ -136,10 +144,41 @@ class BrowserPage private constructor(
+@@ -186,17 +199,48 @@ class BrowserPage private constructor(
+             }
+             if (initialLocation != null) session.open(BrowserRuntime.engine(context, profile))
+             geckoView.setSession(session)
+-            if (initialLocation != null) session.loadUri(initialLocation)
++            if (initialLocation != null && !restoring) session.loadUri(initialLocation)
+         } catch (failure: Exception) {
+             close()
+             throw failure
          }
      }
  
@@ -73,3 +104,19 @@ index 03fe0d89..7140fd00 100644
          try {
              geckoView.releaseSession()
          } finally {
+diff --git a/browser-core/src/main/java/org/lemma/browser/core/ProfileManager.kt b/browser-core/src/main/java/org/lemma/browser/core/ProfileManager.kt
+index 3fc90da1..1a230f8a 100644
+--- a/browser-core/src/main/java/org/lemma/browser/core/ProfileManager.kt
++++ b/browser-core/src/main/java/org/lemma/browser/core/ProfileManager.kt
+@@ -14,8 +14,9 @@ class ProfileManager @JvmOverloads constructor(
+     fun openPersonal(context: Context, uri: String, onTitle: (String) -> Unit): BrowserPage =
+         BrowserPage(context, BrowserProfile.Personal, uri, onTitle)
+ 
+-    fun openPersonal(context: Context, uri: String, events: BrowserPage.Events): BrowserPage =
+-        BrowserPage(context, BrowserProfile.Personal, uri, events)
++    /** With [restoring] nothing is loaded. The caller installs its delegates and then calls [BrowserPage.restoreState]. */
++    fun openPersonal(context: Context, uri: String, events: BrowserPage.Events, restoring: Boolean = false): BrowserPage =
++        BrowserPage(context, BrowserProfile.Personal, uri, events, restoring)
+ 
+     /**
+      * On the UI thread, take the exact open Personal session returned by Drive.

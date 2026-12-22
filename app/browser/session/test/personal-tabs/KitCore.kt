@@ -20,9 +20,9 @@ internal object BrowserRuntime {
 internal object RetiredPageMapPorts { fun drainInstalled(runtime: GeckoRuntime, session: GeckoSession) {} }
 
 class ProfileManager(context: Context) {
-    fun openPersonal(context: Context, uri: String, events: BrowserPage.Events): BrowserPage {
+    fun openPersonal(context: Context, uri: String, events: BrowserPage.Events, restoring: Boolean = false): BrowserPage {
         failNext?.let { failNext = null; throw it }
-        return BrowserPage(context, BrowserProfile.Personal, uri, events)
+        return BrowserPage(context, BrowserProfile.Personal, uri, events, restoring)
     }
     fun adoptPersonal(context: Context, session: GeckoSession, events: BrowserPage.Events): BrowserPage? = null
 

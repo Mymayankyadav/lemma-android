@@ -1,5 +1,6 @@
 package io.github.mymayankyadav.lemma.browser;
 
+import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.PointF;
@@ -20,13 +21,16 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
+import android.widget.FrameLayout;
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
@@ -35,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import org.json.JSONObject;
 import org.lemma.browser.shell.ManualTabView;
+import org.lemma.browser.shell.SharedPersonalTabs;
 import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoView;
 
@@ -58,6 +63,25 @@ public final class BrowserStateInstrumentation {
               document.title = 'Draft fixture';
             </script>
             """;
+
+    /** A57: how often one run gives the shared tab back. Each time is one chance for a late first page to take the form. */
+    private static final int SHARED_ROUNDS = 8;
+    /** Gecko sends an input event for each value that it restores, so this page names what its form holds. */
+    private static final String SHARED_PAGE = """
+            <!doctype html>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>
+              body { margin: 0 }
+              textarea { display: block; width: 100%; height: 100vh; box-sizing: border-box; font-size: 16px }
+            </style>
+            <form><textarea id="draft" name="draft" aria-label="Draft"></textarea></form>
+            <script>
+              document.getElementById('draft').addEventListener('input', event => {
+                document.title = event.target.value === EXPECTED ? 'Draft edited' : 'Draft changed';
+              });
+              document.title = 'Draft fixture';
+            </script>
+            """.replace("EXPECTED", JSONObject.quote(DRAFT));
 
     private BrowserStateInstrumentation() {}
 
@@ -136,6 +160,96 @@ public final class BrowserStateInstrumentation {
         }
     }
 
+    /**
+     * A57: the same draft in the shared Personal tabs, which the installed Canary app uses. {@link #run} covers the
+     * browser's own tabs only: the mini browser's flag is off in this test package.
+     */
+    public static void runShared(Instrumentation instrumentation) throws Exception {
+        var context = instrumentation.getTargetContext();
+        var file = new File(context.getCacheDir(), "a57-shared-tabs");
+        require(!file.exists() || file.delete(), "Could not reset the shared tab file");
+        try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            Thread fixture = new Thread(() -> BrowserEntryInstrumentation.serveFixture(server, SHARED_PAGE), "a57-shared-fixture");
+            fixture.setDaemon(true);
+            fixture.start();
+            String previous = "http://127.0.0.1:" + server.getLocalPort() + "/previous";
+            String form = "http://127.0.0.1:" + server.getLocalPort() + "/draft";
+            var activity = instrumentation.startActivitySync(
+                    new Intent(context, A38JourneyInstrumentation.JourneyActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            ManualTabView shell = null;
+            SharedPersonalTabs.Page tab = null;
+            try {
+                var registry = setUp(instrumentation, () -> new SharedPersonalTabs(activity, "about:blank", file, null));
+                var full = shell = setUp(instrumentation, () -> {
+                    var created = ManualTabView.Companion.sharedPersonal(activity, "about:blank", registry,
+                            () -> kotlin.Unit.INSTANCE, List.of(), id -> false);
+                    var content = new FrameLayout(activity);
+                    content.addView(created);
+                    activity.setContentView(content);
+                    return created;
+                });
+                var page = tab = setUp(instrumentation, () -> registry.create(previous));
+                require(page != null && onMain(() -> full.selectSharedTab(page.getId())), "The shared tab did not open");
+                GeckoView first = awaitPage(full, previous);
+                var original = onMain(first::getSession);
+                onMain(() -> {
+                    original.loadUri(form);
+                    return null;
+                });
+                require(awaitPage(full, form) == first, "Preparing the draft replaced the shared tab's view");
+                enterDraft(instrumentation, activity, first, original, new AtomicBoolean());
+
+                for (int round = 1; round <= SHARED_ROUNDS; round++) {
+                    String at = " in round " + round + " of " + SHARED_ROUNDS;
+                    var session = onMain(() -> page.getFullView().getSession());
+                    onMain(full::suspendForSession).get(5, TimeUnit.SECONDS);
+                    long resumed = SystemClock.uptimeMillis();
+                    onMain(() -> {
+                        require(!session.isOpen(), "Suspension left the shared session open" + at);
+                        // Only the replacement page can name the draft again.
+                        page.onTitle("");
+                        full.resumeAfterSession();
+                        return null;
+                    });
+                    try {
+                        await(() -> onMain(() -> form.equals(page.getAddress()) && "Draft edited".equals(page.getTitle())
+                                ? Boolean.TRUE : null), "The shared tab lost the typed draft" + at);
+                    } catch (AssertionError failure) {
+                        throw new AssertionError(failure.getMessage() + ": " + onMain(() -> "title=" + page.getTitle()
+                                + " reached=" + form.equals(page.getAddress()) + " loading=" + page.getLoading()), failure);
+                    }
+                    require(onMain(() -> page.getFullView().getSession()) != session, "The shared tab reused its closed session" + at);
+                    Log.i("BrowserState", "shared draft kept round=" + round + " ms=" + (SystemClock.uptimeMillis() - resumed));
+                }
+
+                GeckoView restored = awaitPage(full, form);
+                var editor = focusEditor(instrumentation, restored, null);
+                await(() -> DRAFT.equals(editorText(editor)) ? Boolean.TRUE : null,
+                        "The restored editor does not hold the typed draft");
+                onMain(() -> {
+                    page.getFullView().getSession().goBack();
+                    return null;
+                });
+                awaitPage(full, previous);
+            } finally {
+                var closing = shell;
+                var opened = tab;
+                onMain(() -> {
+                    activity.finish();
+                    if (closing != null) closing.close();
+                    try {
+                        if (opened != null) opened.getBrowserPage().close();
+                    } catch (IllegalStateException released) {
+                        // A failed round can end while the tab is suspended, with no page to close.
+                    }
+                    return null;
+                });
+            }
+        } finally {
+            file.delete();
+        }
+    }
+
     private static ManualTabView findShell(BrowserActivity activity) {
         return find(activity.findViewById(android.R.id.content), ManualTabView.class, View::isShown);
     }
@@ -148,7 +262,7 @@ public final class BrowserStateInstrumentation {
         }), "The manual browser did not reach " + address);
     }
 
-    private static void enterDraft(Instrumentation instrumentation, BrowserActivity activity,
+    private static void enterDraft(Instrumentation instrumentation, Activity activity,
                                    GeckoView view, GeckoSession original, AtomicBoolean inputSeen) throws Exception {
         var focus = onMain(() -> new DraftFocus(original, view, activity));
         try {
@@ -182,7 +296,7 @@ public final class BrowserStateInstrumentation {
     private static final class DraftFocus implements GeckoSession.TextInputDelegate {
         private final GeckoSession session;
         private final GeckoView view;
-        private final BrowserActivity activity;
+        private final Activity activity;
         private final GeckoSession.TextInputDelegate previous;
         private final long started = SystemClock.uptimeMillis();
         private long lastTapMs = -1;
@@ -191,7 +305,7 @@ public final class BrowserStateInstrumentation {
         private long focusMs = -1, blurMs = -1, commitMs = -1, titleMs = -1;
         private boolean accepted, textMatches;
 
-        DraftFocus(GeckoSession session, GeckoView view, BrowserActivity activity) {
+        DraftFocus(GeckoSession session, GeckoView view, Activity activity) {
             this.session = session;
             this.view = view;
             this.activity = activity;
@@ -331,6 +445,13 @@ public final class BrowserStateInstrumentation {
     private static <T> T onEditor(InputConnection editor, Callable<T> call) throws Exception {
         Handler handler = editor.getHandler();
         return handler == null ? onMain(call) : onHandler(handler, call);
+    }
+
+    /** Gecko can start inside this call, which takes longer than {@link #onHandler} allows. */
+    private static <T> T setUp(Instrumentation instrumentation, Callable<T> call) throws Exception {
+        var task = new FutureTask<>(call);
+        instrumentation.runOnMainSync(task);
+        return task.get();
     }
 
     private static <T> T onMain(Callable<T> call) throws Exception {

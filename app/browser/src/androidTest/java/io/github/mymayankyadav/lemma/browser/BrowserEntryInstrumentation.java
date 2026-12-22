@@ -118,6 +118,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                 new Step("MiniBrowserHostInstrumentation", () -> miniHostRan = MiniBrowserHostInstrumentation.run(this)),
                 new Step("MiniKitInstrumentation", () -> MiniKitInstrumentation.run(this)),
                 new Step("A35MiniV12Instrumentation", () -> A35MiniV12Instrumentation.run(this)),
+                new Step("sharedTabKeepsATypedDraft", () -> BrowserStateInstrumentation.runShared(this)),
                 // Last, so that a kit regression here cannot hide the results above.
                 new Step("MiniBlankPanelInstrumentation",
                         () -> blankPanelRan = MiniBlankPanelInstrumentation.run(this)));
