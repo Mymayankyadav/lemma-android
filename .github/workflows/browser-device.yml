@@ -1073,7 +1073,7 @@ jobs:
                 fi
               fi
               if (( runner_status == 0 )) && [[ ,$needs, == *,fingerprint,* ]]; then
-                since=$("$adb" -s emulator-5554 shell date +'%m-%d %H:%M:%S.000' </dev/null | tr -d '\r')
+                since=$("$adb" -s emulator-5554 shell "date '+%m-%d %H:%M:%S.000'" </dev/null | tr -d '\r')
                 # Its own process group (setsid -f), so stopping it also stops its logcat.
                 rm -f "$out/.watcher-group"
                 setsid -f bash -c "$watch_script" _ "$adb" "$out" "$since"
