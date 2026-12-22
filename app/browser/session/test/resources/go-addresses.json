@@ -1,0 +1,9 @@
+[
+  { "go": "https://shop.example.org", "sent": "https://shop.example.org/" },
+  { "go": "https://SHOP.example.org:443/Trails?page=2", "sent": "https://shop.example.org/Trails?page=2" },
+  { "go": "https://shop.example.org:8443", "sent": "https://shop.example.org:8443/" },
+  { "go": "https://shop.example.org?q=boots", "sent": "https://shop.example.org/?q=boots" },
+  { "go": "https://shop.example.org/find?q='wool'&n=1", "sent": "https://shop.example.org/find?q=%27wool%27&n=1" },
+  { "go": "https://shop.example.org/café?tea=thé", "sent": "https://shop.example.org/caf%C3%A9?tea=th%C3%A9" },
+  { "go": "https://shop.example.org/web/https://other.example/a//b", "sent": "https://shop.example.org/web/https://other.example/a//b" }
+]

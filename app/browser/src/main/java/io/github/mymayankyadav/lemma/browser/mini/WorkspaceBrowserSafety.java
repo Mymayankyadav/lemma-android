@@ -16,7 +16,7 @@ import org.json.JSONObject;
 /** Copies modal visibility and Capture bounds from the trusted workspace document into native layout. */
 final class WorkspaceBrowserSafety implements AutoCloseable {
     private static final long CHECK_INTERVAL_MS = 250;
-    private static final long RESPONSE_TIMEOUT_MS = 2_000;
+    private static final long RESPONSE_TIMEOUT_MS = 4_000;
     private static final Uri ORIGIN = Uri.parse("https://localhost");
     private static final String OBSERVE = """
             (function(token) {

@@ -55,6 +55,11 @@ internal class AndroidDriveTaskHost(
     var workflowSaveAllowed: (UUID, DriveLiveTab, String, Int, String, String) -> Boolean =
         { _, _, _, _, _, _ -> false }
     var nativeCurrent: (UUID, DriveLiveTab) -> Boolean = { _, _ -> false }
+    /** The installed host keeps the Stop on the phone until Core confirms it. */
+    var stopTask: (DriveTaskRef) -> Unit = { task ->
+        worker.execute { runCatching { channel.invoke("stop", task.value, JSONObject()) } }
+    }
+    var revoked: (DecisionOutcome) -> Unit = {}
 
     fun snapshot(): DriveTaskSnapshot? = state?.snapshot?.takeIf {
         live(it.task) && it.sessionRef == active?.toString()
@@ -212,7 +217,8 @@ internal class AndroidDriveTaskHost(
         decisions.submit("drive-decision-v1", request.value, if (allow) "approve" else "deny", revision, done)
     override fun confirmParticipant(join: JoinRef, allow: Boolean, done: (DecisionOutcome) -> Unit) =
         participants.confirmParticipant(join, allow, done)
-    override fun revokeParticipant(participant: ParticipantRef) = participants.revokeParticipant(participant)
+    override fun revokeParticipant(participant: ParticipantRef) =
+        participants.revokeParticipant(participant) { revoked(it) }
     override fun confirmAppointment(nomination: NominationRef, allow: Boolean, done: (DecisionOutcome) -> Unit) =
         security.confirmAppointment(nomination, allow, done)
     override fun releaseCase(case: CaseRef, done: (DecisionOutcome) -> Unit) = security.releaseCase(case, done)
@@ -239,10 +245,15 @@ internal class AndroidDriveTaskHost(
     }
 
     /** Fetch a fresh signed-channel status both before authentication and before accepting the signature. */
-    fun recheck(card: OwnerOperationCard): Boolean {
+    fun recheck(card: OwnerOperationCard): Boolean = recheck(card, ending = false)
+
+    /** Revoke only removes access, so it does not depend on the page in the selected tab. */
+    fun recheckRevoke(card: OwnerOperationCard): Boolean = recheck(card, ending = true)
+
+    private fun recheck(card: OwnerOperationCard, ending: Boolean): Boolean {
         val task = selected ?: return false
         val base = card.copy(scope = null)
-        fun native() = active?.let { session -> currentTabs().lastOrNull()?.let { nativeCurrent(session, it) } == true }
+        fun native() = ending || active?.let { session -> currentTabs().lastOrNull()?.let { nativeCurrent(session, it) } == true }
             ?: (card.domain == "drive-participant-v1" && card.scope == null)
         if (!native() || base != presented(card.domain, card.displayedRef) || !scopeLive(card)) return false
         val displayed = state ?: return false
@@ -601,14 +612,15 @@ internal class AndroidDriveTaskHost(
         }
     }
 
+    /** Works without the channel. Core ends the session together with its task. */
     fun stop(task: DriveTaskRef) {
-        if (!live(task)) return
+        if (closed || task != selected) return
         selected = null
         endSession()
         files = emptyList()
         title = ""
+        stopTask(task)
         changed(null)
-        worker.execute { runCatching { channel.invoke("stop", task.value, JSONObject()) } }
     }
 
     override fun close() {

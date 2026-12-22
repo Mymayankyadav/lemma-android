@@ -247,7 +247,7 @@ object A35MiniV12Instrumentation {
                 val eligible = originalPage() && activity.hasWindowFocus() && adapter.watchPageVisible() &&
                     menu.isLaidOut && !menu.isLayoutRequested && menu.getGlobalVisibleRect(Rect())
                 val target = card.sample(menu, eligible, forTap = true)
-                state = "${card.detail} ${history.sample("switch")}"
+                state = "${card.detail} ${history.sample("switch")} card=[${card.history()}]"
                 target?.document == document
             }
             // Use the real button and Dialog. Calling layer.menuRows directly misses a kit that cached the old look.

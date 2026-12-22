@@ -45,7 +45,8 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_
     "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins,ReviewReferences}.kt "$here/ClassifiedDispatchFixture.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
-    "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt
+    "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
+    "$kit/agent/ApprovedOpen.kt" "$kit/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/"{DirectOpen,DrivePolicy}.kt
 cp="$classes/core:$cp"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
     "$session/../drive/WorkflowSave.kt" "$session/../drive/workflow/WorkflowProgram.kt" \
@@ -60,6 +61,8 @@ kotlinc -jvm-target 17 -Xfriend-paths="$classes/kotlin" -cp "$classes/java:$clas
     -d "$classes/receipt" "$here/BrowserActReceiptTest.kt"
 kotlinc -jvm-target 17 -Xfriend-paths="$classes/core" -cp "$cp" -d "$classes/controls" "$here/A36CustomControlTest.kt"
 kotlin -cp "$classes/controls:$cp" io.github.mymayankyadav.lemma.browser.session.A36CustomControlTest
+kotlinc -jvm-target 17 -Xfriend-paths="$classes/core" -cp "$cp" -d "$classes/go" "$here/A51ApprovedGoTest.kt"
+kotlin -cp "$classes/go:$cp:$kit/rules/src/main/resources" org.lemma.browser.guard.A51ApprovedGoTest "$here/resources/go-addresses.json"
 for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest A38TabOpenTest A38CapabilityTest A38BootstrapTest; do
     args=()
     if [[ "$suite" == A38TabOpenTest ]]; then args+=("$here/resources/drive-v7/tab_open_examples.json"); fi

@@ -125,6 +125,36 @@ test('a Stop that Core has not confirmed is sent again by the same owner on ever
     assert.match(core, /core\.current\(\)\?\.takeIf \{ it\.owner\(\)\.toString\(\) == owner \} \?: return false/);
 });
 
+test('a Stop for a whole task is kept on the phone before it is sent, and sent again until Core confirms it', () => {
+    const features = 'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser/features';
+    const alarms = read(`${browserKotlin}/drive/WorkflowAlarms.kt`);
+    const begin = read(`${browserKotlin}/drive/workflow/WorkflowStops.kt`).match(/fun begin\([\s\S]*?\n    \}/)?.[0];
+    assert.ok(begin, 'the first attempt must stay in one function');
+    assert.ok(begin.indexOf('add(stop)') > 0 && begin.indexOf('add(stop)') < begin.indexOf('post(stop)'));
+    assert.match(alarms, /androidWorkflowStops\(app, identity\)\.begin\(PendingStop\(task\)\) \{ phone\.stopTask\(identity, it\.task\) \}/);
+    assert.match(alarms, /if \(result == StopAttempt\.WAITING\) sendStops\(\)/);
+    assert.match(alarms, /if \(it\.wholeTask\) currentOwner\(\) && phone\.stopTask\(identity, it\.task\)/);
+    assert.match(read(`${features}/DriveTaskController.kt`),
+        /host\.stopTask = \{ task -> WorkflowAlarms\.stopTask\(channel\.owner, task\.value, ::stopAttempted\) \}/);
+    assert.match(read('android/app/src/canary/java/io/github/mymayankyadav/lemma/CanaryLifeRuntime.java'),
+        /return DriveTaskStop\.send\(app, gateway, owner, task\);/);
+    assert.match(read(`${features}/DriveDeviceChannel.kt`),
+        /core\.current\(\)\?\.takeIf \{ it\.owner\(\)\.toString\(\) == owner \} \?: return false/);
+});
+
+test('the Menu always leads to Drive, and the row opens the setup of the star', () => {
+    const canary = 'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser';
+    const activity = read(`${canary}/BrowserActivity.kt`);
+    // Every new shell gets the row, also when the look is turned on later.
+    assert.match(activity, /if \(v12Look\) takePictureInPictureRow\(shell\)\n\s+takeDriveTasksRow\(shell\)/);
+    assert.match(activity, /DriveTasksRow\(\{ v12Look \}, ::afterMenu, \{\n\s+browser === shell && driveController\?\.openTasks\(shell\.parent\) == true/);
+    assert.match(activity, /fun openMenuSetup\(mode: Mode\) = afterMenu \{ pane\.startSetup\(mode\) \}/);
+    assert.match(read(`${canary}/features/DriveTaskController.kt`),
+        /fun openTasks\(star: Any\?\): Boolean = available\(\) && star is CompanionBrowser && star\.openDriveTasks\(\)/);
+    const patch = read('app/browser/session/kit-drive-entry.patch');
+    assert.match(patch, /\+    fun openDriveTasks\(\): Boolean \{\n[\s\S]*\+        if \(expanded && !showingDriveTask\) showDriveSetup\(\)/);
+});
+
 test('the actual staging archive includes the three installed AF1 members', () => {
     const command = source.match(/git -C "\$repo" archive "\$android_source" ([\s\S]*?)\| tar -xf/);
     assert.ok(command, 'the shipping archive command must remain inspectable');
@@ -143,6 +173,9 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/kit-site-access-navigation.patch',
         'app/browser/session/kit-owner-open.patch',
         'app/browser/session/kit-custom-controls.patch',
+        'app/browser/session/kit-go-open.patch',
+        'app/browser/session/kit-task-sheets.patch',
+        'app/browser/session/kit-drive-entry.patch',
         'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessBinding.kt',

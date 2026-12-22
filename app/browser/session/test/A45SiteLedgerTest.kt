@@ -519,6 +519,19 @@ internal class A45SiteLedgerTest {
         for (day in listOf(2L, 3L, 5L, 6L)) hidden(read(scope(day = date.plusDays(day))), "partial")
     }
 
+    @Test fun aSecondClockChangeKeepsEveryDayItReachesAgainIncomplete() {
+        check(ledger.consent(site))
+        fun day() { val open = window(); add(open, LocalSignal.Visit(7, now.elapsed)); ledger.close(open); advance(DAY_MS) }
+        repeat(9) { day() }
+        ledger.close(window())
+        restart(date.plusDays(4)); ledger.close(window())
+        restart(date.plusDays(3)); repeat(3) { day() }
+        ledger.close(window())
+        restart(date.plusDays(14))
+        for (day in listOf(0L, 1L, 2L, 7L, 8L)) check(count(scope(day = date.plusDays(day))) == 1L)
+        for (day in (3L..6L) + (9L..14L)) hidden(read(scope(day = date.plusDays(day))), "partial")
+    }
+
     @Test fun aClockSetForwardAndBackLeavesNoCompleteZeroAndCountingGoesOn() {
         val first = start(); add(first, LocalSignal.Visit(7, 0)); ledger.close(first)
         advance(DAY_MS); ledger.close(window())

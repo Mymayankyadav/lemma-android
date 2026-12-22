@@ -19,6 +19,7 @@ import io.github.mymayankyadav.lemma.browser.drive.wake.ScheduleView
 import io.github.mymayankyadav.lemma.browser.drive.workflow.RunBlock
 import io.github.mymayankyadav.lemma.browser.drive.workflow.SearchRun
 import io.github.mymayankyadav.lemma.browser.drive.workflow.SearchRunCheck
+import io.github.mymayankyadav.lemma.browser.drive.workflow.StopAttempt
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowChoice
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDeviceSession
 import io.github.mymayankyadav.lemma.browser.drive.workflow.WorkflowDiscovery
@@ -42,6 +43,7 @@ import org.json.JSONObject
 import org.lemma.browser.agent.tabs.DriveObservationBinding
 import org.lemma.browser.agent.tabs.DriveTabBinding
 import org.lemma.browser.agent.tabs.DriveTabProfile
+import org.lemma.browser.shell.companion.CompanionBrowser
 import org.lemma.browser.shell.companion.drive.*
 
 /** One authenticated activity. No task, authority, private event or URI is saved across processes. */
@@ -81,7 +83,7 @@ internal class DriveTaskController private constructor(
                     value?.opt("accepted") == true || value?.opt("state") == "ended"
                 else -> value?.opt("accepted") == true
             }
-        }, { host.refresh() })
+        }, { host.refresh() }, recheckRevoke = { host.recheckRevoke(it) })
     private var panel: LinearLayout? = null
     private var session: NativeWorkflowSession? = null
     private var schedule: NativeSchedule? = null
@@ -122,9 +124,16 @@ internal class DriveTaskController private constructor(
     }
 
     init {
-        host = AndroidDriveTaskHost(channel, worker, main, staging::upload, decisions, ::openCard, ::changed)
+        host = AndroidDriveTaskHost(channel, worker, main, staging::upload, AfterSheet(decisions, ::afterSheet),
+            ::openCard, ::changed)
         host.eligible = channel::enabled
         host.showThread = ::openThread
+        // Independent of the channel, which the same tap may already have ended.
+        host.stopTask = { task -> WorkflowAlarms.stopTask(channel.owner, task.value, ::stopAttempted) }
+        host.revoked = { outcome ->
+            Toast.makeText(activity, if (outcome == DecisionOutcome.ACCEPTED) "Access ended." else "Access not ended. Try again.",
+                Toast.LENGTH_LONG).show()
+        }
         host.nativeCurrent = { session, tab ->
             onOwnerThread {
                 seat()?.currentTaskTab(session, tab.ref, tab.profile.wire, tab.version, tab.site) == true
@@ -185,7 +194,7 @@ internal class DriveTaskController private constructor(
     private val poll = object : Runnable {
         override fun run() {
             if (closed) return
-            present = pane.foregroundForPicker() && (activity.hasWindowFocus() || approval.promptShowing)
+            observePresence()
             if (reported && !reporting && !channel.enabled()) {
                 reported = false
                 verifiedRead.cancel()
@@ -224,10 +233,37 @@ internal class DriveTaskController private constructor(
         }
     }
 
+    private fun observePresence() {
+        present = pane.foregroundForPicker() && (activity.hasWindowFocus() || approval.promptShowing)
+    }
+
+    /** The poll alone would notice the returned focus up to 250 ms late. */
+    private fun afterSheet(action: () -> Unit) {
+        val deadline = SystemClock.elapsedRealtime() + 2_000L
+        DriveOwnerApproval.awaitFocus({ !closed && SystemClock.elapsedRealtime() < deadline }, activity::hasWindowFocus,
+            { handler.postDelayed(it, 20L) }) {
+                observePresence()
+                action()
+            }
+    }
+
+    private fun stopAttempted(result: StopAttempt) {
+        if (activity.isDestroyed) return
+        val message = when (result) {
+            StopAttempt.CONFIRMED -> return
+            StopAttempt.WAITING -> "Stopped on this phone. Lemma keeps sending the Stop until it is confirmed."
+            StopAttempt.LOST -> "Stopped only on this phone. The Stop could not be sent or saved."
+        }
+        Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+    }
+
     private fun enabled() = reported && !closed && channel.enabled()
     fun tabProfilesAvailable() = !closed && !reporting && channel.tabProfilesAvailable()
     private fun available() = enabled() && pane.visibleAndUnlocked()
     private fun snapshot() = if (enabled()) host.snapshot() else null
+
+    /** The Menu's Drive tasks row opens what the star's + menu opens. False while Drive cannot start here. */
+    fun openTasks(star: Any?): Boolean = available() && star is CompanionBrowser && star.openDriveTasks()
 
     internal val controls = io.github.mymayankyadav.lemma.browser.journey.InstalledWorkflowKit()
     fun companion(): DriveTaskCompanionHost? = if (!enabled()) null
@@ -243,11 +279,9 @@ internal class DriveTaskController private constructor(
         else runKit?.mounted(seat.task, seat.session) == true
 
     private fun createCompanion() = DriveTaskCompanionHost(host, ::snapshot, { task ->
-        if (host.live(task)) {
-            val stopSeat = seat()?.driveTask?.task == task.value
-            host.stop(task)
-            if (stopSeat) pane.stopSession()
-        }
+        val stopSeat = seat()?.driveTask?.task == task.value
+        host.stop(task)
+        if (stopSeat) pane.stopSession()
     }, { done ->
         activity.pickTaskFile { uri ->
             if (uri == null || !enabled()) done(null)

@@ -160,7 +160,7 @@ test('a queued Tutor focus is dropped after navigation and outside the workspace
 
 // Use the production Java implementation. Android's clock, WebView and ports are
 // deterministic host doubles. Only the fixed, unobscured observer reply is needed.
-test('workspace replies keep the same channel through 2000 ms, then silence closes it', t => {
+test('workspace replies keep the same channel through 4000 ms, then silence closes it', t => {
   const dir = mkdtempSync(join(tmpdir(), 'workspace-heartbeat-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const sources = [fileURLToPath(safetySource)];
@@ -255,7 +255,7 @@ test('workspace replies keep the same channel through 2000 ms, then silence clos
             assert web.port.closed && !safety.ready() : "Document changes must disconnect immediately";
           }
         }
-        for (int age : new int[] { 1999, 2000, 2001, 2250 }) {
+        for (int age : new int[] { 3999, 4000, 4001, 4250 }) {
           SystemClock.now = 10000;
           var web = new WebView();
           var changes = new java.util.ArrayList<Boolean>();
@@ -271,7 +271,7 @@ test('workspace replies keep the same channel through 2000 ms, then silence clos
             for (int i = 0; i < 6; i++) web.advance(250);
             original.lastSent = null;
             web.advance(age - 1500); // One delayed poll per independent scenario.
-            if (age <= 2000) {
+            if (age <= 4000) {
               assert web.port == original && !original.closed && "check".equals(original.lastSent) : age;
               assert safety.documentEpoch() == epoch && safety.ready() : age;
               assert changes.equals(java.util.List.of(false)) : changes;

@@ -73,7 +73,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override public void onSaveInstanceState(Bundle state) {
-        state.putBoolean(HAD_SHARE, ShareIntake.hasFiles());
+        state.putBoolean(HAD_SHARE, ShareIntake.pending());
         super.onSaveInstanceState(state);
     }
 
@@ -135,7 +135,7 @@ public class MainActivity extends BridgeActivity {
         Channels.create(this);
         installShareReader();
         if (savedInstanceState == null) ShareIntake.capture(this, getIntent());
-        else if (savedInstanceState.getBoolean(HAD_SHARE)) ShareIntake.recover(this);
+        else if (savedInstanceState.getBoolean(HAD_SHARE)) ShareIntake.recover(this, getIntent());
         pendingWatchAttachment = MiniWatchNotice.takeRequest(getIntent());
         takeMenuMini(getIntent());
         prepareMiniBrowser();

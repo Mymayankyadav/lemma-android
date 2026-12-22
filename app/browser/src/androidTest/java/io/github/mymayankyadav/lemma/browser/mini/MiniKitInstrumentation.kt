@@ -77,6 +77,7 @@ object MiniKitInstrumentation {
             searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
+            EndedPagesInstrumentation.run(instrumentation, activity)
         }
     }
 
@@ -612,7 +613,7 @@ object MiniKitInstrumentation {
                 // Ask needs two fresh replies for the same drawn target. The 250 ms
                 // workspace poll is scheduled on the UI queue, not a frame clock.
                 // Reject a gap beyond the live channel timeout even on a late callback.
-                val limit = if (watchAsk) 2_000L else 500L
+                val limit = if (watchAsk) 4_000L else 500L
                 steadyIntervals = if (reply - lastReply in 1L..limit && age in 0L..250L) steadyIntervals + 1 else 0
             }
             peak = maxOf(peak, steadyIntervals)

@@ -44,7 +44,8 @@ internal class SiteBuckets(
         if (today < seen) {
             changed = incomplete(seen, seen) || changed
             changed = incomplete(first, minOf(today, seen.minusDays(RETAIN_CLOSED_DAYS + 1))) || changed
-            interrupted = seen
+            // A second change does not shorten the wait for the later day.
+            interrupted = interrupted?.takeIf { it > seen && it <= today.plusDays(RETAIN_CLOSED_DAYS) } ?: seen
         }
         seen = today
         val since = interrupted ?: return changed

@@ -17,6 +17,7 @@ internal class DriveDecisions(
     private val send: (JSONObject, () -> Boolean) -> Boolean,
     private val changed: () -> Unit,
     private val now: () -> Instant = Instant::now,
+    private val recheckRevoke: (OwnerOperationCard) -> Boolean = recheck,
 ) : OwnerOperation, GrantOperation, AutoCloseable {
     private val gate = OwnerOperationGate(now)
     @Volatile private var closed = false
@@ -36,6 +37,7 @@ internal class DriveDecisions(
     private fun begin(card: OwnerOperationCard, action: String, done: (DecisionOutcome) -> Unit) {
         val origin = card.copy(scope = null)
         fun current() = !closed && now() < card.expiresAt && present() && presented(card.domain, card.displayedRef) == origin
+        fun fresh() = if (action == "revoke") recheckRevoke(card) else recheck(card)
         if (!current()) return done(DecisionOutcome.CHANGED)
         val ticket = gate.begin(card, action) ?: return done(DecisionOutcome.REFUSED)
         val completed = AtomicBoolean()
@@ -54,7 +56,7 @@ internal class DriveDecisions(
         }
         val authenticated = AtomicBoolean()
         worker.execute {
-            if (!runCatching { current() && recheck(card) && current() }.getOrDefault(false)) return@execute cancel()
+            if (!runCatching { current() && fresh() && current() }.getOrDefault(false)) return@execute cancel()
             main.execute prompt@{
                 if (!current()) return@prompt cancel()
                 try {
@@ -62,12 +64,15 @@ internal class DriveDecisions(
                         if (!authenticated.compareAndSet(false, true)) return@response
                         if (signed == null || !current()) return@response cancel()
                         worker.execute dispatch@{
-                            val live = runCatching { current() && recheck(card) && current() }.getOrDefault(false)
-                            if (!gate.consume(ticket, card.takeIf { live }) || !current()) {
+                            val live = runCatching { current() && fresh() && current() }.getOrDefault(false)
+                            if (!gate.consume(ticket, card.takeIf { live })) return@dispatch finish(DecisionOutcome.CHANGED)
+                            if (!current()) {
+                                gate.unconfirmed(ticket)
                                 return@dispatch finish(DecisionOutcome.CHANGED)
                             }
-                            // A network failure is ambiguous. Never release a consumed attempt for a second send.
+                            // A network failure is ambiguous. Only a Revoke may be signed and sent a second time.
                             val accepted = runCatching { send(signed, ::current) }.getOrDefault(false)
+                            if (!accepted) gate.unconfirmed(ticket)
                             finish(if (accepted) DecisionOutcome.ACCEPTED else DecisionOutcome.UNAVAILABLE)
                         }
                     }
@@ -80,4 +85,15 @@ internal class DriveDecisions(
         closed = true
         gate.clear()
     }
+}
+
+/** A sheet closes with its tap but keeps the window's focus for a moment. [settled] runs the action once the browser
+ * window has the focus back, or at its deadline, when DriveDecisions refuses it. */
+internal class AfterSheet(
+    private val decisions: DriveDecisions,
+    private val settled: (() -> Unit) -> Unit,
+) : OwnerOperation, GrantOperation {
+    override fun submit(domain: String, ref: String, action: String, revision: Int?, done: (DecisionOutcome) -> Unit) =
+        settled { decisions.submit(domain, ref, action, revision, done) }
+    override fun grant(card: OwnerOperationCard, done: (DecisionOutcome) -> Unit) = settled { decisions.grant(card, done) }
 }

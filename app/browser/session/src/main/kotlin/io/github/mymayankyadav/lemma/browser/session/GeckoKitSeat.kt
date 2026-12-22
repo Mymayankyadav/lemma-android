@@ -151,6 +151,7 @@ class GeckoKitSeat(
             })
     }
     init {
+        InstalledDriveRuntime.bindStepOpen(seat, runtime)
         driveTask?.let { task ->
             approvedFiles = GeckoApprovedFiles(task, seat, { driving && fence.idle }) { target ->
                 currentTaskTab(target.session, target.tab.ref, target.tab.profile.wire, target.tab.version, target.tab.site)

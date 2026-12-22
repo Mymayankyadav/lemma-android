@@ -30,7 +30,6 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
-import io.github.mymayankyadav.lemma.bridge.ShareInbox;
 import io.github.mymayankyadav.lemma.bridge.ShareIntakeAdapter;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -39,7 +38,6 @@ import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -126,8 +124,10 @@ public class LemmaNativePlugin extends Plugin {
         else PendingActions.adoptUnowned(getContext(),owner,call.getString("device",""));
         SessionStore.Session next = new SessionStore.Session(url, key, token, expiresAt == null ? 0 : expiresAt,
             owner, call.getString("device",""));
-        if (previous != null && !previous.authSessionId().equals(next.authSessionId())) ShareIntake.clear();
         SessionStore.save(getContext(), next);
+        if (previous == null || !owner.equals(previous.ownerId) || !previous.authSessionId().equals(next.authSessionId())) {
+            ShareIntake.signedIn(getContext());
+        }
         call.resolve();
     }
 
@@ -139,7 +139,7 @@ public class LemmaNativePlugin extends Plugin {
     }
 
     private boolean clearAccountSurfaces(){
-        ShareIntake.clear();
+        ShareIntake.signedOut();
         TimerController.clear(getContext());Reminders.reset(getContext());clearMoneyUnlock();MoneyIntake.clear(getContext());
         boolean exportsCleared = clearExportCache();
         getContext().getSharedPreferences("lemma.push.order",android.content.Context.MODE_PRIVATE).edit().clear().apply();
@@ -731,13 +731,12 @@ public class LemmaNativePlugin extends Plugin {
         // Keep provider queries and legacy cache copies off the UI thread.
         getBridge().execute(() -> {
             try {
-                var answer = intake ? ShareIntake.take(getContext(), owner, picker)
-                    : new ShareInbox.Answer(0, List.of(), ShareIntake.takeCopies(getContext(), owner));
+                var answer = intake ? ShareIntake.take(getContext(), owner, picker) : ShareIntake.takeCopies(getContext(), owner);
                 getBridge().executeOnMainThread(() -> {
                     boolean allowed = owner.equals(ShareIntake.owner(getContext()))
                         && (!intake || current.getAsBoolean() && ShareIntake.unlocked(getActivity()));
                     // A selection that cannot be handed over now, for example after a lock, stays in the queue.
-                    JSONArray items = intake ? ShareIntake.deliver(answer, allowed) : allowed ? answer.items() : new JSONArray();
+                    JSONArray items = intake ? ShareIntake.deliver(answer, allowed) : ShareIntake.deliverCopies(answer, allowed);
                     if (intake && items.length() > 0 && getActivity() instanceof MainActivity host) {
                         host.protectSharePreview();
                     }
