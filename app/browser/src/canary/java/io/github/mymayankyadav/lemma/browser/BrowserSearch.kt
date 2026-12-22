@@ -172,7 +172,7 @@ object BrowserSearch {
         val intent = Intent(context, BrowserActivity::class.java).setAction(Intent.ACTION_MAIN)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(HOST_REQUEST, id)
         try {
-            context.startActivity(intent)
+            BrowserEntry.start(context, intent)
         } catch (_: RuntimeException) {
             abandon(id)
             return false

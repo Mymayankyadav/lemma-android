@@ -14,7 +14,7 @@
     <shortcut android:shortcutId="browser" android:enabled="true"
         android:icon="@mipmap/lemma_browser_launcher" android:shortcutShortLabel="@string/shortcut_browser">
         <intent android:action="android.intent.action.MAIN"
-            android:targetPackage="io.github.mymayankyadav.lemma.canary" android:targetClass="io.github.mymayankyadav.lemma.browser.BrowserActivity" />
+            android:targetPackage="io.github.mymayankyadav.lemma.canary" android:targetClass="io.github.mymayankyadav.lemma.browser.BrowserEntrance" />
     </shortcut>
     <shortcut android:shortcutId="phone_data" android:enabled="true"
         android:icon="@drawable/ic_launcher_phone_data" android:shortcutShortLabel="@string/shortcut_phone_data">

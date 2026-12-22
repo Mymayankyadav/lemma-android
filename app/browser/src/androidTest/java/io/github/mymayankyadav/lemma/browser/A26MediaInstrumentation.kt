@@ -57,7 +57,7 @@ object A26MediaInstrumentation {
             }
             verifyBoundProvenance(instrumentation, activity, shell)
             verifyLicensedFile(instrumentation, activity, shell)
-            // A warm singleTask launch reaches the mounted shell without replacing its handle.
+            // A warm singleTop launch reaches the mounted shell without replacing its handle.
             instrumentation.targetContext.startActivity(launch)
             instrumentation.waitForIdleSync()
             ui(instrumentation) {

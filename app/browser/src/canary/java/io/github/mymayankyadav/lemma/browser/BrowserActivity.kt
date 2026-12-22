@@ -1,11 +1,13 @@
 package io.github.mymayankyadav.lemma.browser
 
 import android.app.Activity
+import android.app.ActivityManager
 import io.github.mymayankyadav.lemma.browser.activity.LocalSites
 import io.github.mymayankyadav.lemma.browser.activity.SiteWindow
 import io.github.mymayankyadav.lemma.browser.activity.ledger.WindowState
 import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -86,6 +88,7 @@ import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuHost
 import org.lemma.browser.shell.MenuIds
+import org.lemma.browser.shell.PrivateWindowActivity
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
@@ -163,6 +166,18 @@ class BrowserActivity : Activity() {
     private var pictureInPictureRow: ManualTabView? = null
     private var driveTasksRow: ManualTabView? = null
     private var sessionRows: MenuHost? = null
+    private val thisWindow = object : BrowserWindows.Window {
+        override val context get() = this@BrowserActivity
+        override val task get() = taskId
+        override val first get() = isTaskRoot
+        override val inBrowserTask get() = inBrowserTask()
+        override fun start(intent: Intent) {
+            startActivity(intent)
+            @Suppress("DEPRECATION")
+            if (intent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION != 0) overridePendingTransition(0, 0)
+        }
+        override fun close() = finish()
+    }
     private val watchRow: (MenuContext) -> Unit = { openMenuSetup(Mode.WATCH) }
     private val driveRow: (MenuContext) -> Unit = { openMenuSetup(Mode.DRIVE) }
 
@@ -170,18 +185,21 @@ class BrowserActivity : Activity() {
         super.onCreate(savedInstanceState)
         fileRequests = BrowserFileRequests(savedInstanceState?.getInt(STATE_FILE_PICKER, BrowserFileRequests.FIRST)
             ?: BrowserFileRequests.FIRST)
-        val launch = parseLaunch(intent)
+        val request = BrowserWindows.created(thisWindow, intent, rebuilt = savedInstanceState != null) ?: return
+        val launch = parseLaunch(request)
         if (launch == null || !BrowserEntry.isAvailable(this)) {
             finish()
             return
         }
 
         BrowserLinks.newTabsPrivate(this) // Before the Kit reads the setting.
+        // This window is singleTop, so Private tabs can share its task (B60).
+        BrowserChromePreferences(this).run { if (!oneWindow) oneWindow = true }
         PersonalHandoff.registerHost(this, PersonalHandoffReceiver.component(this))
 
         // A one-use handoff was minted by an already enabled live mini host. Finish that
         // transfer even when this Activity has a different resource configuration.
-        val transferred = PersonalBrowserSession.takeFull(intent)
+        val transferred = PersonalBrowserSession.takeFull(request)
         if (transferred != null || PersonalBrowserSession.enabled(this)) {
             personalTabs = PersonalBrowserSession.registry(this)
             incomingPersonalTab = transferred ?: savedInstanceState?.getString(MINI_RETURN_TAB)
@@ -261,10 +279,10 @@ class BrowserActivity : Activity() {
         setContentView(root)
         if (savedInstanceState == null) {
             takeLink(launch)
-            accessDelivery.request(BrowserEntry.accessRequest(intent))
+            accessDelivery.request(BrowserEntry.accessRequest(request))
         }
         savedInstanceState?.getStringArrayList(STATE_HOST_REQUESTS)?.let { hostRequests.addAll(it) }
-        BrowserSearch.requestId(intent)?.let { hostRequests.add(it) }
+        BrowserSearch.requestId(request)?.let { hostRequests.add(it) }
         activeBrowser = WeakReference(this)
         driveController = DriveTaskController.create(this, pane, page, {
             guarded?.takeIf { it.activated && guardMode == DriveMode.DRIVING }?.seat
@@ -278,10 +296,13 @@ class BrowserActivity : Activity() {
         restoreBrowser()
     }
 
-    private fun parseLaunch(launch: Intent?): BrowserIntent? {
-        if (launch?.action != PersonalHandoff.ACTION) return BrowserIntent.parse(launch?.action, launch?.dataString)
+    /** The window's own Intent never keeps an address. */
+    private fun parseLaunch(launch: Intent): BrowserIntent? {
+        if (launch.action != PersonalHandoff.ACTION) return BrowserIntent.parse(launch.action, launch.dataString)?.also {
+            setIntent(if (it.standalone()) Intent(this, BrowserActivity::class.java).setAction(Intent.ACTION_MAIN) else launch)
+        }
         val transfer = PersonalHandoffReceiver.take(launch) ?: return null
-        if (!PersonalHandoffReceiver.enabled(this)) {
+        if (!PersonalHandoffReceiver.accepts(this)) {
             transfer.cancel()
             return null
         }
@@ -296,15 +317,15 @@ class BrowserActivity : Activity() {
         super.onNewIntent(intent)
         menuRowWhenFocused = null
         if (!::pane.isInitialized) return
-        val launch = parseLaunch(intent) ?: return
-        if (intent.action == PersonalHandoff.ACTION) {
+        val request = BrowserWindows.startedAgain(intent)
+        val launch = parseLaunch(request) ?: return
+        if (request.action == PersonalHandoff.ACTION) {
             pane.ownerTookOver()
             deliverHostRequests()
             return
         }
-        setIntent(intent)
         if (personalTabs != null) {
-            val incoming = PersonalBrowserSession.takeFull(intent)
+            val incoming = PersonalBrowserSession.takeFull(request)
             if (incoming != null) {
                 incomingPersonalTab = incoming
                 enableMiniBack()
@@ -319,11 +340,11 @@ class BrowserActivity : Activity() {
             pane.ownerTookOver()
             openIncomingAddress()
         }
-        BrowserSearch.requestId(intent)?.let {
+        BrowserSearch.requestId(request)?.let {
             pane.ownerTookOver()
             hostRequests.add(it)
         }
-        accessDelivery.request(BrowserEntry.accessRequest(intent))
+        accessDelivery.request(BrowserEntry.accessRequest(request))
         deliverAccessRequest()
         deliverHostRequests()
     }
@@ -376,6 +397,7 @@ class BrowserActivity : Activity() {
 
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         super.onTopResumedActivityChanged(isTopResumedActivity)
+        (browser ?: parkedBrowser)?.onTopResumedActivityChanged(isTopResumedActivity)
         if (!isTopResumedActivity) workflow?.close()
         if (!isTopResumedActivity) featureContext?.stopProvenance?.invoke()
         if (::pane.isInitialized) {
@@ -420,7 +442,25 @@ class BrowserActivity : Activity() {
     @Deprecated("Use Android's back dispatcher where available")
     override fun onBackPressed() {
         if (handleBrowserBack()) return
-        super.onBackPressed()
+        if (browser != null || parkedBrowser != null) leave() else super.onBackPressed()
+    }
+
+    /** Private tabs can stand behind this window. While they do, the whole browser steps back and none is uncovered. */
+    private fun leave() = (browser ?: parkedBrowser)?.leaveBrowser() ?: finish()
+
+    override fun finish() {
+        BrowserWindows.closed(thisWindow)
+        super.finish()
+    }
+
+    /** The browser's task begins with one of its two windows. Without NEW_TASK this window lands in the caller's task. */
+    private fun inBrowserTask(): Boolean {
+        if (isTaskRoot) return true
+        @Suppress("DEPRECATION") // Android 10 renamed it to taskId.
+        val task = getSystemService(ActivityManager::class.java)?.appTasks.orEmpty()
+            .mapNotNull { runCatching { it.taskInfo }.getOrNull() }.firstOrNull { it.id == taskId }
+        return task?.baseActivity in setOf(ComponentName(this, BrowserActivity::class.java),
+            ComponentName(this, PrivateWindowActivity::class.java))
     }
 
     private fun handleBrowserBack(): Boolean {
@@ -456,6 +496,7 @@ class BrowserActivity : Activity() {
         incomingPersonal?.cancel()
         incomingPersonal = null
         if (activeBrowser.get() === this) activeBrowser.clear()
+        BrowserWindows.closed(thisWindow)
         try {
             chromeLook?.unregisterOnSharedPreferenceChangeListener(lookChanged)
             miniBack?.close()
@@ -499,7 +540,7 @@ class BrowserActivity : Activity() {
                 incomingPersonal = null
                 val opened = transfer.select(SystemClock.elapsedRealtime()) { request ->
                     // The Kit checks the original deadline and coordinates both trays for a switch.
-                    PersonalHandoffReceiver.enabled(this) && request.openIn(shell)
+                    PersonalHandoffReceiver.accepts(this) && request.openIn(shell)
                 }
                 if (!opened) PersonalHandoffReceiver.rejected()
             }
@@ -702,7 +743,7 @@ class BrowserActivity : Activity() {
             } catch (_: RuntimeException) {
                 false
             }
-            if (opened) finish()
+            if (opened) leave()
         }
     }
 
@@ -885,7 +926,7 @@ class BrowserActivity : Activity() {
         fromMini = true
         if (miniBack == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val dispatcher = onBackInvokedDispatcher
-            val callback = android.window.OnBackInvokedCallback { if (!handleBrowserBack()) finish() }
+            val callback = android.window.OnBackInvokedCallback { if (!handleBrowserBack()) leave() }
             dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
             miniBack = AutoCloseable { dispatcher.unregisterOnBackInvokedCallback(callback) }
         }

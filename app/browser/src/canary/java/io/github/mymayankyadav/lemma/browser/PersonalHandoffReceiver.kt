@@ -32,7 +32,7 @@ class PersonalHandoffReceiver : Activity() {
     private fun forward(launch: Intent) {
         try {
             val now = SystemClock.elapsedRealtime()
-            if (!enabled(this) || !isSourceRequest(launch)) {
+            if (!accepts(this) || !isSourceRequest(launch)) {
                 rejected()
                 return
             }
@@ -50,9 +50,11 @@ class PersonalHandoffReceiver : Activity() {
                 transfer.cancel()
             }, PersonalOpen.TIMEOUT)
             try {
-                startActivity(Intent(this, BrowserActivity::class.java).setAction(PersonalHandoff.ACTION)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    .putExtras(Bundle().apply { putBinder(TICKET.key, key) }))
+                val request = Intent(this, BrowserActivity::class.java).setAction(PersonalHandoff.ACTION)
+                    .putExtras(Bundle().apply { putBinder(TICKET.key, key) })
+                val oneWindow = PersonalHandoff.oneWindowFlags(this, ComponentName(this, BrowserActivity::class.java))
+                // With one window for both profiles this is a change inside the browser, so nothing moves.
+                BrowserEntry.start(this, BrowserRequest.keep(this, request, false).addFlags(oneWindow ?: 0))
             } catch (_: RuntimeException) {
                 pending.remove(key)
                 transfer.cancel()
@@ -70,6 +72,10 @@ class PersonalHandoffReceiver : Activity() {
 
         internal fun enabled(activity: Activity) = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             BrowserChromePreferences(activity).privateByDefault
+
+        /** A54: also from a Private window that is still open in this browser after its setting was turned off. */
+        internal fun accepts(activity: Activity) = enabled(activity) || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            PersonalHandoff.oneWindowFlags(activity, ComponentName(activity, BrowserActivity::class.java)) != null
 
         internal fun openPrivate(activity: Activity, url: String) {
             PrivateTabsActivity.open(activity, url, personalHost = component(activity))

@@ -192,6 +192,7 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/kit-task-sheets.patch',
         'app/browser/session/kit-drive-entry.patch',
         'app/browser/session/kit-private-default.patch',
+        'app/browser/session/kit-one-window.patch',
         'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessBinding.kt',

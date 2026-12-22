@@ -307,7 +307,7 @@ androidComponents {
                 assert !shortcutIntents.isEmpty()
                 // lemma-android #47: the Canary menu also opens the Browser and Phone data, which have no launcher icons.
                 def shortcutTargets = [activity.'@android:name'.text()] + (canary
-                    ? ['io.github.mymayankyadav.lemma.browser.BrowserActivity',
+                    ? ['io.github.mymayankyadav.lemma.browser.BrowserEntrance',
                        'io.github.mymayankyadav.lemma.lifedata.CanaryPhoneDataActivity']
                     : [])
                 // lemma-android #57: the shortcut service reads android:enabled and the intent with the system's

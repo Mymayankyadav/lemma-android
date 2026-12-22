@@ -13,7 +13,7 @@ patches=("$browser/kit-host.patch" "$browser/kit-shell.patch" "$browser/kit-seat
   "$browser/kit-owner-open.patch" "$browser/kit-search.patch" "$browser/kit-shared-personal-tabs.patch" "$browser/kit-companion-host.patch"
   "$browser/kit-private-gpu.patch" "$browser/kit-custom-controls.patch" "$browser/kit-go-open.patch"
   "$browser/kit-task-sheets.patch" "$browser/kit-drive-entry.patch"
-  "$browser/kit-private-default.patch")
+  "$browser/kit-private-default.patch" "$browser/kit-one-window.patch")
 if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
   echo 'Invalid browser Kit revision in app/browser/kit.sha' >&2
   exit 1
