@@ -224,7 +224,10 @@ object CompanionHostInstrumentation {
                 sheet.window?.decorView?.takeIf { it.hasWindowFocus() }
                     ?.let { BrowserEntryInstrumentation.find(it, Button::class.java) { button -> button.text == "Revoke" } }
             }
-            onUi(test) { check(!activity.hasWindowFocus() && button.performClick()) }
+            onUi(test) {
+                check(!activity.hasWindowFocus() && button.performClick())
+                button.performClick()
+            }
             check(revoked == listOf(worker.ref to false)) { "Revoke must start once, with its sheet closed" }
             await(test, "The browser window did not get its focus back") { true.takeIf { activity.hasWindowFocus() } }
         } finally {

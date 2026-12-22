@@ -45,4 +45,18 @@ kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A38FileExecutionTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.drive.A51OwnerActionsTest
 kotlin -cp "$classes/kotlin:$cp" io.github.mymayankyadav.lemma.browser.features.A51DriveTasksRowTest
+# The two sheets with stand-ins for Android's views. The Security sheet's code is read from DriveThread, without its text fields.
+mkdir -p "$classes/sheets"
+{ sed -n '2p' "$drive/DriveThread.kt"
+  printf 'import %s\n' android.app.Activity android.app.Dialog android.content.Context android.widget.LinearLayout java.time.Instant
+  echo 'internal class SecuritySheetThread(private val context: Context, private val binding: DriveTaskCompanionHost, private val available: () -> Boolean, private val task: DriveTaskRef, private val session: String) {'
+  echo '    private val state = DriveTaskState().also { it.update(checkNotNull(binding.snapshot()), Instant.now()) }'
+  echo '    private val appointments = mutableSetOf<NominationRef>(); private val cases = mutableSetOf<CaseRef>(); private var sheet: Dialog? = null'
+  echo '    fun open(): Dialog { showSecurity(); return checkNotNull(sheet) { "No Security sheet" } }'
+  sed -n '/^    private fun present()/,/^    private fun currentParticipants()/{ /^    private fun currentParticipants()/!p; }' "$drive/DriveThread.kt"
+  sed -n '/^    private fun showSecurity()/,/^    private fun send()/{ /^    private fun send()/!p; }' "$drive/DriveThread.kt"
+  echo '}'; } > "$classes/SecuritySheetThread.kt"
+kotlinc -jvm-target 17 -nowarn -Xfriend-paths="$classes/kotlin" -cp "$classes/kotlin:$cp" -d "$classes/sheets" "$here/drive-sheets/"*.kt \
+    "$classes/SecuritySheetThread.kt" "$drive/"{ParticipantsSheet,SecurityPreview}.kt "$here/A51SheetActionsTest.kt"
+kotlin -cp "$classes/sheets:$classes/kotlin:$cp" org.lemma.browser.shell.companion.drive.A51SheetActionsTest
 bash "$here/run-a38-prompt-tests.sh" "$kit"

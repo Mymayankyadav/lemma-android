@@ -1,5 +1,5 @@
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt
-index a3f2c59..c2abcb2 100644
+index a3f2c59..0b9d87e 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/DriveThread.kt
 @@ -57,8 +57,11 @@ internal class DriveThread(
@@ -43,8 +43,18 @@ index a3f2c59..c2abcb2 100644
          val taskRef = event.scope.task
          val caseRef = when (event) {
              is DriveTaskEvent.SecurityCase -> event.preview.ref
+@@ -135,7 +138,8 @@ internal class DriveThread(
+         return SecurityCards.view(context, event, binding.operations, current = ::canAct, claim = ::claim,
+             takeOver = binding.takeOver?.let { run -> { if (currentEvent(event)) run(taskRef) } },
+             cancel = caseRef?.let { ref -> binding.cancelCase?.let { run -> { if (currentEvent(event)) run(ref) } } },
+-            keepLocal = caseRef?.let { ref -> binding.keepReviewOnDevice?.let { run -> { if (currentEvent(event)) run(ref) } } })
++            // The claim has checked the event, and its sheet is closed now.
++            keepLocal = caseRef?.let { ref -> binding.keepReviewOnDevice?.let { run -> { run(ref) } } })
+     }
+ 
+     private fun send() {
 diff --git a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt
-index d3df8f5..33068ce 100644
+index d3df8f5..2351819 100644
 --- a/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt
 +++ b/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive/ParticipantsSheet.kt
 @@ -12,14 +12,22 @@ object ParticipantsSheet {
@@ -54,7 +64,7 @@ index d3df8f5..33068ce 100644
 +        lateinit var sheet: Dialog
 +        // The host's screen lock needs the browser window, so the sheet closes before the action starts.
 +        fun act(participant: DriveParticipant, action: (ParticipantRef) -> Unit) {
-+            if (!current(participant)) return
++            if (!sheet.isShowing || !current(participant)) return
 +            sheet.dismiss()
 +            action(participant.ref)
 +        }
