@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Varnholt Lantern Association · A guide to the six bridges on the north side of the river and the crossing to the island garden</title>
+<style>body{margin:22px;font:18px/1.4 system-ui}button,a{display:block;padding:14px;margin:10px 0}</style>
+<p>WALK-LINE-OK</p>
+<h1>Varnholt Lantern Association</h1>
+<button id="edit">Edit a local draft</button>
+<a href="/article.html">Leave the editor</a>
+<button id="popups">Try opening three windows</button>
+<script>
+document.querySelector('#edit').onclick = () => {
+  window.onbeforeunload = event => {event.preventDefault(); event.returnValue = true;};
+};
+document.querySelector('#popups').onclick = () => {
+  for (const page of ['article','images','table']) window.open('/' + page + '.html', '_blank', 'noopener');
+};
+</script>
+</html>
