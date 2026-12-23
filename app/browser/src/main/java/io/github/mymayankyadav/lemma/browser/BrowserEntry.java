@@ -12,6 +12,7 @@ import java.util.function.Consumer;
 
 /** Shared browser entry points for the app and the browser activity. */
 public final class BrowserEntry {
+    private static final String FROM_WORKSPACE = "io.github.mymayankyadav.lemma.browser.FROM_WORKSPACE";
     private static final String ACCESS_REQUEST = "io.github.mymayankyadav.lemma.life.ACCESS_REQUEST";
 
     /** How the open browser window takes a start, or null while there is none. */
@@ -76,10 +77,26 @@ public final class BrowserEntry {
     }
 
     public static boolean open(Context context, String url) {
+        return open(context, url, false);
+    }
+
+    static boolean reopen(Context context) { return open(context, null, true); }
+
+    static boolean fromWorkspace(Intent request) {
+        try {
+            return request != null && "1".equals(request.getStringExtra(FROM_WORKSPACE));
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+    }
+
+    private static boolean open(Context context, String url, boolean returning) {
         if (!isAvailable(context)) return false;
 
         Intent intent = new Intent(context, BrowserActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (!(context instanceof BrowserEntrance)) intent.putExtra(FROM_WORKSPACE, "1");
+        if (returning) intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
         if (url == null) {
             intent.setAction(Intent.ACTION_MAIN);
         } else {

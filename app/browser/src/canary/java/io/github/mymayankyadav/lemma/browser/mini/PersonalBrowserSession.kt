@@ -28,6 +28,7 @@ internal object PersonalBrowserSession {
     ).also { registry = it }
 
     fun activeRegistry(): SharedPersonalTabs? = registry
+    fun fromButton(id: String) = mini?.fromButton(id) == true
 
     fun register(adapter: MiniBrowserKitAdapter, activity: Activity) {
         workspace = activity.componentName

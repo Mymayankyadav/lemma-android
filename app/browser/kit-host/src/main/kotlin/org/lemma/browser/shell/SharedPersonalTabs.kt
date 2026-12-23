@@ -61,6 +61,12 @@ class SharedPersonalTabs(
 
     fun knownPage(id: String): Page? = pages[id]
 
+    /** The button may count existing Personal tabs, but observing it must never load or create one. */
+    fun personalPageIds(): List<String> = tabs.snapshot.tabs.sortedByDescending { it.lastTouchedAt }.map { it.id }
+    fun existingTitle(id: String) = tabs.snapshot.tabs.firstOrNull { it.id == id }?.title.orEmpty()
+    fun existingAddress(id: String) = tabs.snapshot.tabs.firstOrNull { it.id == id }?.address.orEmpty()
+    fun activePersonalId(): String? = tabs.snapshot.selected
+
     fun personalSearchTabs(): List<ManualTabView.PersonalSearchTab> =
         tabs.personalSearchTabs(privateMode = false).mapNotNull { tab ->
             val page = pages[tab.id]

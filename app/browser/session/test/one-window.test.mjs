@@ -39,9 +39,9 @@ test('each workspace start goes through the entrance or reorders a window in thi
         .map(() => file.split('/').at(-1)));
     assert.deepEqual(starts.sort(), ['BrowserActivity.kt', 'BrowserMenuHooks.kt', 'LemmaCaptures.kt', 'LemmaCaptures.kt',
         'LemmaEntrance.java', 'MainActivity.java', 'MainActivity.java', 'MainActivity.java',
-        'PersonalBrowserSession.kt', 'PersonalBrowserSession.kt']);
+        'PersonalBrowserSession.kt', 'PersonalBrowserSession.kt', 'RunningHost.kt']);
     for (const file of ['BrowserActivity.kt', 'features/BrowserMenuHooks.kt', 'features/LemmaCaptures.kt',
-        'mini/PersonalBrowserSession.kt']) {
+        'mini/PersonalBrowserSession.kt', 'RunningHost.kt']) {
         const source = read(browser + '/' + file);
         assert.match(source, /(?:setClassName\([^)]*WORKSPACE_ACTIVITY|setComponent\(owner)\)[\s\S]{0,130}\.addFlags\(Intent\.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent\.FLAG_ACTIVITY_SINGLE_TOP\)/);
     }

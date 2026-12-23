@@ -24,6 +24,7 @@ import com.getcapacitor.Plugin;
 import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
 import io.github.mymayankyadav.lemma.bridge.ShareIntakeAdapter;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.RunningHost;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
@@ -55,6 +56,13 @@ public class MainActivity extends BridgeActivity {
     private boolean loading;
     private Supplier<?> pendingMenuMini;
     private MiniBrowserLayer miniBrowser;
+    private JSONObject lastLineFrame;
+
+    void lineFrame(JSONObject frame) {
+        if (isFinishing() || isDestroyed()) return;
+        if (miniBrowser != null) miniBrowser.lineFrame(frame);
+        else lastLineFrame = frame;
+    }
     private final CompletableFuture<Boolean> miniBrowserReady = new CompletableFuture<>();
     private UUID pendingWatchAttachment;
     private volatile boolean resumed;
@@ -81,6 +89,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override public void onSaveInstanceState(Bundle state) {
         state.putBoolean(HAD_SHARE, ShareIntake.pending());
+        RunningHost.save(state);
         super.onSaveInstanceState(state);
     }
 
@@ -204,7 +213,8 @@ public class MainActivity extends BridgeActivity {
         else if (savedInstanceState.getBoolean(HAD_SHARE)) ShareIntake.recover(this, getIntent());
         pendingWatchAttachment = MiniWatchNotice.takeRequest(getIntent());
         takeMenuMini(getIntent());
-        prepareMiniBrowser();
+        RunningHost.receive(this, getIntent());
+        prepareMiniBrowser(savedInstanceState);
     }
 
     @Override
@@ -276,7 +286,10 @@ public class MainActivity extends BridgeActivity {
             super.onDestroy();
             return;
         }
-        if (workspace.get() == this) workspace.clear();
+        if (workspace.get() == this) {
+            workspace.clear();
+            if (isFinishing()) RunningHost.workspaceClosed();
+        }
         BrowserEntry.workspaceClosed(bringForward);
         consumeMenuMini();
         miniBrowserReady.complete(false);
@@ -310,13 +323,16 @@ public class MainActivity extends BridgeActivity {
         return miniBrowser != null && miniBrowser.handleKeyEvent(event) || super.dispatchKeyEvent(event);
     }
 
-    private void prepareMiniBrowser() {
+    private void prepareMiniBrowser(Bundle saved) {
         MiniBrowserKitAdapter.prepare(this, ready -> {
             boolean attached = false;
             try {
                 if (!ready || isFinishing() || isDestroyed() || getBridge() == null) return;
                 miniBrowser = MiniBrowserLayer.install(this, getBridge().getWebView(), true);
                 if (miniBrowser == null) return;
+                RunningHost.attach(this, miniBrowser, LemmaNativePlugin::lineSeat, saved);
+                if (lastLineFrame != null) miniBrowser.lineFrame(lastLineFrame);
+                lastLineFrame = null;
                 var life = getBridge().getPlugin("LemmaLife");
                 if (life != null && life.getInstance() instanceof LifeBridgeFacade facade) {
                     facade.attachMiniBrowser();
@@ -348,6 +364,7 @@ public class MainActivity extends BridgeActivity {
             pendingWatchAttachment = request;
             deliverWatchAttachment();
         }
+        RunningHost.receive(this, routed);
         configureLabDebugging(routed);
         ShareIntake.capture(this, routed);
         takeMenuMini(routed);

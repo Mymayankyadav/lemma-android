@@ -64,6 +64,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private java.util.concurrent.CompletableFuture<Boolean> knownChat;
     private Runnable companionFinished;
     private boolean resumed;
+    private boolean minimised;
     private boolean topResumed = Build.VERSION.SDK_INT < 29;
     private boolean addedKeepOn;
     private boolean closed;
@@ -198,6 +199,29 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         if (pageSelection == null && SetupDrawerPolicy.dismissesSetup(departure)) dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
+
+    /** Close the foreground gate synchronously, before the first frame or the Android activity handoff. */
+    public UUID minimise() {
+        minimised = true;
+        main.removeCallbacks(promptFocusRecheck);
+        host.pause(Pause.MINIMISED);
+        // A permission sheet may already have paused the same session before the owner chose this action.
+        var pending = host.pendingSession();
+        if (pending != null) {
+            resume.setText("Carry on");
+            status.setText("Claude is paused. Nothing happened meanwhile.");
+            status.setVisibility(VISIBLE);
+        }
+        return pending;
+    }
+
+    public boolean waitingForOwner() { return taskPrompt.getAsBoolean() || attachApprovalShowing(); }
+
+    private boolean attachApprovalShowing() { return share.getVisibility() == VISIBLE && share.getChildCount() > 0; }
+
+    public boolean waitingFor(UUID id) { return minimised && id != null && id.equals(host.pendingSession()); }
+
+    public void returned() { minimised = false; }
 
     public void ownerTookOver() {
         main.removeCallbacks(promptFocusRecheck);
@@ -337,7 +361,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     public boolean foregroundForPicker() {
         var keyguard = activity.getSystemService(KeyguardManager.class);
         var power = activity.getSystemService(PowerManager.class);
-        return !closed && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
+        return !closed && !minimised && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
                 && isShown() && isAttachedToWindow() && getWindowVisibility() == View.VISIBLE
                 && keyguard != null && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
                 && power != null && power.isInteractive();
@@ -550,6 +574,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     @Override public void paused(Pause reason) {
         boolean ended = reason == Pause.EXPIRED;
         if (ended) finishCompanion();
+        resume.setText("Give back to Claude");
         setState(ended ? "Session ended" : "You are driving", ended, !ended, !ended);
     }
 
