@@ -28,12 +28,8 @@ internal class RunningDrawing(private val context: Context) {
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
 
-    private fun font(name: String, fallback: Typeface): Typeface {
-        val id = context.resources.getIdentifier(name, "font", context.packageName)
-        return if (id != 0) context.resources.getFont(id) else fallback
-    }
-    val display by lazy { font("line_stix_two", Typeface.SERIF) }
-    val body by lazy { font("line_anek_latin", Typeface.DEFAULT_BOLD) }
+    val display by lazy { context.resources.getFont(org.lemma.browser.core.R.font.line_stix_two) }
+    val body by lazy { context.resources.getFont(org.lemma.browser.core.R.font.line_anek_latin) }
     private val numbers by lazy {
         if (android.os.Build.VERSION.SDK_INT >= 28) Typeface.create(body, 680, false) else body
     }

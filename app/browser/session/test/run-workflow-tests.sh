@@ -11,6 +11,7 @@ trap 'rm -rf -- "$out"' EXIT
 drive="$kit/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive"
 package=io/github/mymayankyadav/lemma/browser
 kit_drive_values "$drive" "$out"
+kit_assistant_values "$kit" > "$out/Assistant.kt"
 cp="${LEMMA_JSON_JAR:?}"
 wake=()
 if [[ ${2:-} == --wake ]]; then

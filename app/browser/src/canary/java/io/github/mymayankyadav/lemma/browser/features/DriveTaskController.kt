@@ -260,7 +260,17 @@ internal class DriveTaskController private constructor(
     private fun enabled() = reported && !closed && channel.enabled()
     fun tabProfilesAvailable() = !closed && !reporting && channel.tabProfilesAvailable()
     private fun available() = enabled() && pane.visibleAndUnlocked()
-    private fun snapshot() = if (enabled()) host.snapshot() else null
+    private fun snapshot(): DriveTaskSnapshot? {
+        val view = if (enabled()) host.snapshot() else null
+        if (view == null || view.sessionRef == null || Looper.myLooper() != Looper.getMainLooper()) return view
+        val name = activity.taskAssistant(view.task.value, view.sessionRef, view.generation)
+        return if (view.assistant == name) view else view.copy(assistant = name)
+    }
+
+    internal fun refreshAssistant() {
+        if (closed || thread == null) return
+        snapshot()?.takeIf { it.task == displayed }?.let { thread?.render(it) }
+    }
 
     /** The Menu's Drive tasks row opens what the star's + menu opens. False while Drive cannot start here. */
     fun openTasks(star: Any?): Boolean = available() && star is CompanionBrowser && star.openDriveTasks()

@@ -38,6 +38,7 @@ drive="$companion/drive"
 { head -2 "$companion/CompanionHeader.kt"; sed -n '/^sealed interface DriveTaskHeaderState/,/^}$/p' "$companion/CompanionHeader.kt"; } > "$classes/Header.kt"
 { head -2 "$companion/CompanionTransport.kt"; grep '^import java.util.UUID' "$companion/CompanionTransport.kt"; sed -n '/^data class CompanionSendAuthority(/,/^)/p' "$companion/CompanionTransport.kt"; } > "$classes/Send.kt"
 kit_companion_host "$drive" > "$classes/Host.kt"
+kit_assistant_values "$kit" > "$classes/Assistant.kt"
 cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
 # Match Gradle's browser-core boundary. App code cannot use internal kit declarations.
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_sources[@]}" \

@@ -230,8 +230,27 @@ export async function lineCapture(w, item, {device, mode, out}, wait = delay) {
   writeFileSync(join(dir, json), JSON.stringify(geometry) + '\n');
   writeFileSync(join(dir, image), png);
   const prefix = 'line/' + device + '/';
-  return {status:'reached', shot:'ok', png:prefix + image, boxes:prefix + json,
-    findings:nativeFindings(xml,{screen:{width,height,dpi:320}, bars:systemBars(w.sh('dumpsys','window')), blank:flat,pkg:app})};
+  const findings = nativeFindings(xml,{screen:{width,height,dpi:320}, bars:systemBars(w.sh('dumpsys','window')), blank:flat,pkg:app});
+  findings.push(...lineChromeFindings(geometry.boxes));
+  return {status:'reached', shot:'ok', png:prefix + image, boxes:prefix + json, findings};
+}
+
+// Only native controls on the browser's own window. Never count an article's buttons or a site label.
+export function lineChromeFindings(boxes) {
+  const controls = boxes.filter(box => box.kind !== 'site' && box.clickable);
+  const problems = [];
+  for (const id of ['browser_menu', 'browser_omnibox', 'browser_tabs']) {
+    const matches = controls.filter(box => box.id === id);
+    if (matches.length > 1) problems.push(id + ' occurs ' + matches.length + ' times');
+  }
+  if (controls.some(box => box.id === 'browser_omnibox_pill')) problems.push('Previous address bar visible');
+  const button = (box, words) => (box.text || box.name).toLowerCase() === words;
+  if (controls.some(watch => button(watch, 'watch with claude') &&
+    controls.some(drive => button(drive, 'let claude drive') &&
+      Math.max(watch.y, drive.y) < Math.min(watch.y + watch.h, drive.y + drive.h)))) {
+    problems.push('Previous Watch and Drive launch strip visible');
+  }
+  return problems.length ? [{rule:'line-browser-chrome',count:problems.length,examples:problems}] : [];
 }
 
 export async function walkLine(w, entries, options, report, wait = delay) {

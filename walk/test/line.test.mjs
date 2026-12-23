@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {deflateSync} from 'node:zlib';
 import {catalogueProblems, expectedRows, plan, select} from '../screens/catalogue.mjs';
-import {findLine, lineBoxes, lineCapture, lineProblems, switches, walkLine} from '../screens/line.mjs';
+import {findLine, lineBoxes, lineCapture, lineChromeFindings, lineProblems, switches, walkLine} from '../screens/line.mjs';
 import {runScreens} from '../screens/pass.mjs';
 
 const doc = JSON.parse(readFileSync(new URL('../screens.json', import.meta.url)));
@@ -167,4 +167,24 @@ test('a gesture targets native chrome before a sheet can qualify for capture',as
   const result = await lineCapture(w,item,{out,device:'phone',mode:'day'},wait);
   assert.equal(result.png,'line/phone/captures/427.png');
   assert.ok(tapped);
+});
+
+test('Line detects a second native bar and the old launch strip without trusting site controls', () => {
+  const press = (id, words, top) => '<node package="' + pkg + '" class="android.widget.Button" ' +
+    'resource-id="' + pkg + ':id/' + id + '" text="' + words + '" clickable="true" ' +
+    'bounds="[20,' + top + '][200,' + (top + 96) + ']"/>';
+  const check = dump => lineChromeFindings(lineBoxes(dump,'421','phone','day',1).boxes);
+  const second = press('browser_menu', 'Page menu', 104);
+  const legacy = press('browser_omnibox_pill', 'Address', 208);
+  const watch = press('watch', 'Watch with Claude', 310);
+  const drive = press('drive', 'Let Claude drive', 310);
+  assert.deepEqual(check(xml),[]);
+  const beforePageLabel = xml.indexOf('    <node');
+  assert.ok(beforePageLabel > 0);
+  assert.deepEqual(check(xml.slice(0,beforePageLabel) + second + legacy + watch + drive + xml.slice(beforePageLabel)),[]);
+  const outside = nodes => xml.replace('</hierarchy>', nodes + '</hierarchy>');
+  assert.deepEqual(check(outside(watch + press('drive', 'Let Claude drive', 430))),[]);
+  assert.deepEqual(check(outside(second + legacy + watch + drive)),[{rule:'line-browser-chrome',count:3,examples:[
+    'browser_menu occurs 2 times', 'Previous address bar visible', 'Previous Watch and Drive launch strip visible',
+  ]}]);
 });

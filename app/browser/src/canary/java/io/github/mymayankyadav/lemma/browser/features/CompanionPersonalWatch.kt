@@ -14,6 +14,8 @@ import io.github.mymayankyadav.lemma.gateway.CommandGateway.Permit
 import io.github.mymayankyadav.lemma.gateway.CommandGateway.Work
 import io.github.mymayankyadav.lemma.gateway.CoreAccess
 import org.lemma.browser.agent.watch.ViewSessionMode
+import org.lemma.browser.approvals.look.Assistant
+import org.lemma.browser.shell.omnibox.BrowserChromePreferences
 import org.lemma.browser.agent.watch.WatchAudit
 import org.lemma.browser.agent.watch.WatchPolicy
 import org.lemma.browser.agent.watch.WatchSession
@@ -154,23 +156,34 @@ internal class CompanionPersonalWatch(
         val binding = started.session ?: return
         val request = CompanionRequest()
         started.probe = request
+        val useLine = BrowserChromePreferences(activity).lineLook
         CompletableFuture.supplyAsync({
-            request.authority(core, started.owner, started.auth, binding.permit.session(), binding.connection.keys().device()) {
-                request.current && gateway.current(binding.connection) && binding.commandsActive()
-            }
-        }, io).whenComplete { authority, _ -> main.post {
+            val live = { request.current && gateway.current(binding.connection) && binding.commandsActive() }
+            val session = binding.permit.session()
+            val device = binding.connection.keys().device()
+            val authority = request.authority(core, started.owner, started.auth, session, device, live)
+            val app = if (useLine && authority.attachmentVersion != null && authority.generation == binding.permit.epoch())
+                request.assistant(core, started.owner, started.auth, session, device, live) else Assistant.OTHER
+            authority to app
+        }, io).whenComplete { result, _ -> main.post {
             if (offer !== started || started.probe !== request) return@post
             started.probe = null
-            val version = authority?.attachmentVersion ?: return@post
+            val (authority, app) = result ?: return@post
+            val version = authority.attachmentVersion ?: return@post
+            if (core.current(started.owner, started.auth) == null) {
+                activity.endCompanionWatch(this)
+                return@post
+            }
             if (!Instant.now().isBefore(started.confirmationDeadline) || !sameTab(started) || !gateway.current(binding.connection) || !binding.commandsActive() ||
                 authority.generation != binding.permit.epoch() || !Instant.now().isBefore(binding.permit.ends())) {
                 activity.endCompanionWatch(this)
                 return@post
             }
-            val state = CompanionAttachment(binding.permit.session(), version, binding.permit.ends(), ViewSessionMode.LIVE)
+            val state = CompanionAttachment(binding.permit.session(), version, binding.permit.ends(), ViewSessionMode.LIVE, app)
             started.attachment = state
             delivery.confirmed(started.group, started.page.first, state)
             started.confirmed.complete(state)
+            if (offer === started && started.attachment === state) activity.watchSurface(this, true)
         } }
     }
 
@@ -210,6 +223,7 @@ internal class CompanionPersonalWatch(
         offer = null
         main.removeCallbacks(monitor)
         previous.probe?.cancel()
+        activity.watchSurface(this, false)
         val failure = IllegalStateException("Companion Watch ended")
         previous.code.completeExceptionally(failure)
         previous.confirmed.completeExceptionally(failure)

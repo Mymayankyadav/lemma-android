@@ -8,7 +8,7 @@ package io.github.mymayankyadav.lemma;
  * before the owner opens the browser, so the browser is v12 from its first open.
  */
 final class V12LookSync {
-    /** How often the app's page is asked while the app is in front. The script is one localStorage read. */
+    /** How often the app's page is asked while the app is in front. The script reads the Beta key and the root attribute together. */
     static final long INTERVAL_MS = 1500;
 
     interface Scheduler {

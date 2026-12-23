@@ -20,3 +20,6 @@ internal object SecurityCards {
         claim: () -> Boolean, takeOver: (() -> Unit)?, cancel: (() -> Unit)?, keepLocal: (() -> Unit)?): LinearLayout =
         SecurityPreview.view(context, (event as DriveTaskEvent.SecurityCase).preview, host, now, current, claim, keepLocal)
 }
+
+internal fun DriveParticipant.roleTitle(context: Context, assistant: org.lemma.browser.approvals.look.Assistant) =
+    RolePicker.label(this)

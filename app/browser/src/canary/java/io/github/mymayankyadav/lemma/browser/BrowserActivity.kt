@@ -100,11 +100,23 @@ import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
 import java.time.Instant
+import io.github.mymayankyadav.lemma.browser.features.CompanionRequest
+import io.github.mymayankyadav.lemma.browser.features.CompanionCore
+import org.lemma.browser.approvals.BrowserSurfaceHost
+import org.lemma.browser.approvals.look.Assistant
+import org.lemma.browser.approvals.BrowserSurfaceOptions
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
 /** Owns the Kit's personal browser and the phone's supervised session surface. */
-class BrowserActivity : Activity() {
+class BrowserActivity : Activity(), BrowserSurfaceHost {
+    private var lineLook = false
+    private var sessionName: CompanionRequest? = null
+    private var refreshPersonal = false
+
+    override val browserSurfaceOptions: BrowserSurfaceOptions
+        get() = BrowserSurfaceOptions(enabled = lineLook, v12 = lineLook, line = lineLook)
+
     private class Guarded(
         val ticket: CompletableFuture<Unit>,
         var binding: BrowserBinding,
@@ -115,6 +127,7 @@ class BrowserActivity : Activity() {
         var activated: Boolean = false,
     ) {
         val seat get() = retained.value
+        var confirmedAssistant: (() -> Assistant)? = null
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -169,7 +182,8 @@ class BrowserActivity : Activity() {
     private var v12Look = false
     private var chromeLook: SharedPreferences? = null
     private val lookChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == null || key == BrowserChromePreferences.KEY_V12_LOOK) applyLook()
+        if (key == null || key == BrowserChromePreferences.KEY_V12_LOOK ||
+            key == BrowserChromePreferences.KEY_LINE_LOOK) applyLook()
     }
     private var pictureInPictureButton: View? = null
     private var pictureInPictureRow: ManualTabView? = null
@@ -380,6 +394,7 @@ class BrowserActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::pane.isInitialized) pane.returned()
+        refreshPersonalLook()
         if (RunningHooks.enabled(this)) {
             if (::page.isInitialized) RunningHost.returned(page) {
                 val active = personalTabs?.activePersonalId()
@@ -442,6 +457,7 @@ class BrowserActivity : Activity() {
         if (!hasFocus) workflow?.close()
         siteWindow?.refresh()
         if (hasFocus && ::pane.isInitialized) main.post {
+            refreshPersonalLook()
             attachJourneySources()
             deliverAccessRequest()
             deliverHostRequests()
@@ -633,9 +649,7 @@ class BrowserActivity : Activity() {
                     } ?: ManualTabView.personal(this, START_PAGE, { PersonalHandoffReceiver.openPrivate(this, START_PAGE) }, controls)
                 }
                 browser = shell
-                asideAvailable = RunningHooks.bind(this, shell, { putAside() }, ::followAside, ::releaseAside) {
-                    resumeFromWorkspace && !fromMini && started && hasWindowFocus() && browser === shell && putAside()
-                }
+                bindRunningPage(shell)
                 shell.setBrowserSettingsHost(BrowserSettingsHost(privateByDefaultAvailable = true))
                 if (v12Look) takePictureInPictureRow(shell)
                 takeDriveTasksRow(shell)
@@ -708,7 +722,9 @@ class BrowserActivity : Activity() {
         val started = pane.startCompanionWatch(companionSetup) {
             if (companionWatch === watch) {
                 companionWatch = null
+                pane.sessionSurface(false)
                 watch.ended()
+                main.post(::refreshPersonalLook)
             }
         }
         if (!started) companionWatch = null
@@ -717,6 +733,10 @@ class BrowserActivity : Activity() {
 
     internal fun endCompanionWatch(watch: CompanionPersonalWatch) {
         if (companionWatch === watch) pane.sessionEnded()
+    }
+
+    internal fun watchSurface(watch: CompanionPersonalWatch, ready: Boolean) {
+        if (companionWatch === watch) pane.sessionSurface(ready)
     }
 
     internal fun stopCompanionWatch(watch: CompanionPersonalWatch) {
@@ -781,13 +801,83 @@ class BrowserActivity : Activity() {
     /** A32: the host's part of the v12 look follows the kit's switch without a reload, as the kit's chrome does. */
     private fun applyLook() {
         if (destroyed || !::pane.isInitialized) return
-        val look = BrowserChromePreferences(this).v12Look
+        val preferences = BrowserChromePreferences(this)
+        val look = preferences.v12Look
+        val next = preferences.lineLook
+        val changed = next != lineLook
         v12Look = look
+        lineLook = next
         pictureInPictureButton?.visibility = if (look) View.GONE else View.VISIBLE
         if (look) browser?.let(::takePictureInPictureRow)
         browser?.workspaceDestination = workspaceDestination()
-        pane.setV12Look(look)
+        pane.setLook(look, lineLook)
+        if (changed) {
+            refreshPersonal = true
+            refreshPersonalLook()
+            guarded?.let { current ->
+                current.seat.view.refreshSurfaceOptions()
+                if (current.activated) showSessionName(current)
+            }
+        }
         syncSessionRows()
+    }
+
+    private fun bindRunningPage(shell: ManualTabView) {
+        refreshPersonal = false
+        asideAvailable = RunningHooks.bind(this, shell, { putAside() }, ::followAside, ::releaseAside) {
+            resumeFromWorkspace && !fromMini && started && hasWindowFocus() && browser === shell && putAside()
+        }
+    }
+
+    /** A pending task, picker or Watch session retains its current owner until it is closed. */
+    private fun refreshPersonalLook() {
+        val shell = browser ?: return
+        if (!refreshPersonal || destroyed || !hasWindowFocus() || openingGuard || guarded != null || companionWatch != null ||
+            mounting != null || localTabVisible || featureContext?.shell !== shell) return
+        closeFeatures()
+        bindRunningPage(shell)
+        attachFeatures(shell)
+    }
+
+    internal fun taskAssistant(task: String, session: String?, generation: Long?): Assistant {
+        val owner = guarded ?: return Assistant.OTHER
+        val live = owner.seat.driveTask ?: return Assistant.OTHER
+        if (!lineLook || !owner.activated || owner.binding.permit.session() != live.session ||
+            live.task != task || live.session.toString() != session || live.generation.toLong() != generation ||
+            !live.current()) return Assistant.OTHER
+        return owner.confirmedAssistant?.invoke() ?: Assistant.OTHER
+    }
+
+    private fun showSessionName(owner: Guarded) {
+        owner.confirmedAssistant = null
+        owner.seat.view.setTaskAssistant(null)
+        sessionName?.cancel()
+        sessionName = null
+        if (!lineLook || guarded !== owner || !owner.activated) return
+        val binding = owner.binding
+        val connection = binding.connection
+        val account = connection.binding().owner()
+        val login = connection.binding().sessionId()
+        val core = CompanionCore.access ?: return
+        val request = CompanionRequest()
+        sessionName = request
+        val live = { request.current && binding.gateway.current(connection) &&
+            Instant.now().isBefore(binding.permit.ends()) }
+        CompletableFuture.supplyAsync {
+            request.assistant(core, account, login, binding.permit.session(), connection.keys().device(), live)
+        }.whenComplete { result, _ -> main.post {
+            if (sessionName !== request) return@post
+            sessionName = null
+            if (destroyed || !lineLook || guarded !== owner || owner.binding !== binding || !live() ||
+                core.current(account, login) == null) return@post
+            val assistant = result ?: Assistant.OTHER
+            owner.confirmedAssistant = {
+                if (owner.binding === binding && live() && core.current(account, login) != null) assistant
+                else Assistant.OTHER
+            }
+            owner.seat.view.setTaskAssistant(assistant)
+            driveController?.refreshAssistant()
+        } }
     }
 
     /**
@@ -1311,7 +1401,7 @@ class BrowserActivity : Activity() {
         val policies = AtomicReference<BrowserSessionPolicy?>(policy)
         val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         // A34: the v12 tokens with the v12 look on (frames native-drive-*), the warm palettes otherwise.
-        val colors = V12DriveColors.forLook(v12Look, night)
+        val colors = V12DriveColors.forWindow(v12Look, lineLook, night)
         val setup = binding.setup
         val task = driveController?.binding(setup, binding.permit.session())
         val privateTabs = driveController?.takeIf {
@@ -1369,6 +1459,8 @@ class BrowserActivity : Activity() {
                 main.post {
                     if (current() && guardMode == DriveMode.DRIVING) {
                         owned.activated = true
+                        pane.sessionSurface(true)
+                        showSessionName(owned)
                         task?.activate?.invoke()
                         mounting = null
                         reply.complete(Unit)
@@ -1420,6 +1512,9 @@ class BrowserActivity : Activity() {
         mounting = null
         val old = guarded
         driveController?.dismiss()
+        sessionName?.cancel()
+        sessionName = null
+        pane.sessionSurface(false)
         guarded = null
         guardMode = DriveMode.STOPPED
         pending?.completeExceptionally(IllegalStateException("Session canceled"))

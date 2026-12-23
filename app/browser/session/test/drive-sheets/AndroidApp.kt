@@ -8,7 +8,7 @@ import android.view.Window
 open class Activity : Context()
 
 /** A shown dialog takes the window focus at once. After it closes, the browser window gets the focus back only later. */
-class Dialog(content: View) {
+open class Dialog(content: View) {
     val window: Window? = Window(content)
     var isShowing = false
         private set
