@@ -342,8 +342,11 @@ object A37ProfilesInstrumentation {
         private fun press(label: String, long: Boolean = false) =
             press(Rect().also(visible(label)::getBoundsInScreen), long)
 
-        /** Answers how long the finger was down, and how long the browser took to accept its going down and up. */
-        private fun press(bounds: Rect, long: Boolean = false): String {
+        /**
+         * Answers how long the finger was down, and how long the browser took to accept its going down and up. With
+         * [until], the one finger stays down until that is true, 5 seconds at most.
+         */
+        private fun press(bounds: Rect, long: Boolean = false, until: (() -> Boolean)? = null): String {
             check(!bounds.isEmpty) { "The target to press has no size" }
             fun now() = SystemClock.elapsedRealtime()
             val before = now()
@@ -360,7 +363,9 @@ object A37ProfilesInstrumentation {
             val accepted = now()
             val lifted: Long
             try {
-                if (long) SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 300L)
+                if (until != null) {
+                    while (now() - accepted < 5_000 && !until()) SystemClock.sleep(75)
+                } else if (long) SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 300L)
             } finally {
                 lifted = now()
                 touch(MotionEvent.ACTION_UP)
@@ -373,7 +378,8 @@ object A37ProfilesInstrumentation {
         /**
          * One long press after an address was typed: the keyboard is gone, the window with [label] has the focus, and the
          * page and [label] lie where they lay one reading before. Gecko opens the menu from a timer on the browser's main
-         * thread while the finger is down. A press that comes to nothing fails here and says what was on the screen.
+         * thread while the finger is down, and a slow device hands the page its touch late, so the finger stays until
+         * [menu] shows, as a person's does. A press that comes to nothing fails here and says what was on the screen.
          */
         private fun longPressAtRest(label: String, menu: String) {
             var seen = ""
@@ -407,13 +413,12 @@ object A37ProfilesInstrumentation {
                 settled
             }
             val before = seen
-            val times = press(rest.target, long = true)
+            val shown = { lookup { it.text?.toString() == menu || it.contentDescription?.toString() == menu } }
+            val times = press(rest.target, long = true) { shown() != null }
             await(menu, {
                 val now = runCatching { read(); seen }.getOrElse { "unavailable" }
                 " after one long press ($times); before: $before; now: $now"
-            }) {
-                lookup { it.text?.toString() == menu || it.contentDescription?.toString() == menu }
-            }
+            }, shown)
         }
 
         private data class SignInTarget(val window: Int, val status: Rect, val link: Rect)
