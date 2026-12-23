@@ -17,7 +17,7 @@ cp="${LEMMA_JSON_JAR:?}:${LEMMA_JUNIT_JAR:?}:${LEMMA_HAMCREST_JAR:?}:${ANDROID_H
 # The Kit's step and tab types need its rules, approvals and runner, as in run-drive-host-tests.sh.
 kotlinc -jvm-target 17 -cp "$cp" -d "$out/kit.jar" "${rules[@]}" "$kit/agent/tabs/"*.kt "$kit/agent/approval/"*.kt \
   "$kit/agent/"{ApprovedOpen,DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
-  "$kit/agent/media/MediaSource.kt" "$kit/agent/classify/"{DriveClassifier,ProviderOrigins,ReviewReferences}.kt "$kit/agent/frames/FrameMaps.kt" "$kit/agent/visual/DriveScreenshot.kt" "$kit/sanitiser/ScreenshotRedactor.kt" \
+  "$kit/agent/media/MediaSource.kt" "$kit/agent/classify/"{DriveClassifier,ProviderOrigins,ReviewReferences}.kt "$kit/agent/frames/FrameMaps.kt" "$kit/agent/visual/"{DriveScreenshot,PictureTries}.kt "$kit/sanitiser/ScreenshotRedactor.kt" \
   "$kit/secure-fill/src/main/kotlin/"*.kt "$kit/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/"{DirectOpen,DrivePolicy}.kt \
   "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
   "$kit/browser-core/src/main/java/org/lemma/browser/core/resources/LocalResourceTabs.kt"

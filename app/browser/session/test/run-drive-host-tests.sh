@@ -47,7 +47,7 @@ kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_
     "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins,ReviewReferences}.kt "$here/ClassifiedDispatchFixture.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" "$here/../src/kit/kotlin/org/lemma/browser/approvals/InstalledFileRule.kt" \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
-    "$kit/agent/frames/FrameMaps.kt" "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
+    "$kit/agent/frames/FrameMaps.kt" "$kit/agent/visual/"{DriveScreenshot,PictureTries}.kt "$kit/secure-fill/src/main/kotlin/"*.kt \
     "$kit/agent/ApprovedOpen.kt" "$kit/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/"{DirectOpen,DrivePolicy}.kt
 cp="$classes/core:$cp"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
