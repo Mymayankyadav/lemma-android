@@ -4,8 +4,9 @@ import {mkdir, mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises
 import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
-import {coversPinnedRelease, decodeAttestationBundle, prepareArtifacts, readLock} from './lemma-artifacts.mjs';
+import {coversPinnedRelease, decodeAttestationBundle, prepareArtifacts, readLock, savedRecord, verifyProvenance} from './lemma-artifacts.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const revision = 'a'.repeat(40);
@@ -144,4 +145,70 @@ test('the GitHub bundle transport decodes raw Snappy literals and overlapping co
     assert.throws(() => decodeAttestationBundle(encoded.subarray(0, -1)), /Truncated Snappy block/);
     assert.throws(() => decodeAttestationBundle(Buffer.from([4, 1, 0])), /Invalid Snappy copy/);
     assert.throws(() => decodeAttestationBundle(Buffer.from([128, 128, 128, 4])), /decompression limit/);
+});
+
+// Stands in for curl and gh, and writes down how each was called.
+async function commandLineTools(t, {subjects, ghExit = 0}) {
+    const directory = await mkdtemp(join(tmpdir(), 'lemma-artifact-tools-'));
+    const path = process.env.PATH;
+    t.after(() => {
+        process.env.PATH = path;
+        return rm(directory, {recursive: true, force: true});
+    });
+    const log = join(directory, 'calls');
+    await writeFile(log, '');
+    await writeFile(join(directory, 'verified.json'), JSON.stringify([{verificationResult: {statement: {subject: subjects}}}]));
+    await writeFile(join(directory, 'curl'), `#!/bin/sh\necho "curl $*" >> '${log}'\nexit 22\n`, {mode: 0o755});
+    await writeFile(join(directory, 'gh'), `#!/bin/sh\necho "gh $*" >> '${log}'\n` +
+        `[ ${ghExit} = 0 ] || { echo 'signature refused' >&2; exit ${ghExit}; }\ncat '${directory}/verified.json'\n`, {mode: 0o755});
+    process.env.PATH = `${directory}:${path}`;
+    return {directory, calls: async () => (await readFile(log, 'utf8')).split('\n').filter(Boolean)};
+}
+
+const subjectsOf = hashes => Object.entries(hashes).map(([name, sha256]) => ({name, digest: {sha256}}));
+
+test('a saved record is verified in full without asking GitHub for it', async t => {
+    const {sha256} = (await fixture(t)).lock.release;
+    const tools = await commandLineTools(t, {subjects: subjectsOf(sha256)});
+    await verifyProvenance('provenance.json', sha256, tools.directory, 'saved.jsonl');
+    assert.deepEqual(await tools.calls(), ['gh attestation verify provenance.json --bundle saved.jsonl --hostname github.com ' +
+        '--repo Mymayankyadav/lemma --cert-identity https://github.com/Mymayankyadav/lemma/.github/workflows/publish-artifacts.yml@refs/heads/main ' +
+        '--source-ref refs/heads/main --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 --format json']);
+});
+
+test('a saved record that fails verification or covers other hashes stops the build', async t => {
+    const {sha256} = (await fixture(t)).lock.release;
+    const refused = await commandLineTools(t, {subjects: subjectsOf(sha256), ghExit: 1});
+    await assert.rejects(verifyProvenance('provenance.json', sha256, refused.directory, 'saved.jsonl'), /signature refused/);
+    const other = await commandLineTools(t, {subjects: subjectsOf({...sha256, 'lemma-web.tar.gz': 'b'.repeat(64)})});
+    await assert.rejects(verifyProvenance('provenance.json', sha256, other.directory, 'saved.jsonl'), /covers every pinned release asset/);
+    assert.deepEqual([...await refused.calls(), ...await other.calls()].filter(call => call.startsWith('curl')), []);
+});
+
+test('without a saved record the build asks GitHub', async t => {
+    const {sha256} = (await fixture(t)).lock.release;
+    const tools = await commandLineTools(t, {subjects: subjectsOf(sha256)});
+    await assert.rejects(verifyProvenance('provenance.json', sha256, tools.directory), /Download failed from https:\/\/api\.github\.com/);
+    assert.equal((await tools.calls()).length, 1);
+});
+
+test('the build hands the saved record to the verification', async t => {
+    const input = await fixture(t);
+    let given;
+    const verify = async (path, hashes, directory, saved) => { given = saved; };
+    await prepareArtifacts({...input, verify, saved: 'saved.jsonl'});
+    assert.equal(given, 'saved.jsonl');
+});
+
+test('the pinned release has its signed record beside the lock', async () => {
+    const lockFile = fileURLToPath(new URL('../artifacts.lock', import.meta.url));
+    const {release} = readLock(await readFile(lockFile, 'utf8'));
+    assert.equal(savedRecord(lockFile, null), null);
+    if (!release) return;
+    assert.equal(savedRecord(lockFile, {...release, tag: 'web-2000.01.01'}), null);
+    const record = savedRecord(lockFile, release);
+    assert.ok(record, `Save the signed record of ${release.tag} as android/attestations/${release.tag}.jsonl (docs/current/web-pin.md)`);
+    const statements = (await readFile(record, 'utf8')).trim().split('\n').map(line => ({verificationResult:
+        {statement: JSON.parse(Buffer.from(JSON.parse(line).dsseEnvelope.payload, 'base64').toString('utf8'))}}));
+    assert.equal(coversPinnedRelease(statements, release.sha256), true);
 });

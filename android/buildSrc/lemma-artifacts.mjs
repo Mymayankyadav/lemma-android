@@ -1,6 +1,6 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {createReadStream} from 'node:fs';
+import {createReadStream, existsSync} from 'node:fs';
 import {copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -42,7 +42,7 @@ function download(url, destination, limit, extraArgs = []) {
     if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Expected a public HTTPS download');
     try {
         execFileSync('curl', ['--disable', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '5',
-            '--proto', '=https', '--proto-redir', '=https', '--max-time', '180', '--max-filesize', String(limit),
+            '--proto', '=https', '--proto-redir', '=https', '--retry', '3', '--max-time', '180', '--max-filesize', String(limit),
             ...extraArgs, '--output', destination, '--', url.href], {stdio: ['ignore', 'ignore', 'pipe']});
     } catch (error) {
         // GitHub supplies expiring URLs for attestation bundles. Keep the signed URL out of diagnostics.
@@ -100,7 +100,34 @@ export function coversPinnedRelease(verifiedAttestations, hashes) {
     });
 }
 
-async function verifyProvenance(path, hashes, directory) {
+// A release's signed record never changes, so the record of the pinned release is kept beside the lock and builds do not
+// ask GitHub's API for it. Its place in the repository earns no trust: it passes the same check as a downloaded one.
+export function savedRecord(lockFile, release) {
+    const path = release && join(dirname(lockFile), 'attestations', `${release.tag}.jsonl`);
+    return path && existsSync(path) ? path : null;
+}
+
+function verifyBundle(path, bundleFile, hashes) {
+    const verified = execFileSync('gh', ['attestation', 'verify', path, '--bundle', bundleFile, '--hostname', 'github.com',
+        '--repo', repository, '--cert-identity', signerIdentity, '--source-ref', 'refs/heads/main',
+        '--deny-self-hosted-runners', '--predicate-type', 'https://slsa.dev/provenance/v1', '--format', 'json'],
+    {stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: maxBundleBytes, timeout: 180_000});
+    if (!coversPinnedRelease(JSON.parse(verified), hashes)) {
+        throw new Error('No verified SLSA statement covers every pinned release asset');
+    }
+}
+
+const verifyFailure = error => new Error(error.code === 'ENOENT'
+    ? 'GitHub CLI with gh attestation verify is required' : String(error.stderr ?? '').trim() || error.message);
+
+export async function verifyProvenance(path, hashes, directory, saved = null) {
+    if (saved) {
+        try {
+            return verifyBundle(path, saved, hashes);
+        } catch (error) {
+            throw verifyFailure(error);
+        }
+    }
     const url = new URL(`https://api.github.com/repos/${repository}/attestations/sha256:${hashes[provenanceName]}`);
     url.search = 'predicate_type=provenance&per_page=100';
     const responseFile = join(directory, 'attestations.json');
@@ -129,19 +156,12 @@ async function verifyProvenance(path, hashes, directory) {
             }
             await writeFile(bundleFile, bundles.join('\n') + '\n');
             try {
-                const verified = execFileSync('gh', ['attestation', 'verify', path, '--bundle', bundleFile, '--hostname', 'github.com',
-                    '--repo', repository, '--cert-identity', signerIdentity, '--source-ref', 'refs/heads/main',
-                    '--deny-self-hosted-runners', '--predicate-type', 'https://slsa.dev/provenance/v1', '--format', 'json'],
-                {stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: maxBundleBytes, timeout: 180_000});
-                if (!coversPinnedRelease(JSON.parse(verified), hashes)) {
-                    throw new Error('No verified SLSA statement covers every pinned release asset');
-                }
+                verifyBundle(path, bundleFile, hashes);
                 return;
             } catch (error) {
-                if (error.code === 'ENOENT') throw new Error('GitHub CLI with gh attestation verify is required');
                 const next = (await readFile(headersFile, 'utf8')).match(/^link:.*?<([^>]+)>;\s*rel="next"/im);
-                const cursor = next && new URL(next[1]).searchParams.get('after');
-                if (!cursor) throw new Error(String(error.stderr ?? '').trim() || error.message);
+                const cursor = error.code !== 'ENOENT' && next && new URL(next[1]).searchParams.get('after');
+                if (!cursor) throw verifyFailure(error);
                 page = new URL(url);
                 page.searchParams.set('after', cursor);
                 continue;
@@ -195,7 +215,7 @@ async function unpack(path, directory, root) {
     }
 }
 
-export async function prepareArtifacts({lock, output, capacitorAssets, fetch = download, verify = verifyProvenance}) {
+export async function prepareArtifacts({lock, output, capacitorAssets, saved = null, fetch = download, verify = verifyProvenance}) {
     const {release, sourceRevision} = lock;
     if (!release) throw new Error('artifacts.lock is awaiting the first attested web release from OS-L2w');
     const parent = dirname(output);
@@ -215,7 +235,7 @@ export async function prepareArtifacts({lock, output, capacitorAssets, fetch = d
         }
         const recordPath = join(temporary, provenanceName);
         try {
-            await verify(recordPath, release.sha256, temporary);
+            await verify(recordPath, release.sha256, temporary, saved);
             // A manual OS-L2w run can check out an older commit than the workflow invocation.
             const record = JSON.parse(await readFile(recordPath, 'utf8'));
             if (record?.schemaVersion !== 1 || record.kind !== 'lemma-local-build' || record.source?.revision !== sourceRevision) {
@@ -258,7 +278,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const [file, output, capacitorAssets] = process.argv.slice(2);
     try {
         const lock = readLock(await readFile(file, 'utf8'));
-        await prepareArtifacts({lock, output, capacitorAssets});
+        await prepareArtifacts({lock, output, capacitorAssets, saved: savedRecord(file, lock.release)});
     } catch (error) {
         console.error(`Lemma artifacts: ${error.message}`);
         process.exitCode = 1;
