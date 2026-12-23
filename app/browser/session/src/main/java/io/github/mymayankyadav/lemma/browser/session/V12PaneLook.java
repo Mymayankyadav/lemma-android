@@ -62,6 +62,7 @@ final class V12PaneLook {
         return line ? LineNative.palette(context) : palette(context);
     }
     private final Map<View, Role> roles = new WeakHashMap<>();
+    private final Map<TextView, Float> beforeLine = new WeakHashMap<>();
     private final Map<View, ViewGroup.LayoutParams> plainParams = new WeakHashMap<>();
 
     V12PaneLook(Context context) {
@@ -87,11 +88,18 @@ final class V12PaneLook {
     void apply(View root, boolean v12) {
         Role role = roles.get(root);
         if (role != null) {
-            if (v12) {
-                v12(root, role, colours());
-                if (line && root instanceof TextView text) LineNative.type(text, role);
+            if (v12 && line && root instanceof TextView text) {
+                beforeLine.putIfAbsent(text, text.getLetterSpacing());
             }
+            if (v12) v12(root, role, colours());
             else plain(root, role);
+            if (root instanceof TextView text) {
+                if (v12 && line) LineNative.type(text, role);
+                else {
+                    Float spacing = beforeLine.remove(text);
+                    if (spacing != null) text.setLetterSpacing(spacing);
+                }
+            }
         }
         if (root instanceof ViewGroup group) {
             for (int index = 0; index < group.getChildCount(); index++) apply(group.getChildAt(index), v12);
