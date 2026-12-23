@@ -40,7 +40,7 @@ internal object LemmaCaptures {
         // Keep auth and navigation in the same first-party App Link handler used by Capture.
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(APP_LINK + fragment))
             .setClassName(activity.packageName, WORKSPACE_ACTIVITY)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return try {
             activity.startActivity(intent)
             true

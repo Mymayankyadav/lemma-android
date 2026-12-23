@@ -161,7 +161,7 @@ public final class CanaryLifeRuntime {
             if (manager == null || remaining <= 0 || !BrowserEntry.isAvailable(app)) return;
             boolean mini = request.mode() == Mode.WATCH && "attach".equals(request.flow())
                     && MiniBrowserKitAdapter.ownsWatchSession(request.session());
-            var target = mini ? MiniWatchNotice.intent(app, MainActivity.class, request.id())
+            var target = mini ? MiniWatchNotice.intent(app, LemmaEntrance.class, request.id())
                     : BrowserEntry.accessIntent(app, request.id());
             var review = PendingIntent.getActivity(app, 0, target, PendingIntent.FLAG_IMMUTABLE);
             try {
@@ -176,7 +176,7 @@ public final class CanaryLifeRuntime {
         @Override public void openLemma() {
             var manager = manager();
             if (manager == null) return;
-            var open = PendingIntent.getActivity(app, 0, new Intent(app, MainActivity.class).setAction(Intent.ACTION_MAIN),
+            var open = PendingIntent.getActivity(app, 0, new Intent(app, LemmaEntrance.class).setAction(Intent.ACTION_MAIN),
                     PendingIntent.FLAG_IMMUTABLE);
             try {
                 manager.notify(COMMAND_WAKE, notice("Open Lemma to continue").setContentIntent(open).build());

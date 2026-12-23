@@ -47,7 +47,7 @@
             android:name=".MainActivity"
             android:label="@string/title_activity_main"
             android:theme="@style/AppTheme.NoActionBarLaunch"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
             android:exported="true">
@@ -57,6 +57,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+        </activity>
+
+        <activity
+            android:name=".LemmaEntrance"
+            android:taskAffinity=""
+            android:noHistory="true"
+            android:persistableMode="persistNever"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay">
             <!-- App Links: https://mymayankyadav.github.io/lemma/… opens the app (assetlinks at the origin root). -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
@@ -98,8 +109,6 @@
                 <data android:mimeType="image/png" />
                 <data android:mimeType="image/webp" />
             </intent-filter>
-
-            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
 
         <!-- N163: the push function's timer messages (Firebase Cloud Messaging). -->

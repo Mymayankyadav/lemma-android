@@ -453,13 +453,14 @@ class BrowserActivity : Activity() {
         super.finish()
     }
 
-    /** The browser's task begins with one of its two windows. Without NEW_TASK this window lands in the caller's task. */
+    /** Any of the three windows can be the first one in Lemma’s task. */
     private fun inBrowserTask(): Boolean {
         if (isTaskRoot) return true
         @Suppress("DEPRECATION") // Android 10 renamed it to taskId.
         val task = getSystemService(ActivityManager::class.java)?.appTasks.orEmpty()
             .mapNotNull { runCatching { it.taskInfo }.getOrNull() }.firstOrNull { it.id == taskId }
-        return task?.baseActivity in setOf(ComponentName(this, BrowserActivity::class.java),
+        return task?.baseActivity in setOf(ComponentName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY),
+            ComponentName(this, BrowserActivity::class.java),
             ComponentName(this, PrivateWindowActivity::class.java))
     }
 
@@ -738,7 +739,7 @@ class BrowserActivity : Activity() {
             val opened = try {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     .setClassName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                 true
             } catch (_: RuntimeException) {
                 false

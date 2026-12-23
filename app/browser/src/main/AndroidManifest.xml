@@ -16,14 +16,11 @@
             android:documentLaunchMode="never"
             android:enabled="@bool/lemma_browser_enabled"
             android:exported="true"
-            android:icon="@mipmap/lemma_browser_launcher"
-            android:label="@string/lemma_browser_name"
             android:launchMode="singleTop"
             android:permission="android.permission.DUMP"
             android:persistableMode="persistNever"
             android:resizeableActivity="true"
-            android:supportsPictureInPicture="true"
-            android:taskAffinity="${applicationId}.browser" />
+            android:supportsPictureInPicture="true" />
 
         <!-- The way in for links, the shortcut and other apps. It has no screen and leaves no address in Recents. -->
         <activity

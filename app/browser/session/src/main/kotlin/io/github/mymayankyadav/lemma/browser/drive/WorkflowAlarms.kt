@@ -19,7 +19,7 @@ import io.github.mymayankyadav.lemma.browser.drive.workflow.*
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
-/** App-owned links always target MainActivity. No browser activity, approval or Lookup is started by a wake. */
+/** App-owned links go through LemmaEntrance. No browser activity, approval or Lookup is started by a wake. */
 interface WorkflowPhone {
     fun owner(): String?
     fun version(): Long

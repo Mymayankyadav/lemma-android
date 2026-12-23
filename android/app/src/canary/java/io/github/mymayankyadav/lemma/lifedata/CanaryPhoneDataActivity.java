@@ -8,7 +8,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import io.github.mymayankyadav.lemma.MainActivity;
+import io.github.mymayankyadav.lemma.LemmaEntrance;
 import io.github.mymayankyadav.lemma.R;
 import io.github.mymayankyadav.lemma.browser.activity.LocalSites;
 import io.github.mymayankyadav.lemma.browser.journey.JourneyAccess;
@@ -158,7 +158,7 @@ public final class CanaryPhoneDataActivity extends Activity {
     }
 
     private void openLemma() {
-        startActivity(new Intent(this, MainActivity.class));
+        startActivity(new Intent(this, LemmaEntrance.class).setAction(Intent.ACTION_MAIN));
         finish();
     }
 

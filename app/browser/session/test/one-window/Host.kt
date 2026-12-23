@@ -32,7 +32,7 @@ class BrowserActivity : Activity() {
         override val task get() = taskId
         override val first get() = isTaskRoot
         override val inBrowserTask get() = isTaskRoot || phone.taskOf(this@BrowserActivity)?.records?.first()?.type in
-            setOf(BrowserActivity::class.java, PrivateWindowActivity::class.java)
+            setOf(MainActivity::class.java, BrowserActivity::class.java, PrivateWindowActivity::class.java)
         override fun start(intent: Intent) = startActivity(intent)
         override fun close() = finish()
     }
@@ -74,5 +74,54 @@ class BrowserActivity : Activity() {
         val waiting = mutableSetOf<String>()
         /** What every window of a test carried out, in order. */
         val all = mutableListOf<String>()
+    }
+}
+
+/** The Android task model for the workspace. The Java intake tests check the real entrance and its grants. */
+class MainActivity : Activity() {
+    val received = mutableListOf<String>()
+    private val forward = Consumer<Intent> {
+        it.flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        startActivity(it)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val owner = phone.owner
+        if (owner != null && owner.taskId >= 0 && !(isTaskRoot && owner.taskId == taskId)) {
+            finish()
+            if (savedInstanceState == null && intent.getStringExtra(DOOR) != null) owner.forward.accept(intent)
+            return
+        }
+        phone.owner = this
+        BrowserEntry.workspaceOpened(forward)
+        if (savedInstanceState == null) onNewIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) { intent.getStringExtra(DOOR)?.let(received::add) }
+
+    override fun onDestroy() {
+        if (phone.owner === this) phone.owner = null
+        BrowserEntry.workspaceClosed(forward)
+    }
+
+    companion object {
+        const val DOOR = "test:checked-request"
+        fun open(from: Activity, request: Intent) {
+            val owner = from.phone.owner
+            request.component = ComponentName(from, MainActivity::class.java)
+            if (owner != null) owner.forward.accept(request)
+            else if (!BrowserEntry.fromBrowser(request)) {
+                from.startActivity(request.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            }
+        }
+    }
+}
+
+class LemmaEntrance : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) MainActivity.open(this,
+            Intent(intent.action, intent.data).putExtra(MainActivity.DOOR, intent.getStringExtra(MainActivity.DOOR)))
+        finish()
     }
 }

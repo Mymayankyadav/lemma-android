@@ -16,6 +16,23 @@ public final class BrowserEntry {
 
     /** How the open browser window takes a start, or null while there is none. */
     private static volatile Consumer<Intent> window;
+    private static volatile Consumer<Intent> workspace;
+
+    /** A first start can also come from the other window in the same task. */
+    public static void workspaceOpened(Consumer<Intent> bringForward) {
+        workspace = bringForward;
+    }
+
+    public static void workspaceClosed(Consumer<Intent> bringForward) {
+        if (workspace == bringForward) workspace = null;
+    }
+
+    public static boolean fromBrowser(Intent request) {
+        Consumer<Intent> open = window;
+        if (open == null) return false;
+        open.accept(request);
+        return true;
+    }
 
     private BrowserEntry() {}
 
@@ -94,8 +111,9 @@ public final class BrowserEntry {
     static void start(Context context, Intent intent) {
         // With an identity of its own, a start is never answered by showing the task as the owner left it.
         if (Build.VERSION.SDK_INT >= 29) intent.setIdentifier(UUID.randomUUID().toString());
-        Consumer<Intent> open = window;
-        if (open != null) open.accept(intent);
+        if (fromBrowser(intent)) return;
+        Consumer<Intent> owner = workspace;
+        if (owner != null) owner.accept(intent);
         else context.startActivity(intent);
     }
 

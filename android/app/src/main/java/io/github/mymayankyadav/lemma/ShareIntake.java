@@ -177,7 +177,7 @@ public final class ShareIntake {
             && authority.substring(authority.lastIndexOf('@') + 1).equalsIgnoreCase(context.getPackageName() + ".fileprovider");
     }
 
-    private static boolean permitted(Context context, Uri uri) {
+    static boolean permitted(Context context, Uri uri) {
         return source(context, uri.toString())
             && context.checkUriPermission(uri, Process.myPid(), Process.myUid(),
                 Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED;

@@ -68,7 +68,7 @@ public final class StudyMode {
     private static String ensureRule(Context context, NotificationManager manager) {
         String id = ruleId(context);
         if (id != null && manager.getAutomaticZenRule(id) != null) return id;
-        AutomaticZenRule rule = new AutomaticZenRule("Lemma study", null, new ComponentName(context, MainActivity.class), CONDITION,
+        AutomaticZenRule rule = new AutomaticZenRule("Lemma study", null, new ComponentName(context, LemmaEntrance.class), CONDITION,
             null, NotificationManager.INTERRUPTION_FILTER_PRIORITY, true);
         id = manager.addAutomaticZenRule(rule);
         prefs(context).edit().putString("ruleId", id).apply();

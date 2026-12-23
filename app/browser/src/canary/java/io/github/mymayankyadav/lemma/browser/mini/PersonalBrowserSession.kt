@@ -47,10 +47,10 @@ internal object PersonalBrowserSession {
         val previous = launch
         launch = ticket
         val intent = Intent(activity, BrowserActivity::class.java).setAction(Intent.ACTION_MAIN).putExtra(HANDOFF, ticket.nonce)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return try {
             // Only a start from this Activity can put the browser beside it.
-            if (adjacent) activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT))
+            if (adjacent) activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT))
             else BrowserWindows.start(activity, intent)
             true
         } catch (_: RuntimeException) {
@@ -74,7 +74,7 @@ internal object PersonalBrowserSession {
         return try {
             val owner = workspace ?: ComponentName(activity.packageName, WORKSPACE)
             activity.startActivity(Intent(Intent.ACTION_MAIN).setComponent(owner)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             true
         } catch (_: RuntimeException) {
             returning = previous

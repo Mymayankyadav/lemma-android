@@ -7,13 +7,8 @@ from manifest_test import APP_ID, BROWSER, ENTRANCE, PRIVATE_WINDOW, check_packa
 import packaged_manifest_test as packaged
 
 PERMISSION = 'android:permission="android.permission.DUMP"'
-TASK = f'android:taskAffinity="{APP_ID}.canary.browser"'
+SEPARATE = f'android:taskAffinity="{APP_ID}.canary.browser"'
 FILTER = '<intent-filter><action android:name="android.intent.action.VIEW" /></intent-filter>'
-
-
-def private_window(attributes):
-    return (f'<activity android:name="{PRIVATE_WINDOW}" android:launchMode="singleTop" android:persistableMode="persistNever" '
-            f'android:process=":lemma_private" {attributes} /></application>')
 
 
 class OneWindowManifestTest(unittest.TestCase):
@@ -37,10 +32,11 @@ class OneWindowManifestTest(unittest.TestCase):
         self.refused('browser task', ('android:launchMode="singleTop"', 'android:launchMode="singleTask"'))
 
     def test_window_with_a_link_filter_is_rejected(self):
-        self.refused('without its entrance', (TASK + ' />', TASK + f'>{FILTER}</activity>'))
+        self.refused('without its entrance', ('android:supportsPictureInPicture="true" />',
+                                                f'android:supportsPictureInPicture="true">{FILTER}</activity>'))
 
     def test_entrance_with_a_task_or_a_trace_is_rejected(self):
-        for old, new in (('android:taskAffinity=""', TASK), ('android:noHistory="true"', ''),
+        for old, new in (('android:taskAffinity=""', SEPARATE), ('android:noHistory="true"', ''),
                          ('android:excludeFromRecents="true"', ''),
                          ('android:theme="@android:style/Theme.NoDisplay"', '')):
             with self.subTest(old):
@@ -51,12 +47,27 @@ class OneWindowManifestTest(unittest.TestCase):
 
     def test_private_window_must_share_the_browser_task(self):
         with redirect_stdout(StringIO()):
-            check_packaged_browser(self.apk(manifest_change=lambda text: text.replace(
-                '</application>', private_window(f'android:exported="false" {TASK}'))))
-        for attributes in ('android:exported="false"', f'android:exported="true" {TASK}',
-                           f'android:exported="false" android:excludeFromRecents="true" {TASK}'):
+            check_packaged_browser(self.apk())
+        original = packaged.PRIVATE
+        for attributes in (f'android:exported="false" {SEPARATE}', 'android:exported="true"',
+                           'android:exported="false" android:excludeFromRecents="true"'):
             with self.subTest(attributes):
-                self.refused('Private window', ('</application>', private_window(attributes)))
+                self.refused('Private window', (original, original.replace('android:exported="false"', attributes)))
+        self.refused('Private window', (original, ''))
+
+    def test_both_windows_inherit_the_app_name_and_icon(self):
+        for name in (BROWSER, PRIVATE_WINDOW):
+            marker = f'android:name="{name}"'
+            for attribute in ('android:label="Other"', 'android:icon="@mipmap/lemma_browser_launcher"'):
+                with self.subTest(name=name, attribute=attribute):
+                    self.refused('window overrides', (marker, marker + ' ' + attribute))
+
+    def test_only_the_launcher_can_enter_main_directly(self):
+        launcher = packaged.LAUNCHER
+        self.refused('MainActivity must be singleTop', (launcher, launcher.replace('singleTop', 'singleTask')))
+        self.refused('launcher filter only', (launcher, launcher.replace('</activity>', FILTER + '</activity>')))
+        self.refused('MainActivity must be singleTop', (launcher, launcher.replace('<activity ', f'<activity {SEPARATE} ')))
+        self.refused('unsafe LemmaEntrance', (packaged.DOOR, packaged.DOOR.replace('android:noHistory="true"', '')))
 
 
 if __name__ == '__main__':

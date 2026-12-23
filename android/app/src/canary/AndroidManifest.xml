@@ -35,7 +35,8 @@
                  "Phone data" shortcut (res/xml/shortcuts.xml). -->
         </activity>
         <activity android:name=".MainActivity" android:exported="true"
-            android:supportsPictureInPicture="true">
+            android:supportsPictureInPicture="true" />
+        <activity android:name=".LemmaEntrance" android:exported="true">
             <!-- Leave shared web links and the production OAuth callback to Lemma. -->
             <intent-filter tools:node="remove">
                 <action android:name="android.intent.action.VIEW" />

@@ -76,7 +76,7 @@ public final class A23EntryResourcesTest {
         Element intent = (Element) entry.getElementsByTagName("intent").item(0);
         assertEquals(shortcut.getString("action"), android(intent, "action"));
         assertEquals("io.github.mymayankyadav.lemma.canary", android(intent, "targetPackage"));
-        assertEquals("io.github.mymayankyadav.lemma.MainActivity", android(intent, "targetClass"));
+        assertEquals("io.github.mymayankyadav.lemma.LemmaEntrance", android(intent, "targetClass"));
         assertEquals("", android(intent, "data"));
 
         Element launcher = named(xml(MAIN + MANIFEST), "activity", "name", ".MainActivity");
