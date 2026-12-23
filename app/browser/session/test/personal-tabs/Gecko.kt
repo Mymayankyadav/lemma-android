@@ -119,7 +119,13 @@ class GeckoSession {
     fun exitFullScreen() {}
     fun setActive(value: Boolean) { active = value }
     fun flushSessionState() { if (isOpen) progressDelegate?.onSessionStateChange(this, SessionState(shown)) }
-    fun restoreState(state: SessionState) { check(isOpen); restored += state }
+    fun restoreState(state: SessionState) { check(isOpen); restored += state; form = state }
+    /** GeckoView 145 gives a restored form to the first page reported after restoreState, whatever its address is. */
+    private var form: SessionState? = null
+    var formGivenTo: String? = null
+        private set
+    /** Gecko answers from another process, so a load asked for before restoreState can be reported after it. */
+    fun answer() = (loads + restored.mapNotNull { it.address }).forEach(::location)
 
     /** Gecko's callbacks for one finished load. */
     fun commit(uri: String, title: String = "") {
@@ -132,6 +138,7 @@ class GeckoSession {
     fun location(uri: String) {
         check(isOpen)
         shown = uri
+        if (form != null) { formGivenTo = uri; form = null }
         navigationDelegate?.onLocationChange(this, uri, emptyList(), false)
     }
 

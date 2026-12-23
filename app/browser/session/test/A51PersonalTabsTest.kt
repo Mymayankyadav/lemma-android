@@ -29,6 +29,9 @@ internal object A51PersonalTabsTest {
         aFailedOpenKeepsTheAddress()
         anEndedPageDoesNotStopDrive()
         aPageRestoredAfterDriveRemembersItsLastAddress()
+        aRestoredFormGoesToItsOwnPage()
+        aTypedAddressWinsOverTheSavedPage()
+        aRestoredStartPageCanBeSavedAgain()
         aBorrowedPageIsLeftAlone()
         aTabHeldByTheMiniWindowIsLeftAlone()
         undoBringsAnEndedTabBack()
@@ -42,6 +45,13 @@ internal object A51PersonalTabsTest {
         val tabs = SharedPersonalTabs(Context(), "about:blank")
 
         fun open(address: String): SharedPersonalTabs.Page = checkNotNull(tabs.create(address)).also { it.session.commit(address) }
+
+        /** Drive takes the browser and gives it back. */
+        fun release() {
+            val owner = Any()
+            tabs.suspendForGuard(owner, { true }) {}.join()
+            tabs.resumeAfterGuard(owner)
+        }
 
         /** A tab that began at [FIRST] and is now at [LAST]. */
         fun moved(): SharedPersonalTabs.Page = open(FIRST).also { it.session.commit(LAST, "Last page") }
@@ -165,7 +175,8 @@ internal object A51PersonalTabsTest {
         fixture.tabs.resumeAfterGuard(owner)
         check(checkNotNull(fixture.tabs.page(ended.id)).session.loads == listOf(LAST))
         val restored = checkNotNull(fixture.tabs.page(live.id)).session
-        check(restored.restored.single().address == OTHER && restored.loads == listOf("about:blank"))
+        restored.answer()
+        check(restored.restored.single().address == OTHER && restored.formGivenTo == OTHER) { "The restored form went to ${restored.formGivenTo}" }
         // A page that the mini window still has is refused, as before.
         live.fullView.releaseSession()
         check(runCatching { fixture.tabs.suspendForGuard(owner, { true }) {} }.isFailure && fixture.tabs.canDisplay)
@@ -180,6 +191,46 @@ internal object A51PersonalTabsTest {
         checkNotNull(fixture.tabs.page(page.id)).session.location("about:blank")
         page.session.killPageProcess()
         check(checkNotNull(fixture.tabs.page(page.id)).session.loads == listOf(LAST))
+    }
+
+    /** A57: the shell installs its rules first, and then the saved page is the first thing that Gecko is asked for. */
+    private fun aRestoredFormGoesToItsOwnPage() {
+        val fixture = Fixture()
+        val page = fixture.moved()
+        fixture.release()
+        var rules = 0
+        fixture.tabs.pageForShell(page.id, FIRST, null) { shared, existing ->
+            check(shared.session.loads.isEmpty()) { "A restored tab first loaded ${shared.session.loads}" }
+            check(!existing && shared.session.restored.isEmpty()) { "The saved page was asked for before its rules" }
+            shared.attach(Activity(), Events, { null }, replay = existing)
+            rules++
+        }
+        page.session.answer()
+        check(rules == 1 && page.session.formGivenTo == LAST) { "The restored form went to ${page.session.formGivenTo}" }
+        check(page.session.loads.isEmpty() && page.address == LAST) { "A restored tab also loaded ${page.session.loads}" }
+    }
+
+    private fun aTypedAddressWinsOverTheSavedPage() {
+        val fixture = Fixture()
+        val page = fixture.moved()
+        fixture.release()
+        fixture.tabs.pageForShell(page.id, FIRST, OTHER) { shared, _ ->
+            check(shared.session.loads == listOf("about:blank")) { "The page loaded before its rules" }
+        }
+        check(page.session.loads == listOf("about:blank", OTHER) && page.session.restored.isEmpty()) { "The tab opened ${page.session.loads}" }
+    }
+
+    private fun aRestoredStartPageCanBeSavedAgain() {
+        val fixture = Fixture()
+        val page = checkNotNull(fixture.tabs.page(checkNotNull(fixture.tabs.tabs.open(null))))
+        page.session.commit("about:blank")
+        repeat(2) {
+            fixture.release()
+            check(checkNotNull(fixture.tabs.page(page.id)).session.restored.single().address == "about:blank")
+            page.session.answer()
+        }
+        page.navigate(OTHER)
+        check(page.session.loads == listOf(OTHER))
     }
 
     private fun aBorrowedPageIsLeftAlone() {

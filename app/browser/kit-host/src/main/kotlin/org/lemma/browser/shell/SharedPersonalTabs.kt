@@ -256,7 +256,9 @@ class SharedPersonalTabs(
             reopenAt = address
             // The full shell installs its site and navigation delegates before any first external load.
             val deferLoad = configure != null || restoration != null
-            val opened = profiles.openPersonal(renderingContext, if (deferLoad) "about:blank" else address, this)
+            // A restored tab loads nothing first. A typed address wins over the saved page.
+            val opened = profiles.openPersonal(renderingContext, if (deferLoad) "about:blank" else address, this,
+                restoring = restoration != null && navigation == null)
             browser = opened
             try {
                 val gecko = opened.view as GeckoView
