@@ -214,8 +214,9 @@ class A36HardSitesInstrumentation : Instrumentation() {
                     }
                     check(!masked.has("value") && !mapped.toString().contains("FixtureMasked976"))
                     log.appendLine("A36-SEMANTICS-PASS")
-                    checkPageHandoff(http.source)
+                    // Before the handoff: that scene leaves an order review open, and the Kit judges a `go` on the open page.
                     checkBlockedPicture(http.source)
+                    checkPageHandoff(http.source)
                 } finally {
                     ui { seat.close() }
                 }

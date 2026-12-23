@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
@@ -143,7 +144,7 @@ class A38JourneyInstrumentation : Instrumentation() {
             Activity.RESULT_OK
         } catch (failure: Throwable) {
             val label = if (failure.message == "screen lock not enrolled") failure.message
-                else "$stage · " + failure.javaClass.simpleName
+                else "$stage · " + failure.javaClass.simpleName + " · in front: " + front()
             result.putString(REPORT_KEY_STREAMRESULT, "A38_JOURNEY_FAIL $label\n")
             Activity.RESULT_CANCELED
         } finally {
@@ -164,6 +165,13 @@ class A38JourneyInstrumentation : Instrumentation() {
         setupPin?.fill('\u0000')
         setupPin = null
     }
+
+    /** The window with the focus, as Android names it: package and screen, never what the screen says. */
+    private fun front() = runCatching {
+        ParcelFileDescriptor.AutoCloseInputStream(uiAutomation.executeShellCommand("dumpsys window displays"))
+            .bufferedReader().use { it.readText() }
+            .let { Regex("mCurrentFocus=(?:Window\\{\\S+ \\S+ )?([\\w./:$ -]{1,160})").find(it)?.groupValues?.get(1)?.trim() }
+    }.getOrNull() ?: "unknown"
 
     private fun visibleNodes(root: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
         if (root.isVisibleToUser) yield(root)
@@ -201,13 +209,13 @@ class A38JourneyInstrumentation : Instrumentation() {
             return
         }
         check(manager.canAuthenticate(strong) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED)
-        ui {
-            activity.startActivity(Intent(Settings.ACTION_BIOMETRIC_ENROLL).setPackage(SETTINGS)
-                .putExtra(Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, strong))
-        }
+        // Settings' fingerprint screen. The general biometric screen goes on to face setup after the fingerprint.
+        @Suppress("DEPRECATION")
+        ui { activity.startActivity(Intent(Settings.ACTION_FINGERPRINT_ENROLL).setPackage(SETTINGS)) }
         var confirmed = false
         var touches = 0
         var next = 0L
+        val pressed = mutableSetOf<Pair<Int, String>>()
         await("Settings fingerprint enrollment", lock = true) {
             if (touches > 0 && enrolled() && ui { activity.hasWindowFocus() }) return@await true
             val now = SystemClock.elapsedRealtime()
@@ -221,15 +229,23 @@ class A38JourneyInstrumentation : Instrumentation() {
                 if (!confirmed && field.isFocused && labels.any { "pin" in it && ("confirm" in it || "enter" in it) }) {
                     confirmed = true
                     confirmSetup(root.windowId, pin)
+                    next = SystemClock.elapsedRealtime() + 800
                 }
                 return@await false
             }
+            // The first screen lies under the PIN screen. Its button has nothing to go on with before the PIN.
+            if (!confirmed) return@await false
             if (labels.none { "fingerprint" in it || "sensor" in it }) return@await false
             val finished = touches > 0 && enrolled()
             val actions = if (finished) setOf("done", "finish") else setOf("more", "see more", "i agree", "next", "start")
             val button = nodes.firstOrNull { it.isEnabled && it.isClickable && it.text?.toString()?.lowercase() in actions }
             if (button != null) {
-                check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                // An accepted press has done its work, but a slow device still shows the screen for a while.
+                // Only "More", which scrolls, may be pressed again on the same screen.
+                val label = button.text.toString().lowercase()
+                if (label == "more" || label == "see more" || pressed.add(root.windowId to label)) {
+                    check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                }
             } else if (!finished && labels.any { "sensor" in it || "touch" in it || "lift" in it }) {
                 touch()
                 touches++
