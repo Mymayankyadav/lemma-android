@@ -1,0 +1,122 @@
+name: signed-in-walk
+# A53 (Owner, 22 Dec 2026: "find a way simulate logged in user to get accurate picture in the emulator walk"). Walks the
+# debug walk build as a made-up person whose data lives in a disposable Lemma server on the same runner: the light and the
+# dark look, the web screens, the browser and Drive. Started by hand for a chosen commit; no other check waits for it or
+# reads its result. It writes no build cache, because the default branch's caches serve other workflows.
+# It holds no secret and only reads the repositories. The order inside walk/signed-in/job.sh is part of its purpose: the
+# emulator is closed, and that is proved, before the app is installed.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit of this repository to walk (40 hex characters); empty for the head of the chosen ref
+        required: false
+        default: ''
+      core:
+        description: Core commit whose server, web app and seed are used (40 hex characters); empty for the head of core's main
+        required: false
+        default: ''
+      only:
+        description: Only these entries of walk/signed-in/screens.json and what they need (ids, comma separated); empty for all
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: signed-in-walk-${{ inputs.sha || github.ref }}
+  cancel-in-progress: true
+env:
+  SHA: ${{ inputs.sha || github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      core: ${{ steps.core.outputs.sha }}
+    steps:
+      - name: Check the inputs
+        env:
+          CORE: ${{ inputs.core }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$CORE" || "$CORE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ONLY" =~ ^[a-z0-9,-]*$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Mymayankyadav/lemma
+          ref: ${{ inputs.core || 'main' }}
+          path: build/core
+          persist-credentials: false
+      - id: core
+        run: echo "sha=$(git -C build/core rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test the walk's own code
+        run: node --test 'walk/signed-in/test/*.test.mjs'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK 36
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'platform-tools'
+      - name: Build the walk's app and test APK
+        run: bash walk/signed-in/apk.sh --core build/core --out build/signed-in-apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-in-walk-apk
+          path: build/signed-in-apk
+          retention-days: 3
+          if-no-files-found: error
+
+  walk:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Mymayankyadav/lemma
+          ref: ${{ needs.build.outputs.core }}
+          path: build/core
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.122.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-in-walk-apk
+          path: build/signed-in-apk
+      - name: Install the Android emulator
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platform-tools' 'emulator' 'system-images;android-35;default;x86_64'
+      - name: Walk the app as the made-up person
+        timeout-minutes: 60
+        env:
+          ONLY: ${{ inputs.only }}
+        run: bash walk/signed-in/job.sh --core build/core --apk build/signed-in-apk --only "$ONLY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: signed-in-walk
+          path: |
+            build/signed-in/shots
+            build/signed-in/logs
+            build/signed-in/closed.json
+          if-no-files-found: warn
