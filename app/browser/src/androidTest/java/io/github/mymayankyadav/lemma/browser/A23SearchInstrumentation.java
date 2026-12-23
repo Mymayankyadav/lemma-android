@@ -1,6 +1,8 @@
 package io.github.mymayankyadav.lemma.browser;
 
+import android.app.ActivityManager;
 import android.app.Instrumentation;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -23,12 +25,15 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.json.JSONObject;
 import org.lemma.browser.shell.ManualTabView;
 import org.lemma.browser.shell.PrivateTabsActivity;
+import org.lemma.browser.shell.PrivateWindowActivity;
 import org.lemma.browser.shell.history.Bookmark;
 import org.lemma.browser.shell.history.HistoryDatabase;
 import org.lemma.browser.shell.history.HistoryEntry;
@@ -40,6 +45,7 @@ import org.lemma.browser.shell.settings.SearchEngine;
 /** Probes the actual installed B7 tab snapshot, B8 Room DAO and Strict private activity. */
 final class A23SearchInstrumentation {
     private static final String PRIVATE_TITLE = "A23 Private search fixture";
+    private static final String STARTED = "/a23-document-started";
 
     private A23SearchInstrumentation() {}
 
@@ -49,7 +55,9 @@ final class A23SearchInstrumentation {
         var snapshot = context.getNoBackupFilesDir().toPath().resolve("manual-personal-tabs.v1");
         BrowserEntryInstrumentation.resetFixturePersonalTabs(context);
         try (var server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
-            var fixture = new Thread(() -> serve(server), "a23-search-fixture");
+            // The Private document asks for this picture itself, so the request proves that the page is running.
+            var privateStarted = new CountDownLatch(1);
+            var fixture = new Thread(() -> serve(server, privateStarted), "a23-search-fixture");
             fixture.setDaemon(true);
             fixture.start();
             String origin = "http://127.0.0.1:" + server.getLocalPort();
@@ -81,9 +89,11 @@ final class A23SearchInstrumentation {
                 require(saved.stream().noneMatch(row -> row.contains("part=tree") || row.contains("#plot")),
                         "A23 persisted the background address query or fragment");
 
+                String privateTab = context.getString(org.lemma.browser.shell.R.string.browser_new_private_tab);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     instrumentation.runOnMainSync(() -> PrivateTabsActivity.Companion.open(activity, privatePage));
-                    await(() -> visibleNode(instrumentation, PRIVATE_TITLE) != null, "The Strict private page did not load");
+                    require(privateStarted.await(20, TimeUnit.SECONDS), "The Strict private page did not load");
+                    await(() -> visibleNode(instrumentation, privateTab) != null, "The Private browser did not show its page");
                 }
                 Set<String> expected = new HashSet<>(Arrays.asList("tab " + selected, "tab " + cold, "tab " + background,
                         "bookmark " + bookmark, "history " + history));
@@ -94,16 +104,56 @@ final class A23SearchInstrumentation {
                 }, "Native search did not read the Personal tabs, bookmark and visit");
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    var done = visibleNode(instrumentation, "Done");
-                    require(done != null && done.performAction(AccessibilityNodeInfo.ACTION_CLICK), "The Private fixture did not close");
+                    require(visibleNode(instrumentation, privateTab) != null && privateWindowOpen(context),
+                            "The Private browser closed before the search ended");
+                    instrumentation.runOnMainSync(() -> PrivateTabsActivity.stop(activity));
+                    await(() -> !privateWindowOpen(context) && focused(instrumentation, activity),
+                            () -> "The Private fixture did not close: Private window open=" + privateWindowOpen(context)
+                                    + ", Personal focus=" + focused(instrumentation, activity));
                 }
             } finally {
-                instrumentation.runOnMainSync(activity::finish);
-                instrumentation.waitForIdleSync();
+                close(instrumentation, activity);
             }
         } finally {
             BrowserEntryInstrumentation.resetFixturePersonalTabs(context);
         }
+    }
+
+    /** Ends Private and waits for the destroyed browser. A finished one can still write its tab file after a reset. */
+    private static void close(Instrumentation instrumentation, BrowserActivity activity) {
+        instrumentation.runOnMainSync(() -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) PrivateTabsActivity.stop(activity);
+            activity.finish();
+        });
+        BrowserIdle.await(instrumentation, "A23 search");
+        await(activity::isDestroyed, "The Personal browser did not close");
+        require(BrowserIdle.endProcesses("A23 search", ":lemma_private"), "The Private browser process did not end");
+    }
+
+    /**
+     * Private has a window in a task of its own or in the browser's task. This test opens one window of each side, so the
+     * first and the last window of a task are all it can hold. Android keeps the entry of a task whose windows have all
+     * finished, with the Intent that opened it, so the entry alone does not count.
+     */
+    private static boolean privateWindowOpen(Context context) {
+        var names = Set.of(PrivateTabsActivity.class.getName(), PrivateWindowActivity.class.getName());
+        for (var task : context.getSystemService(ActivityManager.class).getAppTasks()) {
+            try {
+                var info = task.getTaskInfo();
+                for (var window : new ComponentName[] {info.baseActivity, info.topActivity}) {
+                    if (window != null && names.contains(window.getClassName())) return true;
+                }
+            } catch (IllegalArgumentException ended) {
+                // This task ended after the list was made.
+            }
+        }
+        return false;
+    }
+
+    private static boolean focused(Instrumentation instrumentation, BrowserActivity activity) {
+        var answer = new AtomicReference<>(false);
+        instrumentation.runOnMainSync(() -> answer.set(activity.hasWindowFocus()));
+        return answer.get();
     }
 
     private static void verifySuggestionPreferences(Context context) {
@@ -184,21 +234,26 @@ final class A23SearchInstrumentation {
         var root = instrumentation.getUiAutomation().getRootInActiveWindow();
         if (root == null || !instrumentation.getTargetContext().getPackageName().equals(String.valueOf(root.getPackageName()))) return null;
         for (var node : root.findAccessibilityNodeInfosByText(text)) {
-            if (node.isVisibleToUser() && text.equals(String.valueOf(node.getText()))) return node;
+            if (node.isVisibleToUser() && (text.equals(String.valueOf(node.getText()))
+                    || text.equals(String.valueOf(node.getContentDescription())))) return node;
         }
         return null;
     }
 
     private static void await(BooleanSupplier predicate, String failure) {
+        await(predicate, () -> failure);
+    }
+
+    private static void await(BooleanSupplier predicate, Supplier<String> failure) {
         long deadline = SystemClock.uptimeMillis() + 20_000;
         do {
             if (predicate.getAsBoolean()) return;
             SystemClock.sleep(100);
         } while (SystemClock.uptimeMillis() < deadline);
-        throw new AssertionError(failure);
+        throw new AssertionError(failure.get());
     }
 
-    private static void serve(ServerSocket server) {
+    private static void serve(ServerSocket server, CountDownLatch privateStarted) {
         while (!server.isClosed()) {
             try (Socket socket = server.accept()) {
                 socket.setSoTimeout(2_000);
@@ -208,9 +263,17 @@ final class A23SearchInstrumentation {
                 for (String line = reader.readLine(); line != null && !line.isEmpty(); line = reader.readLine()) {
                     // Consume request headers before responding.
                 }
-                String title = request.contains("-private ") ? PRIVATE_TITLE : "A23 Personal search fixture";
+                if (request.contains(STARTED)) {
+                    socket.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                            .getBytes(StandardCharsets.US_ASCII));
+                    privateStarted.countDown();
+                    continue;
+                }
+                String page = request.contains("-private ")
+                        ? "<title>" + PRIVATE_TITLE + "</title><img src=\"" + STARTED + "\" alt=\"\">"
+                        : "<title>A23 Personal search fixture</title>";
                 String response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-                        + "<!doctype html><title>" + title + "</title>";
+                        + "<!doctype html>" + page;
                 socket.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
             } catch (IOException stopped) {
                 if (server.isClosed()) return;

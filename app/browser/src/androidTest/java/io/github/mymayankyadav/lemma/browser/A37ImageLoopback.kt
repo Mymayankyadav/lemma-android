@@ -64,7 +64,10 @@ internal class A37ImageLoopback : AutoCloseable {
     private val page = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
         <title>A37 Private image</title><h1 id="ready">Loading notebook image</h1>
         <img width="160" height="160" alt="A37 notebook image" src="/$name"
-          onload="document.getElementById('ready').textContent='A37 HTTPS image loaded'">
+          onload="document.getElementById('ready').textContent='A37 HTTPS image loaded'"
+          onclick="document.getElementById('press').textContent='A37 press: tap'"
+          oncontextmenu="document.getElementById('press').textContent='A37 press: menu'">
+        <p id="press">A37 press: none</p>
     """.trimIndent().toByteArray(Charsets.UTF_8)
 
     private val worker = thread(name = "A37 HTTPS image fixture", isDaemon = true) {

@@ -81,6 +81,11 @@ class A36HardSitesInstrumentation : Instrumentation() {
           };
           document.querySelector('#ready').textContent = 'Waiting for details';
           // The guard blocks this image. The `go` that opened the page still counts as done.
+          document.body.insertAdjacentHTML('beforeend', '<p style="overflow:hidden"><img alt="" src="/photo.png"></p>');
+        }
+        // The same blocked image without a box that clips it.
+        if (scene === 'picture') {
+          main.innerHTML = '<p>Harbour picture page</p><button type="button">Show details</button>';
           document.body.insertAdjacentHTML('beforeend', '<img alt="" src="/photo.png">');
         }
     """
@@ -210,6 +215,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
                     check(!masked.has("value") && !mapped.toString().contains("FixtureMasked976"))
                     log.appendLine("A36-SEMANTICS-PASS")
                     checkPageHandoff(http.source)
+                    checkBlockedPicture(http.source)
                 } finally {
                     ui { seat.close() }
                 }
@@ -297,6 +303,23 @@ class A36HardSitesInstrumentation : Instrumentation() {
         log.appendLine("Classified page review passed before input and between actions")
     }
 
+    /**
+     * A blocked image must not turn the `go` into a refusal. The Kit may withhold the labels of such a page or
+     * publish them, but never some of them. The log names which one it was. See docs/current/A56.md.
+     */
+    private fun checkBlockedPicture(source: URI) {
+        scene = "picture"
+        act(step("go").put("url", "$source?scene=$scene"))
+        await("picture page load") { loaded == "$source?scene=$scene" }
+        val page = snapshot("page")
+        val button = page.entries("targets").single { it.getString("kind") == "button" }
+        val published = listOf(contains(page, "Varnholt field trips"), contains(page, "Harbour picture page"),
+            button.optString("label") == "Show details")
+        check(published.distinct().size == 1) { "Partly published page $published" }
+        check(!failed && mode == DriveMode.DRIVING)
+        log.appendLine("Blocked picture page opened, labels " + if (published.first()) "published" else "withheld")
+    }
+
     private fun click(label: String, child: Boolean = false) {
         lateinit var document: JSONObject
         var target: JSONObject? = null
@@ -353,6 +376,7 @@ class A36HardSitesInstrumentation : Instrumentation() {
     private fun act(vararg steps: JSONObject, document: JSONObject? = null) {
         val args = JSONObject().put("steps", JSONArray(steps.toList()))
         if (document != null) args.put("snapshot_ref", document.getString("snapshot_ref"))
+        awaitPromptMainThread()
         val payload = execute(Kind.ACT, args).payload()
         val rows = payload.entries("results")
         check(rows.size == steps.size && rows.all { it.getString("outcome") == "applied" }) { "Interrupted $scene" }
@@ -418,6 +442,17 @@ class A36HardSitesInstrumentation : Instrumentation() {
         val task = FutureTask { block() }
         runOnMainSync(task)
         return task.get()
+    }
+
+    /** The Kit cancels a press that the main thread holds too long, so begin only while that thread answers at once. */
+    private fun awaitPromptMainThread() {
+        var prompt = 0
+        await("a prompt main thread") {
+            val asked = SystemClock.elapsedRealtime()
+            ui {}
+            prompt = if (SystemClock.elapsedRealtime() - asked < 50) prompt + 1 else 0
+            prompt == 3
+        }
     }
 
     private fun await(label: String, until: () -> Boolean) {

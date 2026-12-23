@@ -342,8 +342,11 @@ object A37ProfilesInstrumentation {
         private fun press(label: String, long: Boolean = false) =
             press(Rect().also(visible(label)::getBoundsInScreen), long)
 
-        private fun press(bounds: Rect, long: Boolean = false) {
+        /** Answers how long the finger was down, and how long the browser took to accept its going down and up. */
+        private fun press(bounds: Rect, long: Boolean = false): String {
             check(!bounds.isEmpty) { "The target to press has no size" }
+            fun now() = SystemClock.elapsedRealtime()
+            val before = now()
             val down = SystemClock.uptimeMillis()
             fun touch(action: Int) {
                 val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
@@ -354,9 +357,63 @@ object A37ProfilesInstrumentation {
                 } finally { event.recycle() }
             }
             touch(MotionEvent.ACTION_DOWN)
+            val accepted = now()
+            val lifted: Long
             try {
                 if (long) SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 300L)
-            } finally { touch(MotionEvent.ACTION_UP) }
+            } finally {
+                lifted = now()
+                touch(MotionEvent.ACTION_UP)
+            }
+            return "down=${accepted - before}ms held=${lifted - accepted}ms up=${now() - lifted}ms"
+        }
+
+        private data class Rest(val window: Int, val page: Rect?, val target: Rect)
+
+        /**
+         * One long press after an address was typed: the keyboard is gone, the window with [label] has the focus, and the
+         * page and [label] lie where they lay one reading before. Gecko opens the menu from a timer on the browser's main
+         * thread while the finger is down. A press that comes to nothing fails here and says what was on the screen.
+         */
+        private fun longPressAtRest(label: String, menu: String) {
+            var seen = ""
+            fun read(): Rest? {
+                val started = SystemClock.elapsedRealtime()
+                val automation = test.uiAutomation
+                if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
+                val windows = automation.windows
+                val keyboard = windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                val front = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused }
+                val root = front?.root?.takeIf { it.packageName?.toString() == activity.packageName }
+                val node = root?.let { top ->
+                    search(top) { it.text?.toString() == label || it.contentDescription?.toString() == label }
+                }
+                // Gecko names its view and the documents in it WebView. The outermost one is the view.
+                val page = generateSequence(node) { it.parent }
+                    .lastOrNull { it.className?.toString() == "android.webkit.WebView" }?.let { Rect().also(it::getBoundsInScreen) }
+                val target = node?.let { Rect().also(it::getBoundsInScreen) }
+                // Only the image page of this test says what became of the press.
+                val told = root?.let { top -> search(top) { it.text?.startsWith("A37 press: ") == true } }?.text
+                seen = "keyboard=$keyboard focusedWindow=${front?.id} ours=${root != null} target=$target page=$page told=$told " +
+                    "windows=${windows.map { "${it.id}/type${it.type}/layer${it.layer}" }} " +
+                    "readIn=${SystemClock.elapsedRealtime() - started}ms"
+                return if (front == null || target == null || target.isEmpty || keyboard) null else Rest(front.id, page, target)
+            }
+            var previous: Rest? = null
+            val rest = await("$label at rest", { " ($seen)" }) {
+                val current = read()
+                val settled = current?.takeIf { it == previous }
+                previous = current
+                settled
+            }
+            val before = seen
+            val times = press(rest.target, long = true)
+            await(menu, {
+                val now = runCatching { read(); seen }.getOrElse { "unavailable" }
+                " after one long press ($times); before: $before; now: $now"
+            }) {
+                lookup { it.text?.toString() == menu || it.contentDescription?.toString() == menu }
+            }
         }
 
         private data class SignInTarget(val window: Int, val status: Rect, val link: Rect)
@@ -700,8 +757,7 @@ object A37ProfilesInstrumentation {
                 picture("a37-switch-private")
             }
             done("plus")
-            press("Read my notebook", long = true)
-            visible("Open in new tab, Private")
+            longPressAtRest("Read my notebook", menu = "Open in new tab, Private")
             visible("Open in new tab in group, Private")
             press("Open in Personal tab, Personal")
             visible(PERSONAL)
@@ -828,8 +884,7 @@ object A37ProfilesInstrumentation {
                     navigate(image.address)
                     visible("A37 HTTPS image loaded")
                     check(image.imageRequests.get() > 0) { "The Private page did not fetch its HTTPS image" }
-                    press("A37 notebook image", long = true)
-                    visible("Image options")
+                    longPressAtRest("A37 notebook image", menu = "Image options")
                     visible("Open image in new tab, Private")
                     press("Download image")
                     visible("Save to this device?")
