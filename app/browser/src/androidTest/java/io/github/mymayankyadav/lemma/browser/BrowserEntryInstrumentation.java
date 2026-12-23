@@ -411,13 +411,16 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             var resolved = packages.resolveActivity(link, PackageManager.MATCH_DEFAULT_ONLY);
             require(resolved != null && BrowserEntrance.class.getName().equals(resolved.activityInfo.name),
                 scheme + " link did not resolve to BrowserEntrance");
-            // A54: the entrance has no task of its own. The window that it starts has the browser's.
+            // A54: the entrance has no task of its own. Both installed windows use the application task.
             require(resolved.activityInfo.taskAffinity == null || resolved.activityInfo.taskAffinity.isEmpty(),
                 "The entrance has a task of its own");
         }
         var window = packages.resolveActivity(new Intent().setClassName(appId, BrowserActivity.class.getName()), 0);
-        require(window != null && (appId + ".browser").equals(window.activityInfo.taskAffinity), "Wrong browser task affinity");
+        require(window != null && appId.equals(window.activityInfo.taskAffinity), "Wrong browser task affinity");
         require(window.activityInfo.launchMode == ActivityInfo.LAUNCH_SINGLE_TOP, "The browser window is not singleTop");
+        var privateWindow = packages.resolveActivity(new Intent().setClassName(appId, "org.lemma.browser.shell.PrivateWindowActivity"), 0);
+        require(privateWindow != null && appId.equals(privateWindow.activityInfo.taskAffinity)
+                && privateWindow.activityInfo.launchMode == ActivityInfo.LAUNCH_SINGLE_TOP, "Private is outside the app task");
         require("android.permission.DUMP".equals(window.activityInfo.permission), "Other apps can start the browser window");
     }
 

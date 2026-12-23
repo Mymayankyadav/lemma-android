@@ -47,7 +47,15 @@ internal class SiteAccessHistoryDialog(
             setOnClickListener { dismiss() }
         })
         setContentView(scroll)
-        setOnShowListener { load() }
+        setOnShowListener {
+            if (LineNative.available(activity)) {
+                LineNative.sheet(activity, this)
+                LineNative.historyRow(state)
+                LineNative.action(more, true)
+                LineNative.action(body.getChildAt(body.childCount - 1) as Button, false)
+            }
+            load()
+        }
     }
 
     private fun load() {
@@ -69,6 +77,7 @@ internal class SiteAccessHistoryDialog(
                 for (entry in page) {
                     rows.addView(TextView(activity).apply {
                         text = describe(entry.row())
+                        LineNative.historyRow(this)
                         val padding = (8 * resources.displayMetrics.density).toInt()
                         setPadding(0, padding, 0, padding)
                     })

@@ -287,3 +287,30 @@ Each `check.nativeEvidence` and matching screen’s `nativeEvidence` name the re
 browser-device result for the same head, device and mode settles the nine `a36-<scene>` checks.
 The verifier compares every ID, passed status and marker pair with the catalogue. The generic
 phone walk may identify the native runner. An HTTP response or a fresh VIEW cannot prove an effect.
+
+## Browser pictures with Line enabled
+
+Use the phone walk on disposable Canary emulators with the local fixture server. The test web build must support
+`VITE_ALLOW_FLAG_OVERRIDES=1`. Keep the normal defaults. The walk starts in the example workspace, enables Beta
+testing, uses the app’s `?flags=lineLook` test option and checks the resulting `data-line` attribute. It also reads
+back both native settings, `v12_look` and `line_look`. A build that ignores the test option, or a host that has not
+yet copied both switches, reports those screens as unavailable. It cannot produce earlier chrome as a Line capture.
+
+For a dedicated run select the browser part, both devices and both modes, with filter `line-*`.
+One id such as `line-421` narrows the run to one scene. The catalogue contains 149 ids. Two landscape-only
+entries require a tablet. The 79 runnable recipes use the fixture pages, native clicks, text entry, holds, tab
+gestures or the small-window bridge. The other 70 have individual reasons under `unreached`. These include
+protected windows and authenticated states that a local article cannot produce. A recipe is an attempt.
+A missing control, a wrong window, a wrong raw image size or a blank screenshot fails that attempt.
+
+The emulator uses 320 dpi with 780 × 1688 phone pixels or 2360 × 1640 tablet pixels. The runner restores
+the prior display size, density, animation scales and text size. Larger-type entries use twice the usual
+text size. System insets, the clock, platform fonts and transient sheet timing depend on the emulator.
+No image is resized, cropped or filled in.
+
+In each job’s output, `line/phone/captures/421.png` and `421-night.png` hold the actual day and night screenshots.
+The corresponding `line/phone/observed/421.json` and `421-night.json` contain the observed accessibility
+rectangles in dp, with labels and resource ids where Android supplies them. Tablet results use `line/tablet/`.
+The merged screen report records both paths or the failure reason. The measured bounds are separate from the
+reference masks. Accessibility cannot report every decorative view, internal view tag, type weight or colour.
+The walk does not bundle reference pictures or compute a match score.

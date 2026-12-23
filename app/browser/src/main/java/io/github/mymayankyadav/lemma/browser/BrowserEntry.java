@@ -7,15 +7,40 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.SystemClock;
 import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /** Shared browser entry points for the app and the browser activity. */
 public final class BrowserEntry {
+    private static final String FROM_WORKSPACE = "io.github.mymayankyadav.lemma.browser.FROM_WORKSPACE";
     private static final String ACCESS_REQUEST = "io.github.mymayankyadav.lemma.life.ACCESS_REQUEST";
 
     /** How the open browser window takes a start, or null while there is none. */
     private static volatile Consumer<Intent> window;
+    private static volatile Consumer<Intent> workspace;
+    private static volatile BiPredicate<Context, Runnable> transition;
+
+    // Installed only by a host that can display an in-app field transition.
+    static void pageTransition(BiPredicate<Context, Runnable> open) {
+        transition = open;
+    }
+
+    /** A first start can also come from the other window in the same task. */
+    public static void workspaceOpened(Consumer<Intent> bringForward) {
+        workspace = bringForward;
+    }
+
+    public static void workspaceClosed(Consumer<Intent> bringForward) {
+        if (workspace == bringForward) workspace = null;
+    }
+
+    public static boolean fromBrowser(Intent request) {
+        Consumer<Intent> open = window;
+        if (open == null) return false;
+        open.accept(request);
+        return true;
+    }
 
     private BrowserEntry() {}
 
@@ -59,10 +84,26 @@ public final class BrowserEntry {
     }
 
     public static boolean open(Context context, String url) {
+        return open(context, url, false);
+    }
+
+    static boolean reopen(Context context) { return open(context, null, true); }
+
+    static boolean fromWorkspace(Intent request) {
+        try {
+            return request != null && "1".equals(request.getStringExtra(FROM_WORKSPACE));
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+    }
+
+    private static boolean open(Context context, String url, boolean returning) {
         if (!isAvailable(context)) return false;
 
         Intent intent = new Intent(context, BrowserActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (returning) intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        String keep = null;
         if (url == null) {
             intent.setAction(Intent.ACTION_MAIN);
         } else {
@@ -70,7 +111,7 @@ public final class BrowserEntry {
             if (address == null) return false;
             if (BrowserLinks.opensPrivate(BrowserLinks.newTabsPrivate(context), Build.VERSION.SDK_INT, false)) {
                 // As a VIEW it would look like a link from another app, and open Private.
-                BrowserLinks.keepOwn(address, SystemClock.elapsedRealtime());
+                keep = address;
                 intent.setAction(Intent.ACTION_MAIN);
             } else {
                 intent.setAction(Intent.ACTION_VIEW);
@@ -78,11 +119,28 @@ public final class BrowserEntry {
             }
         }
 
+        // An own link uses its existing one-use handoff for both the address and its origin.
+        if (keep == null && !(context instanceof BrowserEntrance)) intent.putExtra(FROM_WORKSPACE, "1");
+        String own = keep;
+        Runnable launch = () -> {
+            // A field can turn round before launch. Store its one-use address only when actually starting.
+            if (own != null) BrowserLinks.keepOwn(own, SystemClock.elapsedRealtime());
+            try {
+                start(context, intent);
+            } catch (ActivityNotFoundException missing) {
+                BrowserLinks.takeOwn(SystemClock.elapsedRealtime());
+                throw missing;
+            }
+        };
         try {
-            start(context, intent);
+            BiPredicate<Context, Runnable> open = transition;
+            if (!returning && open != null && open.test(context, () -> {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                launch.run();
+            })) return true;
+            launch.run();
             return true;
         } catch (ActivityNotFoundException unavailable) {
-            BrowserLinks.takeOwn(SystemClock.elapsedRealtime());
             return false;
         }
     }
@@ -94,8 +152,9 @@ public final class BrowserEntry {
     static void start(Context context, Intent intent) {
         // With an identity of its own, a start is never answered by showing the task as the owner left it.
         if (Build.VERSION.SDK_INT >= 29) intent.setIdentifier(UUID.randomUUID().toString());
-        Consumer<Intent> open = window;
-        if (open != null) open.accept(intent);
+        if (fromBrowser(intent)) return;
+        Consumer<Intent> owner = workspace;
+        if (owner != null) owner.accept(intent);
         else context.startActivity(intent);
     }
 

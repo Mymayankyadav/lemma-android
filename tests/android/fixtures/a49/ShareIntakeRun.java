@@ -168,6 +168,34 @@ public final class ShareIntakeRun {
         return ShareIntake.deliver(ShareIntake.take(phone, ShareIntake.owner(phone), false), true);
     }
 
+    private static JSONObject entrance(Context phone, Uri handout, Uri scan, Uri denied) throws Exception {
+        JSONObject results = new JSONObject();
+        Intent source = new Intent(Intent.ACTION_SEND, handout).setType("application/pdf")
+                .putExtra(Intent.EXTRA_STREAM, handout).putExtra("untrusted", "ignore").addFlags(0x10000040);
+        Intent single = LemmaEntrance.checked(phone, source);
+        results.put("single", single != null && !single.hasExtra("untrusted") && single.getData() == null
+                && single.getFlags() == Intent.FLAG_GRANT_READ_URI_PERMISSION && single.getClipData().getItemCount() == 1
+                && handout.equals(single.getClipData().getItemAt(0).getUri()) && handout.equals(single.getExtras().get(Intent.EXTRA_STREAM)));
+        Intent multiple = LemmaEntrance.checked(phone, send(true, handout, scan).setType("application/pdf"));
+        results.put("multiple", multiple != null && multiple.getClipData().getItemCount() == 2
+                && scan.equals(multiple.getClipData().getItemAt(1).getUri())
+                && multiple.getFlags() == Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        results.put("refused", LemmaEntrance.checked(phone, send(true, handout, denied).setType("application/pdf")) == null
+                && LemmaEntrance.checked(phone, send(false, Uri.parse("content://app.fileprovider/export")).setType("image/png")) == null
+                && LemmaEntrance.checked(phone, send(false, handout).setType("application/octet-stream")) == null);
+        boolean valid = true;
+        for (String link : new String[]{"app://auth/callback#hello", "https://mymayankyadav.github.io/lemma/#/review"}) {
+            Uri uri = Uri.parse(link);
+            Intent route = LemmaEntrance.checked(phone, new Intent(Intent.ACTION_VIEW, uri).putExtra("other", "drop"));
+            valid &= route != null && uri.equals(route.getData()) && !route.hasExtra("other");
+        }
+        for (String link : new String[]{"app://auth/callback/other", "https://mymayankyadav.github.io/lemma2/",
+                "https://mymayankyadav.github.io@other.example/lemma/", "javascript:bad()"}) {
+            valid &= LemmaEntrance.checked(phone, new Intent(Intent.ACTION_VIEW, Uri.parse(link))) == null;
+        }
+        return results.put("links", valid);
+    }
+
     public static void main(String[] args) throws Exception {
         Context phone = new Context(args[0]);
         signIn(phone, "owner", "session");
@@ -180,6 +208,7 @@ public final class ShareIntakeRun {
         Uri statement = Uri.parse("content://docs/statement"), handout = Uri.parse("content://docs/handout"),
             scan = Uri.parse("content://docs/scan"), denied = Uri.parse("content://docs/denied");
         JSONObject out = new JSONObject();
+        out.put("entrance", entrance(phone, handout, scan, denied));
         out.put("statement", copies(phone, send(false, statement)));
         out.put("several", copies(phone, send(true, handout, scan)));
         out.put("unreadable", copies(phone, send(true, handout, denied)));

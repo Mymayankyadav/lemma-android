@@ -245,11 +245,24 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         return false;
     }
 
+    private RunningLayer running;
+
+    public void setRunningLayer(RunningLayer layer) {
+        if (running != null) running.close();
+        running = layer;
+        workspace.running(layer == null ? null : layer.view());
+    }
+
+    public void lineFrame(JSONObject frame) {
+        if (!closed && running != null && WorkspaceBrowserSafety.isWorkspaceUrl(webView.getUrl())) running.frame(frame);
+    }
+
     /**
      * lemma-android #46: Back minimises a floating or docked mini browser to its bubble before the app handles
      * Back, the same as Escape on a keyboard. Returns false when there is no window to minimise.
      */
     public boolean handleBack() {
+        if (running != null && running.back()) return true;
         if (closed || !backMinimises(snapshot, hostState.isResumed(), hostState.isLocked(),
                 hostState.isPictureInPicture())) return false;
         long now = android.os.SystemClock.uptimeMillis();
@@ -670,6 +683,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
 
     @Override
     public void close() {
+        setRunningLayer(null);
         if (closed) return;
         persistMembership();
         closed = true;

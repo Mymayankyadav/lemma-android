@@ -30,6 +30,34 @@ test('every start of the browser window by name is in Lemma, and a new one has t
     assert.equal(activity.match(/setIntent\([^\n]*Intent\(this, BrowserActivity::class\.java\)\.setAction\(Intent\.ACTION_MAIN\)/g).length, 2);
 });
 
+test('each workspace start goes through the entrance or reorders a window in this task', () => {
+    const files = execFileSync('git', ['ls-files', '-co', '--exclude-standard', 'android/app/src', 'app/browser/src/main',
+        'app/browser/src/canary', 'app/browser/src/community', 'app/browser/session/src'], { cwd: root, encoding: 'utf8' })
+        .split('\n').filter(file => /\.(java|kt)$/.test(file) && !/\/(test|androidTest)\//.test(file));
+    const starts = files.flatMap(file => read(file).split('\n')
+        .filter(line => /\bMainActivity(?:\.class|::class\.java|")|\.setClassName\([^)]*WORKSPACE_ACTIVITY|\.setComponent\(owner\)/.test(line))
+        .map(() => file.split('/').at(-1)));
+    assert.deepEqual(starts.sort(), ['BrowserActivity.kt', 'BrowserMenuHooks.kt', 'LemmaCaptures.kt', 'LemmaCaptures.kt',
+        'LemmaEntrance.java', 'MainActivity.java', 'MainActivity.java', 'MainActivity.java',
+        'PersonalBrowserSession.kt', 'PersonalBrowserSession.kt', 'RunningHost.kt']);
+    for (const file of ['BrowserActivity.kt', 'features/BrowserMenuHooks.kt', 'features/LemmaCaptures.kt',
+        'mini/PersonalBrowserSession.kt', 'RunningHost.kt']) {
+        const source = read(browser + '/' + file);
+        assert.match(source, /(?:setClassName\([^)]*WORKSPACE_ACTIVITY|setComponent\(owner)\)[\s\S]{0,130}\.addFlags\(Intent\.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent\.FLAG_ACTIVITY_SINGLE_TOP\)/);
+    }
+    const host = 'android/app/src/main/java/io/github/mymayankyadav/lemma';
+    for (const variant of ['main', 'canary']) {
+        const shortcuts = read('android/app/src/' + variant + '/res/xml/shortcuts.xml');
+        assert.doesNotMatch(shortcuts, /\.MainActivity"/);
+        assert.match(shortcuts, /\.LemmaEntrance"/);
+    }
+    assert.match(read(host + '/Links.java'), /\.setClass\(context, LemmaEntrance\.class\)/);
+    assert.match(read(host + '/MainActivity.java'), /BrowserEntry\.workspaceOpened\(bringForward\)/);
+    assert.match(read(host + '/MainActivity.java'), /BrowserEntry\.workspaceClosed\(bringForward\)/);
+    assert.match(read(host + '/MainActivity.java'), /owner\.forward\(checked\.setClass\(this, MainActivity\.class\)\)/);
+    assert.match(activity, /ComponentName\(packageName, LemmaCaptures\.WORKSPACE_ACTIVITY\)/);
+});
+
 test('a start reaches the open window, and only the entrance answers to other apps', () => {
     for (const file of ['BrowserSearch.kt', 'PersonalHandoffReceiver.kt']) assert.match(read(`${browser}/${file}`), /BrowserEntry\.start\(/);
     assert.match(read(`${browser}/mini/PersonalBrowserSession.kt`), /BrowserWindows\.start\(activity, intent\)/);

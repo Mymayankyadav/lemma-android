@@ -71,7 +71,7 @@ internal fun menuMiniIntent(packageName: String, request: MenuMiniBrowserRequest
     val ticket = MenuMiniTicket(peek, canDisplay)
     return Intent(OPEN_MENU_MINI).setClassName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY)
         .putExtras(Bundle().apply { putBinder(OPEN_MENU_MINI, ticket) })
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 }
 
 /** A fresh gesture is required after a ticket is consumed, including a refused guarded transfer. */

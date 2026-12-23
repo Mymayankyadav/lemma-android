@@ -95,14 +95,17 @@ test('Android descriptors, picker, one-use read and acknowledgments agree with t
   }
 });
 
-test('the share sheet uses the existing main activity without broad storage access', () => {
+test('the share sheet goes through LemmaEntrance without broad storage access', () => {
   const manifest = readFileSync(join(root, 'android/app/src/main/AndroidManifest.xml'), 'utf8');
   assert.doesNotMatch(manifest, /android\.permission\.(?:READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|READ_MEDIA_)/);
   const handlers = [...manifest.matchAll(/<activity\s[\s\S]*?<\/activity>/g)]
     .map(m => m[0]).filter(activity => activity.includes('android.intent.action.SEND_MULTIPLE'));
   assert.equal(handlers.length, 1);
-  assert.match(handlers[0], /android:name="\.MainActivity"/);
-  for (const type of ['application/pdf', 'text/markdown', 'image/png', 'text/csv']) {
-    assert(handlers[0].includes('android:mimeType="' + type + '"'));
-  }
+  assert.match(handlers[0], /android:name="\.LemmaEntrance"/);
+  assert.deepEqual([...handlers[0].matchAll(/android:mimeType="([^"]+)"/g)].map(m => m[1]), [
+    'text/plain', 'application/pdf', 'application/x-tex', 'text/x-tex', 'text/markdown', 'text/x-markdown',
+    'text/csv', 'text/comma-separated-values', 'application/csv', 'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'text/tab-separated-values',
+    'image/jpeg', 'image/png', 'image/webp',
+  ]);
 });

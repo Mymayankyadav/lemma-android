@@ -38,5 +38,6 @@ class Intent(context: Context, private val target: Class<*>) {
         const val ACTION_MAIN = "android.intent.action.MAIN"
         const val ACTION_VIEW = "android.intent.action.VIEW"
         const val FLAG_ACTIVITY_NEW_TASK = 0x10000000
+        const val FLAG_ACTIVITY_NO_ANIMATION = 0x00010000
     }
 }

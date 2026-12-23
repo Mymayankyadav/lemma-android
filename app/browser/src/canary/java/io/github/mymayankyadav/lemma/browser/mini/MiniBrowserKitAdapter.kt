@@ -5,6 +5,11 @@ import android.app.KeyguardManager
 import android.view.KeyEvent
 import io.github.mymayankyadav.lemma.browser.BrowserEntry
 import io.github.mymayankyadav.lemma.browser.PersonalHandoffReceiver
+import io.github.mymayankyadav.lemma.browser.RunningBrowser
+import io.github.mymayankyadav.lemma.browser.MiniFlight
+import io.github.mymayankyadav.lemma.browser.RunningSeat
+import io.github.mymayankyadav.lemma.browser.RunningHooks
+import io.github.mymayankyadav.lemma.browser.RunningHost
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Frame
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
@@ -95,6 +100,7 @@ internal class MiniBrowserKitAdapter private constructor(
             members().mapNotNull { id -> tabs.knownPage(id)?.let { OmniboxTab(id, it.address.orEmpty(), it.title) } }
         }
     }, companion = { _, request -> watch.companion(request.tab.id, request.close) })
+    private val flight = MiniFlight(kit)
     private val controller: MiniBrowserController<GeckoSession> = kit.controller
     private val subscription: AutoCloseable
     private val playbackSubscription = tabs.observePlayback { page ->
@@ -107,6 +113,9 @@ internal class MiniBrowserKitAdapter private constructor(
         PersonalBrowserSession.register(this, activity)
         subscription = controller.observe { snapshot ->
             val lastMode = mode()
+            val wasOpen = selectedSnapshot?.closed == false
+            val previousBox = selectedSnapshot?.layout?.bounds?.box()
+            val previousId = currentMiniId()
             selectedSnapshot = snapshot
             if (!rebuilding && lastMode != Mode.FULL && mode() == Mode.FULL) membershipBeforeFull = previousMembers
             if (!rebuilding && (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE)) rememberReturnMode()
@@ -117,6 +126,22 @@ internal class MiniBrowserKitAdapter private constructor(
                 watch.pause()
             }
             publish()
+            // A user closing or docking a live mini window leaves the same Personal session at the bar.
+            if (wasOpen && lastMode != Mode.BUBBLE && lastMode != Mode.FULL &&
+                (snapshot.closed || mode() == Mode.BUBBLE) && !rebuilding && visible && focused &&
+                !obscured && !locked && parked == null && fullId == null && RunningHooks.enabled(activity)) {
+                val id = currentMiniId() ?: previousId
+                if (id != null) kit.post {
+                    if (closed || selectedSnapshot !== snapshot || !visible || locked || obscured ||
+                        parked != null || fullId != null || !RunningHooks.enabled(activity)) return@post
+                    val page = RunningHost.personal(activity, id) ?: return@post
+                    if (RunningBrowser.waiting is RunningBrowser.Private ||
+                        (RunningBrowser.waiting as? RunningBrowser.Personal)?.taskName != null) return@post
+                    watch.pause()
+                    if (!snapshot.closed) closeBrowser()
+                    RunningHost.fromMini(page, flight.finish() ?: previousBox)
+                }
+            }
         }
     }
 
@@ -191,6 +216,7 @@ internal class MiniBrowserKitAdapter private constructor(
         if (!tabs.canDisplay) return false
         val id = PersonalBrowserSession.takeReturned()
         if (id == null) {
+            if (RunningHooks.enabled(activity) && RunningBrowser.waiting != null) return false
             if (fullId == null) restoreParkedMembers()
             return false
         }
@@ -283,6 +309,7 @@ internal class MiniBrowserKitAdapter private constructor(
     }
 
     override fun close() {
+        flight.finish()
         if (closed) return
         closed = true
         if (PersonalBrowserSession.unregister(this)) tabs.setMiniHooks({}, { false })
@@ -312,6 +339,20 @@ internal class MiniBrowserKitAdapter private constructor(
             fullId = id
             publish()
         } else if (mode() == Mode.FULL) mount(id, returnMode)
+    }
+
+    private fun MiniBounds.box() = RunningSeat.Box(left, top, width, height)
+
+    internal fun fromButton(id: String): Boolean {
+        if (closed || !tabs.canDisplay || !visible || !focused || locked || obscured) return false
+        if (!restoreParkedMembers()) return false
+        val start = RunningHost.pullTarget()
+        if (!mount(id, Mode.FLOAT)) return false
+        fullId = null
+        membershipBeforeFull = null
+        publish()
+        flight.show(start, selectedSnapshot?.layout?.bounds?.box())
+        return true
     }
 
     private fun mount(id: String, mode: Mode): Boolean {

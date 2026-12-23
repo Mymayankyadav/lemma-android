@@ -61,6 +61,12 @@ class SharedPersonalTabs(
 
     fun knownPage(id: String): Page? = pages[id]
 
+    /** The button may count existing Personal tabs, but observing it must never load or create one. */
+    fun personalPageIds(): List<String> = tabs.snapshot.tabs.sortedByDescending { it.lastTouchedAt }.map { it.id }
+    fun existingTitle(id: String) = tabs.snapshot.tabs.firstOrNull { it.id == id }?.title.orEmpty()
+    fun existingAddress(id: String) = tabs.snapshot.tabs.firstOrNull { it.id == id }?.address.orEmpty()
+    fun activePersonalId(): String? = tabs.snapshot.selected
+
     fun personalSearchTabs(): List<ManualTabView.PersonalSearchTab> =
         tabs.personalSearchTabs(privateMode = false).mapNotNull { tab ->
             val page = pages[tab.id]
@@ -206,7 +212,10 @@ class SharedPersonalTabs(
     inner class Page internal constructor(val id: String, private val initialAddress: String) : BrowserPage.Events {
         private val renderingContext = MutableContextWrapper(application)
         private val visits = HistoryVisits(history) {}
-        private val playback = PersonalPlayback(application) { playbackListeners.toList().forEach { it(this) } }
+        private val playback = PersonalPlayback(application) {
+            if (aside) applyActivity()
+            playbackListeners.toList().forEach { it(this) }
+        }
         private val mediaDelegate = TabMediaDelegate(playback, MediaPlaybackService::clear)
         private var inlineDocument: PersonalInlineMedia.Document? = null
         private var ownEvents: BrowserPage.Events? = null
@@ -227,6 +236,24 @@ class SharedPersonalTabs(
             private set
         var loading: Boolean = true
             private set
+        private var aside = false
+        private var resting = false
+
+        /** Keep the full session for a return. Audio and an unfinished load must still be able to run. */
+        fun putAside(value: Boolean) {
+            aside = value
+            applyActivity()
+        }
+
+        private fun applyActivity() {
+            val next = aside && !loading && !playing
+            if (next == resting) return
+            val session = (browser?.view as? GeckoView)?.session ?: return
+            if (!session.isOpen) return
+            session.setActive(!next)
+            resting = next
+        }
+
         private var reusableStart = initialAddress == startPage
         internal val canReuseStartPage get() = reusableStart
         /**
@@ -308,6 +335,8 @@ class SharedPersonalTabs(
         }
 
         internal fun setRetainedForUndo(retained: Boolean) {
+            aside = false
+            resting = false
             mediaDelegate.setRetained(retained)
             // A34: a tab brought back by Undo must be drawn again. Leaving the session inactive showed a black page until
             // the owner reloaded it.
@@ -325,6 +354,8 @@ class SharedPersonalTabs(
         }
 
         private fun release() {
+            aside = false
+            resting = false
             reopenAt = address ?: reopenAt ?: startPage
             close()
         }
@@ -357,6 +388,7 @@ class SharedPersonalTabs(
 
         override fun onPageStart(location: String) {
             loading = true
+            if (aside) applyActivity()
             playback.newDocument()
             inlineDocument?.navigationStarted(location)
             visits.onPageStart(location)
@@ -365,6 +397,7 @@ class SharedPersonalTabs(
 
         override fun onPageStop(success: Boolean) {
             loading = false
+            if (aside) applyActivity()
             inlineDocument?.pageStopped(address, success)
             visits.onPageStop(success)
             ownEvents?.onPageStop(success)

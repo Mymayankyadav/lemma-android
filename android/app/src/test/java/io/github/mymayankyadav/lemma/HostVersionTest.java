@@ -31,7 +31,7 @@ public class HostVersionTest {
             "notificationStatus", "requestNotifications", "openNotificationSettings", "openExactAlarmSettings",
             "remindersSet", "studyModeStatus", "studyModeSetEnabled", "openStudyModeSettings",
             "calendarStatus", "calendarRequest", "calendarList", "calendarSync", "calendarRemoveAll",
-            "calendarBusy", "shareTake", "shareAck", "voiceAvailable", "voiceRecognise", "shortcutsSet", "shareFile"
+            "calendarBusy", "shareTake", "shareAck", "voiceAvailable", "voiceRecognise", "shortcutsSet", "shareFile", "lineFrame"
         ), declared);
     }
 

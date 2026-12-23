@@ -42,6 +42,7 @@ import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import io.github.mymayankyadav.lemma.browser.mini.LineFrame;
 
 /**
  * N123 · the app's own Capacitor plugin: the bridge between the web layer (src/platform/bridge.ts) and Android's system
@@ -74,6 +75,34 @@ public class LemmaNativePlugin extends Plugin {
     static void signal(String event) {
         LemmaNativePlugin plugin = instance.get();
         if (plugin != null) plugin.notifyListeners(event, new JSObject());
+    }
+
+    /** Geometry only. The browser never receives text from the bar or chat. */
+    @PluginMethod
+    public void lineFrame(PluginCall call) {
+        if (!LineFrame.valid(call.getData())) {
+            call.reject("Invalid window geometry");
+            return;
+        }
+        if (!(getActivity() instanceof MainActivity activity)) {
+            call.unavailable();
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            activity.lineFrame(call.getData());
+            call.resolve();
+        });
+    }
+
+    static void lineSeat(org.json.JSONObject bounds) {
+        LemmaNativePlugin plugin = instance.get();
+        if (plugin == null) return;
+        JSObject data = new JSObject();
+        data.put("side", bounds.optString("side"));
+        data.put("size", bounds.optString("size"));
+        data.put("pages", bounds.optInt("pages"));
+        data.put("putAway", bounds.optBoolean("putAway"));
+        plugin.notifyListeners("lineSeat", data, true);
     }
 
     // ---- keyboard ------------------------------------------------------------------------------------------------

@@ -27,6 +27,13 @@ data class V12DriveSpec(
 }
 
 object V12DriveColors {
+    fun forWindow(v12: Boolean, line: Boolean, night: Boolean): LemmaColors {
+        val original = forLook(v12, night)
+        if (!v12 || !line) return original
+        return org.lemma.browser.approvals.LemmaTokens.v8Palette(
+            org.lemma.browser.approvals.BrowserSurfaceTheme.SYSTEM, night)
+    }
+
     /** The seat's palette: the v12 tokens with the v12 look on, the warm paper or graphite otherwise. */
     @JvmStatic
     fun forLook(v12Look: Boolean, night: Boolean): LemmaColors {

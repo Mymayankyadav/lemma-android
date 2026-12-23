@@ -228,6 +228,7 @@ androidComponents {
 
 dependencies {
     canaryImplementation project(':browser-shell')
-    canaryImplementation project(':browser-core')
+    // BrowserActivity implements BrowserSurfaceHost, so callers need its public interface.
+    canaryApi project(':browser-core')
     canaryImplementation project(':gateway')
 }

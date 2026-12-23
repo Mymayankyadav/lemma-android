@@ -100,11 +100,23 @@ import java.lang.ref.WeakReference
 import java.net.URI
 import java.time.Duration
 import java.time.Instant
+import io.github.mymayankyadav.lemma.browser.features.CompanionRequest
+import io.github.mymayankyadav.lemma.browser.features.CompanionCore
+import org.lemma.browser.approvals.BrowserSurfaceHost
+import org.lemma.browser.approvals.look.Assistant
+import org.lemma.browser.approvals.BrowserSurfaceOptions
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
 /** Owns the Kit's personal browser and the phone's supervised session surface. */
-class BrowserActivity : Activity() {
+class BrowserActivity : Activity(), BrowserSurfaceHost {
+    private var lineLook = false
+    private var sessionName: CompanionRequest? = null
+    private var refreshPersonal = false
+
+    override val browserSurfaceOptions: BrowserSurfaceOptions
+        get() = BrowserSurfaceOptions(enabled = lineLook, v12 = lineLook, line = lineLook)
+
     private class Guarded(
         val ticket: CompletableFuture<Unit>,
         var binding: BrowserBinding,
@@ -115,6 +127,7 @@ class BrowserActivity : Activity() {
         var activated: Boolean = false,
     ) {
         val seat get() = retained.value
+        var confirmedAssistant: (() -> Assistant)? = null
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -128,6 +141,15 @@ class BrowserActivity : Activity() {
     private var featureContext: BrowserFeatureContext? = null
     private var siteWindow: SiteWindow? = null
     private var started = false
+    private var resumeFromWorkspace = false
+    private var asideAvailable = false
+    private var asideSession: java.util.UUID? = null
+    private var puttingAside = false
+    private var awaitingPicture = false
+    private var preview: PagePull? = null
+    private var previewRequested = false
+    private var pullDistance = 0f
+    private var startShare = 0f
     private var menuRowWhenFocused: Runnable? = null
     private lateinit var fileRequests: BrowserFileRequests
     private var localFiles: AndroidLocalFiles? = null
@@ -160,7 +182,8 @@ class BrowserActivity : Activity() {
     private var v12Look = false
     private var chromeLook: SharedPreferences? = null
     private val lookChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == null || key == BrowserChromePreferences.KEY_V12_LOOK) applyLook()
+        if (key == null || key == BrowserChromePreferences.KEY_V12_LOOK ||
+            key == BrowserChromePreferences.KEY_LINE_LOOK) applyLook()
     }
     private var pictureInPictureButton: View? = null
     private var pictureInPictureRow: ManualTabView? = null
@@ -199,6 +222,7 @@ class BrowserActivity : Activity() {
 
         // A one-use handoff was minted by an already enabled live mini host. Finish that
         // transfer even when this Activity has a different resource configuration.
+        resumeFromWorkspace = savedInstanceState?.getBoolean(RETURN_TO_BUTTON) ?: BrowserEntry.fromWorkspace(request)
         val transferred = PersonalBrowserSession.takeFull(request)
         if (transferred != null || PersonalBrowserSession.enabled(this)) {
             personalTabs = PersonalBrowserSession.registry(this)
@@ -319,6 +343,7 @@ class BrowserActivity : Activity() {
         if (!::pane.isInitialized) return
         val request = BrowserWindows.startedAgain(intent)
         val launch = parseLaunch(request) ?: return
+        resumeFromWorkspace = BrowserEntry.fromWorkspace(request)
         if (request.action == PersonalHandoff.ACTION) {
             pane.ownerTookOver()
             deliverHostRequests()
@@ -368,6 +393,18 @@ class BrowserActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (::pane.isInitialized) pane.returned()
+        refreshPersonalLook()
+        if (RunningHooks.enabled(this)) {
+            if (::page.isInitialized) RunningHost.returned(page) {
+                val active = personalTabs?.activePersonalId()
+                val shown = active?.let { personalTabs?.knownPage(it) }
+                destroyed || isFinishing || guarded != null || localTabVisible ||
+                    browser != null && incomingPersonalTab == null && (shown == null || !shown.loading)
+            }?.let { incomingPersonalTab = it }
+            asideSession = null
+            puttingAside = false
+        }
         if (personalTabs != null) {
             PersonalBrowserSession.parksMiniForFull()
             browser?.refreshSharedTabs()
@@ -385,6 +422,9 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
+        if (awaitingPicture) cancelAside()
+        clearPull()
+        RunningHost.hidden()
         localFiles?.foreground(false)
         workflow?.close()
         featureContext?.stopProvenance?.invoke()
@@ -417,6 +457,7 @@ class BrowserActivity : Activity() {
         if (!hasFocus) workflow?.close()
         siteWindow?.refresh()
         if (hasFocus && ::pane.isInitialized) main.post {
+            refreshPersonalLook()
             attachJourneySources()
             deliverAccessRequest()
             deliverHostRequests()
@@ -453,13 +494,14 @@ class BrowserActivity : Activity() {
         super.finish()
     }
 
-    /** The browser's task begins with one of its two windows. Without NEW_TASK this window lands in the caller's task. */
+    /** Any of the three windows can be the first one in Lemma’s task. */
     private fun inBrowserTask(): Boolean {
         if (isTaskRoot) return true
         @Suppress("DEPRECATION") // Android 10 renamed it to taskId.
         val task = getSystemService(ActivityManager::class.java)?.appTasks.orEmpty()
             .mapNotNull { runCatching { it.taskInfo }.getOrNull() }.firstOrNull { it.id == taskId }
-        return task?.baseActivity in setOf(ComponentName(this, BrowserActivity::class.java),
+        return task?.baseActivity in setOf(ComponentName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY),
+            ComponentName(this, BrowserActivity::class.java),
             ComponentName(this, PrivateWindowActivity::class.java))
     }
 
@@ -475,6 +517,7 @@ class BrowserActivity : Activity() {
             if (mounting != null) pane.ownerTookOver()
             return true
         }
+        if (resumeFromWorkspace && !fromMini && asideAvailable && RunningHooks.enabled(this)) return putAside()
         if (!fromMini || openingGuard || guarded != null) return false
         val id = incomingPersonalTab ?: browser?.selectedOrdinaryTabId() ?: return false
         return returnToMini(id)
@@ -485,6 +528,7 @@ class BrowserActivity : Activity() {
         if (hostRequests.isNotEmpty()) outState.putStringArrayList(STATE_HOST_REQUESTS, ArrayList(hostRequests))
         outState.putInt(STATE_FILE_PICKER, fileRequests.nextCode)
         outState.putBoolean(RETURN_TO_MINI, fromMini)
+        outState.putBoolean(RETURN_TO_BUTTON, resumeFromWorkspace)
         if (fromMini) outState.putString(MINI_RETURN_TAB, incomingPersonalTab ?: browser?.selectedOrdinaryTabId())
     }
 
@@ -605,6 +649,7 @@ class BrowserActivity : Activity() {
                     } ?: ManualTabView.personal(this, START_PAGE, { PersonalHandoffReceiver.openPrivate(this, START_PAGE) }, controls)
                 }
                 browser = shell
+                bindRunningPage(shell)
                 shell.setBrowserSettingsHost(BrowserSettingsHost(privateByDefaultAvailable = true))
                 if (v12Look) takePictureInPictureRow(shell)
                 takeDriveTasksRow(shell)
@@ -677,7 +722,9 @@ class BrowserActivity : Activity() {
         val started = pane.startCompanionWatch(companionSetup) {
             if (companionWatch === watch) {
                 companionWatch = null
+                pane.sessionSurface(false)
                 watch.ended()
+                main.post(::refreshPersonalLook)
             }
         }
         if (!started) companionWatch = null
@@ -686,6 +733,10 @@ class BrowserActivity : Activity() {
 
     internal fun endCompanionWatch(watch: CompanionPersonalWatch) {
         if (companionWatch === watch) pane.sessionEnded()
+    }
+
+    internal fun watchSurface(watch: CompanionPersonalWatch, ready: Boolean) {
+        if (companionWatch === watch) pane.sessionSurface(ready)
     }
 
     internal fun stopCompanionWatch(watch: CompanionPersonalWatch) {
@@ -738,7 +789,7 @@ class BrowserActivity : Activity() {
             val opened = try {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
                     .setClassName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                 true
             } catch (_: RuntimeException) {
                 false
@@ -750,13 +801,83 @@ class BrowserActivity : Activity() {
     /** A32: the host's part of the v12 look follows the kit's switch without a reload, as the kit's chrome does. */
     private fun applyLook() {
         if (destroyed || !::pane.isInitialized) return
-        val look = BrowserChromePreferences(this).v12Look
+        val preferences = BrowserChromePreferences(this)
+        val look = preferences.v12Look
+        val next = preferences.lineLook
+        val changed = next != lineLook
         v12Look = look
+        lineLook = next
         pictureInPictureButton?.visibility = if (look) View.GONE else View.VISIBLE
         if (look) browser?.let(::takePictureInPictureRow)
         browser?.workspaceDestination = workspaceDestination()
-        pane.setV12Look(look)
+        pane.setLook(look, lineLook)
+        if (changed) {
+            refreshPersonal = true
+            refreshPersonalLook()
+            guarded?.let { current ->
+                current.seat.view.refreshSurfaceOptions()
+                if (current.activated) showSessionName(current)
+            }
+        }
         syncSessionRows()
+    }
+
+    private fun bindRunningPage(shell: ManualTabView) {
+        refreshPersonal = false
+        asideAvailable = RunningHooks.bind(this, shell, { putAside() }, ::followAside, ::releaseAside) {
+            resumeFromWorkspace && !fromMini && started && hasWindowFocus() && browser === shell && putAside()
+        }
+    }
+
+    /** A pending task, picker or Watch session retains its current owner until it is closed. */
+    private fun refreshPersonalLook() {
+        val shell = browser ?: return
+        if (!refreshPersonal || destroyed || !hasWindowFocus() || openingGuard || guarded != null || companionWatch != null ||
+            mounting != null || localTabVisible || featureContext?.shell !== shell) return
+        closeFeatures()
+        bindRunningPage(shell)
+        attachFeatures(shell)
+    }
+
+    internal fun taskAssistant(task: String, session: String?, generation: Long?): Assistant {
+        val owner = guarded ?: return Assistant.OTHER
+        val live = owner.seat.driveTask ?: return Assistant.OTHER
+        if (!lineLook || !owner.activated || owner.binding.permit.session() != live.session ||
+            live.task != task || live.session.toString() != session || live.generation.toLong() != generation ||
+            !live.current()) return Assistant.OTHER
+        return owner.confirmedAssistant?.invoke() ?: Assistant.OTHER
+    }
+
+    private fun showSessionName(owner: Guarded) {
+        owner.confirmedAssistant = null
+        owner.seat.view.setTaskAssistant(null)
+        sessionName?.cancel()
+        sessionName = null
+        if (!lineLook || guarded !== owner || !owner.activated) return
+        val binding = owner.binding
+        val connection = binding.connection
+        val account = connection.binding().owner()
+        val login = connection.binding().sessionId()
+        val core = CompanionCore.access ?: return
+        val request = CompanionRequest()
+        sessionName = request
+        val live = { request.current && binding.gateway.current(connection) &&
+            Instant.now().isBefore(binding.permit.ends()) }
+        CompletableFuture.supplyAsync {
+            request.assistant(core, account, login, binding.permit.session(), connection.keys().device(), live)
+        }.whenComplete { result, _ -> main.post {
+            if (sessionName !== request) return@post
+            sessionName = null
+            if (destroyed || !lineLook || guarded !== owner || owner.binding !== binding || !live() ||
+                core.current(account, login) == null) return@post
+            val assistant = result ?: Assistant.OTHER
+            owner.confirmedAssistant = {
+                if (owner.binding === binding && live() && core.current(account, login) != null) assistant
+                else Assistant.OTHER
+            }
+            owner.seat.view.setTaskAssistant(assistant)
+            driveController?.refreshAssistant()
+        } }
     }
 
     /**
@@ -924,12 +1045,138 @@ class BrowserActivity : Activity() {
 
     private fun enableMiniBack() {
         fromMini = true
+        registerReturnBack()
+    }
+
+    private fun registerReturnBack() {
         if (miniBack == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val dispatcher = onBackInvokedDispatcher
             val callback = android.window.OnBackInvokedCallback { if (!handleBrowserBack()) leave() }
             dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
             miniBack = AutoCloseable { dispatcher.unregisterOnBackInvokedCallback(callback) }
         }
+    }
+
+    private fun followAside(distance: Float) {
+        pullDistance = distance.coerceAtLeast(0f)
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled() || puttingAside || !started || !hasWindowFocus() ||
+            guarded != null || companionWatch != null || openingGuard || pane.hasSession() || localTabVisible ||
+            gateway.siteAccessObscuresPage() || !RunningHooks.enabled(this)) return
+        val shell = browser ?: return
+        val share = (pullDistance / 170f).coerceIn(0f, 1f)
+        preview?.let { it.follow(share); return }
+        if (previewRequested || share <= 0f) return
+        val id = shell.selectedOrdinaryTabId() ?: return
+        val state = RunningHost.personal(this, id) ?: return
+        val target = RunningHost.pullTarget() ?: return
+        previewRequested = true
+        RunningHost.capture(this, shell, state, true) {
+            if (!previewRequested || destroyed || !started || puttingAside || shell !== browser ||
+                shell.selectedOrdinaryTabId() != id || pane.hasSession()) return@capture
+            val image = RunningHost.picture() ?: return@capture
+            preview = PagePull(page, image, target).also { it.follow(pullDistance / 170f) }
+        }
+    }
+
+    private fun clearPull() {
+        preview?.close()
+        preview = null
+        previewRequested = false
+        pullDistance = 0f
+    }
+
+    private fun releaseAside(speed: Float) {
+        val distance = pullDistance
+        val layer = preview
+        previewRequested = false
+        if (FlightFrame.minimise(distance, speed)) {
+            startShare = if (layer == null) 0f else (distance / 170f).coerceIn(0f, 1f)
+            if (!putAside()) {
+                startShare = 0f
+                clearPull()
+            } else performTick()
+        } else if (layer != null) {
+            layer.returnToPage { if (preview === layer) { clearPull(); RunningHost.discardPicture() } }
+        } else {
+            clearPull()
+            RunningHost.discardPicture()
+        }
+    }
+
+    private fun performTick() { page.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK) }
+
+    internal fun allowsPersonalPreview(shell: ManualTabView): Boolean {
+        val lock = getSystemService(android.app.KeyguardManager::class.java) ?: return false
+        return !destroyed && !isFinishing && started && hasWindowFocus() && !isInPictureInPictureMode &&
+            browser === shell && shell.isShown && ::pane.isInitialized && !pane.hasSession() &&
+            !openingGuard && guarded == null && companionWatch == null &&
+            !localTabVisible && !gateway.siteAccessObscuresPage() && !lock.isKeyguardLocked && !lock.isDeviceLocked &&
+            getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
+            window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE == 0 &&
+            !getSharedPreferences("lemma.app.security", MODE_PRIVATE).getBoolean("secureWindow", false)
+    }
+
+    private fun putAside(): Boolean {
+        if (puttingAside || !asideAvailable || !RunningHooks.enabled(this) || destroyed || isFinishing ||
+            !started || isInPictureInPictureMode || openingGuard || gateway.siteAccessObscuresPage() || localTabVisible) return false
+        val shell = browser ?: parkedBrowser ?: return false
+        val id = shell.selectedOrdinaryTabId() ?: personalTabs?.activePersonalId() ?: return false
+        val waiting = pane.waitingForOwner()
+        val task = guarded?.binding?.setup?.task()
+        puttingAside = true
+        asideSession = pane.minimise()
+        driveController?.pause()
+        workflow?.close()
+        siteWindow?.refresh()
+        val session = asideSession
+        val state = RunningHost.personal(this, id, if (session != null) task ?: "Task" else null, waiting && session != null)
+        if (state == null) {
+            cancelAside()
+            return false
+        }
+        // A supervised page, a local file and a protected window never supply an image.
+        val share = startShare
+        startShare = 0f
+        if (share > 0f && preview != null && session == null && guarded == null && companionWatch == null) {
+            if (!RunningHost.showWorkspace(this, state, share)) cancelAside()
+            return true
+        }
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            RunningHost.discardPicture()
+            if (!RunningHost.showWorkspace(this, state)) cancelAside()
+            return true
+        }
+        awaitingPicture = true
+        RunningHost.capture(this, shell, state, session == null && guarded == null && companionWatch == null) {
+            awaitingPicture = false
+            if (destroyed || !puttingAside) return@capture
+            if (!started || isFinishing || !RunningHooks.enabled(this) || !RunningHost.showWorkspace(this, state)) cancelAside()
+        }
+        return true
+    }
+
+    private fun cancelAside() {
+        clearPull()
+        awaitingPicture = false
+        puttingAside = false
+        asideSession = null
+        pane.returned()
+        if (started) driveController?.resume()
+        RunningHost.discardPicture()
+    }
+
+    internal fun stopAsideTask() {
+        if (pane.waitingFor(asideSession)) pane.stopSession()
+        asideSession = null
+    }
+
+    internal fun waitingAsideTask() = ::pane.isInitialized && pane.waitingFor(asideSession)
+
+    internal fun releaseAsideToMini(id: String, mount: () -> Boolean): Boolean {
+        if (!puttingAside || destroyed || openingGuard || guarded != null || asideSession != null) return false
+        val shell = browser ?: return false
+        if (shell.selectedOrdinaryTabId() != id) return false
+        return transferToMini(shell, id, mount)
     }
 
     private fun returnToMini(id: String): Boolean {
@@ -983,6 +1230,7 @@ class BrowserActivity : Activity() {
         val own = if (launch.standalone()) null else BrowserLinks.takeOwn(SystemClock.elapsedRealtime())
         incomingAddress = launch.address() ?: own ?: return false
         incomingFromLemma = own != null
+        if (incomingFromLemma) resumeFromWorkspace = true
         return true
     }
 
@@ -1153,7 +1401,7 @@ class BrowserActivity : Activity() {
         val policies = AtomicReference<BrowserSessionPolicy?>(policy)
         val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         // A34: the v12 tokens with the v12 look on (frames native-drive-*), the warm palettes otherwise.
-        val colors = V12DriveColors.forLook(v12Look, night)
+        val colors = V12DriveColors.forWindow(v12Look, lineLook, night)
         val setup = binding.setup
         val task = driveController?.binding(setup, binding.permit.session())
         val privateTabs = driveController?.takeIf {
@@ -1211,6 +1459,8 @@ class BrowserActivity : Activity() {
                 main.post {
                     if (current() && guardMode == DriveMode.DRIVING) {
                         owned.activated = true
+                        pane.sessionSurface(true)
+                        showSessionName(owned)
                         task?.activate?.invoke()
                         mounting = null
                         reply.complete(Unit)
@@ -1262,6 +1512,9 @@ class BrowserActivity : Activity() {
         mounting = null
         val old = guarded
         driveController?.dismiss()
+        sessionName?.cancel()
+        sessionName = null
+        pane.sessionSurface(false)
         guarded = null
         guardMode = DriveMode.STOPPED
         pending?.completeExceptionally(IllegalStateException("Session canceled"))
@@ -1303,11 +1556,14 @@ class BrowserActivity : Activity() {
 
     companion object {
         private const val START_PAGE = "about:blank"
+        private const val RETURN_TO_BUTTON = "return-to-button"
         private const val RETURN_TO_MINI = "return-to-mini"
         private const val MINI_RETURN_TAB = "mini-return-tab"
         private const val STATE_FILE_PICKER = "lemma.browser.filePicker"
         private const val STATE_HOST_REQUESTS = "lemma.browser.hostRequests"
         private var activeBrowser = WeakReference<BrowserActivity>(null)
+
+        internal fun runningWindow(): BrowserActivity? = activeBrowser.get()?.takeUnless { it.destroyed || it.isFinishing }
 
         internal fun personalShell(): ManualTabView? {
             val activity = activeBrowser.get()?.takeUnless { it.destroyed || it.isFinishing } ?: return null

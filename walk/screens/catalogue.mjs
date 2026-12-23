@@ -1,3 +1,4 @@
+import {lineProblems} from './line.mjs';
 // Phone walk screens (VP00 round 2, Owner 12 Dec 2026: "Make the walk cover every screen and menu"): the screens
 // catalogue walk/screens.json checked; how a run splits into jobs by part, device and mode so each fits its time limit;
 // and how the jobs' results are counted and merged into one screens.json and summary. No device and no files here:
@@ -19,7 +20,7 @@ const nativeActions = ['tap', 'tapId', 'tapNamed', 'longPress', 'text', 'address
 export const actionKinds = [...webActions, 'route', 'wait', 'key', ...nativeActions];
 const modifiers = new Set(['in', 'from', 'nth', 'within', 'optional', 'args', 'nowait']);
 export const discoverKinds = ['menu', 'tab-menu', 'link-menu', 'image-menu', 'selection', 'media-menu', 'mini-menu', 'rows'];
-const entryFields = new Set(['id', 'area', 'name', 'family', 'frames', 'devices', 'note', 'kind', 'unreached', 'open',
+const entryFields = new Set(['line', 'id', 'area', 'name', 'family', 'frames', 'devices', 'note', 'kind', 'unreached', 'open',
   'steps', 'after', 'ready', 'expect', 'settle', 'timeout', 'crawl', 'tabs', 'secure', 'discover', 'covers', 'nativeEvidence']);
 const uiFields = new Set(['all', 'any', 'none', 'exact', 'named', 'within', 'ids', 'noIds', 'web']);
 /** Minutes each part gets on one device in one mode (its job's timeout); the walk keeps 12 for its own wrap-up. */
@@ -158,7 +159,7 @@ function openProblems(where, entry) {
   if (kind === 'share' && (!text(open.as) || !['lemma', 'ask'].includes(open.to))) problems.push(`${where}: a share needs as (a type) and to (lemma or ask)`);
   if (open.session !== undefined && !['fake', 'clear'].includes(open.session)) problems.push(`${where}: open.session is fake or clear`);
   if (entry.area === 'web' && !['nav', 'route'].includes(kind)) problems.push(`${where}: a web screen opens with nav or route`);
-  if (entry.area === 'browser' && !['view', 'browser'].includes(kind)) problems.push(`${where}: a browser screen opens with view or browser`);
+  if (entry.area === 'browser' && !(entry.line && kind === 'peek') && !['view', 'browser'].includes(kind)) problems.push(`${where}: a browser screen opens with view or browser`);
   return problems;
 }
 
@@ -171,6 +172,7 @@ export function entryProblems(entry) {
   if (!areas.includes(entry?.area)) problems.push(`${where}: area is ${areas.join(', ')}`);
   if (!text(entry?.name)) problems.push(`${where}: no name`);
   for (const key of Object.keys(entry ?? {})) if (!entryFields.has(key)) problems.push(`${where}: unknown field ${key}`);
+  if (entry?.line !== undefined) problems.push(...lineProblems(entry).map(problem => where + ': ' + problem));
   problems.push(...nativeEvidenceProblems(where, entry?.nativeEvidence));
   for (const [device, frame] of Object.entries(entry?.frames ?? {})) {
     if (!devices.includes(device)) problems.push(`${where}: frames names an unknown device ${device}`);

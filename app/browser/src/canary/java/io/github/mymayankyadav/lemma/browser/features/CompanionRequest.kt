@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.browser.features
 import io.github.mymayankyadav.lemma.gateway.CoreAccess
 import io.github.mymayankyadav.lemma.gateway.WireValues
 import org.json.JSONObject
+import org.lemma.browser.approvals.look.Assistant
 import org.lemma.browser.shell.companion.CompanionSendAuthority
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -58,6 +59,13 @@ internal class CompanionRequest {
         require(context.length() == 2 && generation in 0..MAX_SAFE_INTEGER &&
             (version == null || version in 1..MAX_SAFE_INTEGER))
         return CompanionSendAuthority(owner, session, device, generation, version)
+    }
+
+    /** Appearance only. The owner, app login, device and live browser session remain the authority. */
+    fun assistant(core: CoreAccess, owner: UUID, auth: UUID, session: UUID, device: UUID,
+                  allowed: () -> Boolean): Assistant = assistantAnswer {
+        val input = JSONObject().put("p_session", session.toString()).put("p_device", device.toString())
+        post(core, owner, auth, "/rest/v1/rpc/life_browser_assistant", input, allowed, 128)
     }
 
     fun upload(core: CoreAccess, owner: UUID, auth: UUID, exact: String, signature: String,
@@ -146,6 +154,16 @@ internal class CompanionRequest {
 
     internal companion object {
         private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
+
+        fun assistantAnswer(fetch: () -> Pair<Int, String>): Assistant {
+            val (status, body) = try { fetch() } catch (_: Exception) { return Assistant.OTHER }
+            if (status != 200) return Assistant.OTHER
+            return when (body.trim()) {
+                "\"claude\"" -> Assistant.CLAUDE
+                "\"chatgpt\"" -> Assistant.CHATGPT
+                else -> Assistant.OTHER
+            }
+        }
 
         fun response(kind: String, status: Int, body: String): String? {
             if (kind in setOf("capture", "owner_message") && status == 204) return null

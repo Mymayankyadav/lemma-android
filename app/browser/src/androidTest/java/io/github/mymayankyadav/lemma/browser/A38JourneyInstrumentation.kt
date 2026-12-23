@@ -352,7 +352,10 @@ class A38JourneyInstrumentation : Instrumentation() {
             val companion = DriveTaskCompanionHost(host, host::snapshot, host::stop, { picked ->
                 picked(DriveTaskFile(picker, peer.file.name, peer.file.size))
             }, {}, enabled = true)
-            thread = NativeDriveThread(activity, companion, ::present)
+            thread = NativeDriveThread(activity, companion, ::present) {
+                thread.clear()
+                page.removeView(thread)
+            }
             val view = DriveTaskSetup.view(activity, companion.operations, companion.pickFile, companion.viewSettings) { task, files, failed ->
                 if (files == listOf(peer.file) && failed == 0) created.complete(task)
             }

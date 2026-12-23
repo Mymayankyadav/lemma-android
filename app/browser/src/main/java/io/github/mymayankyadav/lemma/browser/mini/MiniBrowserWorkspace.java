@@ -43,6 +43,23 @@ final class MiniBrowserWorkspace extends ViewGroup {
     private boolean v12;
     private MiniLook lookWatch;
     private MiniBrowserKit kit;
+    private View running;
+
+    void running(View view) {
+        if (running == view) return;
+        if (running != null) removeView(running);
+        running = view;
+        if (view != null) {
+            addView(view, indexOfChild(overlay), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            showRunningControl();
+        }
+    }
+
+    private void showRunningControl() {
+        if (running == null) return;
+        boolean show = !obscured && !pictureInPicture && overlay.getVisibility() != VISIBLE;
+        running.setVisibility(show ? VISIBLE : INVISIBLE);
+    }
 
     MiniBrowserWorkspace(Activity activity, WebView webView, Listener listener) {
         super(activity);
@@ -89,6 +106,7 @@ final class MiniBrowserWorkspace extends ViewGroup {
         // INVISIBLE, not GONE: the kit still needs its size to place a window or bubble when one opens.
         overlay.setVisibility(MiniBrowserHostLayout.showsNativeLayer(next, covered, pip) ? VISIBLE : INVISIBLE);
         webView.setVisibility(pip ? INVISIBLE : VISIBLE);
+        showRunningControl();
         if (changed) requestLayout();
     }
 
@@ -150,6 +168,7 @@ final class MiniBrowserWorkspace extends ViewGroup {
         setMeasuredDimension(width, height);
         calculateFrames(width, height);
         webView.measure(exact(webBounds.width()), exact(webBounds.height()));
+        if (running != null) running.measure(exact(webBounds.width()), exact(webBounds.height()));
         configureOptions();
         overlay.measure(exact(browserBounds.width()), exact(browserBounds.height()));
     }
@@ -270,6 +289,7 @@ final class MiniBrowserWorkspace extends ViewGroup {
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         applyFrame(webView, webBounds);
+        if (running != null) applyFrame(running, webBounds);
         applyFrame(overlay, browserBounds);
         scheduleGeometry();
     }

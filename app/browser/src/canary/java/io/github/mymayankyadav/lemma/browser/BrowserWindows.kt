@@ -5,7 +5,7 @@ import android.content.Intent
 import java.util.function.Consumer
 
 /**
- * The browser has one Personal window. Android can still make a second one: in a task that is not the browser's, above
+ * The browser has one Personal window. Android can still make a second one: in another app's task, above
  * the open window, or above an older window that it has not rebuilt yet. The one that is not needed passes its request
  * on once and closes, so a request opens in one window and only once. Main thread only.
  */
@@ -19,7 +19,7 @@ internal object BrowserWindows {
         /** The first window of its task. */
         val first: Boolean
 
-        /** False in the task of another app or of Lemma's workspace. */
+        /** False in the task of another app. */
         val inBrowserTask: Boolean
 
         fun start(intent: Intent)

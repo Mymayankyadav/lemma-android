@@ -24,12 +24,14 @@ import com.getcapacitor.Plugin;
 import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
 import io.github.mymayankyadav.lemma.bridge.ShareIntakeAdapter;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.RunningHost;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserLayer;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -38,6 +40,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.json.JSONObject;
 
@@ -46,8 +49,20 @@ public class MainActivity extends BridgeActivity {
     static final List<Class<? extends Plugin>> APP_PLUGINS = Collections.unmodifiableList(
         Arrays.asList(LemmaNativePlugin.class, LifeBridgeFacade.class));
     private static final String OPEN_MENU_MINI = "io.github.mymayankyadav.lemma.browser.OPEN_MENU_MINI";
+    // Android 10 and 11 reorder reliably only when the start comes from inside the same task.
+    private static WeakReference<MainActivity> workspace = new WeakReference<>(null);
+    private final Consumer<Intent> bringForward = this::forward;
+    private boolean duplicate;
+    private boolean loading;
     private Supplier<?> pendingMenuMini;
     private MiniBrowserLayer miniBrowser;
+    private JSONObject lastLineFrame;
+
+    void lineFrame(JSONObject frame) {
+        if (isFinishing() || isDestroyed()) return;
+        if (miniBrowser != null) miniBrowser.lineFrame(frame);
+        else lastLineFrame = frame;
+    }
     private final CompletableFuture<Boolean> miniBrowserReady = new CompletableFuture<>();
     private UUID pendingWatchAttachment;
     private volatile boolean resumed;
@@ -74,6 +89,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override public void onSaveInstanceState(Bundle state) {
         state.putBoolean(HAD_SHARE, ShareIntake.pending());
+        RunningHost.save(state);
         super.onSaveInstanceState(state);
     }
 
@@ -121,9 +137,68 @@ public class MainActivity extends BridgeActivity {
         }
     };
 
+    private static MainActivity current() {
+        MainActivity open = workspace.get();
+        return open == null || open.isDestroyed() || open.isFinishing() || open.getTaskId() == -1 ? null : open;
+    }
+
+    static void open(Context from, Intent request) {
+        request.setClass(from, MainActivity.class);
+        MainActivity owner = current();
+        if (owner != null) owner.forward(request);
+        else if (!BrowserEntry.fromBrowser(request)) {
+            if (Build.VERSION.SDK_INT >= 29) request.setIdentifier(UUID.randomUUID().toString());
+            from.startActivity(request.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        }
+    }
+
+    private void forward(Intent request) {
+        request.setFlags((request.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NO_ANIMATION))
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(request);
+    }
+
+    @Override protected void load() {
+        if (duplicate) return;
+        // Capacitor also invokes onNewIntent from load. Deliver native requests once, after installing the reader.
+        loading = true;
+        try { super.load(); } finally { loading = false; }
+    }
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         AndroidAppSecurity.restoreSecureWindow(this);
+        MainActivity owner = current();
+        if (owner != null && !(isTaskRoot() && owner.getTaskId() == getTaskId() && savedInstanceState == null)) {
+            duplicate = true;
+            super.onCreate(savedInstanceState);
+            Intent request = getIntent();
+            finish(); // Otherwise REORDER_TO_FRONT could find this duplicate again.
+            if (savedInstanceState == null && request != null && !request.hasCategory(Intent.CATEGORY_LAUNCHER)
+                    && (request.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+                try {
+                    if (OPEN_MENU_MINI.equals(request.getAction())) {
+                        owner.takeMenuMini(request);
+                        if (owner.pendingMenuMini != null) {
+                            // Reuse the validated, local ticket. It must survive until the workspace resumes.
+                            Bundle ticket = new Bundle();
+                            ticket.putBinder(OPEN_MENU_MINI, (Binder) owner.pendingMenuMini);
+                            owner.pendingMenuMini = null;
+                            owner.forward(new Intent(this, MainActivity.class).setAction(OPEN_MENU_MINI).putExtras(ticket));
+                        }
+                    } else {
+                        Intent checked = LemmaEntrance.checked(this, request);
+                        if (checked != null) owner.forward(checked.setClass(this, MainActivity.class));
+                    }
+                } catch (RuntimeException malformed) {
+                    // A duplicate started explicitly can carry unreadable extras or a revoked grant too.
+                }
+            }
+            return;
+        }
+        workspace = new WeakReference<>(this);
+        BrowserEntry.workspaceOpened(bringForward);
         setIntent(routeSearchShortcut(getIntent()));
         registerPlugins(APP_PLUGINS);
         super.onCreate(savedInstanceState);
@@ -138,7 +213,8 @@ public class MainActivity extends BridgeActivity {
         else if (savedInstanceState.getBoolean(HAD_SHARE)) ShareIntake.recover(this, getIntent());
         pendingWatchAttachment = MiniWatchNotice.takeRequest(getIntent());
         takeMenuMini(getIntent());
-        prepareMiniBrowser();
+        RunningHost.receive(this, getIntent());
+        prepareMiniBrowser(savedInstanceState);
     }
 
     @Override
@@ -206,6 +282,15 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        if (duplicate) {
+            super.onDestroy();
+            return;
+        }
+        if (workspace.get() == this) {
+            workspace.clear();
+            if (isFinishing()) RunningHost.workspaceClosed();
+        }
+        BrowserEntry.workspaceClosed(bringForward);
         consumeMenuMini();
         miniBrowserReady.complete(false);
         if (miniBrowser != null) miniBrowser.close();
@@ -238,13 +323,16 @@ public class MainActivity extends BridgeActivity {
         return miniBrowser != null && miniBrowser.handleKeyEvent(event) || super.dispatchKeyEvent(event);
     }
 
-    private void prepareMiniBrowser() {
+    private void prepareMiniBrowser(Bundle saved) {
         MiniBrowserKitAdapter.prepare(this, ready -> {
             boolean attached = false;
             try {
                 if (!ready || isFinishing() || isDestroyed() || getBridge() == null) return;
                 miniBrowser = MiniBrowserLayer.install(this, getBridge().getWebView(), true);
                 if (miniBrowser == null) return;
+                RunningHost.attach(this, miniBrowser, LemmaNativePlugin::lineSeat, saved);
+                if (lastLineFrame != null) miniBrowser.lineFrame(lastLineFrame);
+                lastLineFrame = null;
                 var life = getBridge().getPlugin("LemmaLife");
                 if (life != null && life.getInstance() instanceof LifeBridgeFacade facade) {
                     facade.attachMiniBrowser();
@@ -265,6 +353,10 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
+        if (loading) {
+            super.onNewIntent(intent);
+            return;
+        }
         Intent routed = routeSearchShortcut(intent);
         super.onNewIntent(routed);
         UUID request = MiniWatchNotice.takeRequest(routed);
@@ -272,6 +364,7 @@ public class MainActivity extends BridgeActivity {
             pendingWatchAttachment = request;
             deliverWatchAttachment();
         }
+        RunningHost.receive(this, routed);
         configureLabDebugging(routed);
         ShareIntake.capture(this, routed);
         takeMenuMini(routed);

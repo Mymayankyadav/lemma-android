@@ -96,10 +96,10 @@ final class A27PhotoShareDevice {
             require(composeId != 0 && photoId != 0, "Installed Kit lacks the B41 composer or photo thumbnail");
             test.await("B41 needs a signed-in owner transport and an allowed Personal page to open the draft", () -> {
                 EditText compose = full.findViewById(composeId);
-                ImageView photo = full.findViewById(photoId);
+                ImageView thumbnail = full.findViewById(photoId);
                 return previewActivity.isFinishing() && full.hasWindowFocus() && compose != null && compose.isShown()
-                    && shown.text().contentEquals(compose.getText()) && photo != null && photo.isShown()
-                    && photo.getDrawable() != null ? true : null;
+                    && shown.text().contentEquals(compose.getText()) && thumbnail != null && thumbnail.isShown()
+                    && thumbnail.getDrawable() != null ? true : null;
             });
             Object wrapper = test.ui(shell::getParent);
             Method back = wrapper.getClass().getMethod("back");

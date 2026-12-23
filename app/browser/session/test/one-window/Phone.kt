@@ -10,8 +10,6 @@ import android.os.Bundle
 import java.lang.reflect.Proxy
 import org.lemma.browser.shell.PrivateWindowActivity
 
-/** Lemma's workspace, and a screen of another app. */
-class WorkspaceActivity : Activity()
 class OtherAppActivity : Activity()
 
 /**
@@ -32,15 +30,17 @@ class Phone(private val android: Int = 35) {
     }
 
     private val rules: Map<Class<*>, Rules> = mapOf(
-        BrowserActivity::class.java to Rules("lemma.browser", exported = true, permission = true),
+        BrowserActivity::class.java to Rules("lemma", exported = true, permission = true),
         BrowserEntrance::class.java to Rules(null, exported = true),
         PersonalHandoffReceiver::class.java to Rules(null, exported = false),
-        PrivateWindowActivity::class.java to Rules("lemma.browser", exported = false),
-        WorkspaceActivity::class.java to Rules("lemma", exported = true),
+        PrivateWindowActivity::class.java to Rules("lemma", exported = false),
+        LemmaEntrance::class.java to Rules(null, exported = true),
+        MainActivity::class.java to Rules("lemma", exported = true),
         OtherAppActivity::class.java to Rules("other", exported = true),
     )
     /** The last one is in front. */
     val tasks = mutableListOf<Task>()
+    var owner: MainActivity? = null
     /** What Android keeps and shows of every start: Intents without the objects of this process. */
     val seen = mutableListOf<Intent>()
     var missing = false
@@ -109,6 +109,8 @@ class Phone(private val android: Int = 35) {
             it.activity = null
             it.saved = if (saved) Bundle() else null
         }
+        owner = null
+        BrowserEntry::class.java.set("workspace", null)
         BrowserEntry::class.java.set("window", null)
         BrowserWindows::class.java.set("open", null)
         BrowserWindows::class.java.set("taker", null)

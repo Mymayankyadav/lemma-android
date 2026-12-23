@@ -16,10 +16,11 @@ function sessionSection() {
   return plugin.slice(from, to);
 }
 const standIns = {
-  'android/app/Activity.java': 'package android.app; public class Activity extends android.content.Context { public Activity() { super(""); } public <T> T getSystemService(Class<T> type) { return null; } }',
+  'android/app/Activity.java': 'package android.app; public class Activity extends android.content.Context { public Activity() { super(""); } protected void onCreate(android.os.Bundle state) {} public android.content.Intent getIntent() { return null; } public void finish() {} public <T> T getSystemService(Class<T> type) { return null; } }',
   'android/app/KeyguardManager.java': 'package android.app; public class KeyguardManager { public boolean isDeviceLocked() { return false; } public boolean isKeyguardLocked() { return false; } }',
   'android/content/ClipData.java': `package android.content; import android.net.Uri; import java.util.List;
-    public class ClipData { private final List<Uri> items; public ClipData(Uri... items) { this.items = List.of(items); }
+    public class ClipData { private final List<Uri> items; public ClipData(Uri... items) { this.items = new java.util.ArrayList<>(List.of(items)); }
+    public static ClipData newRawUri(String label, Uri uri) { return new ClipData(uri); } public void addItem(Item item) { items.add(item.getUri()); }
     public int getItemCount() { return items.size(); } public Item getItemAt(int i) { return new Item(items.get(i)); }
     public record Item(Uri uri) { public Uri getUri() { return uri; } public Intent getIntent() { return null; } } }`,
   'android/content/ContentResolver.java': `package android.content; import android.database.Cursor; import android.net.Uri; import java.io.*; import java.util.*;
@@ -42,9 +43,16 @@ const standIns = {
   'android/content/Intent.java': `package android.content; import java.util.*;
     public class Intent { public static final String ACTION_SEND = "send", ACTION_SEND_MULTIPLE = "send-multiple", EXTRA_STREAM = "stream", EXTRA_TEXT = "text", EXTRA_SUBJECT = "subject";
     public static final int FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY = 1, FLAG_GRANT_READ_URI_PERMISSION = 2;
+    public static final String ACTION_MAIN = "main", ACTION_VIEW = "view";
+    private int flags; private String mime = "*/*"; private android.net.Uri data;
+    public Intent(String action, android.net.Uri data) { this(action); this.data = data; }
+    public Intent setType(String value) { mime = value; return this; } public Intent setFlags(int bits) { flags = bits; return this; }
+    public Intent addFlags(int bits) { flags |= bits; return this; } public void setClipData(ClipData value) { clip = value; }
+    public Intent putExtra(String name, Object value) { return extra(name, value); }
+    public Intent putParcelableArrayListExtra(String name, ArrayList<?> value) { return extra(name, value); }
     private final String action; private final Map<String, Object> extras = new HashMap<>(); public ClipData clip; public Intent(String action) { this.action = action; }
-    public Intent extra(String name, Object value) { extras.put(name, value); return this; } public String getAction() { return action; } public int getFlags() { return 0; }
-    public String getType() { return "*/*"; } public android.net.Uri getData() { return null; } public ClipData getClipData() { return clip; }
+    public Intent extra(String name, Object value) { extras.put(name, value); return this; } public String getAction() { return action; } public int getFlags() { return flags; }
+    public String getType() { return mime; } public android.net.Uri getData() { return data; } public ClipData getClipData() { return clip; }
     public boolean hasExtra(String name) { return extras.containsKey(name); } public Map<String, Object> getExtras() { return extras; }
     public CharSequence getCharSequenceExtra(String name) { return (CharSequence) extras.get(name); } public String getStringExtra(String name) { return (String) extras.get(name); } }`,
   'android/content/pm/PackageManager.java': 'package android.content.pm; public class PackageManager { public static final int PERMISSION_GRANTED = 0; }',
@@ -55,8 +63,15 @@ const standIns = {
   // The authority is what follows the slashes, decoded, as in Android.
   'android/net/Uri.java': `package android.net; public record Uri(String value) { public static Uri parse(String value) { return new Uri(value); }
     public String toString() { return value; } public String getScheme() { int end = value.indexOf(':'); return end < 0 ? null : value.substring(0, end); }
+    public String getEncodedAuthority() { return java.net.URI.create(value).getRawAuthority(); }
+    public String getEncodedPath() { return java.net.URI.create(value).getRawPath(); }
     public String getAuthority() { int start = value.indexOf("://"); return start < 0 ? null
       : java.net.URLDecoder.decode(value.substring(start + 3).split("[/?#]", 2)[0].replace("+", "%2B"), java.nio.charset.StandardCharsets.UTF_8); } }`,
+  'android/os/Bundle.java': 'package android.os; public class Bundle {}',
+  'io/github/mymayankyadav/lemma/browser/mini/MiniWatchNotice.java': `package io.github.mymayankyadav.lemma.browser.mini;
+    import android.content.*; import java.util.UUID; public class MiniWatchNotice {
+    public static UUID takeRequest(Intent intent) { return null; }
+    public static Intent intent(Context context, Class<?> type, UUID request) { return new Intent(Intent.ACTION_MAIN); } }`,
   'android/os/Process.java': 'package android.os; public class Process { public static int myPid() { return 1; } public static int myUid() { return 1; } }',
   'android/os/SystemClock.java': 'package android.os; public class SystemClock { private static long now; public static long elapsedRealtime() { return now += 10_000; } }',
   'android/provider/OpenableColumns.java': 'package android.provider; public class OpenableColumns { public static final String DISPLAY_NAME = "name", SIZE = "size"; }',
@@ -73,7 +88,7 @@ const standIns = {
     class CalendarSync { static void removeAll(Context context) {} } class PendingActions { static void adoptUnowned(Context context, String owner, String device) {} }
     class Exports { static final String DIR = "exports"; static boolean clearCache(File directory, java.util.function.Consumer<File> revoke) { return true; } }
     class FileProvider { static Uri getUriForFile(Context context, String authority, File file) { return null; } }`,
-  'io/github/mymayankyadav/lemma/MainActivity.java': 'package io.github.mymayankyadav.lemma; class MainActivity extends android.app.Activity { boolean acceptsShares() { return true; } }',
+  'io/github/mymayankyadav/lemma/MainActivity.java': 'package io.github.mymayankyadav.lemma; class MainActivity extends android.app.Activity { static void open(android.content.Context context, android.content.Intent request) {} boolean acceptsShares() { return true; } }',
   'io/github/mymayankyadav/lemma/SessionStore.java': `package io.github.mymayankyadav.lemma; import android.content.Context; class SessionStore { static Session session;
     static Session load(Context context) { return session; } static void save(Context context, Session next) { session = next; } static void clear(Context context) { session = null; }
     static class Session { final String ownerId, accessToken; Session(String url, String key, String token, long expiresAt, String owner, String device) { ownerId = owner; accessToken = token; }
@@ -102,6 +117,7 @@ function run() {
       return file;
     });
     execFileSync('javac', ['-cp', jar, '-d', classes, ...sources, join(main, 'ShareIntake.java'),
+      join(main, 'LemmaEntrance.java'), join(main, 'LemmaSearchShortcut.java'),
       ...['ShareFilePolicy', 'ShareInbox', 'ShareIntakeAdapter'].map(name => join(main, 'bridge', name + '.java')),
       join(import.meta.dirname, 'fixtures/a49/ShareIntakeRun.java')]);
     const out = JSON.parse(execFileSync('java', ['-cp', classes + ':' + jar,
@@ -114,6 +130,10 @@ function run() {
 }
 
 const out = run();
+test('the external entrance forwards read-only files and allowlisted links exactly once', () => {
+  assert.deepEqual(out.entrance, {single: true, multiple: true, refused: true, links: true});
+});
+
 const files = share => share.files.map(({name, mime, size}) => ({name, mime, size}));
 
 test('without file intake a share arrives as Android sent it', () => {

@@ -12,6 +12,7 @@ drive="$kit/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/dr
 app="$here/../src/main/kotlin/io/github/mymayankyadav/lemma/browser"
 tests=io.github.mymayankyadav.lemma.browser
 kit_drive_values "$drive" "$out"
+kit_assistant_values "$kit" > "$out/Assistant.kt"
 mapfile -d '' -t rules < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
 cp="${LEMMA_JSON_JAR:?}:${LEMMA_JUNIT_JAR:?}:${LEMMA_HAMCREST_JAR:?}:${ANDROID_HOME:?}/platforms/android-36/android.jar:${LEMMA_GECKO_JAR:?}"
 # The Kit's step and tab types need its rules, approvals and runner, as in run-drive-host-tests.sh.

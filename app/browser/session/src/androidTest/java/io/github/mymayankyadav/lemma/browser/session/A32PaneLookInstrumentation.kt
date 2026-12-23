@@ -161,6 +161,18 @@ object A32PaneLookInstrumentation {
                 "Start kept the v12 button look"
             }
             check(checkNotNull(label(pane, NOTICE)).parent === pane) { "The notifications line did not return to the pane" }
+
+            // Exercise both exits on the same live form, including a new value before re-entry.
+            heading.letterSpacing = .035f
+            pane.setLook(true, true)
+            check(heading.letterSpacing < 0f) { "Line heading was not styled" }
+            pane.setV12Look(true)
+            check(heading.letterSpacing == .035f) { "Beta kept the Line heading spacing" }
+            heading.letterSpacing = .075f
+            pane.setLook(true, true)
+            check(heading.letterSpacing < 0f) { "Line heading was not styled on re-entry" }
+            pane.setV12Look(false)
+            check(heading.letterSpacing == .075f) { "The earlier look lost its latest heading spacing" }
             checkNotNull(label(pane, "Cancel")).performClick()
             pane.setV12Look(true)
         }

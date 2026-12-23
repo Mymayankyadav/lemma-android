@@ -260,7 +260,17 @@ internal class DriveTaskController private constructor(
     private fun enabled() = reported && !closed && channel.enabled()
     fun tabProfilesAvailable() = !closed && !reporting && channel.tabProfilesAvailable()
     private fun available() = enabled() && pane.visibleAndUnlocked()
-    private fun snapshot() = if (enabled()) host.snapshot() else null
+    private fun snapshot(): DriveTaskSnapshot? {
+        val view = if (enabled()) host.snapshot() else null
+        if (view == null || view.sessionRef == null || Looper.myLooper() != Looper.getMainLooper()) return view
+        val name = activity.taskAssistant(view.task.value, view.sessionRef, view.generation)
+        return if (view.assistant == name) view else view.copy(assistant = name)
+    }
+
+    internal fun refreshAssistant() {
+        if (closed || thread == null) return
+        snapshot()?.takeIf { it.task == displayed }?.let { thread?.render(it) }
+    }
 
     /** The Menu's Drive tasks row opens what the star's + menu opens. False while Drive cannot start here. */
     fun openTasks(star: Any?): Boolean = available() && star is CompanionBrowser && star.openDriveTasks()
@@ -397,13 +407,16 @@ internal class DriveTaskController private constructor(
     private fun openThread() {
         val view = snapshot() ?: return
         val binding = companion() ?: return
-        val area = surface(view) ?: return
+        val hasTaskBack = org.lemma.browser.shell.omnibox.BrowserChromePreferences(activity).lineLook
+        val area = surface(view, hasTaskBack) ?: return
         area.addView(button("Access and invitations", ::settings))
         if (WorkflowAlarms.inbox(view.task.value).isNotEmpty()) {
             area.addView(button("Workflow Inbox", ::workflowInbox))
         }
         workflowControls(view, area)
-        val group = NativeDriveThread(activity, binding, ::available)
+        val group = NativeDriveThread(activity, binding, ::available) {
+            if (panel === area && displayed == view.task && available()) dismiss()
+        }
         thread = group
         area.addView(group, LinearLayout.LayoutParams(-1, 0, 1f))
         group.render(view)
@@ -827,7 +840,7 @@ internal class DriveTaskController private constructor(
         setOnClickListener { if (available()) action() }
     }
 
-    private fun surface(view: DriveTaskSnapshot): LinearLayout? {
+    private fun surface(view: DriveTaskSnapshot, hasTaskBack: Boolean = false): LinearLayout? {
         if (!available()) return null
         dismiss()
         displayed = view.task
@@ -842,7 +855,7 @@ internal class DriveTaskController private constructor(
             setBackgroundColor(if (night) 0xff262624.toInt() else 0xfffaf9f5.toInt())
             val inset = (12 * resources.displayMetrics.density).toInt()
             setPadding(inset, inset, inset, inset)
-            addView(button("Back to browser") { dismiss() })
+            if (!hasTaskBack) addView(button("Back to browser") { dismiss() })
         }
         page.addView(area, FrameLayout.LayoutParams(-1, -1))
         panel = area

@@ -1,8 +1,8 @@
 diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt
-index 0357318..100f1b4 100644
+index e41b605f5243bc293dfb4cb5f28466aead0a6d2a..8134b3d74a577a85d89b4406800fd1c6d4552791 100644
 --- a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt
 +++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt
-@@ -84,6 +84,8 @@ internal class BrowserSettingsCatalog(
+@@ -84,6 +84,8 @@
              ?: str(R.string.b32_settings_never)) }
          if (TabSetting.INACTIVE in host.tabSettings) add(choice(R.string.b32_settings_inactive_tabs, BrowserPreferences.InactiveTabsDays, ages))
          if (TabSetting.CLOSE_AFTER in host.tabSettings) add(choice(R.string.b32_settings_close_tabs, BrowserPreferences.CloseTabsAfter, ages))
@@ -12,10 +12,10 @@ index 0357318..100f1b4 100644
              val title = str(R.string.b32_settings_lock_private_tabs)
              val key = BrowserPreferences.LockPrivateTabs
 diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt
-index 2264e53..a118bd2 100644
+index 2264e53122fcabeed9ac517bda900f08f0620bc9..a118bd285cd621706aa90af495a2e8f0a4c0405f 100644
 --- a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt
 +++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt
-@@ -58,4 +58,6 @@ data class BrowserSettingsHost(
+@@ -58,4 +58,6 @@
      val backgroundPlayAvailable: Boolean = false,
      val pictureInPictureAvailable: Boolean = false,
      val privateMode: Boolean = false,
@@ -24,7 +24,7 @@ index 2264e53..a118bd2 100644
  )
 diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/PrivateByDefaultRow.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/PrivateByDefaultRow.kt
 new file mode 100644
-index 0000000..39c0ce2
+index 0000000000000000000000000000000000000000..39c0ce223668f502b903f688a8b6fca79a85d383
 --- /dev/null
 +++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/PrivateByDefaultRow.kt
 @@ -0,0 +1,22 @@
@@ -51,10 +51,10 @@ index 0000000..39c0ce2
 +    open = { change(title, !chrome.privateByDefault) { chrome.privateByDefault = it } },
 +)
 diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt
-index 08a0f46..fedc8a1 100644
+index 12e7f9016f2f1781b471fd194fea769783442ca2..ab351778aeebdfb3cf9c39649efb13e0b6deeadf 100644
 --- a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt
 +++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt
-@@ -77,6 +77,12 @@ internal class SettingsEditors(
+@@ -81,6 +81,12 @@
          } else commit()
      }
  
@@ -65,10 +65,10 @@ index 08a0f46..fedc8a1 100644
 +    }
 +
      private fun confirmAutoplayReload(apply: () -> Unit) {
-         if (v12) {
+         if (v12 && !line) {
              close()
 diff --git a/browser-shell/src/main/res/values/b32_settings.xml b/browser-shell/src/main/res/values/b32_settings.xml
-index 7fdb652..29136c2 100644
+index 7fdb65287874a9fdd217b603a7712df9b863fd0c..29136c2b6730bcf65766d3fda34b682c8ad26a3b 100644
 --- a/browser-shell/src/main/res/values/b32_settings.xml
 +++ b/browser-shell/src/main/res/values/b32_settings.xml
 @@ -71,6 +71,7 @@
@@ -80,10 +80,10 @@ index 7fdb652..29136c2 100644
      <string name="b32_settings_days">%d days</string>
      <string name="b32_settings_never">Never</string>
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index 8f8b161..47ada70 100644
+index da6f9946e1bfdac42be269f21f09a42d7dc6d8f2..3d6550d1f8054277403d292da928f089df311dd2 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-@@ -65,6 +65,7 @@ import org.lemma.browser.shell.profiles.PersonalProfileRecords
+@@ -66,6 +66,7 @@
  import org.lemma.browser.shell.profiles.PrivateContexts
  import org.lemma.browser.shell.profiles.PrivateProfileRefs
  import org.lemma.browser.shell.profiles.ProfileLinkActions
@@ -91,7 +91,7 @@ index 8f8b161..47ada70 100644
  import org.lemma.browser.shell.profiles.ProfileLinkTarget
  import org.lemma.browser.shell.profiles.ProfileOpenRequest
  import org.lemma.browser.shell.profiles.ProfileResolution
-@@ -463,6 +464,7 @@ class ManualTabView private constructor(
+@@ -552,6 +553,7 @@
      internal val acceptsCompanionHost get() = !closed && !privateMode
      val menuHost = MenuHost()
      val menuRegistry = MenuRegistry(menuHost)
@@ -99,7 +99,7 @@ index 8f8b161..47ada70 100644
      private var menuSheet: BrowserMenuSheet? = null
      private var selectionToolbar: HorizontalScrollView? = null
      private var activeSelection: Selection? = null
-@@ -806,6 +808,14 @@ class ManualTabView private constructor(
+@@ -958,6 +960,14 @@
              PrivateTabsActivity.open(activity, target)
              return
          }
@@ -114,7 +114,7 @@ index 8f8b161..47ada70 100644
          browserSettingsDialog?.dismiss()
          siteInformationDialog?.dismiss()
          navigationDialog?.dismiss()
-@@ -979,7 +989,11 @@ class ManualTabView private constructor(
+@@ -1133,7 +1143,11 @@
          siteActivity?.sample()
          if (closed) return
          updatePlacement()
@@ -127,8 +127,8 @@ index 8f8b161..47ada70 100644
          if (!privateMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
              backRegistration = registerBack()
          }
-@@ -2232,32 +2246,7 @@ class ManualTabView private constructor(
-         answers?.let { panel -> registerMenuAction(MenuIds.PinnedAnswers) { _, _ -> panel.showPins() } }
+@@ -2562,32 +2576,7 @@
+         }
          memories?.let { controls -> registerMenuAction(MenuIds.BrowsingMemories) { _, _ -> controls.open() } }
  
 -        if (chromePreferences.profileRoutingEnabled()) {
@@ -161,10 +161,12 @@ index 8f8b161..47ada70 100644
          registerMenuAction(MenuIds.CopyLink) { _, context -> context.linkUrl?.let(::copyText) }
          registerMenuAction(MenuIds.CopyLinkText) { _, context -> context.linkText?.let(::copyText) }
          registerMenuAction(MenuIds.ShareLink) { _, context -> context.linkUrl?.let(::share) }
-@@ -2326,6 +2315,33 @@ class ManualTabView private constructor(
+@@ -2675,6 +2664,33 @@
+             current = current.parent
+         }
          return null
-     }
- 
++    }
++
 +    private fun followLinkRows() = linkRows.follow(chromePreferences.profileRoutingEnabled())
 +
 +    private fun registerOrdinaryLinkRows() {
@@ -190,16 +192,14 @@ index 8f8b161..47ada70 100644
 +        registerMenuAction(MenuIds.OpenImageNewTab, { _, _ -> canOpenTab() }) { _, context ->
 +            context.imageUrl?.let { openNewTab(it, checkInitialAttachment = true) }
 +        }
-+    }
-+
+     }
+
      private fun registerMenuAction(
-         id: String,
-         visible: (Page, MenuContext) -> Boolean = { _, _ -> true },
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt
-index dfc1763..e883355 100644
+index dfc176353e5cfecfd9a7643aef1c1712cb8ab1e5..e883355f78eb5df107367c4e39701d7c34f03550 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt
-@@ -23,3 +23,18 @@ internal object ProfileLinkActions {
+@@ -23,3 +23,18 @@
          bind(MenuIds.OpenImageNewTab, image = true)
      }
  }

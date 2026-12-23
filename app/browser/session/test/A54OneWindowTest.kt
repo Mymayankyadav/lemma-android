@@ -24,6 +24,7 @@ object A54OneWindowTest {
     @JvmStatic fun main(arguments: Array<String>) {
         listOf(
             "a link from another app opens once and leaves no address with Android" to ::linkFromOutside,
+            "each workspace entry preserves the two browser windows" to ::workspaceDoors,
             "every start brings the open window forward from behind Private" to ::startsReachTheWindow,
             "a window in another app's task passes its request on" to ::windowInAnotherTask,
             "a window above the open one passes its request on" to ::windowBesideTheOpenOne,
@@ -37,6 +38,7 @@ object A54OneWindowTest {
             "a Private window that outlives its setting can still open a page in Personal" to ::settingIsTurnedOff,
             "a request is passed on at most once" to ::noCircle,
             "a kept request has one use" to ::oneUse,
+            "field transitions launch once and only after handoff" to ::fieldHandoff,
             "a browser that cannot start says so" to ::cannotStart,
         ).forEach { (name, case) ->
             for (oneWindow in listOf(true, false)) {
@@ -83,7 +85,7 @@ object A54OneWindowTest {
         BrowserActivity.waiting.clear()
         BrowserChromePreferences.newTabsPrivate = true
         BrowserLinks.takeOwn(0)
-        phone.startFrom(Caller.LEMMA, plain(WorkspaceActivity::class.java))
+        phone.startFrom(Caller.LEMMA, plain(MainActivity::class.java))
         phone.settle()
         return phone to checkNotNull(phone.front)
     }
@@ -106,10 +108,36 @@ object A54OneWindowTest {
         check(BrowserActivity.all == done) { "$what: opened ${BrowserActivity.all}, not $done" }
         check(windows().size == 1) { "$what: ${windows().size} browser windows" }
         check(front is BrowserActivity) { "$what: ${front?.javaClass?.simpleName} is in front" }
-        check(taskOf(checkNotNull(front))?.affinity == "lemma.browser") { "$what: the browser is in another task" }
+        check(taskOf(checkNotNull(front))?.affinity == "lemma") { "$what: the browser is in another task" }
     }
 
     // Cases
+
+    private fun fieldHandoff() {
+        for (delay in listOf(false, true)) {
+            val (phone, workspace) = phone()
+            var action: Runnable? = null
+            BrowserEntry.pageTransition { from, launch ->
+                check(from === workspace)
+                if (delay) action = launch
+                delay
+            }
+            try {
+                check(BrowserEntry.open(workspace, PAGE))
+                if (delay) {
+                    phone.settle()
+                    check(phone.front === workspace && phone.browserStarts() == 0)
+                    check(BrowserLinks.takeOwn(android.os.SystemClock.elapsedRealtime()) == null)
+                    checkNotNull(action).run()
+                }
+                phone.settle()
+                phone.check(listOf(PAGE), "Field handoff")
+                check(phone.browserStarts() == 1)
+            } finally {
+                BrowserEntry.pageTransition(null)
+            }
+        }
+    }
 
     private fun linkFromOutside() {
         val (phone, _) = phone()
@@ -125,12 +153,50 @@ object A54OneWindowTest {
         check(Log.lines.none { "example" in it }) { "An address was written to the log" }
     }
 
+    private fun Phone.returnToWorkspace() {
+        startFrom(Caller.LEMMA, plain(LemmaEntrance::class.java))
+        settle()
+        check(front === owner && owner != null)
+    }
+
+    private fun workspaceDoors() {
+        val doors = mapOf("notification" to null, "widget" to "#/review", "timer" to "#/focus?finish=1",
+            "link" to "#/notes/new", "sign-in" to "lemma://auth/callback", "share" to null, "icon" to null)
+        for (android in VERSIONS) for ((door, data) in doors) {
+            val (phone, workspace) = phone(android)
+            val window = phone.open(workspace)
+            phone.openPrivate(window)
+            val private = checkNotNull(phone.privateWindow())
+            val original = phone.taskOf(workspace)
+            check(original === phone.taskOf(window) && private in checkNotNull(original).records)
+            val entry = when {
+                door == "icon" -> plain(MainActivity::class.java)
+                door == "share" -> plain(LemmaEntrance::class.java).setAction("android.intent.action.SEND")
+                data == null -> plain(LemmaEntrance::class.java)
+                else -> link(if (data.startsWith("#")) "https://mymayankyadav.github.io/lemma/$data" else data,
+                    LemmaEntrance::class.java)
+            }
+            if (door != "icon") entry.putExtra(MainActivity.DOOR, door)
+            phone.startFrom(Caller.OTHER_APP, entry)
+            phone.settle()
+            check(phone.owner === workspace && phone.tasks.flatMap { it.records }.count {
+                it.type == MainActivity::class.java && !it.finishing
+            } == 1) { "$door: duplicate workspace on $android" }
+            check(phone.privateWindow() === private && phone.windows().single().activity === window)
+            check(phone.tasks.single { it.top != null } === original)
+            if (door != "icon") {
+                check(phone.front === workspace && (workspace as MainActivity).received == listOf(door))
+                check(phone.seen.last().flags == (Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            } else check((workspace as MainActivity).received.isEmpty())
+        }
+    }
+
     private fun startsReachTheWindow() {
         for (android in VERSIONS) for ((name, request) in requests) {
             val (phone, workspace) = phone(android)
             val window = phone.open(workspace)
             phone.openPrivate(window)
-            phone.show(WorkspaceActivity::class.java)
+            phone.returnToWorkspace()
             val before = phone.browserStarts()
             request.second(phone, workspace)
             phone.settle()
@@ -139,7 +205,7 @@ object A54OneWindowTest {
             check(name == "a notification" || phone.browserStarts() == before + 1) { "$name, Android $android: it took a second window" }
             check(phone.front === window) { "$name, Android $android: another window took it" }
             checkNotNull(phone.privateWindow()) { "$name, Android $android: the Private window closed" }
-            phone.show(WorkspaceActivity::class.java)
+            phone.returnToWorkspace()
             phone.startFrom(Caller.OTHER_APP, plain())
             phone.settle()
             phone.check(listOf(request.first), "a plain start after $name, Android $android")
@@ -184,9 +250,9 @@ object A54OneWindowTest {
             check(BrowserEntry.open(workspace, SECOND))
             phone.settle()
             if (privateAbove) phone.openPrivate(checkNotNull(phone.front))
-            phone.show(WorkspaceActivity::class.java)
+            phone.returnToWorkspace()
             phone.endProcess()
-            phone.show(WorkspaceActivity::class.java)
+            phone.show(MainActivity::class.java)
             request.second(phone, checkNotNull(phone.front))
             phone.settle()
             check(BrowserActivity.all == listOf(SECOND, request.first)) { "$what: opened ${BrowserActivity.all}" }
