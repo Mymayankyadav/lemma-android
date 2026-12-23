@@ -2,6 +2,8 @@ package io.github.mymayankyadav.lemma.browser;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.graphics.PointF;
 import android.graphics.Rect;
@@ -387,7 +389,7 @@ public final class BrowserStateInstrumentation {
     private static InputConnection focusEditor(Instrumentation instrumentation, GeckoView view,
                                                DraftFocus focus) throws Exception {
         onMain(view::requestFocus);
-        return await(() -> {
+        Callable<InputConnection> probe = () -> {
             if (!onMain(() -> focus == null ? view.hasWindowFocus() : focus.ready())) return null;
             if (focus != null && onMain(focus::needsTap)) {
                 tapField(instrumentation, view);
@@ -409,14 +411,29 @@ public final class BrowserStateInstrumentation {
                 return true;
             })) return null;
             return connection;
-        }, "The fixture's plain text editor did not receive focus");
+        };
+        try {
+            return await(probe, "The fixture's plain text editor did not receive focus");
+        } catch (AssertionError failure) {
+            throw new AssertionError(failure.getMessage() + ": " + onMain(() -> "windowFocus=" + view.hasWindowFocus()
+                    + " pictureInPicture=" + inPictureInPicture(view)), failure);
+        }
     }
 
+    private static boolean inPictureInPicture(View view) {
+        Context context = view.getContext();
+        while (!(context instanceof Activity) && context instanceof ContextWrapper wrapper) context = wrapper.getBaseContext();
+        return context instanceof Activity activity && activity.isInPictureInPictureMode();
+    }
+
+    /** Far enough into the textarea to miss its edge, and less than the 53 dp of page that the tablet's keyboard leaves. */
+    private static final int TAP_BELOW_TOP_DP = 24;
+
     /**
-     * The textarea fills the page's viewport, so the centre of the Gecko view's visible area is inside it on every
-     * device. A point near the view's top edge is not: on a phone the view starts at the top of the window, where the
-     * status bar and the test APK's default action bar sit, and an injected touch there misses the page or is
-     * rejected because it lands in the system UI's window.
+     * The textarea fills the page's viewport. The keyboard can open between this reading and the touch, and it takes
+     * its room from the bottom of the page. The centre of the open page is then outside it: on a phone the browser's
+     * own Picture in picture button moves there. So the tap aims just below the top edge of what the window shows of
+     * the page, without the system bars. That place is in the textarea with the keyboard open and closed.
      */
     private static void tapField(Instrumentation instrumentation, GeckoView view) throws Exception {
         PointF position = onMain(() -> {
@@ -424,12 +441,17 @@ public final class BrowserStateInstrumentation {
             if (!view.isAttachedToWindow() || !view.isShown() || !view.getLocalVisibleRect(visible)) return null;
             int[] screen = new int[2];
             view.getLocationOnScreen(screen);
-            var tap = new PointF(screen[0] + visible.exactCenterX(), screen[1] + visible.exactCenterY());
             var frame = new Rect();
             view.getWindowVisibleDisplayFrame(frame);
-            Log.i("BrowserState", "Tapping the draft at " + tap + "; view at " + screen[0] + "," + screen[1]
-                    + " visible " + visible.toShortString() + "; window frame without system bars "
-                    + frame.toShortString());
+            var page = new Rect(visible);
+            page.offset(screen[0], screen[1]);
+            float below = TAP_BELOW_TOP_DP * view.getResources().getDisplayMetrics().density;
+            String seen = "view at " + screen[0] + "," + screen[1] + " visible " + visible.toShortString()
+                    + "; window frame without system bars " + frame.toShortString();
+            require(page.intersect(frame) && below < page.height(), "The page shows no place for the tap: " + seen);
+            require(view.hasWindowFocus() && !inPictureInPicture(view), "The browser was not in front for the tap");
+            var tap = new PointF(page.exactCenterX(), page.top + below);
+            Log.i("BrowserState", "Tapping the draft at " + tap + "; " + seen);
             return tap;
         });
         require(position != null, "The Gecko view left the window before the fixture could tap its editor");

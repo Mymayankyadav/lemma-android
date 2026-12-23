@@ -572,6 +572,13 @@ object MiniKitInstrumentation {
         private var stale = 0
         private var resets = 0
         private var peak = 0
+        @Volatile private var askedAt = start
+        private val replies = ArrayDeque<String>()
+        /** Called on the test's own thread just before it posts a check to the UI thread. For messages only. */
+        fun asked() { askedAt = SystemClock.elapsedRealtime() }
+        /** The last replies as interval/age when asked/age when the UI thread ran the check, in ms. A negative
+         * age when asked: the reply came while the check waited for the UI thread. */
+        fun replyTimes() = "replies=$replies"
         fun tapFresh() = SystemClock.elapsedRealtime() - lastReply in 0L..250L
         fun history() = "draws=$draws maxGapMs=$maxGap advances=$advances maxAdvanceMs=$maxAdvance " +
             "staleAdvances=$stale targetResets=$resets peakIntervals=$peak"
@@ -607,6 +614,8 @@ object MiniKitInstrumentation {
                 advances++
                 maxAdvance = maxOf(maxAdvance, reply - lastReply)
                 if (age !in 0L..250L) stale++
+                replies.addLast("${reply - lastReply}/${askedAt - reply}/$age")
+                if (replies.size > 8) replies.removeFirst()
             }
             if (!sameTarget) steadyIntervals = 0
             else if (advanced) {
@@ -687,7 +696,8 @@ object MiniKitInstrumentation {
         }
         var state = ""
         val card = ui(instrumentation) { CardReadiness(activity, adapter.view()) }
-        val target = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
+        val target = await(instrumentation, "The mini page never became interactive before its Drive menu",
+            { "$state ${card.replyTimes()} ${card.history()}" }, card::asked) {
             // The Kit decides which rows to create at open time. A visible Gecko surface alone
             // does not establish that the selected Personal tab has its HTTPS address yet.
             val page = checkNotNull(B39.call(controller, "getSnapshot"))
@@ -854,9 +864,10 @@ object MiniKitInstrumentation {
     }
 
     private fun <T> await(instrumentation: Instrumentation, failure: String,
-                          detail: (() -> String)? = null, resolve: () -> T?): T {
+                          detail: (() -> String)? = null, asking: () -> Unit = {}, resolve: () -> T?): T {
         val deadline = SystemClock.elapsedRealtime() + 10_000
         while (SystemClock.elapsedRealtime() < deadline) {
+            asking()
             ui(instrumentation, resolve)?.let { return it }
             SystemClock.sleep(50)
         }
