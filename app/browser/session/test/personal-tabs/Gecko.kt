@@ -3,6 +3,12 @@ package org.mozilla.geckoview
 
 import android.content.Context
 import android.view.View
+import android.view.accessibility.AccessibilityNodeProvider
+import android.view.inputmethod.CursorAnchorInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
 
 enum class AllowOrDeny { ALLOW, DENY }
 class GeckoResult<T>(handler: android.os.Handler? = null) {
@@ -49,7 +55,17 @@ class GeckoSessionSettings {
 
 /** Follows GeckoView 145: a closed session keeps its delegates and ignores every load without an error. */
 class GeckoSession {
-    class SessionState(val address: String?)
+    /** [form] is what GeckoView saves for the page's fields, with the [formAddress] that they were read from. */
+    class SessionState(
+        val address: String?, val form: String? = null, val formAddress: String? = address?.substringBefore('#'),
+        val currentIndex: Int = 0, val size: Int = 1,
+    ) {
+        class Item(val uri: String?)
+
+        operator fun get(index: Int): Item = Item(address.takeIf { index == currentIndex })
+        override fun toString(): String =
+            if (form == null) "{}" else """{"formdata":{"id":$form,"url":"${formAddress.orEmpty()}"}}"""
+    }
     interface PromptDelegate
     interface PermissionDelegate { class ContentPermission }
     interface ContentDelegate {
@@ -73,7 +89,29 @@ class GeckoSession {
         fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {}
         fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? = null
     }
-    class TextInput { fun setDelegate(delegate: Any?) {} }
+    interface TextInputDelegate {
+        fun restartInput(session: GeckoSession, reason: Int) {}
+        fun showSoftInput(session: GeckoSession) {}
+        fun hideSoftInput(session: GeckoSession) {}
+        fun updateSelection(session: GeckoSession, selStart: Int, selEnd: Int, compositionStart: Int, compositionEnd: Int) {}
+        fun updateExtractedText(session: GeckoSession, request: ExtractedTextRequest, text: ExtractedText) {}
+        fun updateCursorAnchorInfo(session: GeckoSession, info: CursorAnchorInfo) {}
+
+        companion object {
+            const val RESTART_REASON_FOCUS = 0
+            const val RESTART_REASON_BLUR = 1
+        }
+    }
+    class TextInput {
+        var restarts = 0
+            private set
+        private val android = object : TextInputDelegate {
+            override fun restartInput(session: GeckoSession, reason: Int) { restarts++ }
+        }
+        var delegate: TextInputDelegate = android
+            private set
+        fun setDelegate(value: TextInputDelegate?) { delegate = value ?: android }
+    }
     class Finder {
         class Result { val found = false; val current = 0; val total = 0 }
         fun setDisplayFlags(flags: Int) {}
@@ -118,8 +156,40 @@ class GeckoSession {
     fun reload() { shown?.let(::loadUri) }
     fun exitFullScreen() {}
     fun setActive(value: Boolean) { active = value }
-    fun flushSessionState() { if (isOpen) progressDelegate?.onSessionStateChange(this, SessionState(shown)) }
-    fun restoreState(state: SessionState) { check(isOpen); restored += state; form = state }
+    fun flushSessionState() {
+        if (!isOpen) return
+        val answer = { if (isOpen) report() }
+        if (heldAnswers == null) answer() else checkNotNull(heldAnswers).add(answer)
+    }
+    /** One state on its way to the app, asked for or not. */
+    fun report(state: SessionState = state()) { progressDelegate?.onSessionStateChange(this, state) }
+    fun state() = SessionState(entry, fields, currentIndex = index, size = entries)
+    /** The page's fields as GeckoView reports them, or null when it reports none. */
+    var fields: String? = null
+    private var entry: String? = null
+    private var index = 0
+    private var entries = 1
+    /** Gecko answers later. Until then the questions wait here. */
+    var heldAnswers: MutableList<() -> Unit>? = null
+    /** The history comes back at once, and the form only with the page. */
+    fun restoreState(state: SessionState) {
+        check(isOpen)
+        restored += state
+        form = state
+        entry = state.address
+        index = state.currentIndex
+        entries = state.size
+    }
+    /** Gecko's garbage collection. GeckoView 145 lets it take the listener that has the form of a page still on its way. */
+    fun collectGarbage() { form = null }
+    /** The page that the last restore asked for, from its first report to rest. */
+    fun arrive(at: String = checkNotNull(restored.last().address)) {
+        start(at)
+        location(at)
+        progressDelegate?.onPageStop(this, true)
+    }
+    /** The person's page moves on inside its own document. */
+    fun addEntry() { index++; entries++ }
     /** GeckoView 145 gives a restored form to the first page reported after restoreState, whatever its address is. */
     private var form: SessionState? = null
     var formGivenTo: String? = null
@@ -138,7 +208,13 @@ class GeckoSession {
     fun location(uri: String) {
         check(isOpen)
         shown = uri
-        if (form != null) { formGivenTo = uri; form = null }
+        entry = uri
+        fields = untouchedForm
+        form?.let {
+            formGivenTo = uri
+            if (it.formAddress == uri.substringBefore('#')) fields = it.form
+            form = null
+        }
         navigationDelegate?.onLocationChange(this, uri, emptyList(), false)
     }
 
@@ -149,6 +225,11 @@ class GeckoSession {
     }
 
     companion object {
+        /**
+         * The fields that a page has before any input. GeckoView 145 reports none. A Gecko that keeps the history in its parent
+         * process reads the form when a page has loaded, and then it names each text area, also an empty one.
+         */
+        var untouchedForm: String? = null
         const val FINDER_DISPLAY_HIGHLIGHT_ALL = 1
         const val FINDER_FIND_BACKWARDS = 1
         const val FINDER_FIND_FORWARD = 0
@@ -156,10 +237,12 @@ class GeckoSession {
     }
 }
 
-class GeckoView(context: Context) : View() {
+open class GeckoView(context: Context) : View(context) {
     var session: GeckoSession? = null
         private set
     fun setSession(next: GeckoSession) { check(session == null); session = next }
-    fun releaseSession(): GeckoSession? = session.also { session = null }
+    open fun releaseSession(): GeckoSession? = session.also { session = null }
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? = object : InputConnection {}
+    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider? = AccessibilityNodeProvider()
     fun setAutofillEnabled(enabled: Boolean) {}
 }

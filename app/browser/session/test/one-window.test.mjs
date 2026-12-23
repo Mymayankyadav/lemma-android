@@ -54,10 +54,19 @@ test('the browser window takes, checks and reports its requests as the host test
     assert.match(body(activity, 'override fun onDestroy('), /BrowserWindows\.closed\(thisWindow\)/);
 });
 
+const kit = process.env.LEMMA_BROWSER_KIT_REPOSITORY;
+// The Kit's own source at the pin, before a session patch.
+const pinned = (path) => execFileSync('git', ['show', `${read('app/browser/kit.sha').trim()}:${path}`], { cwd: kit, encoding: 'utf8' });
+
 test('the browser asks the Kit for one window and leaves both sides together', () => {
     assert.match(activity, /if \(!oneWindow\) oneWindow = true/);
     assert.match(activity, /private fun leave\(\) = \(browser \?: parkedBrowser\)\?\.leaveBrowser\(\) \?: finish\(\)/);
-    const patch = read('app/browser/session/kit-one-window.patch');
-    assert.match(patch, /^\+.*class PrivateWindowActivity : PrivateTabsActivity\(\)/m);
-    assert.match(patch, /^\+.*b60_one_window/m);
+});
+
+test('the pinned Kit has the one window that the browser asks for', {
+    skip: !kit && 'Set LEMMA_BROWSER_KIT_REPOSITORY to the pinned public Kit checkout',
+}, () => {
+    assert.match(pinned('browser-shell/src/main/java/org/lemma/browser/shell/PrivateWindowActivity.kt'),
+        /^.*class PrivateWindowActivity : PrivateTabsActivity\(\)/m);
+    assert.match(pinned('browser-shell/ask/src/main/java/org/lemma/browser/shell/omnibox/BrowserChromePreferences.kt'), /^.*b60_one_window/m);
 });

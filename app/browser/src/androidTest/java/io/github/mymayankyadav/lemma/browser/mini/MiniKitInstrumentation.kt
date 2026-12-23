@@ -15,6 +15,7 @@ import android.graphics.Rect
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -75,6 +76,7 @@ object MiniKitInstrumentation {
             }
             personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
             searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
+            pageAtRestReportsNoNewSurface(instrumentation, adapter)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
             EndedPagesInstrumentation.run(instrumentation, activity)
@@ -214,6 +216,26 @@ object MiniKitInstrumentation {
                 "A23 background open changed the selected mini session"
             }
         }
+    }
+
+    /** A frame of the mini's page must not reach GeckoView as a changed surface, which would draw the page again. */
+    private fun pageAtRestReportsNoNewSurface(instrumentation: Instrumentation, adapter: MiniBrowserKit) {
+        fun passed(listener: Any) = ui(instrumentation) { B39.call(listener, "getPassed") as Int }
+        ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
+        val listener = await(instrumentation, "The mini page had no surface") {
+            val gecko = B39.call(adapter.view(), "getGeckoView") as GeckoView
+            val texture = (0 until gecko.childCount).map(gecko::getChildAt).filterIsInstance<TextureView>().single()
+            val current = checkNotNull(texture.surfaceTextureListener)
+            check(current.javaClass.name == "org.lemma.browser.shell.mini.MiniSurfaceReports") {
+                "GeckoView hears of every frame of the mini page: ${current.javaClass.name}"
+            }
+            current.takeIf { texture.isAvailable && B39.call(it, "getPassed") as Int > 0 }
+        }
+        SystemClock.sleep(1_000)
+        val before = passed(listener)
+        SystemClock.sleep(3_000)
+        val reports = passed(listener) - before
+        check(reports <= 3) { "The mini page at rest reported $reports changed surfaces in 3 seconds" }
     }
 
     private fun closingFullGuardSetupReleasesRegistry(instrumentation: Instrumentation,
@@ -572,6 +594,13 @@ object MiniKitInstrumentation {
         private var stale = 0
         private var resets = 0
         private var peak = 0
+        @Volatile private var askedAt = start
+        private val replies = ArrayDeque<String>()
+        /** Called on the test's own thread just before it posts a check to the UI thread. For messages only. */
+        fun asked() { askedAt = SystemClock.elapsedRealtime() }
+        /** The last replies as interval/age when asked/age when the UI thread ran the check, in ms. A negative
+         * age when asked: the reply came while the check waited for the UI thread. */
+        fun replyTimes() = "replies=$replies"
         fun tapFresh() = SystemClock.elapsedRealtime() - lastReply in 0L..250L
         fun history() = "draws=$draws maxGapMs=$maxGap advances=$advances maxAdvanceMs=$maxAdvance " +
             "staleAdvances=$stale targetResets=$resets peakIntervals=$peak"
@@ -607,6 +636,8 @@ object MiniKitInstrumentation {
                 advances++
                 maxAdvance = maxOf(maxAdvance, reply - lastReply)
                 if (age !in 0L..250L) stale++
+                replies.addLast("${reply - lastReply}/${askedAt - reply}/$age")
+                if (replies.size > 8) replies.removeFirst()
             }
             if (!sameTarget) steadyIntervals = 0
             else if (advanced) {
@@ -687,7 +718,8 @@ object MiniKitInstrumentation {
         }
         var state = ""
         val card = ui(instrumentation) { CardReadiness(activity, adapter.view()) }
-        val target = await(instrumentation, "The mini page never became interactive before its Drive menu", { state }) {
+        val target = await(instrumentation, "The mini page never became interactive before its Drive menu",
+            { "$state ${card.replyTimes()} ${card.history()}" }, card::asked) {
             // The Kit decides which rows to create at open time. A visible Gecko surface alone
             // does not establish that the selected Personal tab has its HTTPS address yet.
             val page = checkNotNull(B39.call(controller, "getSnapshot"))
@@ -854,9 +886,10 @@ object MiniKitInstrumentation {
     }
 
     private fun <T> await(instrumentation: Instrumentation, failure: String,
-                          detail: (() -> String)? = null, resolve: () -> T?): T {
+                          detail: (() -> String)? = null, asking: () -> Unit = {}, resolve: () -> T?): T {
         val deadline = SystemClock.elapsedRealtime() + 10_000
         while (SystemClock.elapsedRealtime() < deadline) {
+            asking()
             ui(instrumentation, resolve)?.let { return it }
             SystemClock.sleep(50)
         }

@@ -1,0 +1,79 @@
+diff --git a/browser-shell/mini/src/main/java/org/lemma/browser/shell/mini/MiniBrowserView.kt b/browser-shell/mini/src/main/java/org/lemma/browser/shell/mini/MiniBrowserView.kt
+index e6c175e..2ef5b29 100644
+--- a/browser-shell/mini/src/main/java/org/lemma/browser/shell/mini/MiniBrowserView.kt
++++ b/browser-shell/mini/src/main/java/org/lemma/browser/shell/mini/MiniBrowserView.kt
+@@ -65,6 +65,7 @@ class MiniBrowserView(
+     private val companion: MiniCompanion? = null,
+ ) : FrameLayout(activity), AutoCloseable {
+     val geckoView = WatchGeckoView(activity).apply {
++        MiniSurfaceReports.install(this)
+         setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+         isSaveFromParentEnabled = false
+     }
+diff --git a/browser-shell/mini/src/main/java/org/lemma/browser/shell/mini/MiniSurfaceReports.kt b/browser-shell/mini/src/main/java/org/lemma/browser/shell/mini/MiniSurfaceReports.kt
+new file mode 100644
+index 0000000..d5c8070
+--- /dev/null
++++ b/browser-shell/mini/src/main/java/org/lemma/browser/shell/mini/MiniSurfaceReports.kt
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: MPL-2.0
++package org.lemma.browser.shell.mini
++
++import android.graphics.SurfaceTexture
++import android.view.TextureView
++import android.view.View
++import android.view.ViewGroup
++
++/**
++ * GeckoView takes every drawn frame of its TextureView as a changed surface and draws again for a changed surface,
++ * so a page at rest could be drawn without end. A frame passes on only when its picture is in another texture than
++ * at the last report. A new surface, a new size and a removed surface pass on unchanged.
++ */
++class MiniSurfaceReports(private val gecko: TextureView.SurfaceTextureListener) : TextureView.SurfaceTextureListener {
++    /** How many reports of a new or changed surface reached GeckoView. The device check of a page at rest reads it. */
++    var passed = 0
++        private set
++    private var reported: SurfaceTexture? = null
++
++    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
++        reported = surface
++        passed++
++        gecko.onSurfaceTextureAvailable(surface, width, height)
++    }
++
++    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
++        reported = surface
++        passed++
++        gecko.onSurfaceTextureSizeChanged(surface, width, height)
++    }
++
++    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
++        reported = null
++        return gecko.onSurfaceTextureDestroyed(surface)
++    }
++
++    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
++        if (surface === reported) return
++        reported = surface
++        passed++
++        gecko.onSurfaceTextureUpdated(surface)
++    }
++
++    companion object {
++        /**
++         * GeckoView sets its listener on a TextureView before it adds that view, also when its backend is set
++         * again. So each TextureView is wrapped as it arrives, through public view methods only.
++         */
++        fun install(view: ViewGroup) {
++            view.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
++                override fun onChildViewAdded(parent: View?, child: View?) {
++                    if (child !is TextureView) return
++                    val listener = child.surfaceTextureListener ?: return
++                    if (listener !is MiniSurfaceReports) child.surfaceTextureListener = MiniSurfaceReports(listener)
++                }
++
++                override fun onChildViewRemoved(parent: View?, child: View?) = Unit
++            })
++        }
++    }
++}

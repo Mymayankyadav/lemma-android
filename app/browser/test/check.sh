@@ -23,3 +23,5 @@ python3 -B "$browser/test/one_window_manifest_test.py"
 # A57: the real shared Personal tabs on the host, against the prepared Kit that Gradle builds from.
 kit=$(bash "$browser/session/prepare-kit.sh" "$browser/../../android/.gradle/browser-kit" --online)
 ANDROID_HOME=$sdk bash "$browser/session/test/run-personal-tabs-tests.sh" "$kit"
+# A58: a frame of the mini's page is not reported to GeckoView as a changed surface.
+ANDROID_HOME=$sdk bash "$browser/session/test/run-mini-surface-tests.sh" "$kit"

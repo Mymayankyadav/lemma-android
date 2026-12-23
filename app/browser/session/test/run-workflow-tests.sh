@@ -4,19 +4,13 @@ set -euo pipefail
 kit=$(cd "${1:?Supply the Browser Kit checkout}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
+source "$here/kit-declarations.sh"
 cd "$root"
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
-companion="$kit/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion"
-drive="$companion/drive"
+drive="$kit/browser-shell/ask/src/main/java/org/lemma/browser/shell/companion/drive"
 package=io/github/mymayankyadav/lemma/browser
-# The Kit co-locates these declarations with Android Views and Uri-only operations.
-{ head -2 "$drive/DriveTaskHost.kt"; grep -E '^data class .*Ref\(|^enum class DecisionOutcome' "$drive/DriveTaskHost.kt"; } > "$out/Refs.kt"
-{ head -2 "$drive/DriveTaskFiles.kt"; grep '^import java.time.Instant' "$drive/DriveTaskFiles.kt"
-  sed -n '/^enum class FileAccess/,/^}$/p; /^data class StagedFile(/,/^)/p' "$drive/DriveTaskFiles.kt"; } > "$out/Files.kt"
-{ head -2 "$drive/ResearchReportCard.kt"; sed -n '/^data class ResearchReport(/,/^}$/p' "$drive/ResearchReportCard.kt"; } > "$out/Report.kt"
-{ head -2 "$companion/CompanionHeader.kt"; sed -n '/^sealed interface DriveTaskHeaderState/,/^}$/p' "$companion/CompanionHeader.kt"; } > "$out/Header.kt"
-sed -n '1,/^)/p' "$drive/DriveTaskCompanionHost.kt" > "$out/Snapshot.kt"
+kit_drive_values "$drive" "$out"
 cp="${LEMMA_JSON_JAR:?}"
 wake=()
 if [[ ${2:-} == --wake ]]; then
