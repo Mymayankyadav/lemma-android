@@ -16,3 +16,10 @@ class Handler(looper: Looper) {
 
     companion object { val queue = mutableListOf<Runnable>() }
 }
+
+/** The test's own clock. */
+object SystemClock {
+    var now = 1_000L
+    @JvmStatic fun uptimeMillis(): Long = now
+    @JvmStatic fun elapsedRealtime(): Long = now
+}

@@ -1,8 +1,28 @@
+diff --git a/agent/watch/LiveWatchInput.kt b/agent/watch/LiveWatchInput.kt
+index c5f2c46c..48841a17 100644
+--- a/agent/watch/LiveWatchInput.kt
++++ b/agent/watch/LiveWatchInput.kt
+@@ -5,6 +5,7 @@ import android.view.KeyEvent
+ import android.view.MotionEvent
+ import android.view.View
+ import android.view.Window
++import org.lemma.browser.core.PageView
+ 
+ /** Observe owner input before forwarding it to a plain Companion GeckoView or its subframes. */
+ class LiveWatchInput private constructor(
+@@ -83,6 +84,7 @@ class LiveWatchInput private constructor(
+             companionPanel: View? = null, companionMenuOpen: () -> Boolean = { false },
+         ): LiveWatchInput {
+             require(view.isAttachedToWindow && view.windowToken == window.decorView.windowToken)
++            (view as? PageView)?.handedOut = true
+             return LiveWatchInput(window, view, requireNotNull(window.callback), pause, companionPanel, companionMenuOpen, state)
+                 .also { window.callback = it }
+         }
 diff --git a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
-index 59fd447b..d0e2d50c 100644
+index 59fd447b..2057be08 100644
 --- a/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
 +++ b/browser-core/src/main/java/org/lemma/browser/core/BrowserPage.kt
-@@ -7,6 +7,7 @@ import android.content.Context
+@@ -7,11 +7,11 @@ import android.content.Context
  import android.os.Handler
  import android.os.Looper
  import android.view.View
@@ -10,7 +30,12 @@ index 59fd447b..d0e2d50c 100644
  import org.mozilla.geckoview.AllowOrDeny
  import org.mozilla.geckoview.GeckoResult
  import org.mozilla.geckoview.GeckoSession
-@@ -23,6 +24,7 @@ class BrowserPage private constructor(
+ import org.mozilla.geckoview.GeckoSessionSettings
+-import org.mozilla.geckoview.GeckoView
+ import org.mozilla.geckoview.MediaSession
+ import org.mozilla.geckoview.WebResponse
+ 
+@@ -23,6 +23,7 @@ class BrowserPage private constructor(
      initialLocation: String?,
      transferred: GeckoSession? = null,
      private val adoptedState: PersonalState? = null,
@@ -18,7 +43,7 @@ index 59fd447b..d0e2d50c 100644
  ) : AutoCloseable {
      /** Only ordinary chrome metadata. A parked window can still navigate while the host resumes. */
      internal class PersonalState : GeckoSession.NavigationDelegate, GeckoSession.ContentDelegate, GeckoSession.ProgressDelegate {
-@@ -99,8 +101,12 @@ class BrowserPage private constructor(
+@@ -99,11 +100,15 @@ class BrowserPage private constructor(
              override fun onTitle(title: String) = onTitle(title)
          })
  
@@ -32,16 +57,27 @@ index 59fd447b..d0e2d50c 100644
 +        this(context, profile, events, uri, restoring = restoring)
  
      private val session = transferred ?: BrowserRuntime.newSession(context, profile)
-     private val geckoView = GeckoView(context).apply {
-@@ -111,6 +117,7 @@ class BrowserPage private constructor(
+-    private val geckoView = GeckoView(context).apply {
++    private val geckoView = PageView(context).apply {
+         val personal = profile === BrowserProfile.Personal
+         importantForAutofill = if (personal) View.IMPORTANT_FOR_AUTOFILL_YES
+             else View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+@@ -111,6 +116,9 @@ class BrowserPage private constructor(
      }
      val view: View get() = geckoView
      private var closed = false
 +    private val stateRequests = mutableListOf<CompletableFuture<GeckoSession.SessionState>>()
++    /** A59: set while a page with saved text is on its way back, and until its text is there or the page is left. */
++    private var restored: RestoredForm? = null
      private var popupHandoffs = 0
      val desktopSite: Boolean
          get() = session.settings.userAgentMode == GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
-@@ -140,6 +147,12 @@ class BrowserPage private constructor(
+@@ -136,24 +144,35 @@ class BrowserPage private constructor(
+                 }
+ 
+                 override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
++                    restored?.keepPage()
+                     if (closed || !events.onExternalResponse(response)) runCatching { response.body?.close() }
                  }
              }
              session.progressDelegate = object : GeckoSession.ProgressDelegate {
@@ -52,9 +88,48 @@ index 59fd447b..d0e2d50c 100644
 +                }
 +
                  override fun onPageStart(session: GeckoSession, url: String) {
++                    if (restored?.begins(url) == false) restored = null
                      if (!closed) events.onPageStart(url)
                  }
-@@ -186,17 +199,48 @@ class BrowserPage private constructor(
+ 
+                 override fun onPageStop(session: GeckoSession, success: Boolean) {
+                     if (!closed) events.onPageStop(success)
++                    if (success) checkRestoredForm()
+                 }
+             }
+             session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+                 override fun onLoadRequest(
+                     session: GeckoSession,
+                     request: GeckoSession.NavigationDelegate.LoadRequest,
+-                ): GeckoResult<AllowOrDeny>? = if (closed) GeckoResult.fromValue(AllowOrDeny.DENY)
+-                    else events.onLoadRequest(request)
++                ): GeckoResult<AllowOrDeny>? {
++                    if (restored?.isAt(request.uri) == false) restored?.keepPage()
++                    return if (closed) GeckoResult.fromValue(AllowOrDeny.DENY) else events.onLoadRequest(request)
++                }
+ 
+                 override fun onLocationChange(
+                     session: GeckoSession,
+@@ -162,6 +181,10 @@ class BrowserPage private constructor(
+                     hasUserGesture: Boolean,
+                 ) {
+                     if (closed) return
++                    if (url != null) restored?.let { form ->
++                        if (!form.isAt(url)) restored = null
++                        else if (form.arrives(url)) geckoView.pageArrived()
++                    }
+                     adoptedState?.onLocationChange(session, url, permissions, hasUserGesture)
+                     url?.let(events::onLocation)
+                 }
+@@ -176,6 +199,7 @@ class BrowserPage private constructor(
+ 
+                 override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
+                     if (closed) return null
++                    restored?.keepPage()
+                     val popup = events.onPopup(uri) { observer ->
+                         BrowserPage(context, profile, observer, null).apply {
+                             useDesktopSite(this@BrowserPage.desktopSite)
+@@ -186,17 +210,90 @@ class BrowserPage private constructor(
              }
              if (initialLocation != null) session.open(BrowserRuntime.engine(context, profile))
              geckoView.setSession(session)
@@ -66,9 +141,18 @@ index 59fd447b..d0e2d50c 100644
          }
      }
  
-+    /** Opaque, in-memory Gecko history/form state. Never serialize this checkpoint. */
++    /**
++     * Opaque, in-memory Gecko history/form state. Never serialize this checkpoint. The caller is about to give the page away, so
++     * it is not restored again. If its text has not come back yet, the checkpoint is the one that still has the text.
++     */
 +    fun captureState(): CompletableFuture<GeckoSession.SessionState> {
 +        BrowserRuntime.requireUiThread()
++        val form = restored ?: return requestState()
++        form.keepPage()
++        return requestState().thenApply { state -> if (restored === form && lostText(form, state)) form.saved else state }
++    }
++
++    private fun requestState(): CompletableFuture<GeckoSession.SessionState> {
 +        val result = CompletableFuture<GeckoSession.SessionState>()
 +        if (closed || !session.isOpen) {
 +            result.completeExceptionally(IllegalStateException("Page is closed"))
@@ -92,7 +176,40 @@ index 59fd447b..d0e2d50c 100644
 +    fun restoreState(state: GeckoSession.SessionState) {
 +        BrowserRuntime.requireUiThread()
 +        check(!closed && session.isOpen)
++        restored = RestoredForm.of(state)?.also { geckoView.observeFocus(session) }
 +        session.restoreState(state)
++    }
++
++    /**
++     * A59: GeckoView can lose the text of a restored page and reports nothing then. At rest the page itself says whether it has the
++     * text. If not, restore the same state once more. This and the restore are one turn of the UI thread, so no key comes between.
++     */
++    private fun checkRestoredForm(asked: Int = 1) {
++        val form = restored?.takeIf { it.arrived } ?: return
++        requestState().whenComplete { state, _ ->
++            if (state == null || restored !== form) return@whenComplete
++            when {
++                form.hasText(state) -> restored = null
++                // The first answer can be an update that was already on its way.
++                asked == 1 -> checkRestoredForm(asked = 2)
++                geckoView.input == PageView.Input.UNSETTLED -> ui.postDelayed({ checkRestoredForm() }, PageView.TAP_SETTLES_MS)
++                lostText(form, state) && form.takeSecond() -> session.restoreState(form.saved)
++            }
++        }
++    }
++
++    /** The page came back without its text, and the person has done nothing to it that this could be the result of. */
++    private fun lostText(form: RestoredForm, state: GeckoSession.SessionState): Boolean =
++        !geckoView.handedOut && form.sameEntry(state) && !form.hasText(state) && (!form.arrived || when (geckoView.input) {
++            PageView.Input.NONE -> true
++            PageView.Input.FOCUS_ONLY -> !form.hasInput(state)
++            else -> false
++        })
++
++    /** Call this before Back, Forward or a jump in the history, which Gecko reports only once it has begun. */
++    fun leavePage() {
++        BrowserRuntime.requireUiThread()
++        restored = null
 +    }
 +
      override fun close() {
@@ -104,6 +221,304 @@ index 59fd447b..d0e2d50c 100644
          try {
              geckoView.releaseSession()
          } finally {
+@@ -266,11 +363,13 @@ class BrowserPage private constructor(
+ 
+     fun navigate(uri: String) {
+         BrowserRuntime.requireUiThread()
++        restored = null
+         if (!closed) session.loadUri(uri)
+     }
+ 
+     fun reload() {
+         BrowserRuntime.requireUiThread()
++        restored = null
+         if (!closed) session.reload()
+     }
+ 
+diff --git a/browser-core/src/main/java/org/lemma/browser/core/PageInput.kt b/browser-core/src/main/java/org/lemma/browser/core/PageInput.kt
+new file mode 100644
+index 00000000..cdfc566e
+--- /dev/null
++++ b/browser-core/src/main/java/org/lemma/browser/core/PageInput.kt
+@@ -0,0 +1,107 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++package org.lemma.browser.core
++
++import android.annotation.TargetApi
++import android.os.Bundle
++import android.view.KeyEvent
++import android.view.accessibility.AccessibilityNodeInfo
++import android.view.accessibility.AccessibilityNodeProvider
++import android.view.inputmethod.CompletionInfo
++import android.view.inputmethod.CorrectionInfo
++import android.view.inputmethod.InputConnection
++import android.view.inputmethod.InputConnectionWrapper
++import android.view.inputmethod.InputContentInfo
++import android.view.inputmethod.TextAttribute
++
++/** A59: passes the keyboard's calls on unchanged, and names each one that can change the page before it goes. Keeps no text. */
++internal class PageTyping(target: InputConnection, private val changes: () -> Unit) : InputConnectionWrapper(target, false) {
++    override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
++        changes()
++        return super.commitText(text, newCursorPosition)
++    }
++
++    @TargetApi(33)
++    override fun commitText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean {
++        changes()
++        return super.commitText(text, newCursorPosition, textAttribute)
++    }
++
++    override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
++        changes()
++        return super.setComposingText(text, newCursorPosition)
++    }
++
++    @TargetApi(33)
++    override fun setComposingText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean {
++        changes()
++        return super.setComposingText(text, newCursorPosition, textAttribute)
++    }
++
++    @TargetApi(34)
++    override fun replaceText(start: Int, end: Int, text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean {
++        changes()
++        return super.replaceText(start, end, text, newCursorPosition, textAttribute)
++    }
++
++    override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
++        changes()
++        return super.deleteSurroundingText(beforeLength, afterLength)
++    }
++
++    override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
++        changes()
++        return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
++    }
++
++    override fun commitCompletion(text: CompletionInfo?): Boolean {
++        changes()
++        return super.commitCompletion(text)
++    }
++
++    override fun commitCorrection(correctionInfo: CorrectionInfo?): Boolean {
++        changes()
++        return super.commitCorrection(correctionInfo)
++    }
++
++    override fun commitContent(inputContentInfo: InputContentInfo, flags: Int, opts: Bundle?): Boolean {
++        changes()
++        return super.commitContent(inputContentInfo, flags, opts)
++    }
++
++    override fun sendKeyEvent(event: KeyEvent?): Boolean {
++        changes()
++        return super.sendKeyEvent(event)
++    }
++
++    override fun performEditorAction(editorAction: Int): Boolean {
++        changes()
++        return super.performEditorAction(editorAction)
++    }
++
++    override fun performContextMenuAction(id: Int): Boolean {
++        changes()
++        return super.performContextMenuAction(id)
++    }
++}
++
++/** A59: the same for a screen reader or voice control, which acts on the page without a touch or a key. */
++internal class PageActions(private val target: AccessibilityNodeProvider, private val changes: () -> Unit) :
++    AccessibilityNodeProvider() {
++    override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean {
++        // Reading moves only the screen reader's own mark.
++        if (action != AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS &&
++            action != AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS) changes()
++        return target.performAction(virtualViewId, action, arguments)
++    }
++
++    override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? =
++        target.createAccessibilityNodeInfo(virtualViewId)
++    override fun findAccessibilityNodeInfosByText(text: String, virtualViewId: Int): List<AccessibilityNodeInfo>? =
++        target.findAccessibilityNodeInfosByText(text, virtualViewId)
++    override fun findFocus(focus: Int): AccessibilityNodeInfo? = target.findFocus(focus)
++    override fun addExtraDataToAccessibilityNodeInfo(
++        virtualViewId: Int, info: AccessibilityNodeInfo, extraDataKey: String, arguments: Bundle?,
++    ) = target.addExtraDataToAccessibilityNodeInfo(virtualViewId, info, extraDataKey, arguments)
++}
+diff --git a/browser-core/src/main/java/org/lemma/browser/core/PageView.kt b/browser-core/src/main/java/org/lemma/browser/core/PageView.kt
+new file mode 100644
+index 00000000..703d8546
+--- /dev/null
++++ b/browser-core/src/main/java/org/lemma/browser/core/PageView.kt
+@@ -0,0 +1,165 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++package org.lemma.browser.core
++
++import android.content.Context
++import android.os.SystemClock
++import android.util.SparseArray
++import android.view.DragEvent
++import android.view.KeyEvent
++import android.view.MotionEvent
++import android.view.ViewConfiguration
++import android.view.accessibility.AccessibilityNodeProvider
++import android.view.autofill.AutofillValue
++import android.view.inputmethod.CursorAnchorInfo
++import android.view.inputmethod.EditorInfo
++import android.view.inputmethod.ExtractedText
++import android.view.inputmethod.ExtractedTextRequest
++import android.view.inputmethod.InputConnection
++import kotlin.math.abs
++import org.mozilla.geckoview.GeckoSession
++import org.mozilla.geckoview.GeckoView
++
++/**
++ * A59: the view of one [BrowserPage]. It notes whether the person has done anything to a restored page, and nothing about what
++ * was typed. Taps that only put the focus into an editable field have changed nothing, so they are told apart.
++ */
++internal class PageView(context: Context) : GeckoView(context) {
++    enum class Input {
++        NONE,
++        /** Each tap went to one editable field, which has kept the focus. */
++        FOCUS_ONLY,
++        /** A tap is so recent that its effect can still be on its way. */
++        UNSETTLED,
++        /** Anything else, or something whose effect cannot be told. */
++        CHANGED,
++    }
++
++    // The keyboard writes on Gecko's input thread.
++    @Volatile private var changed = false
++    private var tapped = false
++    private var down = false
++    private var focused = false
++    private var tapX = 0f
++    private var tapY = 0f
++    private var tapTime = 0L
++
++    /** Claude watches this page or has watched it, or the mini window had it in a view of its own. This view cannot see that input. */
++    var handedOut = false
++
++    val input: Input
++        get() = when {
++            changed -> Input.CHANGED
++            down -> Input.UNSETTLED
++            !tapped -> Input.NONE
++            SystemClock.uptimeMillis() - tapTime < TAP_SETTLES_MS -> Input.UNSETTLED
++            focused -> Input.FOCUS_ONLY
++            else -> Input.CHANGED
++        }
++
++    /** Before the restore: from now on this view hears where Gecko puts the focus. */
++    fun observeFocus(session: GeckoSession) {
++        val input = session.textInput
++        if (input.delegate !is Focus) input.setDelegate(Focus(input.delegate))
++    }
++
++    /** The restored document is there. What came before went to no page, so it does not count. */
++    fun pageArrived() {
++        changed = false
++        tapped = false
++        down = false
++        focused = false
++    }
++
++    override fun releaseSession(): GeckoSession? = super.releaseSession()?.also { handedOut = true }
++
++    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
++        when (event.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                // An earlier tap gave no field the focus, so it did something else. A quick repeat at the same place is one tap:
++                // Gecko drops touches until it has drawn the page.
++                if (tapped && !focused && (moved(event, ViewConfiguration.get(context).scaledDoubleTapSlop) ||
++                        event.eventTime - tapTime >= REPEAT_MS)) changed = true
++                down = true
++                tapX = event.x
++                tapY = event.y
++            }
++            MotionEvent.ACTION_MOVE -> if (moved(event, ViewConfiguration.get(context).scaledTouchSlop)) changed = true
++            MotionEvent.ACTION_UP -> {
++                if (event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()) changed = true
++                down = false
++                tapped = true
++                tapTime = event.eventTime
++            }
++            else -> changed = true
++        }
++        return super.dispatchTouchEvent(event)
++    }
++
++    private fun moved(event: MotionEvent, slop: Int) = abs(event.x - tapX) > slop || abs(event.y - tapY) > slop
++
++    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
++        if (event.actionMasked == MotionEvent.ACTION_SCROLL || event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) changed = true
++        return super.dispatchGenericMotionEvent(event)
++    }
++
++    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
++        changed = true
++        return super.dispatchKeyEvent(event)
++    }
++
++    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
++        changed = true
++        return super.onKeyPreIme(keyCode, event)
++    }
++
++    override fun autofill(values: SparseArray<AutofillValue>) {
++        changed = true
++        super.autofill(values)
++    }
++
++    override fun onDragEvent(event: DragEvent): Boolean {
++        if (event.action == DragEvent.ACTION_DROP) changed = true
++        return super.onDragEvent(event)
++    }
++
++    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider? =
++        super.getAccessibilityNodeProvider()?.let { PageActions(it) { changed = true } }
++
++    /** After a tap this is a dialog, a permission question, a menu or another window. */
++    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
++        if (!hasWindowFocus && (tapped || down)) changed = true
++        super.onWindowFocusChanged(hasWindowFocus)
++    }
++
++    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
++        super.onCreateInputConnection(outAttrs)?.let { PageTyping(it) { changed = true } }
++
++    /** GeckoView names restartInput as the report of a focus change. Everything goes on to the delegate that was there. */
++    private inner class Focus(private val next: GeckoSession.TextInputDelegate) : GeckoSession.TextInputDelegate {
++        override fun restartInput(session: GeckoSession, reason: Int) {
++            if (reason == GeckoSession.TextInputDelegate.RESTART_REASON_FOCUS) focused = true
++            if (reason == GeckoSession.TextInputDelegate.RESTART_REASON_BLUR) {
++                if (focused && (tapped || down)) changed = true
++                focused = false
++            }
++            next.restartInput(session, reason)
++        }
++
++        override fun showSoftInput(session: GeckoSession) = next.showSoftInput(session)
++        override fun hideSoftInput(session: GeckoSession) = next.hideSoftInput(session)
++        override fun updateSelection(session: GeckoSession, selStart: Int, selEnd: Int, compositionStart: Int, compositionEnd: Int) =
++            next.updateSelection(session, selStart, selEnd, compositionStart, compositionEnd)
++        override fun updateExtractedText(session: GeckoSession, request: ExtractedTextRequest, text: ExtractedText) =
++            next.updateExtractedText(session, request, text)
++        override fun updateCursorAnchorInfo(session: GeckoSession, info: CursorAnchorInfo) =
++            next.updateCursorAnchorInfo(session, info)
++    }
++
++    companion object {
++        /** Gecko can hold a tap back for 300 ms, in case a second one follows. */
++        const val TAP_SETTLES_MS = 500L
++        private const val REPEAT_MS = 1_000L
++    }
++}
 diff --git a/browser-core/src/main/java/org/lemma/browser/core/ProfileManager.kt b/browser-core/src/main/java/org/lemma/browser/core/ProfileManager.kt
 index 3fc90da1..1a230f8a 100644
 --- a/browser-core/src/main/java/org/lemma/browser/core/ProfileManager.kt
@@ -120,3 +535,145 @@ index 3fc90da1..1a230f8a 100644
  
      /**
       * On the UI thread, take the exact open Personal session returned by Drive.
+diff --git a/browser-core/src/main/java/org/lemma/browser/core/RestoredForm.kt b/browser-core/src/main/java/org/lemma/browser/core/RestoredForm.kt
+new file mode 100644
+index 00000000..54fc7929
+--- /dev/null
++++ b/browser-core/src/main/java/org/lemma/browser/core/RestoredForm.kt
+@@ -0,0 +1,108 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++package org.lemma.browser.core
++
++import java.net.IDN
++import org.json.JSONObject
++import org.mozilla.geckoview.GeckoSession
++
++/**
++ * A59: a saved page with typed text, on its way back into its own session. GeckoView 145 hands the text to the page through a
++ * listener that nothing holds. A garbage collection before the page arrives removes it, and the page comes back empty.
++ * [BrowserPage] then restores the same state once more. The state stays in memory. No form text goes into a file or a log.
++ */
++internal class RestoredForm private constructor(
++    val saved: GeckoSession.SessionState, private val entry: Entry, private val text: Map<String, String>,
++) {
++    private data class Entry(val index: Int, val size: Int, val address: String)
++
++    private var second = true
++    private var begun = false
++
++    /** The document that the last restore asked for is there. */
++    var arrived = false
++        private set
++
++    /** Whether this load is the one that the restore asked for. A new session can report its own empty page before that. */
++    fun begins(url: String): Boolean {
++        if (!arrived && url == BLANK) return true
++        if (begun || page(url) != entry.address) return false
++        begun = true
++        return true
++    }
++
++    fun isAt(url: String): Boolean = page(url) == entry.address || !arrived && url == BLANK
++
++    /** True once for each restore, when Gecko names the address of its document. */
++    fun arrives(url: String): Boolean {
++        if (!begun || arrived || url == BLANK) return false
++        arrived = true
++        return true
++    }
++
++    fun sameEntry(state: GeckoSession.SessionState): Boolean = entryOf(state) == entry
++
++    /** The saved text is back, each field with its own. A page can fill fields itself, so other text says nothing. */
++    fun hasText(state: GeckoSession.SessionState): Boolean =
++        textOf(state, entry.address).let { now -> text.all { (field, value) -> now[field] == value } }
++
++    /** Whether anything in the page's form is typed, chosen or ticked. An empty text area is named too, and says nothing. */
++    fun hasInput(state: GeckoSession.SessionState): Boolean {
++        val form = formOf(state, entry.address) ?: return false
++        return form.keys().asSequence().any { part ->
++            when (part) {
++                "url" -> false
++                "id", "xpath" -> form.optJSONObject(part)?.let { fields ->
++                    fields.keys().asSequence().any { fields.opt(it) != "" }
++                } == true
++                else -> true
++            }
++        }
++    }
++
++    /** From now on the page stays as it is. */
++    fun keepPage() { second = false }
++
++    /** True once at most, for the one further restore. */
++    fun takeSecond(): Boolean {
++        if (!second) return false
++        second = false
++        begun = false
++        arrived = false
++        return true
++    }
++
++    companion object {
++        private const val BLANK = "about:blank"
++        private val HOST = Regex("^(https?://)([^/?:]+)")
++
++        /** Null when the saved page has no typed text of its own. GeckoView never saves passwords or card numbers. */
++        fun of(saved: GeckoSession.SessionState): RestoredForm? {
++            val entry = entryOf(saved) ?: return null
++            return textOf(saved, entry.address).takeIf { it.isNotEmpty() }?.let { RestoredForm(saved, entry, it) }
++        }
++
++        private fun entryOf(state: GeckoSession.SessionState): Entry? = runCatching {
++            Entry(state.currentIndex, state.size, page(checkNotNull(state[state.currentIndex].uri)))
++        }.getOrNull()
++
++        /** GeckoView can keep the form of an earlier page in a later state. Its own address tells them apart. */
++        private fun formOf(state: GeckoSession.SessionState, address: String): JSONObject? = runCatching {
++            JSONObject(state.toString()).optJSONObject("formdata")?.takeIf { page(it.optString("url")) == address }
++        }.getOrNull()
++
++        private fun textOf(state: GeckoSession.SessionState, address: String): Map<String, String> = buildMap {
++            val form = formOf(state, address) ?: return@buildMap
++            for (part in listOf("id", "xpath")) form.optJSONObject(part)?.let { fields ->
++                for (field in fields.keys()) (fields.opt(field) as? String)?.let { if (it.isNotEmpty()) put("$part $field", it) }
++            }
++        }
++
++        /** The address without its fragment. A form names its host in ASCII, a history entry as the person reads it. */
++        private fun page(url: String): String = HOST.replace(url.substringBefore('#')) { found ->
++            val (scheme, host) = found.destructured
++            scheme + runCatching { IDN.toASCII(host) }.getOrDefault(host)
++        }
++    }
++}
+diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+index aa3b66e8..10cb0fe8 100644
+--- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
++++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+@@ -4189,6 +4189,7 @@ class ManualTabView private constructor(
+                     navigation.atNativeHome = false
+                     if (first != null) {
+                         pendingAddress = first.address
++                        browser?.leavePage()
+                         gecko?.jump(first.index)
+                     } else {
+                         remember(location)
+@@ -4203,6 +4204,7 @@ class ManualTabView private constructor(
+                     pendingAddress = null
+                     hideFind()
+                     setAutoHidden(false)
++                    browser?.leavePage()
+                     if (back) gecko?.back() else gecko?.forward()
+                     if (hadFailure && attached === this) renderPage(this)
+                 }
+@@ -4219,6 +4221,7 @@ class ManualTabView private constructor(
+             failure = null
+             failureRetainsPage = false
+             pendingAddress = null
++            browser?.leavePage()
+             hideFind()
+             setAutoHidden(false)
+             navigation.atNativeHome = false
