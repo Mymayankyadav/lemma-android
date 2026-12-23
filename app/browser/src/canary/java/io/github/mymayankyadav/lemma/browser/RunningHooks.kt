@@ -5,6 +5,7 @@ import android.content.Context
 import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.PrivateTabsActivity
 import java.lang.reflect.Modifier
+import java.lang.reflect.Proxy
 
 /** Temporary until the browser update is pinned. Resolve the complete, fixed contract once or keep the current UI. */
 internal object RunningHooks {
@@ -15,6 +16,12 @@ internal object RunningHooks {
         val service = Class.forName(PREFIX + "LineServices")
         val pull = Class.forName(PREFIX + "PullAside")
         val follow = Class.forName(PREFIX + "FollowPage")
+        val move = pull.getMethod("follow", Float::class.javaPrimitiveType).also {
+            check(it.returnType == Void.TYPE && !Modifier.isStatic(it.modifiers))
+        }
+        val release = pull.getMethod("release", Float::class.javaPrimitiveType).also {
+            check(it.returnType == Void.TYPE && !Modifier.isStatic(it.modifiers))
+        }
         private val fn0 = Function0::class.java
         private val fn1 = Function1::class.java
         private val fn2 = Function2::class.java
@@ -62,12 +69,25 @@ internal object RunningHooks {
         installed = runCatching { api.leave.invoke(null, onLeave) }.isSuccess
     }
 
-    fun bind(activity: Activity, host: Any, putAside: () -> Unit, back: () -> Boolean): Boolean {
+    fun bind(activity: Activity, host: Any, putAside: () -> Unit, follow: (Float) -> Unit,
+             release: (Float) -> Unit, back: () -> Boolean): Boolean {
         val api = hooks ?: return false
         if (!enabled(activity) || !api.host.isInstance(host)) return false
         return runCatching {
             val parameters = arrayOfNulls<Any>(api.create.parameterCount)
             parameters[0] = putAside
+            parameters[1] = Proxy.newProxyInstance(api.pull.classLoader, arrayOf(api.pull)) { proxy, method, args ->
+                when (method) {
+                    api.move -> follow(args[0] as Float)
+                    api.release -> release(args[0] as Float)
+                    else -> when (method.name) {
+                        "equals" -> proxy === args[0]
+                        "hashCode" -> System.identityHashCode(proxy)
+                        "toString" -> "PullAside"
+                        else -> throw UnsupportedOperationException()
+                    }
+                }
+            }
             if (host is ManualTabView && activity is BrowserActivity) {
                 val gate = { activity.allowsPersonalPreview(host) }
                 api.previewGate?.invoke(host, gate)

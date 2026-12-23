@@ -133,6 +133,10 @@ class BrowserActivity : Activity() {
     private var asideSession: java.util.UUID? = null
     private var puttingAside = false
     private var awaitingPicture = false
+    private var preview: PagePull? = null
+    private var previewRequested = false
+    private var pullDistance = 0f
+    private var startShare = 0f
     private var menuRowWhenFocused: Runnable? = null
     private lateinit var fileRequests: BrowserFileRequests
     private var localFiles: AndroidLocalFiles? = null
@@ -377,7 +381,12 @@ class BrowserActivity : Activity() {
         super.onResume()
         if (::pane.isInitialized) pane.returned()
         if (RunningHooks.enabled(this)) {
-            RunningHost.returned()?.let { incomingPersonalTab = it }
+            if (::page.isInitialized) RunningHost.returned(page) {
+                val active = personalTabs?.activePersonalId()
+                val shown = active?.let { personalTabs?.knownPage(it) }
+                destroyed || isFinishing || guarded != null || localTabVisible ||
+                    browser != null && incomingPersonalTab == null && (shown == null || !shown.loading)
+            }?.let { incomingPersonalTab = it }
             asideSession = null
             puttingAside = false
         }
@@ -399,6 +408,8 @@ class BrowserActivity : Activity() {
 
     override fun onPause() {
         if (awaitingPicture) cancelAside()
+        clearPull()
+        RunningHost.hidden()
         localFiles?.foreground(false)
         workflow?.close()
         featureContext?.stopProvenance?.invoke()
@@ -622,7 +633,7 @@ class BrowserActivity : Activity() {
                     } ?: ManualTabView.personal(this, START_PAGE, { PersonalHandoffReceiver.openPrivate(this, START_PAGE) }, controls)
                 }
                 browser = shell
-                asideAvailable = RunningHooks.bind(this, shell, { putAside() }) {
+                asideAvailable = RunningHooks.bind(this, shell, { putAside() }, ::followAside, ::releaseAside) {
                     resumeFromWorkspace && !fromMini && started && hasWindowFocus() && browser === shell && putAside()
                 }
                 shell.setBrowserSettingsHost(BrowserSettingsHost(privateByDefaultAvailable = true))
@@ -956,10 +967,59 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun followAside(distance: Float) {
+        pullDistance = distance.coerceAtLeast(0f)
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled() || puttingAside || !started || !hasWindowFocus() ||
+            guarded != null || companionWatch != null || openingGuard || pane.hasSession() || localTabVisible ||
+            gateway.siteAccessObscuresPage() || !RunningHooks.enabled(this)) return
+        val shell = browser ?: return
+        val share = (pullDistance / 170f).coerceIn(0f, 1f)
+        preview?.let { it.follow(share); return }
+        if (previewRequested || share <= 0f) return
+        val id = shell.selectedOrdinaryTabId() ?: return
+        val state = RunningHost.personal(this, id) ?: return
+        val target = RunningHost.pullTarget() ?: return
+        previewRequested = true
+        RunningHost.capture(this, shell, state, true) {
+            if (!previewRequested || destroyed || !started || puttingAside || shell !== browser ||
+                shell.selectedOrdinaryTabId() != id || pane.hasSession()) return@capture
+            val image = RunningHost.picture() ?: return@capture
+            preview = PagePull(page, image, target).also { it.follow(pullDistance / 170f) }
+        }
+    }
+
+    private fun clearPull() {
+        preview?.close()
+        preview = null
+        previewRequested = false
+        pullDistance = 0f
+    }
+
+    private fun releaseAside(speed: Float) {
+        val distance = pullDistance
+        val layer = preview
+        previewRequested = false
+        if (FlightFrame.minimise(distance, speed)) {
+            startShare = if (layer == null) 0f else (distance / 170f).coerceIn(0f, 1f)
+            if (!putAside()) {
+                startShare = 0f
+                clearPull()
+            } else performTick()
+        } else if (layer != null) {
+            layer.returnToPage { if (preview === layer) { clearPull(); RunningHost.discardPicture() } }
+        } else {
+            clearPull()
+            RunningHost.discardPicture()
+        }
+    }
+
+    private fun performTick() { page.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK) }
+
     internal fun allowsPersonalPreview(shell: ManualTabView): Boolean {
         val lock = getSystemService(android.app.KeyguardManager::class.java) ?: return false
         return !destroyed && !isFinishing && started && hasWindowFocus() && !isInPictureInPictureMode &&
-            browser === shell && shell.isShown && !openingGuard && guarded == null && companionWatch == null &&
+            browser === shell && shell.isShown && ::pane.isInitialized && !pane.hasSession() &&
+            !openingGuard && guarded == null && companionWatch == null &&
             !localTabVisible && !gateway.siteAccessObscuresPage() && !lock.isKeyguardLocked && !lock.isDeviceLocked &&
             getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
             window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE == 0 &&
@@ -985,6 +1045,17 @@ class BrowserActivity : Activity() {
             return false
         }
         // A supervised page, a local file and a protected window never supply an image.
+        val share = startShare
+        startShare = 0f
+        if (share > 0f && preview != null && session == null && guarded == null && companionWatch == null) {
+            if (!RunningHost.showWorkspace(this, state, share)) cancelAside()
+            return true
+        }
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            RunningHost.discardPicture()
+            if (!RunningHost.showWorkspace(this, state)) cancelAside()
+            return true
+        }
         awaitingPicture = true
         RunningHost.capture(this, shell, state, session == null && guarded == null && companionWatch == null) {
             awaitingPicture = false
@@ -995,6 +1066,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun cancelAside() {
+        clearPull()
         awaitingPicture = false
         puttingAside = false
         asideSession = null
@@ -1068,6 +1140,7 @@ class BrowserActivity : Activity() {
         val own = if (launch.standalone()) null else BrowserLinks.takeOwn(SystemClock.elapsedRealtime())
         incomingAddress = launch.address() ?: own ?: return false
         incomingFromLemma = own != null
+        if (incomingFromLemma) resumeFromWorkspace = true
         return true
     }
 

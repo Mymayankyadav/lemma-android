@@ -8,7 +8,7 @@ public class LemmaApplication extends Application {
     public void onCreate() {
         super.onCreate();
         PushToken.init(this);
-        io.github.mymayankyadav.lemma.browser.RunningHost.install();
+        io.github.mymayankyadav.lemma.browser.RunningHost.install(this);
         // A28: the v12 detail bar on the native settings screens, when the app's v12 look is on.
         registerActivityLifecycleCallbacks(new V12NativeBars());
         initializeLifeGateway();

@@ -38,6 +38,7 @@ object A54OneWindowTest {
             "a Private window that outlives its setting can still open a page in Personal" to ::settingIsTurnedOff,
             "a request is passed on at most once" to ::noCircle,
             "a kept request has one use" to ::oneUse,
+            "field transitions launch once and only after handoff" to ::fieldHandoff,
             "a browser that cannot start says so" to ::cannotStart,
         ).forEach { (name, case) ->
             for (oneWindow in listOf(true, false)) {
@@ -111,6 +112,32 @@ object A54OneWindowTest {
     }
 
     // Cases
+
+    private fun fieldHandoff() {
+        for (delay in listOf(false, true)) {
+            val (phone, workspace) = phone()
+            var action: Runnable? = null
+            BrowserEntry.pageTransition { from, launch ->
+                check(from === workspace)
+                if (delay) action = launch
+                delay
+            }
+            try {
+                check(BrowserEntry.open(workspace, PAGE))
+                if (delay) {
+                    phone.settle()
+                    check(phone.front === workspace && phone.browserStarts() == 0)
+                    check(BrowserLinks.takeOwn(android.os.SystemClock.elapsedRealtime()) == null)
+                    checkNotNull(action).run()
+                }
+                phone.settle()
+                phone.check(listOf(PAGE), "Field handoff")
+                check(phone.browserStarts() == 1)
+            } finally {
+                BrowserEntry.pageTransition(null)
+            }
+        }
+    }
 
     private fun linkFromOutside() {
         val (phone, _) = phone()

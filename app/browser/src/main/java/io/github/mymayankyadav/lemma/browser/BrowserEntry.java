@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.SystemClock;
 import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -18,6 +19,12 @@ public final class BrowserEntry {
     /** How the open browser window takes a start, or null while there is none. */
     private static volatile Consumer<Intent> window;
     private static volatile Consumer<Intent> workspace;
+    private static volatile BiPredicate<Context, Runnable> transition;
+
+    // Installed only by a host that can display an in-app field transition.
+    static void pageTransition(BiPredicate<Context, Runnable> open) {
+        transition = open;
+    }
 
     /** A first start can also come from the other window in the same task. */
     public static void workspaceOpened(Consumer<Intent> bringForward) {
@@ -95,8 +102,8 @@ public final class BrowserEntry {
 
         Intent intent = new Intent(context, BrowserActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (!(context instanceof BrowserEntrance)) intent.putExtra(FROM_WORKSPACE, "1");
         if (returning) intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        String keep = null;
         if (url == null) {
             intent.setAction(Intent.ACTION_MAIN);
         } else {
@@ -104,7 +111,7 @@ public final class BrowserEntry {
             if (address == null) return false;
             if (BrowserLinks.opensPrivate(BrowserLinks.newTabsPrivate(context), Build.VERSION.SDK_INT, false)) {
                 // As a VIEW it would look like a link from another app, and open Private.
-                BrowserLinks.keepOwn(address, SystemClock.elapsedRealtime());
+                keep = address;
                 intent.setAction(Intent.ACTION_MAIN);
             } else {
                 intent.setAction(Intent.ACTION_VIEW);
@@ -112,11 +119,28 @@ public final class BrowserEntry {
             }
         }
 
+        // An own link uses its existing one-use handoff for both the address and its origin.
+        if (keep == null && !(context instanceof BrowserEntrance)) intent.putExtra(FROM_WORKSPACE, "1");
+        String own = keep;
+        Runnable launch = () -> {
+            // A field can turn round before launch. Store its one-use address only when actually starting.
+            if (own != null) BrowserLinks.keepOwn(own, SystemClock.elapsedRealtime());
+            try {
+                start(context, intent);
+            } catch (ActivityNotFoundException missing) {
+                BrowserLinks.takeOwn(SystemClock.elapsedRealtime());
+                throw missing;
+            }
+        };
         try {
-            start(context, intent);
+            BiPredicate<Context, Runnable> open = transition;
+            if (!returning && open != null && open.test(context, () -> {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                launch.run();
+            })) return true;
+            launch.run();
             return true;
         } catch (ActivityNotFoundException unavailable) {
-            BrowserLinks.takeOwn(SystemClock.elapsedRealtime());
             return false;
         }
     }

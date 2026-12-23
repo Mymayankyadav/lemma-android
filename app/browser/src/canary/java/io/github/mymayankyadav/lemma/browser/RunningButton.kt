@@ -48,6 +48,16 @@ internal class RunningButton(private val activity: Activity, private val seat: C
     private var place: RunningSeat.Layout? = null
     private var face: RunningBrowser.Face? = null
     private var lastSeat = ""
+    private val flight = Flight(this, drawing, ::positionFrame)
+    private var webField: Box? = null
+    private var openedFrom: Box? = null
+    private var fieldAt = 0L
+    private var arrive = false
+    private var recentLayout: RunningSeat.Layout? = null
+    private var wasAway = false
+    private var wasWeb = false
+    private var dragUp = false
+    private var startFlight = false
     private val open = View(activity)
     private val key = View(activity)
     private val shade = View(activity)
@@ -71,6 +81,7 @@ internal class RunningButton(private val activity: Activity, private val seat: C
         if (!moving && place?.row == false && open.isPressed) {
             held = true
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (face?.task != true) flight.lift()
             showCard()
         }
     }
@@ -122,6 +133,11 @@ internal class RunningButton(private val activity: Activity, private val seat: C
             return box.takeIf { it.x in -8192f..8192f && it.y in -8192f..8192f &&
                 it.w in 1f..8192f && it.h in 1f..8192f }
         }
+        webField = bounds.box("webField")
+        bounds.box("openPage")?.let {
+            openedFrom = it
+            fieldAt = SystemClock.uptimeMillis()
+        }
         val places = bounds.optJSONObject("places")
         val next = RunningSeat.Frame(bounds.optBoolean("hasBar", true), bounds.optBoolean("open"),
             bounds.optBoolean("bubble"), bounds.optBoolean("web"), bounds.optBoolean("sheet"),
@@ -142,6 +158,10 @@ internal class RunningButton(private val activity: Activity, private val seat: C
         val page = RunningBrowser.waiting
         val old = previously
         previously = page
+        if (page == null) {
+            arrive = false
+            if (!flight.leaving) flight.cancel()
+        } else if (RunningHost.handingOff()) arrive = true
         if (page !is Personal || RunningBrowser.putAway) {
             playback?.close()
             playback = null
@@ -168,8 +188,27 @@ internal class RunningButton(private val activity: Activity, private val seat: C
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        if (oldw > 0 && oldh > 0 && (oldw != w || oldh != h)) flight.settle()
         dismissCard()
         redraw()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) {
+            flight.cancel()
+            if (!arrive) RunningHost.atRest()
+            resetFinger()
+        } else if (startFlight) post { if (!closed) redraw() }
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (isVisible && startFlight) post { if (!closed) redraw() }
+        if (!isVisible) {
+            flight.cancel()
+            resetFinger()
+        }
     }
 
     private fun position(view: View, x: Float, y: Float, w: Float, h: Float) {
@@ -183,6 +222,8 @@ internal class RunningButton(private val activity: Activity, private val seat: C
     private fun redraw() {
         if (closed || width == 0 || height == 0) return
         val page = RunningBrowser.waiting
+        val previousLayout = place
+        val oldFace = face
         val state = page?.let { RunningBrowser.face(it, SystemClock.uptimeMillis()) }
         face = state
         val layout = if (state == null || RunningBrowser.putAway) null else
@@ -233,11 +274,98 @@ internal class RunningButton(private val activity: Activity, private val seat: C
                 systemGestureExclusionRects = listOf(Rect(px(x), px(box.y), px(x + 48), px(box.bottom)))
         }
         if (card.visibility == VISIBLE) key.visibility = GONE
+        if (state != null) moveControl(previousLayout, oldFace, layout, state)
         showNotice()
+    }
+
+    private fun bounds(): Box {
+        val bottom = frame.bar?.y ?: screenHeight - 114f
+        return Box(0f, 0f, screenWidth, bottom.coerceIn(48f, screenHeight.coerceAtLeast(48f)))
+    }
+
+    private fun moveControl(old: RunningSeat.Layout?, before: RunningBrowser.Face?,
+                            layout: RunningSeat.Layout?, state: RunningBrowser.Face) {
+        val web = frame.places.getOrNull(3)
+        val field = webField ?: web
+        val current = layout ?: old ?: recentLayout ?: RunningSeat.place(screenWidth, screenHeight,
+            RunningSeat.Frame(), position, state) ?: return
+        val active = RunningBrowser.waiting
+        if (layout != null) recentLayout = layout
+        if (arrive && (!isShown || windowVisibility != VISIBLE)) {
+            startFlight = true
+            return
+        }
+        if (frame.sheet || closed) {
+            flight.cancel()
+            return
+        }
+        val relayout = old?.box != layout?.box || before?.status != state.status
+        if (!arrive && !relayout && wasAway == RunningBrowser.putAway && wasWeb == frame.web) return
+        flight.bind(current, state, (active as? Personal)?.site ?: "Private pages",
+            frame.bubble, bounds(), RunningHost.picture())
+        when {
+            arrive -> {
+                arrive = false
+                startFlight = false
+                val start = RunningHost.beginFlight()
+                val full = start.source
+                if (full != null) flight.bind(current, state, (active as? Personal)?.site.orEmpty(), frame.bubble, full)
+                when {
+                    state.isPrivate -> flight.privateChange(false)
+                    frame.web && !state.task && field != null -> flight.home(field)
+                    layout != null -> flight.minimise(start.share)
+                    else -> RunningHost.atRest()
+                }
+            }
+            wasAway != RunningBrowser.putAway && web != null -> flight.put(web, RunningBrowser.putAway)
+            wasWeb != frame.web && field != null && !state.task -> flight.web(field, frame.web)
+            old != null && layout != null && before != null && !moving && !flight.outstanding ->
+                flight.move(old, before)
+        }
+        wasWeb = frame.web
+        wasAway = RunningBrowser.putAway
+    }
+
+    /** Move the existing accessible controls without remeasuring the browser or the workspace. */
+    private fun positionFrame(shot: FlightFrame?) {
+        if (shot != null && place != null) {
+            val current = checkNotNull(place)
+            open.translationX = px(shot.box.x - current.box.x).toFloat()
+            open.translationY = px(shot.box.y - current.box.y).toFloat()
+            key.translationX = px(shot.stopX - current.box.right + if (current.row) 24f else 30f).toFloat()
+            key.translationY = px(shot.stopY - current.box.y - current.box.h / 2f).toFloat()
+        } else {
+            open.translationX = 0f
+            open.translationY = 0f
+            key.translationX = 0f
+            key.translationY = 0f
+        }
+        invalidate()
+    }
+
+    fun personalSeat(): Box? {
+        if (width < px(48f) || height < px(48f)) return null
+        return RunningSeat.place(screenWidth, screenHeight, frame.copy(web = false, open = false,
+            keyboard = 0f, sheet = false), position, RunningBrowser.Face(RunningBrowser.Status.PAGE, ""))?.box
+    }
+
+    fun startPage(action: () -> Boolean): Boolean {
+        if (face?.task == true || face?.isPrivate == true || flight.leaving) return false
+        if (closed || !isShown || !hasWindowFocus() || frame.sheet || width == 0 || height < px(48f)) return false
+        val tapped = openedFrom?.takeIf { SystemClock.uptimeMillis() - fieldAt in 0L..1500L }
+            ?: webField?.takeIf { frame.web } ?: return false
+        openedFrom = null
+        val start = RunningSeat.Layout(tapped, frame.bar, 0)
+        flight.bind(start, RunningBrowser.Face(RunningBrowser.Status.PAGE, ""), "", false, bounds())
+        flight.open(tapped) {
+            if (closed || !isShown || !hasWindowFocus() || !action()) flight.cancel()
+        }
+        return true
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (flight.busy) return
         val layout = place ?: return
         val state = face ?: return
         if (card.visibility == VISIBLE && state.task) return
@@ -266,10 +394,21 @@ internal class RunningButton(private val activity: Activity, private val seat: C
     private fun touch(event: MotionEvent): Boolean {
         val layout = place ?: return false
         if (event.actionMasked != MotionEvent.ACTION_DOWN && !open.isPressed) return true
-        val x = (event.x + open.left) / density
-        val y = (event.y + open.top) / density
+        // Android delivers local coordinates relative to the moving control. Measure throws in workspace space.
+        val x = (event.x + open.x) / density
+        val y = (event.y + open.y) / density
+        fun record() {
+            val sample = MotionEvent.obtain(event)
+            sample.offsetLocation(x * density - event.x, y * density - event.y)
+            tracker?.addMovement(sample)
+            sample.recycle()
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                val active = RunningBrowser.waiting
+                val state = face ?: return false
+                if (!flight.outstanding) flight.bind(layout, state, (active as? Personal)?.site ?: "Private pages",
+                    frame.bubble, bounds(), RunningHost.picture())
                 downX = x
                 downY = y
                 open.isPressed = true
@@ -282,27 +421,40 @@ internal class RunningButton(private val activity: Activity, private val seat: C
                     removeCallbacks(hold)
                     dismissCard()
                     if (held) {
+                        flight.cancel()
                         travelX = x - downX
                         travelY = y - downY
+                        key.translationX = travelX * density
+                        key.translationY = travelY * density
                         invalidate()
+                    } else if (dragUp || downY > y && downY - y > kotlin.math.abs(x - downX)) {
+                        dragUp = true
+                        flight.follow((downY - y) / (screenHeight * .55f))
                     }
                 }
             }
             MotionEvent.ACTION_UP -> {
-                tracker?.addMovement(event)
+                record()
                 tracker?.computeCurrentVelocity(1000)
                 val speed = -(tracker?.yVelocity ?: 0f) / density / 1000
                 when {
                     moving && held && !layout.row -> drop(x, y)
-                    moving && !layout.row && RunningSeat.restore(downY - y, speed, screenHeight) -> restore()
+                    moving && dragUp && !layout.row -> {
+                        val commit = RunningSeat.restore(downY - y, speed, screenHeight)
+                        flight.release(speed, commit) { openNow() }
+                    }
                     !moving && !held -> open.performClick()
                 }
                 resetFinger()
                 return true
             }
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> { resetFinger(); return true }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (dragUp || held) flight.cancel()
+                resetFinger()
+                return true
+            }
         }
-        tracker?.addMovement(event)
+        record()
         return true
     }
 
@@ -310,7 +462,9 @@ internal class RunningButton(private val activity: Activity, private val seat: C
         open.isPressed = false
         tracker?.recycle()
         tracker = null
+        if (held && moving) positionFrame(null)
         held = false
+        dragUp = false
         moving = false
         removeCallbacks(hold)
         travelX = 0f
@@ -338,7 +492,24 @@ internal class RunningButton(private val activity: Activity, private val seat: C
 
     private fun restore(id: String? = null) {
         dismissCard()
-        RunningHost.open(activity, id)
+        if (flight.leaving) return
+        if (flight.outstanding) {
+            flight.reverse()
+            return
+        }
+        val state = face ?: return
+        val layout = place ?: return
+        val active = RunningBrowser.waiting
+        flight.bind(layout, state, (active as? Personal)?.site ?: "Private pages",
+            frame.bubble, bounds(), if (id == null) RunningHost.picture() else null)
+        if (layout.row) activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            ?.hideSoftInputFromWindow(windowToken, 0)
+        if (state.isPrivate) flight.privateChange(true) { openNow() }
+        else flight.restore { openNow(id) }
+    }
+
+    private fun openNow(id: String? = null) {
+        if (closed || !hasWindowFocus() || !isShown || !RunningHost.open(activity, id)) flight.cancel()
     }
 
     private fun pressKey() {
@@ -411,6 +582,7 @@ internal class RunningButton(private val activity: Activity, private val seat: C
     private fun showCard() {
         val page = RunningBrowser.waiting ?: return
         val state = face ?: return
+        if (state.task) flight.cancel()
         val right = position.side == Side.RIGHT
         val color = drawing.contrast(state)
         val content = LinearLayout(activity).apply {
@@ -464,6 +636,7 @@ internal class RunningButton(private val activity: Activity, private val seat: C
 
     private fun dismissCard() {
         if (card.visibility != VISIBLE) return
+        if (!flight.outstanding) flight.cancel()
         card.visibility = GONE
         invalidate()
         shade.visibility = GONE
@@ -473,6 +646,10 @@ internal class RunningButton(private val activity: Activity, private val seat: C
     }
 
     override fun back(): Boolean {
+        if (flight.outstanding) {
+            flight.reverse()
+            return true
+        }
         if (card.visibility != VISIBLE) return false
         dismissCard()
         return true
@@ -504,6 +681,7 @@ internal class RunningButton(private val activity: Activity, private val seat: C
 
     override fun close() {
         closed = true
+        flight.cancel()
         resetFinger()
         dismissCard()
         removeCallbacks(hideLine)

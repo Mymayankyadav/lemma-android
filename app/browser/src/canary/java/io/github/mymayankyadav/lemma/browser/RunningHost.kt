@@ -1,6 +1,9 @@
 package io.github.mymayankyadav.lemma.browser
 
 import android.app.Activity
+import android.app.Application
+import android.content.Context
+import java.lang.ref.WeakReference
 import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.Bitmap
@@ -39,10 +42,43 @@ object RunningHost {
     private var image: Bitmap? = null
     private var captureNumber = 0
 
-    @JvmStatic fun install() {
+    private var button = WeakReference<RunningButton>(null)
+    internal data class Transfer(val share: Float, val source: RunningSeat.Box? = null)
+    private var transfer: Transfer? = null
+    private var resting: String? = null
+
+    internal fun atRest() {
+        val id = resting ?: return
+        if (RunningBrowser.waiting is RunningBrowser.Personal)
+            PersonalBrowserSession.activeRegistry()?.knownPage(id)?.putAside(true)
+    }
+
+    private fun wake() {
+        val id = resting ?: return
+        resting = null
+        PersonalBrowserSession.activeRegistry()?.knownPage(id)?.putAside(false)
+    }
+
+    internal fun fromMini(page: RunningBrowser.Personal, bounds: RunningSeat.Box?) {
+        discardPicture()
+        transfer = Transfer(0f, bounds)
+        resting = page.id
+        RunningBrowser.aside(page)
+    }
+    private var cover: ReturnCover? = null
+    private var opening = false
+
+    @JvmStatic fun install(application: Application) {
+        application.registerActivityLifecycleCallbacks(PrivateFlight)
+        BrowserEntry.pageTransition(::opening)
         RunningHooks.install { activity ->
             if (activity !is PrivateWindowActivity || !RunningHooks.enabled(activity)) false
-            else bringForward(activity, privateWindow = true)
+            else {
+                PrivateFlight.cover(activity)
+                val started = bringForward(activity, privateWindow = true)
+                if (!started) PrivateFlight.remove(activity)
+                started
+            }
         }
     }
 
@@ -63,6 +99,8 @@ object RunningHost {
                 .putExtras(Bundle().apply { putBinder(ALIVE, Binder()) })
         }
         activity.startActivity(intent)
+        @Suppress("DEPRECATION")
+        activity.overridePendingTransition(0, 0)
         true
     } catch (_: RuntimeException) { false }
 
@@ -90,6 +128,7 @@ object RunningHost {
             lifetime = alive
             death = lost
             discardPicture()
+            transfer = Transfer(0f)
             RunningBrowser.aside(RunningBrowser.Private(locked))
         } catch (_: Exception) { /* A dead process or malformed launch has no page to show. */ }
     }
@@ -105,11 +144,41 @@ object RunningHost {
         if (RunningBrowser.waiting == null) saved?.getString(SAVED)?.let { id ->
             personal(activity, id)?.let(RunningBrowser::aside)
         }
-        layer.setRunningLayer(RunningButton(activity, seat))
+        val control = RunningButton(activity, seat)
+        button = WeakReference(control)
+        layer.setRunningLayer(control)
+    }
+
+    internal fun picture(): Bitmap? = image?.takeUnless { it.isRecycled }
+    internal fun handingOff() = transfer != null
+    internal fun beginFlight() = (transfer ?: Transfer(0f)).also { transfer = null }
+    internal fun pullTarget() = button.get()?.personalSeat()
+
+    private fun opening(context: Context, start: Runnable): Boolean {
+        if (context !is Activity || context is BrowserActivity || context is BrowserEntrance ||
+            !RunningHooks.enabled(context) || !context.hasWindowFocus()) return false
+        return button.get()?.startPage {
+            if (!context.isDestroyed && !context.isFinishing && context.hasWindowFocus()) {
+                discardPicture()
+                opening = true
+                try {
+                    start.run()
+                    true
+                } catch (_: RuntimeException) {
+                    opening = false
+                    false
+                }
+            } else false
+        } == true
     }
 
     @JvmStatic fun workspaceClosed() {
+        wake()
         requested = null
+        button.clear()
+        transfer = null
+        opening = false
+        cover?.remove()
         forgetPrivate()
         discardPicture()
         RunningBrowser.clear()
@@ -147,8 +216,14 @@ object RunningHost {
         val task = before.taskName?.takeIf { BrowserActivity.runningWindow()?.waitingAsideTask() == true }
         val next = id?.let { personal(activity, it, task, task != null && before.needsOwner) }
         when {
-            next == null -> RunningBrowser.clear()
-            next.id != before.id -> RunningBrowser.changePage(next)
+            next == null -> {
+                discardPicture()
+                RunningBrowser.clear()
+            }
+            next.id != before.id -> {
+                discardPicture()
+                RunningBrowser.changePage(next)
+            }
             else -> {
                 val paused = when {
                     next.playing -> null
@@ -174,10 +249,16 @@ object RunningHost {
     internal fun small(id: String): Boolean {
         val page = RunningBrowser.waiting as? RunningBrowser.Personal ?: return false
         if (page.taskName != null || page.id != id) return false
+        val previous = resting
+        wake()
         val browser = BrowserActivity.runningWindow()
         val mounted = if (browser == null) PersonalBrowserSession.fromButton(id)
             else browser.releaseAsideToMini(id) { PersonalBrowserSession.fromButton(id) }
-        if (!mounted) return false
+        if (!mounted) {
+            resting = previous
+            atRest()
+            return false
+        }
         discardPicture()
         return true
     }
@@ -195,7 +276,10 @@ object RunningHost {
         }
         current as RunningBrowser.Personal
         requested = if (current.taskName == null) id ?: current.id else null
+        if (requested != current.id) discardPicture()
+        opening = requested != null
         if (BrowserEntry.reopen(activity)) return true
+        opening = false
         requested = null
         return false
     }
@@ -207,17 +291,28 @@ object RunningHost {
         RunningBrowser.clear()
     }
 
-    internal fun returned(): String? {
+    internal fun returned(view: android.view.View, ready: () -> Boolean): String? {
+        wake()
         forgetPrivate()
-        discardPicture()
+        transfer = null
         RunningBrowser.clear()
+        cover?.remove()
+        if (opening && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            cover = ReturnCover(view, picture(), ready) {
+                cover = null
+                discardPicture()
+            }.also { it.mount() }
+        } else discardPicture()
+        opening = false
         return requested.also { requested = null }
     }
 
-    internal fun showWorkspace(activity: Activity, page: RunningBrowser.Personal): Boolean {
+    internal fun hidden() { cover?.remove() }
+
+    internal fun showWorkspace(activity: Activity, page: RunningBrowser.Personal, share: Float = 0f): Boolean {
         if (!bringForward(activity)) return false
-        @Suppress("DEPRECATION")
-        activity.overridePendingTransition(0, 0)
+        transfer = Transfer(share)
+        resting = PersonalBrowserSession.activeRegistry()?.activePersonalId() ?: page.id
         forgetPrivate()
         RunningBrowser.aside(page)
         return true
@@ -225,7 +320,7 @@ object RunningHost {
 
     internal fun discardPicture() {
         captureNumber++
-        image?.recycle()
+        // A render thread can still be committing the prior frame. Release the last strong reference only.
         image = null
     }
 
@@ -255,7 +350,7 @@ object RunningHost {
                 ready()
             }
         }
-        main.postDelayed(timeout, 60L)
+        main.postDelayed(timeout, 32L)
         try {
             PixelCopy.request(activity.window, rect, bitmap, { result ->
                 main.removeCallbacks(timeout)

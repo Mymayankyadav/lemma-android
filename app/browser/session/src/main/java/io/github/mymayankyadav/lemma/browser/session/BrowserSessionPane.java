@@ -215,6 +215,8 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         return pending;
     }
 
+    public boolean hasSession() { return host.pendingSession() != null; }
+
     public boolean waitingForOwner() { return taskPrompt.getAsBoolean() || attachApprovalShowing(); }
 
     private boolean attachApprovalShowing() { return share.getVisibility() == VISIBLE && share.getChildCount() > 0; }

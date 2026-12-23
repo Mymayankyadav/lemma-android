@@ -72,7 +72,8 @@ internal class RunningDrawing(private val context: Context) {
         drawText(label.toString(), x, y - (paint.ascent() + paint.descent()) / 2f, paint)
     }
 
-    fun draw(canvas: Canvas, layout: RunningSeat.Layout, face: Face, bubble: Boolean, name: String) = with(canvas) {
+    fun draw(canvas: Canvas, layout: RunningSeat.Layout, face: Face, bubble: Boolean, name: String,
+             motion: FlightFrame? = null) = with(canvas) {
         val row = layout.row
         val w = layout.box.w
         val h = layout.box.h
@@ -82,6 +83,9 @@ internal class RunningDrawing(private val context: Context) {
         val sound = face.key == Key.PLAY || face.key == Key.PAUSE
         val rowPage = row && !face.isPrivate && !face.task && !sound
         val background = when {
+            motion != null && face.task -> {
+                android.animation.ArgbEvaluator().evaluate(motion.colour, ink, ring(face)) as Int
+            }
             !rowPage -> ring(face)
             bubble -> colour(0xE0E9DE, 0x1F4A46)
             else -> colour(0x214340, 0xDDE6DB)
@@ -94,12 +98,13 @@ internal class RunningDrawing(private val context: Context) {
             bubble -> colour(0xFFFFFF, 0xE3EBE1)
             else -> colour(0xE3EBE1, 0xFFFFFF)
         }
-        val offline = face.status == Status.OFFLINE
+        val offline = face.status == Status.OFFLINE || motion != null && motion.net < 1f
         drawRoundRect(0f, 0f, w, h, radius, radius, fill(if (offline) faceColour else background))
         if (offline) {
             val d = if (row) 1.2f else 1.6f
             val p = line(ink, d * 2)
-            p.pathEffect = DashPathEffect(floatArrayOf(7.4f, 7.47f), 0f)
+            val opening = 1f - (motion?.net ?: 0f)
+            p.pathEffect = DashPathEffect(floatArrayOf(14.87f - 7.47f * opening, 7.47f * opening), 0f)
             drawRoundRect(d, d, w - d, h - d, radius - d, radius - d, p)
         }
         if (!layout.keyOnly) {
@@ -113,11 +118,18 @@ internal class RunningDrawing(private val context: Context) {
         }
         if (layout.edge) return@with
         val keyX = if (layout.keyOnly) center else w - center
-        face.key?.let { key(keyX, radius, r, it) }
+        if (motion == null || !face.task) face.key?.let {
+            val saved = saveLayerAlpha(null, (255 * (motion?.key ?: 1f)).toInt())
+            key(keyX, radius, r, it)
+            restoreToCount(saved)
+        }
         if (layout.tablet) {
             val remaining = w - if (face.key == null) 68f else 120f
             if (remaining > 8) words(name, 54 + remaining / 2, radius, 16f, contrast(face), body, remaining)
         }
+        val sign = face.task || face.status == Status.PRIVATE_LOCKED || offline
+        val labelOpacity = (if (sign) motion?.sign else motion?.badge) ?: 1f
+        val labelLayer = saveLayerAlpha(null, (labelOpacity * 255).toInt())
         if (!layout.keyOnly) when {
             face.task || face.status == Status.PRIVATE_LOCKED || offline -> {
                 val small = row && face.key == null
@@ -141,11 +153,17 @@ internal class RunningDrawing(private val context: Context) {
                 words(face.count.toString(), 53f, 5f, 16f, ink, numbers)
             }
         }
+        restoreToCount(labelLayer)
         if (face.status == Status.LOADING) {
             val inset = if (row) 2.5f else 4f
             drawRoundRect(inset, inset, w - inset, h - inset, radius - inset, radius - inset,
                 line(colour(0xFFB21A, 0x5B3F96), if (row) 2f else 2.5f))
         }
+    }
+
+    fun stop(canvas: Canvas, x: Float, y: Float, row: Boolean) = with(canvas) {
+        drawCircle(x, y, 24f, fill(colour(0xFFB21A, 0x4A3300)))
+        key(x, y, if (row) 19f else 22f, Key.STOP)
     }
 
     private fun Canvas.key(x: Float, y: Float, r: Float, key: Key) {
