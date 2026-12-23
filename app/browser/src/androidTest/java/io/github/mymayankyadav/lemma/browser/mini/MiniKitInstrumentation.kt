@@ -15,6 +15,7 @@ import android.graphics.Rect
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -75,6 +76,7 @@ object MiniKitInstrumentation {
             }
             personalTransferAndPrivateAdmission(instrumentation, activity, adapter, controller)
             searchAndBackgroundTabShareTheMiniRegistry(instrumentation, activity, adapter)
+            pageAtRestReportsNoNewSurface(instrumentation, adapter)
             closingFullGuardSetupReleasesRegistry(instrumentation, activity, adapter)
             opensSharedOmniboxWhenPackaged(instrumentation, activity, adapter, controller)
             EndedPagesInstrumentation.run(instrumentation, activity)
@@ -214,6 +216,26 @@ object MiniKitInstrumentation {
                 "A23 background open changed the selected mini session"
             }
         }
+    }
+
+    /** A frame of the mini's page must not reach GeckoView as a changed surface, which would draw the page again. */
+    private fun pageAtRestReportsNoNewSurface(instrumentation: Instrumentation, adapter: MiniBrowserKit) {
+        fun passed(listener: Any) = ui(instrumentation) { B39.call(listener, "getPassed") as Int }
+        ui(instrumentation) { check(adapter.show(Mode.FLOAT, null)) }
+        val listener = await(instrumentation, "The mini page had no surface") {
+            val gecko = B39.call(adapter.view(), "getGeckoView") as GeckoView
+            val texture = (0 until gecko.childCount).map(gecko::getChildAt).filterIsInstance<TextureView>().single()
+            val current = checkNotNull(texture.surfaceTextureListener)
+            check(current.javaClass.name == "org.lemma.browser.shell.mini.MiniSurfaceReports") {
+                "GeckoView hears of every frame of the mini page: ${current.javaClass.name}"
+            }
+            current.takeIf { texture.isAvailable && B39.call(it, "getPassed") as Int > 0 }
+        }
+        SystemClock.sleep(1_000)
+        val before = passed(listener)
+        SystemClock.sleep(3_000)
+        val reports = passed(listener) - before
+        check(reports <= 3) { "The mini page at rest reported $reports changed surfaces in 3 seconds" }
     }
 
     private fun closingFullGuardSetupReleasesRegistry(instrumentation: Instrumentation,
