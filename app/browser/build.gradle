@@ -152,7 +152,8 @@ browserCore.tasks.matching { it.name == 'secureFillPageMapAssets' }.configureEac
       }''')
         // frameElements deliberately drops unknown fields. Admit only the same closed
         // semantics, before the normal authenticated route and redaction checks.
-        def frameEntry = "      const copy = { ref: entry.ref, role: String(entry.role), name: clean(entry.name ?? '') };"
+        def frameEntry = '''      const copy = { ref: entry.ref, role: String(entry.role),
+        name: entry.masked === true ? pagePrivacy.MASK : clean(entry.name ?? '') };'''
         addHook('page-map.js', frameEntry, frameEntry + '''
       if (copy.role === 'heading' && Number.isInteger(entry.level) && entry.level >= 1 && entry.level <= 6)
         copy.level = entry.level;

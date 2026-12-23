@@ -9,6 +9,7 @@ set -euo pipefail
 repository=$(cd "${1:-${LEMMA_BROWSER_KIT_REPOSITORY:?Supply the local lemma-browser repository}}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
+source "$here/kit-declarations.sh"
 classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
 # Compile against precisely the revision and session patches installed by this build.
@@ -36,16 +37,17 @@ drive="$companion/drive"
 { head -2 "$drive/ResearchReportCard.kt"; sed -n '/^data class ResearchReport(/,/^}$/p' "$drive/ResearchReportCard.kt"; } > "$classes/Report.kt"
 { head -2 "$companion/CompanionHeader.kt"; sed -n '/^sealed interface DriveTaskHeaderState/,/^}$/p' "$companion/CompanionHeader.kt"; } > "$classes/Header.kt"
 { head -2 "$companion/CompanionTransport.kt"; grep '^import java.util.UUID' "$companion/CompanionTransport.kt"; sed -n '/^data class CompanionSendAuthority(/,/^)/p' "$companion/CompanionTransport.kt"; } > "$classes/Send.kt"
+kit_companion_host "$drive" > "$classes/Host.kt"
 cp="$classes/java:$LEMMA_JSON_JAR:$android:$LEMMA_GECKO_JAR"
 # Match Gradle's browser-core boundary. App code cannot use internal kit declarations.
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/core" "${rule_sources[@]}" "${tab_sources[@]}" \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease,PageMapper,SecureRendererReceipts}.kt \
-    "$classes/"*.kt "$drive/"{DriveTaskHost,DriveTaskFiles,DriveTaskCompanionHost,DriveEvents,DecisionBinding}.kt \
+    "$classes/"*.kt "$drive/"{DriveTaskHost,DriveTaskFiles,DriveEvents,DecisionBinding}.kt \
     "$shell/tabs/src/main/java/org/lemma/browser/shell/profiles/TabProfiles.kt" \
     "$kit/agent/classify/"{ClassifiedDrivePolicy,ClassifiedStepRunner,DriveClassifier,ProviderOrigins,ReviewReferences}.kt "$here/ClassifiedDispatchFixture.kt" \
-    "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
+    "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" "$here/../src/kit/kotlin/org/lemma/browser/approvals/InstalledFileRule.kt" \
     "$kit/sanitiser/ScreenshotRedactor.kt" "$kit/agent/approval/"*.kt "$kit/agent/media/MediaSource.kt" \
-    "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
+    "$kit/agent/frames/FrameMaps.kt" "$kit/agent/visual/DriveScreenshot.kt" "$kit/secure-fill/src/main/kotlin/"*.kt \
     "$kit/agent/ApprovedOpen.kt" "$kit/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/"{DirectOpen,DrivePolicy}.kt
 cp="$classes/core:$cp"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" \
@@ -63,6 +65,8 @@ kotlinc -jvm-target 17 -Xfriend-paths="$classes/core" -cp "$cp" -d "$classes/con
 kotlin -cp "$classes/controls:$cp" io.github.mymayankyadav.lemma.browser.session.A36CustomControlTest
 kotlinc -jvm-target 17 -Xfriend-paths="$classes/core" -cp "$cp" -d "$classes/go" "$here/A51ApprovedGoTest.kt"
 kotlin -cp "$classes/go:$cp:$kit/rules/src/main/resources" org.lemma.browser.guard.A51ApprovedGoTest "$here/resources/go-addresses.json"
+kotlinc -jvm-target 17 -Xfriend-paths="$classes/core" -cp "$cp" -d "$classes/files" "$here/A58ApprovedFileRuleTest.kt"
+kotlin -cp "$classes/files:$cp:$kit/rules/src/main/resources" org.lemma.browser.approvals.A58ApprovedFileRuleTest
 for suite in DriveProjectionTest DriveStepsV3Test DriveScreenshotUploadTest DriveResultTest A38TabOpenTest A38CapabilityTest A38BootstrapTest; do
     args=()
     if [[ "$suite" == A38TabOpenTest ]]; then args+=("$here/resources/drive-v7/tab_open_examples.json"); fi

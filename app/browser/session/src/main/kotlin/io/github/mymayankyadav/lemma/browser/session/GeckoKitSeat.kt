@@ -29,6 +29,7 @@ import org.lemma.browser.approvals.DriveSetupRequest
 import org.lemma.browser.approvals.DriveSetupSelection
 import org.lemma.browser.approvals.GeckoDriveSeat
 import org.lemma.browser.approvals.LemmaColors
+import org.lemma.browser.approvals.approvedFileRule
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.core.InstalledRuleEvaluation
 import org.lemma.browser.shell.companion.drive.DriveLiveTab
@@ -148,7 +149,9 @@ class GeckoKitSeat(
             onBlockedDestination = { uri -> SessionPage.origin(uri)?.let { fence.requestSiteAccess(engine, it, inputs) } },
             onOwnerOpen = onOwnerOpen?.let { offer ->
                 { link -> if (fence.active && InstalledRuleEvaluation.siteAccessEnabled(engine)) offer(link) }
-            })
+            },
+            // No command is bound while a file is assigned, so the task's live rules answer, not the fenced ones.
+            approvedFileRule = driveTask?.let { approvedFileRule(engine, it.session.toString(), inputs) })
     }
     init {
         InstalledDriveRuntime.bindStepOpen(seat, runtime)

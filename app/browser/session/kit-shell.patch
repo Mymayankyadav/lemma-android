@@ -1,5 +1,5 @@
 diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
-index d2aed39b..aa3b66e8 100644
+index c72c364..82cf3e0 100644
 --- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 +++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
 @@ -16,6 +16,7 @@ import android.content.pm.PackageManager
@@ -10,15 +10,7 @@ index d2aed39b..aa3b66e8 100644
  import android.graphics.drawable.Drawable
  import android.net.ConnectivityManager
  import android.net.Uri
-@@ -28,6 +29,7 @@ import android.text.TextUtils
- import android.util.Base64
- import android.view.Gravity
- import android.view.KeyEvent
-+import android.view.MotionEvent
- import android.view.View
- import android.view.ViewGroup.LayoutParams.MATCH_PARENT
- import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-@@ -48,6 +50,7 @@ import java.io.FileOutputStream
+@@ -49,6 +50,7 @@ import java.io.FileOutputStream
  import java.io.IOException
  import java.io.InputStream
  import java.lang.ref.WeakReference
@@ -26,7 +18,7 @@ index d2aed39b..aa3b66e8 100644
  import java.util.concurrent.Executors
  import org.json.JSONObject
  import org.lemma.browser.core.BrowserPage
-@@ -306,6 +309,8 @@ class ManualTabView private constructor(
+@@ -322,6 +324,8 @@ class ManualTabView private constructor(
      private val pages = mutableMapOf<String, Page>()
      private var heldForSwitch: Page? = null
      private var heldSwitchId: String? = null
@@ -35,7 +27,7 @@ index d2aed39b..aa3b66e8 100644
      private class CitedPages(val addresses: List<String>, var readingTab: String? = null)
      private val citedGroups = mutableMapOf<String, CitedPages>()
      private val popups = mutableListOf<Page>()
-@@ -688,16 +693,29 @@ class ManualTabView private constructor(
+@@ -739,16 +743,29 @@ class ManualTabView private constructor(
          browserSettingsDialog = dialog
      }
  
@@ -52,9 +44,9 @@ index d2aed39b..aa3b66e8 100644
              PrivateTabsActivity.open(activity, target)
 -        } else {
 -            // Android 8/9 have no isolated Strict runtime; keep B47's Personal VIEW behaviour.
--            openPersonalAddress(target)
+-            openPersonalAddress(target, origin = null, ownerOpened = false)
 +            return
-+        }
+         }
 +        browserSettingsDialog?.dismiss()
 +        siteInformationDialog?.dismiss()
 +        navigationDialog?.dismiss()
@@ -64,21 +56,28 @@ index d2aed39b..aa3b66e8 100644
 +        val selected = tabs.snapshot.selected
 +        if (pages[selected]?.canReuseStartPage != true && tabs.snapshot.tabs.size < MAX_TABS) {
 +            if (!change { tabs.open(nativeHome = true) } || tabs.snapshot.selected == selected) return
-         }
++        }
 +        closeSwitcher()
 +        navigate(target)
      }
  
      /** Native owner hand-off only; the receiving activity must authenticate its capability first. */
-@@ -909,6 +927,7 @@ class ManualTabView private constructor(
+@@ -981,12 +998,14 @@ class ManualTabView private constructor(
+     }
+ 
+     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
++        if (suspending || suspended) return true
+         if (event.actionMasked == MotionEvent.ACTION_DOWN) siteActivity?.interaction()
+         return super.dispatchTouchEvent(event)
      }
  
      override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+         if (event.action == KeyEvent.ACTION_DOWN) siteActivity?.interaction()
 +        if (suspending || suspended) return true
          if (event.keyCode == KeyEvent.KEYCODE_BACK && !event.isCanceled &&
              event.action == KeyEvent.ACTION_UP && handleBack()
          ) return true
-@@ -1674,6 +1693,7 @@ class ManualTabView private constructor(
+@@ -1765,6 +1784,7 @@ class ManualTabView private constructor(
      }
  
      private fun renderPage(page: Page) {
@@ -86,7 +85,7 @@ index d2aed39b..aa3b66e8 100644
          viewport.removeAllViews()
          val failure = page.failure
          when {
-@@ -2847,7 +2867,7 @@ class ManualTabView private constructor(
+@@ -2953,7 +2973,7 @@ class ManualTabView private constructor(
      }
  
      private fun openPopup(opener: Page, openerVersion: Int, location: String, create: (BrowserPage.Events) -> BrowserPage): BrowserPage? {
@@ -95,7 +94,7 @@ index d2aed39b..aa3b66e8 100644
          val profilesEnabled = chromePreferences.profileRoutingEnabled()
          if (!profilesEnabled && attached !== opener) return null
          if (opener.released || opener.switchingProfile) {
-@@ -3051,6 +3071,39 @@ class ManualTabView private constructor(
+@@ -3242,6 +3262,36 @@ class ManualTabView private constructor(
          }
      }
  
@@ -129,13 +128,10 @@ index d2aed39b..aa3b66e8 100644
 +        attached?.let(::renderPage)
 +    }
 +
-+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
-+        if (suspending || suspended) true else super.dispatchTouchEvent(event)
-+
      override fun close() {
          if (closed) return
          closed = true
-@@ -3239,6 +3292,9 @@ class ManualTabView private constructor(
+@@ -3439,6 +3489,9 @@ class ManualTabView private constructor(
          val scroll = ChromeScroll(dp(16))
          var browser: BrowserPage? = null
              private set
@@ -145,7 +141,7 @@ index d2aed39b..aa3b66e8 100644
          var tools: PageTools.Document? = null
              private set
          private var gecko: GeckoChromeSession? = null
-@@ -3945,7 +4001,7 @@ class ManualTabView private constructor(
+@@ -4149,7 +4202,7 @@ class ManualTabView private constructor(
          }
  
          private fun ownsVisiblePage(): Boolean = isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
@@ -154,12 +150,17 @@ index d2aed39b..aa3b66e8 100644
              !released && !retainedForUndo && !pictureInPicture && !omnibox.isShowing && attached === this &&
              !navigation.atNativeHome && failure == null && !activity.isFinishing && !activity.isDestroyed
  
-@@ -4001,16 +4057,21 @@ class ManualTabView private constructor(
+@@ -4205,21 +4258,26 @@ class ManualTabView private constructor(
          }
  
          fun open(): BrowserPage? {
 +            if (suspending || suspended) return null
              val address = initialAddress ?: return null
+             val ownerOpen = ownerOpenIdentity
+             ownerOpenIdentity = null
+             if (ownerOpen != null && siteActivity?.identity === ownerOpen) {
+                 tabId?.let { siteActivity?.request(it, SiteNavigation.USER) }
+             }
 +            val checkpoint = restoration
              loadAfterBind = false
              return try {
@@ -178,7 +179,7 @@ index d2aed39b..aa3b66e8 100644
                  page
              } catch (_: IllegalStateException) {
                  closeBrowser()
-@@ -4088,6 +4149,7 @@ class ManualTabView private constructor(
+@@ -4297,6 +4355,7 @@ class ManualTabView private constructor(
  
          fun navigate(address: String, checkInitialAttachment: Boolean) {
              showPopupOrigin = false
@@ -186,7 +187,7 @@ index d2aed39b..aa3b66e8 100644
              this.checkInitialAttachment = checkInitialAttachment
              val wasHome = navigation.atNativeHome
              val hadFailure = failure != null
-@@ -4210,6 +4272,12 @@ class ManualTabView private constructor(
+@@ -4424,6 +4483,12 @@ class ManualTabView private constructor(
              removeCallbacks(slowNotice)
          }
  
@@ -199,7 +200,7 @@ index d2aed39b..aa3b66e8 100644
          fun closeBrowser() {
              if (privateCapture === privateTextCapture) privateCapture = null
              privateTextCapture?.close()
-@@ -4272,6 +4340,7 @@ class ManualTabView private constructor(
+@@ -4487,6 +4552,7 @@ class ManualTabView private constructor(
          }
  
          override fun onLocation(location: String) {

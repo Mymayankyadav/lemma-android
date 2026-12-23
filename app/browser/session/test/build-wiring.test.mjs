@@ -187,13 +187,11 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/kit-site-access-visibility.patch',
         'app/browser/session/kit-site-access-navigation.patch',
         'app/browser/session/kit-owner-open.patch',
-        'app/browser/session/kit-custom-controls.patch',
         'app/browser/session/kit-go-open.patch',
-        'app/browser/session/kit-task-sheets.patch',
         'app/browser/session/kit-drive-entry.patch',
         'app/browser/session/kit-private-default.patch',
-        'app/browser/session/kit-one-window.patch',
         'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
+        'app/browser/session/src/kit/kotlin/org/lemma/browser/approvals/InstalledFileRule.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessBinding.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessTransport.kt',
@@ -214,20 +212,46 @@ test('the actual staging archive includes the three installed AF1 members', () =
     ]) assert.ok(entries.has(path), `shipping archive omitted ${path}`);
 });
 
-test('Kit preparation applies every session patch once, and custom controls keep both of their parts', () => {
+test('Kit preparation applies every session patch once', () => {
     const preparer = read(`${session}/prepare-kit.sh`);
     const applied = [...preparer.matchAll(/"\$browser\/(kit-[a-z-]+\.patch)"/g)].map(match => match[1]);
     const present = readdirSync(join(root, session)).filter(name => /^kit-.*\.patch$/.test(name));
     assert.deepEqual([...applied].sort(), present.sort());
-    // A click on a custom control and the page review of its words belong together.
-    const patch = read(`${session}/kit-custom-controls.patch`);
-    assert.match(patch, /^\+.*val actionableRoles = setOf\([^)\n]*"clickable"\)$/m);
-    assert.match(patch, /^\+.*prepared\.role == "button" -> role == "clickable" && prepared\.type == "button" && name == prepared\.name$/m);
 });
 
-test('current Kit preparation is reproducible and refuses modified guarded sources', {
-    skip: !process.env.LEMMA_BROWSER_KIT_REPOSITORY && 'Set LEMMA_BROWSER_KIT_REPOSITORY to the pinned public Kit checkout',
-}, () => {
+const kit = process.env.LEMMA_BROWSER_KIT_REPOSITORY;
+const needsKit = { skip: !kit && 'Set LEMMA_BROWSER_KIT_REPOSITORY to the pinned public Kit checkout' };
+// The Kit's own source at the pin, before a session patch.
+const pinned = (path) => execFileSync('git', ['show', `${read('app/browser/kit.sha').trim()}:${path}`],
+    { cwd: kit, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+
+test('custom controls keep both of their parts', needsKit, () => {
+    // A click on a custom control and the page review of its words belong together.
+    assert.match(pinned('agent/classify/DriveClassifier.kt'), /^.*val actionableRoles = setOf\([^)\n]*"clickable"\)$/m);
+    assert.match(pinned('agent/classify/ReviewReferences.kt'),
+        /^.*prepared\.role == "button" -> role == "clickable" && prepared\.type == "button" && name == prepared\.name$/m);
+});
+
+test('the build takes the adapter for the pinned Kit, and its page reader keeps the Kit\'s names', needsKit, () => {
+    const build = read('app/browser/build.gradle');
+    const signatures = [...build.match(/def journeySources = \[\n([\s\S]*?)\n\]/)[1].matchAll(/^    '([^']+)': '([^']+)',$/gm)];
+    assert.equal(signatures.length, 12);
+    for (const [, path, signature] of signatures) assert.ok(pinned(path).includes(signature), `${path}: ${signature}`);
+    assert.match(pinned(signatures.at(-1)[1]), /fun mountWorkflowBar\(/);
+    assert.match(build, /srcDir\(supportsJourneys \? 'session\/kit-b56' : 'session\/kit-b52'\)/);
+    const entry = build.match(/def frameEntry = '''([\s\S]*?)'''/)[1];
+    assert.match(entry, /name: entry\.masked === true \? pagePrivacy\.MASK : clean\(entry\.name \?\? ''\) \};$/);
+    assert.equal(pinned('guard-extension/pagemap/lemma-page-map/page-map.js').split(entry).length, 2);
+});
+
+test('the seat asks the Kit\'s own rule for an approved file', () => {
+    const host = read(`${browserKotlin}/session/GeckoKitSeat.kt`);
+    assert.match(host, /approvedFileRule = driveTask\?\.let \{ approvedFileRule\(engine, it\.session\.toString\(\), inputs\) \}/);
+    const rule = read(`${session}/src/kit/kotlin/org/lemma/browser/approvals/InstalledFileRule.kt`);
+    assert.match(rule, /runCatching \{ rules\.allowsApprovedUpload\(origins\) \}\.getOrDefault\(false\)/);
+});
+
+test('current Kit preparation is reproducible and refuses modified guarded sources', needsKit, () => {
     const cache = mkdtempSync(join(tmpdir(), 'af1-kit-cache-'));
     const preparer = join(root, 'app/browser/session/prepare-kit.sh');
     const prepare = () => spawnSync('bash', [preparer, cache, '--offline'], { cwd: root, encoding: 'utf8' });

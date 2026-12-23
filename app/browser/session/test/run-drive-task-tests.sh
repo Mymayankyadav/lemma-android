@@ -4,6 +4,7 @@ set -euo pipefail
 kit=$(cd "${1:?Supply the B50 checkout}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
+source "$here/kit-declarations.sh"
 classes=$(mktemp -d)
 trap 'rm -rf -- "$classes"' EXIT
 android="${ANDROID_HOME:?}/platforms/android-36/android.jar"
@@ -26,10 +27,11 @@ mapfile -d '' -t gateway < <(find "$root/gateway/keys/src/main/java" "$root/gate
 { head -2 "$drive/ResearchReportCard.kt"; sed -n '/^data class ResearchReport(/,/^}$/p' "$drive/ResearchReportCard.kt"; } > "$classes/Report.kt"
 { head -2 "$companion/CompanionHeader.kt"; sed -n '/^sealed interface DriveTaskHeaderState/,/^}$/p' "$companion/CompanionHeader.kt"; } > "$classes/Header.kt"
 { head -2 "$companion/CompanionTransport.kt"; grep '^import java.util.UUID' "$companion/CompanionTransport.kt"; sed -n '/^data class CompanionSendAuthority(/,/^)/p' "$companion/CompanionTransport.kt"; } > "$classes/Send.kt"
+kit_companion_host "$drive" > "$classes/Host.kt"
 mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
 cp="$classes/java:$LEMMA_JSON_JAR:$android"
 kotlinc -jvm-target 17 -cp "$cp" -d "$classes/kotlin" "$classes/"*.kt \
-    "$drive/"{DriveTaskHost,DriveTaskFiles,DriveTaskCompanionHost,DriveEvents,DecisionBinding,DriveTaskState,RolePicker}.kt \
+    "$drive/"{DriveTaskHost,DriveTaskFiles,DriveEvents,DecisionBinding,DriveTaskState,RolePicker}.kt \
     "$shell/tabs/src/main/java/org/lemma/browser/shell/"{profiles/TabProfiles,MenuRegistry,V12SelectionModel}.kt \
     "${rule_sources[@]}" "$host/../session/SessionPage.kt" "$kit/agent/tabs/"*.kt \
     "$kit/agent/"{DriveStep,DriveRulePolicy,StepRunner,RequestApprovalLease}.kt \
