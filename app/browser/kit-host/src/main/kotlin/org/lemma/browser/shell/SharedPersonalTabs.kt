@@ -61,6 +61,12 @@ class SharedPersonalTabs(
 
     fun knownPage(id: String): Page? = pages[id]
 
+    /** The button may count existing Personal tabs, but observing it must never load or create one. */
+    fun personalPageIds(): List<String> = tabs.snapshot.tabs.sortedByDescending { it.lastTouchedAt }.map { it.id }
+    fun existingTitle(id: String) = tabs.snapshot.tabs.firstOrNull { it.id == id }?.title.orEmpty()
+    fun existingAddress(id: String) = tabs.snapshot.tabs.firstOrNull { it.id == id }?.address.orEmpty()
+    fun activePersonalId(): String? = tabs.snapshot.selected
+
     fun personalSearchTabs(): List<ManualTabView.PersonalSearchTab> =
         tabs.personalSearchTabs(privateMode = false).mapNotNull { tab ->
             val page = pages[tab.id]
@@ -96,13 +102,51 @@ class SharedPersonalTabs(
         }
     }
 
+    /** A released B52 window enters the ordinary tab list without a load, restore or second open. */
+    fun adoptPersonal(session: GeckoSession, location: String?, shell: ManualTabView): Boolean {
+        if (!canDisplay || !session.isOpen || tabs.snapshot.tabs.size >= MAX_TABS ||
+            pages.values.any { it.browser != null && it.fullView.session === session }) return false
+        // Reserve an empty background slot. Only the Kit's one-use ownership check can populate it.
+        val id = try {
+            tabs.initialize()
+            tabs.open(null, background = true) ?: return false
+        } catch (_: IOException) {
+            return false
+        }
+        var attached = false
+        try {
+            val adopted = Page(id, geckoWebAddress(location.orEmpty())?.toASCIIString() ?: startPage)
+            pages[id] = adopted
+            if (!adopted.adopt(session) || !shell.selectSharedTab(id)) return false
+            // The ordinary shell has now bound navigation controls and its GeckoView.
+            attached = adopted.fullView.session === session && adopted.browserPage.syncCurrentState()
+            return attached
+        } finally {
+            if (!attached) {
+                pages.remove(id)?.close()
+                closeTab(id)
+                shell.refreshSharedTabs()
+            }
+        }
+    }
+
     @JvmOverloads
     fun page(id: String, address: String? = null): Page? =
-        entry(id, address)?.let { page -> runCatching { page.open(); page }.getOrNull() }
+        entry(id, address)?.let { page ->
+            runCatching {
+                // A tab in the mini window is held there by this exact session. It can be opened again once it is given back.
+                if (!windowBadge(id)) page.releaseEnded()
+                page.open()
+                page
+            }.getOrNull()
+        }
 
     internal fun pageForShell(
         id: String, address: String, navigation: String?, configure: (Page, Boolean) -> Unit,
-    ): Page? = entry(id, address)?.also { it.open(navigation, configure) }
+    ): Page? = entry(id, address)?.also {
+        it.releaseEnded()
+        it.open(navigation, configure)
+    }
 
     private fun entry(id: String, address: String?): Page? {
         if (!canDisplay) return null
@@ -139,7 +183,8 @@ class SharedPersonalTabs(
 
     /** The installed full browser's existing A8 transition closes every Personal session first. */
     internal fun suspendForGuard(owner: Any, stillCurrent: () -> Boolean, beforeRelease: () -> Unit): CompletableFuture<Unit> {
-        val live = pages.values.mapNotNull { page -> page.browser?.let { page to it } }
+        // A page that Gecko has ended has no state to capture, and asking it for one would fail the whole hand-off.
+        val live = pages.values.filterNot { it.ended }.mapNotNull { page -> page.browser?.let { page to it } }
         check(canDisplay && live.all { (_, browser) -> (browser.view as GeckoView).session != null })
         suspensionOwner = owner
         val captures = live.map { (_, browser) -> browser.captureState() }
@@ -151,6 +196,7 @@ class SharedPersonalTabs(
                 }
                 beforeRelease()
                 live.forEachIndexed { index, (page, _) -> page.suspend(captures[index].join()) }
+                pages.values.forEach { it.releaseEnded() }
             } catch (failure: Throwable) {
                 resumeAfterGuard(owner)
                 throw failure
@@ -166,12 +212,17 @@ class SharedPersonalTabs(
     inner class Page internal constructor(val id: String, private val initialAddress: String) : BrowserPage.Events {
         private val renderingContext = MutableContextWrapper(application)
         private val visits = HistoryVisits(history) {}
-        private val playback = PersonalPlayback(application) { playbackListeners.toList().forEach { it(this) } }
+        private val playback = PersonalPlayback(application) {
+            if (aside) applyActivity()
+            playbackListeners.toList().forEach { it(this) }
+        }
         private val mediaDelegate = TabMediaDelegate(playback, MediaPlaybackService::clear)
         private var inlineDocument: PersonalInlineMedia.Document? = null
         private var ownEvents: BrowserPage.Events? = null
         private var navigationRules: BrowserNavigationRules? = null
         private var restoration: GeckoSession.SessionState? = null
+        // Where this tab starts again. [initialAddress] is only where it began. Set until Gecko reports a page of its own.
+        private var reopenAt: String? = null
         internal var browser: BrowserPage? = null
             private set
         val browserPage: BrowserPage get() = checkNotNull(browser)
@@ -185,9 +236,42 @@ class SharedPersonalTabs(
             private set
         var loading: Boolean = true
             private set
+        private var aside = false
+        private var resting = false
+
+        /** Keep the full session for a return. Audio and an unfinished load must still be able to run. */
+        fun putAside(value: Boolean) {
+            aside = value
+            applyActivity()
+        }
+
+        private fun applyActivity() {
+            val next = aside && !loading && !playing
+            if (next == resting) return
+            val session = (browser?.view as? GeckoView)?.session ?: return
+            if (!session.isOpen) return
+            session.setActive(!next)
+            resting = next
+        }
+
         private var reusableStart = initialAddress == startPage
         internal val canReuseStartPage get() = reusableStart
+        /**
+         * GeckoView closes a session itself when its page process ends, which Android does to background tabs. The page
+         * keeps its title and address then, but it can draw and load nothing. No session means that the mini window has it.
+         */
+        internal val ended: Boolean get() = (browser?.view as? GeckoView)?.session?.isOpen == false
         override val mediaSessionDelegate: MediaSession.Delegate get() = mediaDelegate
+
+        internal fun adopt(session: GeckoSession): Boolean {
+            val owned = profiles.adoptPersonal(renderingContext, session, this) ?: return false
+            browser = owned
+            loading = false
+            reusableStart = false
+            AndroidPasswordFilling.configure(fullView, personal = true)
+            inlineDocument = inlineMedia?.observe(session, initialAddress, playback::inlineVideo)
+            return true
+        }
 
         internal fun open(navigation: String? = null, configure: ((Page, Boolean) -> Unit)? = null) {
             if (browser != null) {
@@ -195,10 +279,13 @@ class SharedPersonalTabs(
                 navigation?.let(::navigate)
                 return
             }
-            val address = navigation ?: initialAddress
+            val address = navigation ?: reopenAt ?: initialAddress
+            reopenAt = address
             // The full shell installs its site and navigation delegates before any first external load.
             val deferLoad = configure != null || restoration != null
-            val opened = profiles.openPersonal(renderingContext, if (deferLoad) "about:blank" else address, this)
+            // A restored tab loads nothing first. A typed address wins over the saved page.
+            val opened = profiles.openPersonal(renderingContext, if (deferLoad) "about:blank" else address, this,
+                restoring = restoration != null && navigation == null)
             browser = opened
             try {
                 val gecko = opened.view as GeckoView
@@ -243,10 +330,13 @@ class SharedPersonalTabs(
 
         internal fun navigate(target: String) {
             reusableStart = false
+            reopenAt = target
             browser?.navigate(target)
         }
 
         internal fun setRetainedForUndo(retained: Boolean) {
+            aside = false
+            resting = false
             mediaDelegate.setRetained(retained)
             // A34: a tab brought back by Undo must be drawn again. Leaving the session inactive showed a black page until
             // the owner reloaded it.
@@ -255,6 +345,18 @@ class SharedPersonalTabs(
 
         internal fun suspend(state: GeckoSession.SessionState) {
             restoration = state
+            release()
+        }
+
+        /** The next [open] then starts a new session at the last address. */
+        internal fun releaseEnded() {
+            if (ended) release()
+        }
+
+        private fun release() {
+            aside = false
+            resting = false
+            reopenAt = address ?: reopenAt ?: startPage
             close()
         }
 
@@ -276,6 +378,7 @@ class SharedPersonalTabs(
 
         override fun onLocation(location: String) {
             if (location != startPage) reusableStart = false
+            if (location != "about:blank") reopenAt = null
             address = geckoWebAddress(location)?.toASCIIString()
             inlineDocument?.locationChanged(address)
             visits.onLocation(location)
@@ -285,6 +388,7 @@ class SharedPersonalTabs(
 
         override fun onPageStart(location: String) {
             loading = true
+            if (aside) applyActivity()
             playback.newDocument()
             inlineDocument?.navigationStarted(location)
             visits.onPageStart(location)
@@ -293,6 +397,7 @@ class SharedPersonalTabs(
 
         override fun onPageStop(success: Boolean) {
             loading = false
+            if (aside) applyActivity()
             inlineDocument?.pageStopped(address, success)
             visits.onPageStop(success)
             ownEvents?.onPageStop(success)

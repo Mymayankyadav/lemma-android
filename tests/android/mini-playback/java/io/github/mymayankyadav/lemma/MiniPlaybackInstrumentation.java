@@ -56,6 +56,13 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
         boolean requireRefusal = (photoTest + "#retainsUnavailablePreview").equals(selectedTest);
         boolean imageShare = A33ImageShareDevice.class.getName().equals(selectedTest);
         try {
+            if (A61ShareDevice.class.getName().equals(selectedTest)) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) throw new AssertionError("Use Android 10 or later");
+                A61ShareDevice.run(this);
+                result.putString(REPORT_KEY_STREAMRESULT, "A61_SHARE_PASS");
+                finish(Activity.RESULT_OK, result);
+                return;
+            }
             if (requireDelivery || requireRefusal || imageShare) {
                 // The photo fixtures share MediaStore pictures, which carry a real read grant (lemma-android #59).
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -102,6 +109,14 @@ public final class MiniPlaybackInstrumentation extends Instrumentation {
     }
 
     private void runPlayback(Class<?> geckoType, boolean embedded) throws Exception {
+        // The library instrumentation cannot check the installed app's Capacitor window. Check all three here.
+        String app = getTargetContext().getPackageName();
+        for (String name : new String[] { MainActivity.class.getName(),
+                "io.github.mymayankyadav.lemma.browser.BrowserActivity", "org.lemma.browser.shell.PrivateWindowActivity" }) {
+            var window = getTargetContext().getPackageManager().getActivityInfo(new android.content.ComponentName(app, name), 0);
+            check(app.equals(window.taskAffinity) && window.launchMode == android.content.pm.ActivityInfo.LAUNCH_SINGLE_TOP,
+                    name + " needs singleTop and Lemma's task");
+        }
         var intent = new Intent(getTargetContext(), MainActivity.class).setAction(Intent.ACTION_MAIN)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         var activity = (MainActivity) startActivitySync(intent);

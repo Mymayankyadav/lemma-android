@@ -3,6 +3,7 @@ package io.github.mymayankyadav.lemma.browser.features
 import io.github.mymayankyadav.lemma.gateway.CoreAccess
 import io.github.mymayankyadav.lemma.gateway.WireValues
 import org.json.JSONObject
+import org.lemma.browser.approvals.look.Assistant
 import org.lemma.browser.shell.companion.CompanionSendAuthority
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -21,6 +22,15 @@ object CompanionCore {
 
     @JvmStatic fun install(sessions: Supplier<CoreAccess.AppSession>) {
         access = CoreAccess(sessions, Clock.systemUTC())
+    }
+
+    /** Sends the owner's Stop with the current session of the same account, on the caller's worker. */
+    @JvmStatic fun stopWorkflow(owner: String, task: String, run: String): Boolean {
+        val core = access ?: return false
+        val session = core.current()?.takeIf { it.owner().toString() == owner } ?: return false
+        return runCatching {
+            CompanionRequest().endWorkflow(core, session.owner(), session.sessionId(), task, UUID.fromString(run)) != null
+        }.getOrDefault(false)
     }
 }
 
@@ -51,6 +61,13 @@ internal class CompanionRequest {
         return CompanionSendAuthority(owner, session, device, generation, version)
     }
 
+    /** Appearance only. The owner, app login, device and live browser session remain the authority. */
+    fun assistant(core: CoreAccess, owner: UUID, auth: UUID, session: UUID, device: UUID,
+                  allowed: () -> Boolean): Assistant = assistantAnswer {
+        val input = JSONObject().put("p_session", session.toString()).put("p_device", device.toString())
+        post(core, owner, auth, "/rest/v1/rpc/life_browser_assistant", input, allowed, 128)
+    }
+
     fun upload(core: CoreAccess, owner: UUID, auth: UUID, exact: String, signature: String,
                kind: String, allowed: () -> Boolean): String? {
         val envelope = JSONObject().put("upload_json", exact).put("signature_der_base64", signature)
@@ -58,8 +75,34 @@ internal class CompanionRequest {
         return response(kind, status, body)
     }
 
+    fun drive(core: CoreAccess, owner: UUID, auth: UUID, envelope: JSONObject,
+              allowed: () -> Boolean): JSONObject {
+        val (status, body) = post(core, owner, auth, "/functions/v1/mcp/life/device-result", envelope, allowed, 512 * 1024)
+        check(status == 200)
+        return JSONObject(body)
+    }
+
+    fun pauseWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID,
+                      epoch: Long, version: Long, paused: Boolean, allowed: () -> Boolean): Boolean {
+        val input = JSONObject().put("p_task", task).put("p_run", run.toString())
+            .put("p_epoch", epoch).put("p_version", version).put("p_paused", paused)
+        val (status, body) = post(core, owner, auth, "/rest/v1/rpc/workflow_set_paused", input, allowed)
+        return status == 200 && body.trim() == "true"
+    }
+
+    fun stopWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID, epoch: Long): Boolean =
+        endWorkflow(core, owner, auth, task, run) == epoch + 1
+
+    /** Core answers with the run's epoch once the run has ended, also when it had ended before. */
+    fun endWorkflow(core: CoreAccess, owner: UUID, auth: UUID, task: String, run: UUID): Long? {
+        val input = JSONObject().put("p_task", task).put("p_run", run.toString())
+        val (status, body) = post(core, owner, auth, "/rest/v1/rpc/workflow_stop", input,
+            { core.current(owner, auth) != null })
+        return if (status == 200) body.trim().toLongOrNull() else null
+    }
+
     private fun post(core: CoreAccess, owner: UUID, auth: UUID, path: String, json: JSONObject,
-                     allowed: () -> Boolean): Pair<Int, String> {
+                     allowed: () -> Boolean, maxReply: Int = 64 * 1024): Pair<Int, String> {
         check(current && allowed())
         val credentials = core.current(owner, auth) ?: throw IOException("The app session has changed")
         val bytes = json.toString().toByteArray(Charsets.UTF_8)
@@ -96,7 +139,7 @@ internal class CompanionRequest {
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
-                    check(current && result.size() + count <= 64 * 1024)
+                    check(current && result.size() + count <= maxReply)
                     result.write(buffer, 0, count)
                 }
                 result.toString("UTF-8")
@@ -111,6 +154,16 @@ internal class CompanionRequest {
 
     internal companion object {
         private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
+
+        fun assistantAnswer(fetch: () -> Pair<Int, String>): Assistant {
+            val (status, body) = try { fetch() } catch (_: Exception) { return Assistant.OTHER }
+            if (status != 200) return Assistant.OTHER
+            return when (body.trim()) {
+                "\"claude\"" -> Assistant.CLAUDE
+                "\"chatgpt\"" -> Assistant.CHATGPT
+                else -> Assistant.OTHER
+            }
+        }
 
         fun response(kind: String, status: Int, body: String): String? {
             if (kind in setOf("capture", "owner_message") && status == 204) return null

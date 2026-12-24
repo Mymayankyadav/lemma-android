@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, appendFileSync, rmSync, existsSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,6 +108,68 @@ test('the pane routes physical Stop through payment cleanup and the session Stop
     assert.match(pane, /stop = button\("Stop", \(\) -> OwnerPaymentSignals\.stop\(activity, host::stop\)\)/);
 });
 
+test('a Stop that Core has not confirmed is sent again by the same owner on every reconcile', () => {
+    const alarms = read(`${browserKotlin}/drive/WorkflowAlarms.kt`);
+    const host = read(`${browserKotlin}/drive/AndroidWorkflowHost.kt`);
+    const core = read('app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser/features/CompanionRequest.kt');
+    const phone = read('android/app/src/canary/java/io/github/mymayankyadav/lemma/CanaryLifeRuntime.java');
+    // Process start, session changes, unlock and return to the app all end in refresh.
+    assert.match(alarms, /fun refresh\(\) \{\s*update\(\)\s*sendStops\(\)\s*\}/);
+    assert.match(alarms, /override fun onAvailable\(network: Network\) = sendStops\(\)/);
+    assert.match(alarms, /androidWorkflowStops\(app, identity\)\.waiting\(run\) \}\.getOrDefault\(true\)/);
+    assert.match(alarms, /val identity = owner\?\.takeIf \{ currentOwner\(\) \} \?: return@execute/);
+    assert.match(alarms, /currentOwner\(\) && phone\.stopRun\(identity, it\.task, it\.run\)/);
+    assert.match(host, /androidWorkflowStops\(context, binding\.owner\), System::currentTimeMillis\)/);
+    assert.match(host, /runner\.syncStop\(\)\s*WorkflowAlarms\.sendStops\(\)/);
+    assert.match(phone, /return CompanionCore\.stopWorkflow\(owner, task, run\);/);
+    assert.match(core, /core\.current\(\)\?\.takeIf \{ it\.owner\(\)\.toString\(\) == owner \} \?: return false/);
+});
+
+test('a Stop for a whole task is kept on the phone before it is sent, and sent again until Core confirms it', () => {
+    const features = 'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser/features';
+    const alarms = read(`${browserKotlin}/drive/WorkflowAlarms.kt`);
+    const begin = read(`${browserKotlin}/drive/workflow/WorkflowStops.kt`).match(/fun begin\([\s\S]*?\n    \}/)?.[0];
+    assert.ok(begin, 'the first attempt must stay in one function');
+    assert.ok(begin.indexOf('add(stop)') > 0 && begin.indexOf('add(stop)') < begin.indexOf('post(stop)'));
+    assert.match(alarms, /androidWorkflowStops\(app, identity\)\.begin\(PendingStop\(task\)\) \{ phone\.stopTask\(identity, it\.task\) \}/);
+    assert.match(alarms, /if \(result == StopAttempt\.WAITING\) sendStops\(\)/);
+    assert.match(alarms, /if \(it\.wholeTask\) currentOwner\(\) && phone\.stopTask\(identity, it\.task\)/);
+    assert.match(read(`${features}/DriveTaskController.kt`),
+        /host\.stopTask = \{ task -> WorkflowAlarms\.stopTask\(channel\.owner, task\.value, ::stopAttempted\) \}/);
+    assert.match(read('android/app/src/canary/java/io/github/mymayankyadav/lemma/CanaryLifeRuntime.java'),
+        /return DriveTaskStop\.send\(app, gateway, owner, task\);/);
+    assert.match(read(`${features}/DriveDeviceChannel.kt`),
+        /core\.current\(\)\?\.takeIf \{ it\.owner\(\)\.toString\(\) == owner \} \?: return false/);
+});
+
+test('the Menu always leads to Drive, and the row opens the setup of the star', () => {
+    const canary = 'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser';
+    const activity = read(`${canary}/BrowserActivity.kt`);
+    // Every new shell gets the row, also when the look is turned on later.
+    assert.match(activity, /if \(v12Look\) takePictureInPictureRow\(shell\)\n\s+takeDriveTasksRow\(shell\)/);
+    assert.match(activity, /DriveTasksRow\(\{ v12Look \}, ::afterMenu, \{\n\s+browser === shell && driveController\?\.openTasks\(shell\.parent\) == true/);
+    assert.match(activity, /fun openMenuSetup\(mode: Mode\) = afterMenu \{ pane\.startSetup\(mode\) \}/);
+    assert.match(read(`${canary}/features/DriveTaskController.kt`),
+        /fun openTasks\(star: Any\?\): Boolean = available\(\) && star is CompanionBrowser && star\.openDriveTasks\(\)/);
+    const patch = read('app/browser/session/kit-drive-entry.patch');
+    assert.match(patch, /\+    fun openDriveTasks\(\): Boolean \{\n[\s\S]*\+        if \(expanded && !showingDriveTask\) showDriveSetup\(\)/);
+});
+
+test('the Private switch reaches the browser, and both ways into the browser decide a link with one function', () => {
+    const main = 'app/browser/src/main/java/io/github/mymayankyadav/lemma/browser';
+    const canary = 'app/browser/src/canary/java/io/github/mymayankyadav/lemma/browser';
+    const activity = read(`${canary}/BrowserActivity.kt`);
+    assert.match(activity, /shell\.setBrowserSettingsHost\(BrowserSettingsHost\(privateByDefaultAvailable = true\)\)/);
+    assert.match(activity, /if \(BrowserLinks\.opensPrivate\(BrowserLinks\.newTabsPrivate\(this\), Build\.VERSION\.SDK_INT, incomingFromLemma\)\) \{\n\s+PersonalHandoffReceiver\.openPrivate\(this, address\)\n\s+\} else shell\.openPersonalLink\(address\)/);
+    // The address of a VIEW always counts as another app's, whatever else the Intent carries.
+    assert.match(activity, /val own = if \(launch\.standalone\(\)\) null else BrowserLinks\.takeOwn\(/);
+    assert.match(activity, /incomingFromLemma = own != null/);
+    assert.equal(activity.match(/incomingFromLemma = /g).length, 2);
+    assert.match(read(`${main}/BrowserEntry.java`), /BrowserLinks\.opensPrivate\(BrowserLinks\.newTabsPrivate\(context\), Build\.VERSION\.SDK_INT, false\)/);
+    const patch = read('app/browser/session/kit-private-default.patch');
+    assert.match(patch, /\+    val privateByDefaultAvailable: Boolean = false,/);
+});
+
 test('the actual staging archive includes the three installed AF1 members', () => {
     const command = source.match(/git -C "\$repo" archive "\$android_source" ([\s\S]*?)\| tar -xf/);
     assert.ok(command, 'the shipping archive command must remain inspectable');
@@ -125,7 +187,11 @@ test('the actual staging archive includes the three installed AF1 members', () =
         'app/browser/session/kit-site-access-visibility.patch',
         'app/browser/session/kit-site-access-navigation.patch',
         'app/browser/session/kit-owner-open.patch',
+        'app/browser/session/kit-go-open.patch',
+        'app/browser/session/kit-drive-entry.patch',
+        'app/browser/session/kit-private-default.patch',
         'app/browser/session/src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt',
+        'app/browser/session/src/kit/kotlin/org/lemma/browser/approvals/InstalledFileRule.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessDependencyAdapter.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessBinding.kt',
         'app/browser/session/src/main/kotlin/io/github/mymayankyadav/lemma/browser/session/SiteAccessTransport.kt',
@@ -146,9 +212,46 @@ test('the actual staging archive includes the three installed AF1 members', () =
     ]) assert.ok(entries.has(path), `shipping archive omitted ${path}`);
 });
 
-test('current Kit preparation is reproducible and refuses modified guarded sources', {
-    skip: !process.env.LEMMA_BROWSER_KIT_REPOSITORY && 'Set LEMMA_BROWSER_KIT_REPOSITORY to the pinned public Kit checkout',
-}, () => {
+test('Kit preparation applies every session patch once', () => {
+    const preparer = read(`${session}/prepare-kit.sh`);
+    const applied = [...preparer.matchAll(/"\$browser\/(kit-[a-z-]+\.patch)"/g)].map(match => match[1]);
+    const present = readdirSync(join(root, session)).filter(name => /^kit-.*\.patch$/.test(name));
+    assert.deepEqual([...applied].sort(), present.sort());
+});
+
+const kit = process.env.LEMMA_BROWSER_KIT_REPOSITORY;
+const needsKit = { skip: !kit && 'Set LEMMA_BROWSER_KIT_REPOSITORY to the pinned public Kit checkout' };
+// The Kit's own source at the pin, before a session patch.
+const pinned = (path) => execFileSync('git', ['show', `${read('app/browser/kit.sha').trim()}:${path}`],
+    { cwd: kit, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+
+test('custom controls keep both of their parts', needsKit, () => {
+    // A click on a custom control and the page review of its words belong together.
+    assert.match(pinned('agent/classify/DriveClassifier.kt'), /^.*val actionableRoles = setOf\([^)\n]*"clickable"\)$/m);
+    assert.match(pinned('agent/classify/ReviewReferences.kt'),
+        /^.*prepared\.role == "button" -> role == "clickable" && prepared\.type == "button" && name == prepared\.name$/m);
+});
+
+test('the build takes the adapter for the pinned Kit, and its page reader keeps the Kit\'s names', needsKit, () => {
+    const build = read('app/browser/build.gradle');
+    const signatures = [...build.match(/def journeySources = \[\n([\s\S]*?)\n\]/)[1].matchAll(/^    '([^']+)': '([^']+)',$/gm)];
+    assert.equal(signatures.length, 12);
+    for (const [, path, signature] of signatures) assert.ok(pinned(path).includes(signature), `${path}: ${signature}`);
+    assert.match(pinned(signatures.at(-1)[1]), /fun mountWorkflowBar\(/);
+    assert.match(build, /srcDir\(supportsJourneys \? 'session\/kit-b56' : 'session\/kit-b52'\)/);
+    const entry = build.match(/def frameEntry = '''([\s\S]*?)'''/)[1];
+    assert.match(entry, /name: entry\.masked === true \? pagePrivacy\.MASK : clean\(entry\.name \?\? ''\) \};$/);
+    assert.equal(pinned('guard-extension/pagemap/lemma-page-map/page-map.js').split(entry).length, 2);
+});
+
+test('the seat asks the Kit\'s own rule for an approved file', () => {
+    const host = read(`${browserKotlin}/session/GeckoKitSeat.kt`);
+    assert.match(host, /approvedFileRule = driveTask\?\.let \{ approvedFileRule\(engine, it\.session\.toString\(\), inputs\) \}/);
+    const rule = read(`${session}/src/kit/kotlin/org/lemma/browser/approvals/InstalledFileRule.kt`);
+    assert.match(rule, /runCatching \{ rules\.allowsApprovedUpload\(origins\) \}\.getOrDefault\(false\)/);
+});
+
+test('current Kit preparation is reproducible and refuses modified guarded sources', needsKit, () => {
     const cache = mkdtempSync(join(tmpdir(), 'af1-kit-cache-'));
     const preparer = join(root, 'app/browser/session/prepare-kit.sh');
     const prepare = () => spawnSync('bash', [preparer, cache, '--offline'], { cwd: root, encoding: 'utf8' });
@@ -167,7 +270,10 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         }
         const seat = readFileSync(join(checkout, 'approvals-ui/GeckoDriveSeat.kt'), 'utf8');
         assert.match(seat, /private fun setAutofillSuppressed\(suppress: Boolean\)/);
-        assert.match(seat, /class GeckoDriveSeat\([\s\S]*?^    policy: DrivePolicy,$/m);
+        // Check the installed primary constructor. Other overloads take a narrower DriveRulePolicy.
+        assert.match(seat, /^class GeckoDriveSeat @JvmOverloads constructor\(\n(?:    [^\n]*\n)*?    policy: DrivePolicy,$/m);
+        assert.match(seat, /else -> browser\.protectTaskPolicy\(policy, ::personalReadNeeded\)/);
+        assert.match(seat, /fun runClassified\(\s*steps: List<DriveStep>, bindRenewed: \(DriveStep, DriveStep\) -> Boolean = \{ _, _ -> false \},\s*\) = runSteps\(steps, bindRenewed\)/);
         const chrome = readFileSync(join(checkout, 'approvals-ui/DriveChrome.kt'), 'utf8');
         assert.match(chrome, /button\("Stop", "Cancel payment handover and stop Drive", danger = true, press = stop\)/);
         assert.match(seat, /else resumeToDrive\(\)\s*\}, ::stopFromOwner, \{ id, choice -> runner\.decide/);
@@ -178,6 +284,10 @@ test('current Kit preparation is reproducible and refuses modified guarded sourc
         assert.match(installed, /val keepCheckout = ownerPaymentPrompt\(\)/);
         const payment = readFileSync(join(checkout, 'agent/payment/DrivePaymentBoundary.kt'), 'utf8');
         assert.match(payment, /tab != null && ownerWindowCurrent\(\) && publishedCheckout\(\)\?\.tab === tab/);
+        const classifier = readFileSync(join(checkout, 'agent/classify/DriveClassifier.kt'), 'utf8');
+        assert.match(classifier, /val actionableRoles = setOf\([^)\n]*"clickable"\)/);
+        const references = readFileSync(join(checkout, 'agent/classify/ReviewReferences.kt'), 'utf8');
+        assert.match(references, /!latest\.entries\.getValue\(refs\[index\]\.ref\)\.describes\(bound\[index\]\.fields\)/);
         const coreBuild = readFileSync(join(checkout, 'browser-core/build.gradle'), 'utf8');
         assert.match(coreBuild, /apply from: new File\(projectDir\.parentFile, 'secure-fill\/build.gradle'\)/);
         appendFileSync(join(checkout, 'agent/StepRunner.kt'), '\n// changed after preparation\n');

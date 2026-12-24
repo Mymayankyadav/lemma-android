@@ -17,14 +17,32 @@ final class V12Look {
     static final String KIT_KEY = "v12_look";
     static final String HOST_PREFERENCES = "lemma.v12";
     static final String HOST_KEY = "look";
-    /** Answers "1" or "0" on the app's own page and "?" anywhere else (a blank page before the app has loaded). */
+    static final String LINE_KEY = "line_look";
+    // Read both values in one turn on the app origin. They have independent storage keys.
     static final String READ_SCRIPT = "(function(){if(location.origin!=='https://localhost')return '?';"
-        + "try{return localStorage.getItem('" + CORE_BETA_KEY + "')==='1'?'1':'0'}catch(e){return '?'}})()";
+        + "try{const root=document.documentElement;if(!root||document.readyState==='loading')return '?';"
+        + "return (localStorage.getItem('" + CORE_BETA_KEY + "')==='1'?'1':'0')"
+        + "+(root.hasAttribute('data-line')?'1':'0')}catch(e){return '?'}})()";
+
+    record Choice(boolean beta, boolean line) {}
+
+    static Choice choice(String answer) {
+        if (answer == null) return null;
+        return switch (answer) {
+            case "\"11\"" -> new Choice(true, true);
+            case "\"10\"" -> new Choice(true, false);
+            case "\"01\"" -> new Choice(false, true);
+            case "\"00\"" -> new Choice(false, false);
+            default -> null;
+        };
+    }
 
     private V12Look() {}
 
     /** The JSON string {@link WebView#evaluateJavascript} returns for {@link #READ_SCRIPT}; null when it is unknown. */
     static Boolean fromScriptResult(String result) {
+        Choice pair = choice(result);
+        if (pair != null) return pair.beta();
         if ("\"1\"".equals(result)) return Boolean.TRUE;
         if ("\"0\"".equals(result)) return Boolean.FALSE;
         return null;
@@ -35,15 +53,17 @@ final class V12Look {
             .getBoolean(HOST_KEY, false);
     }
 
-    static void store(Context context, boolean enabled) {
+    static void store(Context context, Choice choice) {
+        boolean enabled = choice.beta();
         Context app = context.getApplicationContext();
         SharedPreferences host = app.getSharedPreferences(HOST_PREFERENCES, Context.MODE_PRIVATE);
         SharedPreferences kit = app.getSharedPreferences(KIT_PREFERENCES, Context.MODE_PRIVATE);
         if (host.contains(HOST_KEY) && host.getBoolean(HOST_KEY, false) == enabled
-            && kit.contains(KIT_KEY) && kit.getBoolean(KIT_KEY, false) == enabled) return;
+            && kit.contains(KIT_KEY) && kit.getBoolean(KIT_KEY, false) == enabled
+            && kit.contains(LINE_KEY) && kit.getBoolean(LINE_KEY, false) == choice.line()) return;
         host.edit().putBoolean(HOST_KEY, enabled).apply();
         // The kit redraws an open browser when this key changes.
-        kit.edit().putBoolean(KIT_KEY, enabled).apply();
+        kit.edit().putBoolean(KIT_KEY, enabled).putBoolean(LINE_KEY, choice.line()).apply();
     }
 
     /** Read the app's choice from its page; an unknown answer keeps the last stored one. */
@@ -51,7 +71,7 @@ final class V12Look {
         if (webView == null) return;
         Context context = webView.getContext().getApplicationContext();
         webView.evaluateJavascript(READ_SCRIPT, result -> {
-            Boolean enabled = fromScriptResult(result);
+            Choice enabled = choice(result);
             if (enabled != null) store(context, enabled);
         });
     }

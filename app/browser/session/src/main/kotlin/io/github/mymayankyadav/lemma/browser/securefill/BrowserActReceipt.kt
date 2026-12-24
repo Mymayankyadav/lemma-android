@@ -121,12 +121,25 @@ internal class BrowserActReceipt(private val work: Work, steps: List<DriveStep>)
                     StepOutcome.FAILED -> row.put("outcome", "refused").put("code", "offline")
                     StepOutcome.PAUSED, StepOutcome.YOUR_TURN -> {
                         status = if (result.outcome == StepOutcome.YOUR_TURN) "handed_over" else "paused"
-                        if (result.outcome == StepOutcome.YOUR_TURN && index == results.lastIndex &&
+                        if (work.command().protocol() != 3 && result.outcome == StepOutcome.YOUR_TURN && index == results.lastIndex &&
                             paymentOrigin != null && Origin.parse(paymentOrigin) != null) {
                             row.put("outcome", "your_turn_payment")
                             payment = JSONObject().put("step_index", index).put("origin", paymentOrigin)
                             safety = true
                         } else row.put("outcome", "paused").put("reason", "owner_required")
+                    }
+                }
+                if (work.command().protocol() == 3 && !safety) {
+                    val changed = result.changed
+                    row.put("changed", JSONObject().put("url", changed.url)
+                        .put("title", changed.title).put("content", changed.content))
+                        .put("settled", result.settled)
+                    if (result.outcome != StepOutcome.APPLIED && result.code != null) row.put("code", result.code)
+                    if (row.opt("outcome") == "refused") status = "refused"
+                    if (row.opt("outcome") == "paused") {
+                        status = "paused"
+                        row.remove("reason")
+                        if (row.opt("code") != "human_check") row.put("code", "owner_required")
                     }
                 }
                 rows.put(row)
@@ -139,6 +152,9 @@ internal class BrowserActReceipt(private val work: Work, steps: List<DriveStep>)
                 val outcome = if (terminal == "handed_over" && payment == null) "paused" else terminal
                 if (audit.length() > 0) return Outcome.auditedFill(work, outcome, payload.put("audit", audit))
                 return Outcome(outcome, payload)
+            }
+            if (work.command().protocol() == 3) {
+                return Outcome(terminal, JSONObject().put("kind", "steps").put("results", rows))
             }
             if (terminal == "done") {
                 return Outcome.done(JSONObject().put("kind", "steps").put("results", rows))

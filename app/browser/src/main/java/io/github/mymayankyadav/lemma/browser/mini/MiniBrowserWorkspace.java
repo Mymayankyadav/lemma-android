@@ -40,12 +40,33 @@ final class MiniBrowserWorkspace extends ViewGroup {
     private MiniBrowserHostLayout.Frame browserBounds = webBounds;
     private boolean obscured = true;
     private boolean pictureInPicture;
+    private boolean v12;
+    private MiniLook lookWatch;
+    private MiniBrowserKit kit;
+    private View running;
+
+    void running(View view) {
+        if (running == view) return;
+        if (running != null) removeView(running);
+        running = view;
+        if (view != null) {
+            addView(view, indexOfChild(overlay), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            showRunningControl();
+        }
+    }
+
+    private void showRunningControl() {
+        if (running == null) return;
+        boolean show = !obscured && !pictureInPicture && overlay.getVisibility() != VISIBLE;
+        running.setVisibility(show ? VISIBLE : INVISIBLE);
+    }
 
     MiniBrowserWorkspace(Activity activity, WebView webView, Listener listener) {
         super(activity);
         this.activity = activity;
         this.webView = webView;
         this.listener = listener;
+        v12 = MiniLook.enabled(activity);
         setClipChildren(true);
         overlay = new CaptureSafeFrame();
         // Laid out but not drawn until a snapshot shows a window or bubble (lemma-android #58).
@@ -63,11 +84,13 @@ final class MiniBrowserWorkspace extends ViewGroup {
         });
     }
 
-    void mount(View browser) {
+    void mount(MiniBrowserKit kit) {
+        this.kit = kit;
         addView(webView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-        overlay.addView(browser, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        overlay.addView(kit.view(), new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         overlay.addView(options, new FrameLayout.LayoutParams(0, 0));
         addView(overlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        updatePageColor();
     }
 
     ImageButton options() { return options; }
@@ -83,6 +106,7 @@ final class MiniBrowserWorkspace extends ViewGroup {
         // INVISIBLE, not GONE: the kit still needs its size to place a window or bubble when one opens.
         overlay.setVisibility(MiniBrowserHostLayout.showsNativeLayer(next, covered, pip) ? VISIBLE : INVISIBLE);
         webView.setVisibility(pip ? INVISIBLE : VISIBLE);
+        showRunningControl();
         if (changed) requestLayout();
     }
 
@@ -95,6 +119,8 @@ final class MiniBrowserWorkspace extends ViewGroup {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        lookWatch = MiniLook.watch(activity, this::refreshLook);
+        refreshLook();
         getViewTreeObserver().addOnGlobalFocusChangeListener(focusChanged);
         getViewTreeObserver().addOnGlobalLayoutListener(windowChanged);
         requestApplyInsets();
@@ -102,10 +128,37 @@ final class MiniBrowserWorkspace extends ViewGroup {
 
     @Override
     protected void onDetachedFromWindow() {
+        if (lookWatch != null) {
+            lookWatch.close();
+            lookWatch = null;
+        }
         removeCallbacks(reportGeometry);
         getViewTreeObserver().removeOnGlobalFocusChangeListener(focusChanged);
         getViewTreeObserver().removeOnGlobalLayoutListener(windowChanged);
         super.onDetachedFromWindow();
+    }
+
+    private void refreshLook() {
+        v12 = MiniLook.enabled(activity);
+        if (v12) options.setVisibility(GONE);
+        updatePageColor();
+        requestLayout();
+    }
+
+    private void updatePageColor() {
+        if (v12 && kit != null) {
+            boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+            setBackgroundColor(kit.v12PageColor(night));
+        } else {
+            setBackground(null);
+        }
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (v12) updatePageColor();
     }
 
     @Override
@@ -115,6 +168,7 @@ final class MiniBrowserWorkspace extends ViewGroup {
         setMeasuredDimension(width, height);
         calculateFrames(width, height);
         webView.measure(exact(webBounds.width()), exact(webBounds.height()));
+        if (running != null) running.measure(exact(webBounds.width()), exact(webBounds.height()));
         configureOptions();
         overlay.measure(exact(browserBounds.width()), exact(browserBounds.height()));
     }
@@ -190,13 +244,11 @@ final class MiniBrowserWorkspace extends ViewGroup {
     }
 
     private void configureOptions() {
-        MiniBrowserKit.Layout layout = snapshot == null ? null : snapshot.layout();
-        MiniBrowserKit.Frame card = layout == null ? null : layout.browser();
-        if (pictureInPicture || obscured || card == null || layout.omniboxOverWorkspace() || layout.dockCollapsed()
-                || snapshot.mode() == MiniBrowserKit.Mode.BUBBLE || snapshot.mode() == MiniBrowserKit.Mode.FULL) {
+        if (!MiniBrowserHostLayout.showsOptions(snapshot, obscured, pictureInPicture, v12)) {
             options.setVisibility(GONE);
             return;
         }
+        MiniBrowserKit.Frame card = snapshot.layout().browser();
         int size = dp(48);
         int gap = dp(4);
         var captureBounds = protectedCapture.isEmpty() ? null : new MiniBrowserHostLayout.Frame(
@@ -223,15 +275,21 @@ final class MiniBrowserWorkspace extends ViewGroup {
         }
         options.setVisibility(VISIBLE);
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) options.getLayoutParams();
-        params.width = size;
-        params.height = size;
-        params.leftMargin = placement.left();
-        params.topMargin = placement.top();
+        if (params.width != size || params.height != size
+                || params.leftMargin != placement.left() || params.topMargin != placement.top()) {
+            params.width = size;
+            params.height = size;
+            params.leftMargin = placement.left();
+            params.topMargin = placement.top();
+            // Capture can move while the overlay keeps the same size. Relayout its child only on a change.
+            options.setLayoutParams(params);
+        }
     }
 
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         applyFrame(webView, webBounds);
+        if (running != null) applyFrame(running, webBounds);
         applyFrame(overlay, browserBounds);
         scheduleGeometry();
     }

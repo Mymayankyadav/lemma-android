@@ -11,6 +11,7 @@ import android.view.WindowManager;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginHandle;
+import io.github.mymayankyadav.lemma.bridge.LifeBridgeFacade;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;

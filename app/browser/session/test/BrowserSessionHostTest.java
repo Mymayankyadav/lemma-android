@@ -42,6 +42,7 @@ public final class BrowserSessionHostTest {
         delayedNotificationReadWaitsForTheVisibleOwner();
         attachNoticeSurvivesFocusLossAndExplicitResume();
         backgroundPausesAndRequiresOwnerResume();
+        minimiseDisconnectsBeforeReturning();
         pausedExpiryEndsOnlyTheBrowser();
         gatewayRevocationEndsTheSeat();
         repeatedResumeDoesNotDuplicateTheRequest();
@@ -67,6 +68,30 @@ public final class BrowserSessionHostTest {
         ruleSnapshotKeepsItsExactChoicesAndMembership();
         maskedSiteProofKeepsPriorDecisionUntilAnExactProofIsAvailable();
         System.out.println("A8_SESSION_PASS");
+    }
+
+    private static void minimiseDisconnectsBeforeReturning() {
+        try (var fake = new Fixture()) {
+            fake.host.start(SELECTION);
+            fake.started.complete(STARTED);
+            fake.host.pause(Pause.MINIMISED);
+            check(!fake.connected && !fake.keepOn && fake.markedPaused && fake.paused == Pause.MINIMISED,
+                    "Minimise returned before the foreground lease was released");
+            check(SID.equals(fake.host.pendingSession()), "Lost the paused session's Stop action");
+            fake.host.pause(Pause.BACKGROUND);
+            check(SID.equals(fake.host.pendingSession()) && !fake.connected, "Activity pause resumed the task");
+            for (int i = 0; i < 100; i++) {
+                fake.clock.now = NOW.plusMillis((i + 1) * 100L);
+                var stale = fake.recipient.run(browserCommand(Kind.SNAPSHOT, new JSONObject()));
+                check(stale.isDone() && stale.join().status().equals("refused") && !fake.kitStarted,
+                        "A request reached the page after minimising");
+            }
+            fake.host.stop();
+            var stopped = fake.recipient.run(browserCommand(Kind.SNAPSHOT, new JSONObject()));
+            check(stopped.isDone() && stopped.join().status().equals("refused") && !fake.kitStarted
+                    && fake.stopCalls == 1, "Stop left a usable browser event stream");
+            check(fake.host.pendingSession() == null && !fake.connected && fake.idle, "Stop did not end a paused task");
+        }
     }
 
     private static void backgroundPausesAndRequiresOwnerResume() {

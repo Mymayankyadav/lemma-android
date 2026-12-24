@@ -1,0 +1,50 @@
+{
+  "owner": "9b9e6aaa-106a-4610-94f8-8cfa1c8f957f",
+  "device": "f3e0f527-07da-4c4d-a875-a12dca2713c7",
+  "task": "2a0ca778cf6041eaaa7630d0ed54d105",
+  "seat": {
+    "browser_session_ref": "247fcdc2-032e-479f-9dea-1e164ce28f6f",
+    "generation": 1,
+    "tab_ref": "t1",
+    "profile": "personal",
+    "tab_version": 1
+  },
+  "now_ms": 1797651071619,
+  "due": {
+    "slots": [
+      {
+        "plan_id": "phone-calendar",
+        "revision": 1,
+        "slot": "cal_20261219_0331",
+        "due_ms": 1797651060000,
+        "latest_ms": 1797651420000,
+        "deadline_ms": 1797654660000,
+        "grant_expires_ms": 1797651671061,
+        "participant_ref": "5059e72a50aa4c7c81f12e6496e210bd",
+        "binding_id": "247fcdc2-032e-479f-9dea-1e164ce28f6f",
+        "input_ref": "fe7a5a10cc1bab9e3175fd99f6f70249240f5047fce4e8f7b9c372783c5ab98b",
+        "policy": "skip",
+        "active": "skip",
+        "missed": "keep_one",
+        "has_active_run": false
+      }
+    ],
+    "unavailable": [
+      {
+        "plan_id": "fixture-plan",
+        "revision": 1,
+        "reason": "needs_input"
+      }
+    ],
+    "notifications": true,
+    "quiet_until_ms": null
+  },
+  "selection": {
+    "plan_id": "phone-calendar",
+    "revision": 1,
+    "slot": "cal_20261219_0331"
+  },
+  "receipt": {
+    "run_id": "5fc057cf-ea0a-4783-b2ce-37ed0d261b6a"
+  }
+}

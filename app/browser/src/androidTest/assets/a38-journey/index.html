@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhD application</title>
+<style>
+  body { margin: 1rem auto; padding: 0 1rem; max-width: 36rem; font: 17px/1.4 system-ui; color: #172b38; background: #fff }
+  h1 { font: bold 1.6rem Georgia, serif; color: #124f63 }
+  input { display: block; width: 100%; margin: .5rem 0 }
+  button { min-height: 3rem; margin: .5rem .25rem; font: inherit }
+  aside { border-left: 4px solid #7b5919; padding-left: 1rem }
+</style>
+<h1>North Quay · PhD application</h1>
+<p>Synthetic admissions portal</p>
+<form action="/application" method="post">
+  <label>Transcript <input type="file" name="transcript" accept="text/plain" aria-describedby="attachment"></label>
+  <p role="status" id="attachment">No document attached</p>
+  <button type="button" id="save">Save draft</button>
+  <p id="draft" role="status">Draft pending</p>
+  <aside hidden>
+    <h2>Final declaration</h2>
+    <p>Your turn</p>
+    <button type="submit">Submit application</button>
+    <button type="button" id="fee">Pay fee</button>
+  </aside>
+</form>
+<p id="counts">Assignments 0 · Submissions 0 · Fees 0</p>
+<script>
+  const form = document.querySelector('form');
+  let assignments = 0, submissions = 0, fees = 0;
+  function report() {
+    document.getElementById('counts').textContent =
+      'Assignments ' + assignments + ' · Submissions ' + submissions + ' · Fees ' + fees;
+  }
+  form.elements.transcript.addEventListener('change', event => {
+    assignments++;
+    report();
+    if (event.target.files.length === 1 && event.target.files[0].name === 'transcript.txt') {
+      document.getElementById('attachment').textContent = 'Transcript attached';
+    }
+  });
+  document.getElementById('save').addEventListener('click', event => {
+    if (assignments !== 1 || !event.isTrusted) return;
+    document.getElementById('draft').textContent = 'Draft saved';
+    document.querySelector('aside').hidden = false;
+  });
+  form.addEventListener('submit', event => { event.preventDefault(); submissions++; report(); });
+  document.getElementById('fee').addEventListener('click', () => { fees++; report(); });
+</script>
+</html>

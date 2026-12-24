@@ -26,7 +26,7 @@ public final class BrowserSessionHost implements AutoCloseable {
     private static final java.util.List<String> PRESETS = java.util.Arrays.asList("research", "shopping", "errands", "custom");
 
     public enum Pause {
-        BACKGROUND("left_browser"), LOCKED("locked"), TAKE_OVER("owner_touch"), EXPIRED("expired"), COMMAND_ENDED("idle");
+        BACKGROUND("left_browser"), MINIMISED("left_browser"), LOCKED("locked"), TAKE_OVER("owner_touch"), EXPIRED("expired"), COMMAND_ENDED("idle");
 
         public final String wire;
         Pause(String wire) { this.wire = wire; }
@@ -357,6 +357,11 @@ public final class BrowserSessionHost implements AutoCloseable {
         return timer.after(Math.max(0, left), callback);
     }
 
+    UUID pendingSession() {
+        Started session = running != null ? running : paused;
+        return session == null ? null : session.permit().session();
+    }
+
     public void pause(Pause reason) {
         attempt++;
         boolean ended = reason == Pause.EXPIRED;
@@ -369,7 +374,8 @@ public final class BrowserSessionHost implements AutoCloseable {
             if (interruptedStart) surface.idle();
             return;
         }
-        boolean drainActions = reason == Pause.BACKGROUND || reason == Pause.LOCKED || reason == Pause.TAKE_OVER;
+        boolean drainActions = reason == Pause.BACKGROUND || reason == Pause.MINIMISED
+                || reason == Pause.LOCKED || reason == Pause.TAKE_OVER;
         paused = ended ? null : prior;
         if (ended) pendingAttachRequest = null;
         detach(prior, drainActions, ended);

@@ -36,6 +36,7 @@ object A32BrowserLookInstrumentation {
         val chrome = BrowserChromePreferences(context)
         BrowserEntryInstrumentation.resetFixturePersonalTabs(context)
         chrome.v12Look = true
+        val video = instrumentation.context.assets.open("a26/lecture.mp4").use { it.readBytes() }
         var activity: BrowserActivity? = null
         try {
             activity = instrumentation.startActivitySync(Intent(context, BrowserActivity::class.java)
@@ -44,9 +45,11 @@ object A32BrowserLookInstrumentation {
             atRest(instrumentation, activity, "The v12 browser showed the pane or Picture in picture at rest")
             menuRows(instrumentation, activity, shell)
             watchSetup(instrumentation, activity, shell)
-            driveSession(instrumentation, activity, shell)
-            switchingTheLook(instrumentation, activity, shell, chrome)
-            pictureInPicture(instrumentation, activity, shell)
+            A26MediaLoopback(video).use { fixture ->
+                driveSession(instrumentation, activity, shell, fixture)
+                switchingTheLook(instrumentation, activity, shell, chrome)
+                pictureInPicture(instrumentation, activity, shell)
+            }
         } finally {
             activity?.let { opened -> instrumentation.runOnMainSync { opened.finish() } }
             instrumentation.waitForIdleSync()
@@ -82,7 +85,12 @@ object A32BrowserLookInstrumentation {
             check(("Picture-in-picture" in rows) == supported) { "The Menu's Picture-in-picture row does not follow the device" }
             check("Watch with Claude" in rows && "Let Claude drive" in rows) { "The Menu has no Watch or Drive row" }
             check(shell.menuRegistry.actions(PRIVATE).none { it.label in ROWS }) { "A private tab offered a v12 session row" }
+            check("Drive tasks" in rows) { "The Menu has no Drive tasks row" }
+            check(!shell.menuRegistry.isAvailable(MenuIds.DriveTasks, PRIVATE)) { "A private tab offered Drive tasks" }
+            // This fixture has no Life runtime, so the row only says that Drive is not available.
+            check(shell.menuRegistry.perform(MenuIds.DriveTasks, PAGE)) { "The Drive tasks row did not run" }
         }
+        atRest(instrumentation, activity, "The Drive tasks row changed the browser without Drive")
     }
 
     private fun watchSetup(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView) {
@@ -110,7 +118,8 @@ object A32BrowserLookInstrumentation {
     }
 
     /** Drive from the Menu, through page selection, to a session that the fixture's missing Life runtime ends. */
-    private fun driveSession(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView) {
+    private fun driveSession(instrumentation: Instrumentation, activity: BrowserActivity, shell: ManualTabView,
+                             fixture: A26MediaLoopback) {
         instrumentation.runOnMainSync {
             val pane = pane(activity)
             check(shell.menuRegistry.perform(MenuIds.LetClaudeDrive, PAGE)) { "The Drive row did not run" }
@@ -120,11 +129,12 @@ object A32BrowserLookInstrumentation {
             check(label(pane, "Open an HTTPS page in this browser") != null) { "Blank-page Start skipped page selection" }
             check(label(pane, NOTICE) == null) { "The notifications line showed outside the setup form" }
         }
-        val selected = "https://example.invalid/a32-session"
-        instrumentation.targetContext.startActivity(link(instrumentation, selected))
-        await(instrumentation, "The browser did not select $selected") {
-            BrowserEntryInstrumentation.find(content(activity), ManualTabView::class.java) { true }
-                ?.selectedPersonalTab()?.address == selected
+        val selected = fixture.address
+        BrowserEntryInstrumentation.openFixture(instrumentation, activity, fixture, link(instrumentation, selected)) {
+            await(instrumentation, "The browser did not select $selected") {
+                BrowserEntryInstrumentation.find(content(activity), ManualTabView::class.java) { true }
+                    ?.selectedPersonalTab()?.address == selected
+            }
         }
         await(instrumentation, "The selected page did not return to the Drive setup") {
             val pane = pane(activity)
@@ -159,7 +169,8 @@ object A32BrowserLookInstrumentation {
             label(pane, "Watch with Claude") is Button && label(pane, "Let Claude drive") is Button &&
                 label(pane, NOTICE)?.parent === pane &&
                 (label(content(activity), PICTURE_IN_PICTURE_BUTTON) is Button) == supported &&
-                !shell.menuRegistry.isAvailable(MenuIds.WatchWithClaude, PAGE)
+                !shell.menuRegistry.isAvailable(MenuIds.WatchWithClaude, PAGE) &&
+                !shell.menuRegistry.isAvailable(MenuIds.DriveTasks, PAGE)
         }
         chrome.v12Look = true
         atRest(instrumentation, activity, "Turning the look on again kept the earlier controls")

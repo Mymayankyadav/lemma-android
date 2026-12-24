@@ -79,7 +79,7 @@ internal class A26MediaLoopback(private val video: ByteArray) : AutoCloseable {
                     }
                     val path = request.getOrNull(1)
                     val (mime, bytes) = when (path) {
-                        "/lecture" -> "text/html;charset=utf-8" to page
+                        "/lecture", "/lecture?source=mini" -> "text/html;charset=utf-8" to page
                         "/lecture.mp4" -> "video/mp4" to video
                         else -> "text/plain" to byteArrayOf()
                     }

@@ -64,16 +64,32 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private java.util.concurrent.CompletableFuture<Boolean> knownChat;
     private Runnable companionFinished;
     private boolean resumed;
+    private boolean minimised;
     private boolean topResumed = Build.VERSION.SDK_INT < 29;
     private boolean addedKeepOn;
     private boolean closed;
     // A32: the kit's v12 look. launchShown is the state the Watch and Drive buttons show in either look.
     private boolean v12;
+    private boolean line;
+    private boolean sessionSurface;
+    private boolean canResume;
+    private boolean canStop;
     private boolean launchShown = true;
     private boolean launchReported = true;
     private boolean notificationsUnavailable;
     private boolean raised;
     private Runnable launchChanged;
+    public interface TaskChoice {
+        String title();
+        boolean select(Setup selection);
+    }
+    private java.util.function.Supplier<TaskChoice> taskChoice = () -> null;
+    private java.util.function.BooleanSupplier taskPrompt = () -> false;
+
+    public void taskHost(java.util.function.Supplier<TaskChoice> choice, java.util.function.BooleanSupplier prompt) {
+        taskChoice = choice;
+        taskPrompt = prompt;
+    }
     private final BroadcastReceiver screen = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
@@ -153,7 +169,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     private void recheckPromptFocus() {
         main.removeCallbacks(promptFocusRecheck);
         if (closed || visibleAndUnlocked()) return;
-        if (gateway.siteAccessAuthenticating()) {
+        if (gateway.siteAccessAuthenticating() || (foregroundForPicker() && taskPrompt.getAsBoolean())) {
             main.postDelayed(promptFocusRecheck, PROMPT_FOCUS_RECHECK_MS);
         } else {
             leftBrowser(Departure.WINDOW_FOCUS_LOST);
@@ -187,6 +203,31 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         if (pageSelection == null && SetupDrawerPolicy.dismissesSetup(departure)) dismissSetup();
         host.pause(Pause.BACKGROUND);
     }
+
+    /** Close the foreground gate synchronously, before the first frame or the Android activity handoff. */
+    public UUID minimise() {
+        minimised = true;
+        main.removeCallbacks(promptFocusRecheck);
+        host.pause(Pause.MINIMISED);
+        // A permission sheet may already have paused the same session before the owner chose this action.
+        var pending = host.pendingSession();
+        if (pending != null) {
+            resume.setText("Carry on");
+            status.setText("Claude is paused. Nothing happened meanwhile.");
+            drawSession();
+        }
+        return pending;
+    }
+
+    public boolean hasSession() { return host.pendingSession() != null; }
+
+    public boolean waitingForOwner() { return taskPrompt.getAsBoolean() || attachApprovalShowing(); }
+
+    private boolean attachApprovalShowing() { return share.getVisibility() == VISIBLE && share.getChildCount() > 0; }
+
+    public boolean waitingFor(UUID id) { return minimised && id != null && id.equals(host.pendingSession()); }
+
+    public void returned() { minimised = false; drawSession(); changed(); }
 
     public void ownerTookOver() {
         main.removeCallbacks(promptFocusRecheck);
@@ -250,9 +291,14 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     }
 
     /** A32: the Activity passes the kit's v12 look. With it on the pane has no buttons and takes no space at rest. */
-    public void setV12Look(boolean on) {
-        if (v12 == on) return;
+    public void setV12Look(boolean on) { setLook(on, false); }
+
+    public void setLook(boolean on, boolean lineRequested) {
+        boolean next = on && lineRequested;
+        if (v12 == on && line == next) return;
         v12 = on;
+        line = next;
+        look.setLine(line);
         if (on && launchShown && status.getVisibility() == VISIBLE) {
             // A line left by an ended session in the earlier look: nothing stays on screen at rest.
             status.setText("");
@@ -261,6 +307,8 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         showLaunch(launchShown);
         showNotifications();
         look.apply(this, on);
+        drawSession();
+        look.surface(this, v12 && holdsContent());
         changed();
     }
 
@@ -326,7 +374,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     public boolean foregroundForPicker() {
         var keyguard = activity.getSystemService(KeyguardManager.class);
         var power = activity.getSystemService(PowerManager.class);
-        return !closed && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
+        return !closed && !minimised && resumed && topResumed && !activity.isInPictureInPictureMode() && !activity.isFinishing()
                 && isShown() && isAttachedToWindow() && getWindowVisibility() == View.VISIBLE
                 && keyguard != null && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked()
                 && power != null && power.isInteractive();
@@ -346,6 +394,13 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
         task.setFilters(new InputFilter[] { new InputFilter.LengthFilter(200) });
         if (request != null) task.setText(request.task());
         form.addView(task);
+        var group = mode == Mode.DRIVE ? taskChoice.get() : null;
+        var useTask = look.role(new CheckBox(activity), Role.CHOICE);
+        if (group != null) {
+            useTask.setText("Use Drive task · " + group.title());
+            useTask.setSaveEnabled(false);
+            form.addView(useTask);
+        }
         var presetLabel = look.role(new TextView(activity), Role.LABEL);
         presetLabel.setText("Rules preset");
         form.addView(presetLabel);
@@ -387,6 +442,10 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             View preset = presets.findViewById(presets.getCheckedRadioButtonId());
             var selection = new Setup(mode, requestId, clientId, task.getText().toString(),
                     (String) preset.getTag(), history.isChecked());
+            if (group != null && useTask.isChecked() && !group.select(selection)) {
+                task.setError("That Drive task is no longer available");
+                return;
+            }
             dismissSetup();
             host.start(selection);
         });
@@ -528,6 +587,7 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
     @Override public void paused(Pause reason) {
         boolean ended = reason == Pause.EXPIRED;
         if (ended) finishCompanion();
+        resume.setText("Give back to Claude");
         setState(ended ? "Session ended" : "You are driving", ended, !ended, !ended);
     }
 
@@ -563,12 +623,28 @@ public final class BrowserSessionPane extends LinearLayout implements Surface, A
             if (foregroundForPicker()) Toast.makeText(activity, text, Toast.LENGTH_SHORT).show();
             text = "";
         }
+        if (launch) sessionSurface = false;
         status.setText(text);
-        status.setVisibility(text.isEmpty() ? GONE : VISIBLE);
+        this.canResume = canResume;
+        this.canStop = canStop;
         showLaunch(launch);
-        resume.setVisibility(canResume ? VISIBLE : GONE);
-        stop.setVisibility(canStop ? VISIBLE : GONE);
+        drawSession();
         changed();
+    }
+
+    /** Only a live kit surface with its own Stop can take over the actions.
+     * The pane itself stays attached for the foreground and unlock checks. */
+    public void sessionSurface(boolean ready) {
+        sessionSurface = ready;
+        drawSession();
+        changed();
+    }
+
+    private void drawSession() {
+        boolean owns = line && sessionSurface && !launchShown && !minimised;
+        status.setVisibility(owns || status.getText().length() == 0 ? GONE : VISIBLE);
+        resume.setVisibility(canResume && !owns ? VISIBLE : GONE);
+        stop.setVisibility(canStop && !owns ? VISIBLE : GONE);
     }
 
     private void showLaunch(boolean shown) {

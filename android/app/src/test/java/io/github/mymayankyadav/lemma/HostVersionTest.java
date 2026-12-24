@@ -31,7 +31,7 @@ public class HostVersionTest {
             "notificationStatus", "requestNotifications", "openNotificationSettings", "openExactAlarmSettings",
             "remindersSet", "studyModeStatus", "studyModeSetEnabled", "openStudyModeSettings",
             "calendarStatus", "calendarRequest", "calendarList", "calendarSync", "calendarRemoveAll",
-            "calendarBusy", "shareTake", "shareAck", "voiceAvailable", "voiceRecognise", "shortcutsSet", "shareFile"
+            "calendarBusy", "shareTake", "shareAck", "voiceAvailable", "voiceRecognise", "shortcutsSet", "shareFile", "lineFrame"
         ), declared);
     }
 
@@ -52,7 +52,7 @@ public class HostVersionTest {
             "rulesGet", "rulesSet", "lookupWindowStart", "lookupStop",
             "lookupStatus", "approvalsPending", "approvalDecide", "intakeSettings", "intakeSet", "openNotificationAccess",
             "openRestrictedSettingsHelp", "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
-            "memorySignals", "mailImapStatus", "mailImapConnect", "phoneDataOpen", "deviceRevokeSelf", "setSecureWindow",
+            "memorySignals", "mailImapStatus", "mailImapConnect", "localMeasure", "phoneDataOpen", "deviceRevokeSelf", "setSecureWindow",
             "confirmAppLock"
         ), advertised);
     }

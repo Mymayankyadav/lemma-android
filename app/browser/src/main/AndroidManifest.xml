@@ -6,20 +6,34 @@
 
     <application>
         <meta-data android:name="io.github.mymayankyadav.lemma.browser.SECURE_FILL_ENABLED" android:value="false" />
-        <!-- Keep the launching URL out of Android's on-disk task record. -->
+        <!-- A54: the one browser window. Private tabs share its task (lemma-browser B60), so it is singleTop: singleTask
+             would close them. Links and the shortcut come in through BrowserEntrance. DUMP belongs to Android and adb, so
+             besides Lemma only they can start this window by name. Keep the launching URL out of Android's on-disk task
+             record. -->
         <activity
             android:name="io.github.mymayankyadav.lemma.browser.BrowserActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:documentLaunchMode="never"
             android:enabled="@bool/lemma_browser_enabled"
             android:exported="true"
-            android:icon="@mipmap/lemma_browser_launcher"
-            android:label="@string/lemma_browser_name"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
+            android:permission="android.permission.DUMP"
             android:persistableMode="persistNever"
             android:resizeableActivity="true"
-            android:supportsPictureInPicture="true"
-            android:taskAffinity="${applicationId}.browser">
+            android:supportsPictureInPicture="true" />
+
+        <!-- The way in for links, the shortcut and other apps. It has no screen and leaves no address in Recents. -->
+        <activity
+            android:name="io.github.mymayankyadav.lemma.browser.BrowserEntrance"
+            android:enabled="@bool/lemma_browser_enabled"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:icon="@mipmap/lemma_browser_launcher"
+            android:label="@string/lemma_browser_name"
+            android:noHistory="true"
+            android:persistableMode="persistNever"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -35,7 +49,7 @@
             android:exported="true"
             android:icon="@mipmap/lemma_browser_launcher"
             android:label="@string/lemma_browser_name"
-            android:targetActivity="io.github.mymayankyadav.lemma.browser.BrowserActivity">
+            android:targetActivity="io.github.mymayankyadav.lemma.browser.BrowserEntrance">
             <!-- Owner, 11 Dec 2026 (lemma-android #47): one Lemma icon. The browser opens from the app's dock and from
                  the Lemma icon's long-press "Browser" shortcut; this alias is an explicit entry, not a launcher icon. -->
             <intent-filter>

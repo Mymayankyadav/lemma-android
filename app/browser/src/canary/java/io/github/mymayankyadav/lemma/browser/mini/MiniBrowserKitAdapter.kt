@@ -4,15 +4,21 @@ import android.app.Activity
 import android.app.KeyguardManager
 import android.view.KeyEvent
 import io.github.mymayankyadav.lemma.browser.BrowserEntry
+import io.github.mymayankyadav.lemma.browser.PersonalHandoffReceiver
+import io.github.mymayankyadav.lemma.browser.RunningBrowser
+import io.github.mymayankyadav.lemma.browser.MiniFlight
+import io.github.mymayankyadav.lemma.browser.RunningSeat
+import io.github.mymayankyadav.lemma.browser.RunningHooks
+import io.github.mymayankyadav.lemma.browser.RunningHost
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Frame
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Layout
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Mode
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Size
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKit.Snapshot
+import io.github.mymayankyadav.lemma.browser.session.V12DriveSpec
 import org.lemma.browser.agent.watch.WatchSession
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.PersonalAddressOverlay
-import org.lemma.browser.shell.PrivateTabsActivity
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.mini.HandOffToFullDrive
 import org.lemma.browser.shell.mini.MiniAction
@@ -21,6 +27,7 @@ import org.lemma.browser.shell.mini.MiniBrowserController
 import org.lemma.browser.shell.mini.MiniBrowserHost
 import org.lemma.browser.shell.mini.MiniBrowserSnapshot
 import org.lemma.browser.shell.mini.MiniBrowserView
+import org.lemma.browser.shell.mini.MiniHostRow
 import org.lemma.browser.shell.mini.MiniLinkResult
 import org.lemma.browser.shell.mini.MiniPlaybackState
 import org.lemma.browser.shell.mini.MiniState
@@ -68,7 +75,7 @@ internal class MiniBrowserKitAdapter private constructor(
     ) { watch.end() }
     private val kitHost = object : MiniBrowserHost {
         override fun createPersonalTab(address: String) = tabs.create(address)?.let(::handle)
-        override fun openPrivateLink(address: String) { PrivateTabsActivity.open(activity, address) }
+        override fun openPrivateLink(address: String) { PersonalHandoffReceiver.openPrivate(activity, address) }
         override fun openInFull(tab: MiniPersonalTab<GeckoSession>) = openFull(tab.id)
         override fun onMiniPageChanged(tabId: String?, page: MiniTabPresentation?) {
             invalidateSelectionOnPageChange(tabId, page)
@@ -78,6 +85,9 @@ internal class MiniBrowserKitAdapter private constructor(
         }
         override fun onMiniPictureInPictureChanged(inPictureInPicture: Boolean) = host.onPictureInPictureChanged(inPictureInPicture)
         override fun focusWorkspace() = host.focusWorkspace()
+        override fun miniMenuRows(tab: MiniPersonalTab<GeckoSession>) =
+            host.menuRows(tab.id).map { MiniHostRow(it.label(), it.enabled()) { it.run().run() } }
+        override fun onMiniMenuShown(shown: Boolean) = host.onMenuShown(shown)
         override fun presentationFor(tab: MiniPersonalTab<GeckoSession>) = presentation(tabs.page(tab.id))
         override fun playbackFor(tab: MiniPersonalTab<GeckoSession>) = playback(tabs.page(tab.id))
         override val askTutor: (() -> Unit)? get() = if (host.canFocusTutor()) host::focusTutor else null
@@ -90,6 +100,7 @@ internal class MiniBrowserKitAdapter private constructor(
             members().mapNotNull { id -> tabs.knownPage(id)?.let { OmniboxTab(id, it.address.orEmpty(), it.title) } }
         }
     }, companion = { _, request -> watch.companion(request.tab.id, request.close) })
+    private val flight = MiniFlight(kit)
     private val controller: MiniBrowserController<GeckoSession> = kit.controller
     private val subscription: AutoCloseable
     private val playbackSubscription = tabs.observePlayback { page ->
@@ -102,6 +113,9 @@ internal class MiniBrowserKitAdapter private constructor(
         PersonalBrowserSession.register(this, activity)
         subscription = controller.observe { snapshot ->
             val lastMode = mode()
+            val wasOpen = selectedSnapshot?.closed == false
+            val previousBox = selectedSnapshot?.layout?.bounds?.box()
+            val previousId = currentMiniId()
             selectedSnapshot = snapshot
             if (!rebuilding && lastMode != Mode.FULL && mode() == Mode.FULL) membershipBeforeFull = previousMembers
             if (!rebuilding && (mode() == Mode.FLOAT || mode() == Mode.DOCK_BOTTOM || mode() == Mode.DOCK_SIDE)) rememberReturnMode()
@@ -112,10 +126,28 @@ internal class MiniBrowserKitAdapter private constructor(
                 watch.pause()
             }
             publish()
+            // A user closing or docking a live mini window leaves the same Personal session at the bar.
+            if (wasOpen && lastMode != Mode.BUBBLE && lastMode != Mode.FULL &&
+                (snapshot.closed || mode() == Mode.BUBBLE) && !rebuilding && visible && focused &&
+                !obscured && !locked && parked == null && fullId == null && RunningHooks.enabled(activity)) {
+                val id = currentMiniId() ?: previousId
+                if (id != null) kit.post {
+                    if (closed || selectedSnapshot !== snapshot || !visible || locked || obscured ||
+                        parked != null || fullId != null || !RunningHooks.enabled(activity)) return@post
+                    val page = RunningHost.personal(activity, id) ?: return@post
+                    if (RunningBrowser.waiting is RunningBrowser.Private ||
+                        (RunningBrowser.waiting as? RunningBrowser.Personal)?.taskName != null) return@post
+                    watch.pause()
+                    if (!snapshot.closed) closeBrowser()
+                    RunningHost.fromMini(page, flight.finish() ?: previousBox)
+                }
+            }
         }
     }
 
     override fun view() = kit
+
+    override fun v12PageColor(night: Boolean) = (if (night) V12DriveSpec.NIGHT else V12DriveSpec.DAY).page.toInt()
 
     override fun open(address: String, mode: Mode): String? {
         // The bridge accepts IDNA addresses; B39 requires an already canonical ASCII URI.
@@ -156,15 +188,19 @@ internal class MiniBrowserKitAdapter private constructor(
 
     override fun closeBrowser() {
         drive.cancelPending()
+        // A handoff can still advertise Full after the last local member has moved.
+        val closingFull = bridgeMode() == Mode.FULL
         fullId = null
         membershipBeforeFull = null
-        if (mode() == Mode.FULL) {
+        if (closingFull) {
             // B39's CLOSE only applies to a local window. Reset its Full state without
             // reacquiring the session that is already displayed in the ordinary browser.
             val ids = parked?.ids ?: members()
             val active = (parked?.active ?: currentMiniId())?.takeIf { it in ids } ?: ids.lastOrNull()
             parked = ids.takeIf { it.isNotEmpty() }?.let { Parked(it, active, closed = true) }
             controller.returnTabsToFull()
+            // An already-reset controller need not notify observers again.
+            selectedSnapshot = controller.snapshot
         } else {
             parked = parked?.copy(closed = true)
             controller.perform(MiniAction.CLOSE)
@@ -180,6 +216,7 @@ internal class MiniBrowserKitAdapter private constructor(
         if (!tabs.canDisplay) return false
         val id = PersonalBrowserSession.takeReturned()
         if (id == null) {
+            if (RunningHooks.enabled(activity) && RunningBrowser.waiting != null) return false
             if (fullId == null) restoreParkedMembers()
             return false
         }
@@ -272,6 +309,7 @@ internal class MiniBrowserKitAdapter private constructor(
     }
 
     override fun close() {
+        flight.finish()
         if (closed) return
         closed = true
         if (PersonalBrowserSession.unregister(this)) tabs.setMiniHooks({}, { false })
@@ -301,6 +339,20 @@ internal class MiniBrowserKitAdapter private constructor(
             fullId = id
             publish()
         } else if (mode() == Mode.FULL) mount(id, returnMode)
+    }
+
+    private fun MiniBounds.box() = RunningSeat.Box(left, top, width, height)
+
+    internal fun fromButton(id: String): Boolean {
+        if (closed || !tabs.canDisplay || !visible || !focused || locked || obscured) return false
+        if (!restoreParkedMembers()) return false
+        val start = RunningHost.pullTarget()
+        if (!mount(id, Mode.FLOAT)) return false
+        fullId = null
+        membershipBeforeFull = null
+        publish()
+        flight.show(start, selectedSnapshot?.layout?.bounds?.box())
+        return true
     }
 
     private fun mount(id: String, mode: Mode): Boolean {
@@ -349,6 +401,7 @@ internal class MiniBrowserKitAdapter private constructor(
     private fun members() = controller.miniTabs.map { it.id }
     private fun currentMiniId() = selectedSnapshot?.selectedTabId
     private fun mode() = selectedSnapshot?.state?.let { Mode.valueOf(it.name) } ?: Mode.BUBBLE
+    private fun bridgeMode() = if (fullId != null) Mode.FULL else mode()
 
     private fun selectedAddress(): String? = currentMiniId()?.let { tabs.knownPage(it)?.address }
 
@@ -390,7 +443,7 @@ internal class MiniBrowserKitAdapter private constructor(
         val info = if (id != null && id == selectedPageId) page else null
         val known = id?.let(tabs::knownPage)
         val tabIds = if (fullId != null) membershipBeforeFull ?: parked?.ids ?: members() else parked?.ids ?: members()
-        host.onSnapshot(Snapshot(fullId?.let { Mode.FULL } ?: mode(),
+        host.onSnapshot(Snapshot(bridgeMode(),
             fullId == null && (parked?.closed ?: state.closed), id,
             info?.title ?: known?.title.orEmpty(),
             info?.address ?: known?.address.orEmpty(),

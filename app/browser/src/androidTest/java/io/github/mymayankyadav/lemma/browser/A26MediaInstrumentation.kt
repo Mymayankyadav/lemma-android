@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import io.github.mymayankyadav.lemma.browser.features.BrowserFeatureContext
 import io.github.mymayankyadav.lemma.browser.features.BrowserProvenanceMount
@@ -56,7 +57,7 @@ object A26MediaInstrumentation {
             }
             verifyBoundProvenance(instrumentation, activity, shell)
             verifyLicensedFile(instrumentation, activity, shell)
-            // A warm singleTask launch reaches the mounted shell without replacing its handle.
+            // A warm singleTop launch reaches the mounted shell without replacing its handle.
             instrumentation.targetContext.startActivity(launch)
             instrumentation.waitForIdleSync()
             ui(instrumentation) {
@@ -174,8 +175,16 @@ object A26MediaInstrumentation {
                             null
                         } else shell.menuRegistry.actions(context).singleOrNull { it.id == "media.page-options" }
                     }
+                    // A platform list sheet gives each row its accessibility click only if accessibility
+                    // was already on when the row was created (AbsListView.obtainView). Connect first.
+                    checkNotNull(instrumentation.uiAutomation)
+                    await(instrumentation, "accessibility on before the media sheet opens") {
+                        true.takeIf { activity.getSystemService(AccessibilityManager::class.java).isEnabled }
+                    }
                     ui(instrumentation) { options.handler(context) }
-                    val save = awaitNode(instrumentation, activity.getString(org.lemma.browser.shell.R.string.browser_media_save_video_file))
+                    val save = awaitNode(instrumentation,
+                        activity.getString(org.lemma.browser.shell.R.string.browser_media_save_video_file),
+                        requireClickableOwner = true)
                     click(save)
                     awaitNode(instrumentation, activity.getString(org.lemma.browser.shell.R.string.browser_media_confirm_save))
                     click(awaitNode(instrumentation, activity.getString(android.R.string.cancel)))
@@ -186,18 +195,38 @@ object A26MediaInstrumentation {
         }
     }
 
-    private fun awaitNode(instrumentation: Instrumentation, label: String): AccessibilityNodeInfo {
+    private fun awaitNode(
+        instrumentation: Instrumentation, label: String, requireClickableOwner: Boolean = false
+    ): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + 20_000
+        var matches = 0
+        var lastOwner = ""
         do {
             val nodes = ArrayDeque<AccessibilityNodeInfo>()
             instrumentation.uiAutomation.rootInActiveWindow?.let(nodes::addLast)
             while (nodes.isNotEmpty()) {
                 val node = nodes.removeFirst()
-                if (node.isVisibleToUser && node.text?.toString().equals(label, ignoreCase = true)) return node
+                if (node.isVisibleToUser && node.text?.toString().equals(label, ignoreCase = true)) {
+                    if (!requireClickableOwner) return node
+                    matches++
+                    // The Save label can be a text child of the clickable row.
+                    var owner: AccessibilityNodeInfo? = node
+                    var depth = 0
+                    while (owner != null && !owner.isClickable) {
+                        owner = owner.parent
+                        depth++
+                    }
+                    val click = owner?.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true
+                    if (owner != null && owner.isVisibleToUser && owner.isEnabled && click) return owner
+                    lastOwner = if (owner == null) "no clickable node in $depth nodes"
+                        else "depth=$depth visible=${owner.isVisibleToUser} enabled=${owner.isEnabled} clickAction=$click"
+                    break // Preserve the first matching label and read a fresh root on the next poll.
+                }
                 for (index in 0 until node.childCount) node.getChild(index)?.let(nodes::addLast)
             }
             SystemClock.sleep(50)
         } while (SystemClock.uptimeMillis() < deadline)
+        if (matches > 0) error("The media sheet showed $label in $matches samples without an actionable owner ($lastOwner)")
         error("The media sheet did not show $label")
     }
 

@@ -154,13 +154,25 @@ object A32PaneLookInstrumentation {
             pane.setV12Look(false)
             val inset = Math.round(16 * pane.resources.displayMetrics.density)
             check(form.paddingLeft == inset && form.paddingTop == inset) { "The open form did not get its inset back" }
-            val heading = checkNotNull(label(pane, "Let Claude drive")) { "The open form was lost" }
+            val heading = checkNotNull(label(form, "Let Claude drive")) { "The open form was lost" }
             check(Math.abs(heading.textSize - sp(pane, 18f)) < 0.5f) { "The earlier look's title size changed" }
             val start = checkNotNull(label(pane, "Start")) as Button
             check(start.stateListAnimator != null && start.currentTextColor != V12PaneLook.palette(pane.context).onAccent()) {
                 "Start kept the v12 button look"
             }
             check(checkNotNull(label(pane, NOTICE)).parent === pane) { "The notifications line did not return to the pane" }
+
+            // Exercise both exits on the same live form, including a new value before re-entry.
+            heading.letterSpacing = .035f
+            pane.setLook(true, true)
+            check(heading.letterSpacing < 0f) { "Line heading was not styled" }
+            pane.setV12Look(true)
+            check(heading.letterSpacing == .035f) { "Beta kept the Line heading spacing" }
+            heading.letterSpacing = .075f
+            pane.setLook(true, true)
+            check(heading.letterSpacing < 0f) { "Line heading was not styled on re-entry" }
+            pane.setV12Look(false)
+            check(heading.letterSpacing == .075f) { "The earlier look lost its latest heading spacing" }
             checkNotNull(label(pane, "Cancel")).performClick()
             pane.setV12Look(true)
         }

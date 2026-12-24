@@ -15,6 +15,9 @@ session_sources="$here/../src/main/kotlin/io/github/mymayankyadav/lemma/browser/
 secure_fill_sources="$session_sources/../securefill"
 mapfile -d '' -t java_sources < <(find "$root/gateway/keys/src/main/java" "$root/gateway/src/main/java" -name '*.java' -print0 | sort -z)
 mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt' -print0 | sort -z)
+# B50 and later compile DriveStep and DriveRulePolicy with the Kit tab types.
+tab_sources=()
+if [[ -d "$kit/agent/tabs" ]]; then tab_sources=("$kit/agent/tabs/"*.kt); fi
 # Run the installed view's virtual-structure and dataset routing against a retained Gecko field.
 {
     echo 'package io.github.mymayankyadav.lemma.browser.session.autofilltest'
@@ -45,10 +48,11 @@ mapfile -d '' -t rule_sources < <(find "$kit/rules/src/main/kotlin" -name '*.kt'
 "$JAVA_HOME/bin/javac" --release 17 -cp "$android:$LEMMA_JSON_JAR" -d "$classes/java" "${java_sources[@]}" \
     "$here/../src/main/java/io/github/mymayankyadav/lemma/browser/session/OwnerPaymentStopMonitor.java" "$here/DriveApprovalRefreshTest.java"
 "$JAVA_HOME/bin/java" -cp "$classes/java:$LEMMA_JSON_JAR:$android" io.github.mymayankyadav.lemma.gateway.DriveApprovalRefreshTest
-kotlinc -jvm-target 17 -cp "$classes/java:$LEMMA_JSON_JAR" -d "$classes/kotlin" "${rule_sources[@]}" \
+kotlinc -jvm-target 17 -cp "$classes/java:$LEMMA_JSON_JAR" -d "$classes/kotlin" "${rule_sources[@]}" "${tab_sources[@]}" \
     "$kit/agent/DriveStep.kt" "$kit/agent/DriveRulePolicy.kt" "$kit/agent/StepRunner.kt" "$kit/agent/RequestApprovalLease.kt" \
     "$kit/agent/approval/"*.kt "$kit/secure-fill/src/main/kotlin/"{SecureFill,SecureFillRun}.kt \
     "$kit/agent/payment/PaymentHandover.kt" "$classes/PaymentBandStop.kt" "$classes/DriveGeckoView.kt" "$here/OwnerAutofillTest.kt" \
+    "$kit/agent/classify/"{ClassifiedDrivePolicy,DriveClassifier,ProviderOrigins}.kt \
     "$kit/agent/media/MediaSource.kt" \
     "$here/../src/kit/kotlin/org/lemma/browser/core/InstalledRuleEvaluation.kt" \
     "$session_sources/CommandRuleFence.kt" "$session_sources/SessionPage.kt" \

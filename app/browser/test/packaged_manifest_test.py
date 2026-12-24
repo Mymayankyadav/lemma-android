@@ -8,7 +8,17 @@ from subprocess import run
 from tempfile import TemporaryDirectory
 import unittest
 
-from manifest_test import APP_ID, SOURCE, check_packaged_browser
+from manifest_test import APP_ID, MAIN, PRIVATE_WINDOW, SOURCE, WORKSPACE_ENTRANCE, check_packaged_browser
+
+
+PRIVATE = (f'<activity android:name="{PRIVATE_WINDOW}" android:launchMode="singleTop" android:persistableMode="persistNever" '
+           'android:process=":lemma_private" android:exported="false" />')
+LAUNCHER = (f'<activity android:name="{MAIN}" android:launchMode="singleTop" android:exported="true">'
+            '<intent-filter><action android:name="android.intent.action.MAIN" />'
+            '<category android:name="android.intent.category.LAUNCHER" /></intent-filter></activity>')
+DOOR = (f'<activity android:name="{WORKSPACE_ENTRANCE}" android:taskAffinity="" android:exported="true" '
+        'android:theme="@android:style/Theme.NoDisplay" android:persistableMode="persistNever" '
+        'android:noHistory="true" android:excludeFromRecents="true" />')
 
 
 class PackagedBrowserManifestTest(unittest.TestCase):
@@ -31,6 +41,8 @@ class PackagedBrowserManifestTest(unittest.TestCase):
         manifest = (SOURCE / 'AndroidManifest.xml').read_text()
         manifest = manifest.replace('<manifest ', f'<manifest package="{package}" ')
         manifest = manifest.replace('${applicationId}', package)
+        windows = LAUNCHER + DOOR + (PRIVATE if canary else '')
+        manifest = manifest.replace('</application>', windows + '</application>')
         (self.directory / 'AndroidManifest.xml').write_text(manifest_change(manifest))
         resources = self.directory / 'resources.zip'
         apk = self.directory / 'fixture.apk'
@@ -77,16 +89,16 @@ class PackagedBrowserManifestTest(unittest.TestCase):
                 text.replace('<data android:scheme="https" />',
                              '<data android:scheme="https" android:host="example.invalid" />')))
 
-    def test_workspace_task_affinity_is_rejected(self):
-        with self.assertRaisesRegex(SystemExit, 'task and picture-in-picture'):
+    def test_separate_browser_task_affinity_is_rejected(self):
+        with self.assertRaisesRegex(SystemExit, 'browser window overrides'):
             check_packaged_browser(self.apk(manifest_change=lambda text:
-                text.replace(f'android:taskAffinity="{APP_ID}.canary.browser"',
-                             f'android:taskAffinity="{APP_ID}.canary"')))
+                text.replace('android:resizeableActivity="true"',
+                             f'android:resizeableActivity="true" android:taskAffinity="{APP_ID}.canary.browser"')))
 
     def test_persisted_browser_launch_intent_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, 'allows the browser task launch URL to persist'):
             check_packaged_browser(self.apk(manifest_change=lambda text:
-                text.replace('android:persistableMode="persistNever"', '')))
+                text.replace('android:persistableMode="persistNever"', '', 1)))
 
     def test_pre_kit_minimum_sdk_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, 'minimum SDK 26'):

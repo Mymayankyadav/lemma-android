@@ -37,7 +37,9 @@ public final class A23EntryResourcesTest {
 
     @Test public void manifestPermissionListIsUnchanged() throws Exception {
         assertEquals(ORIGINAL_APP_PERMISSIONS, permissions(xml(MAIN + MANIFEST)));
-        assertTrue(permissions(xml(CANARY + MANIFEST)).isEmpty());
+        // A46 (Owner, 21 Dec 2026): one foreground reading, precise or approximate as the owner grants.
+        assertEquals(Set.of("android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"),
+            permissions(xml(CANARY + MANIFEST)));
         assertEquals(Set.of("android.permission.USE_BIOMETRIC"), permissions(xml(BROWSER + "main/" + MANIFEST)));
         assertTrue(permissions(xml(BROWSER + "canary/" + MANIFEST)).isEmpty());
     }
@@ -74,7 +76,7 @@ public final class A23EntryResourcesTest {
         Element intent = (Element) entry.getElementsByTagName("intent").item(0);
         assertEquals(shortcut.getString("action"), android(intent, "action"));
         assertEquals("io.github.mymayankyadav.lemma.canary", android(intent, "targetPackage"));
-        assertEquals("io.github.mymayankyadav.lemma.MainActivity", android(intent, "targetClass"));
+        assertEquals("io.github.mymayankyadav.lemma.LemmaEntrance", android(intent, "targetClass"));
         assertEquals("", android(intent, "data"));
 
         Element launcher = named(xml(MAIN + MANIFEST), "activity", "name", ".MainActivity");

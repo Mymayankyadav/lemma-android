@@ -1,0 +1,349 @@
+diff --git a/agent/ApprovedOpen.kt b/agent/ApprovedOpen.kt
+new file mode 100644
+index 0000000..d652906
+--- /dev/null
++++ b/agent/ApprovedOpen.kt
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MPL-2.0
++package org.lemma.browser.agent
++
++import java.net.URI
++import java.util.concurrent.CompletableFuture
++
++/** The installed host's guard lends one load of this address to this tab. Null means that it refused. */
++internal typealias StepOpenAuthorization = (Int, URI, URI, () -> Boolean) -> GuardLease?
++
++/** A move inside the page the tab already shows sends no request, so it needs no ticket. */
++internal fun URI.staysInDocument(page: URI): Boolean = rawFragment != null &&
++    toASCIIString().substringBefore('#') == page.toASCIIString().substringBefore('#')
++
++/** Load an approved address on a one-use ticket. Without a ticket nothing loads, and a failure ends the load. */
++internal fun openApproved(
++    lookup: CompletableFuture<Int?>,
++    authorize: (Int) -> GuardLease?,
++    load: () -> CompletableFuture<Boolean>,
++    stop: () -> Unit,
++): CompletableFuture<Boolean> = lookup.thenCompose { tabId ->
++    val ticket = tabId?.let(authorize) ?: return@thenCompose CompletableFuture.completedFuture(false)
++    val opened = try {
++        load().thenCompose { loaded ->
++            if (loaded) ticket.finish().toCompletableFuture() else CompletableFuture.completedFuture(false)
++        }
++    } catch (failure: RuntimeException) {
++        CompletableFuture<Boolean>().apply { completeExceptionally(failure) }
++    }
++    opened.whenComplete { done, _ ->
++        ticket.cancel()
++        if (done != true) stop()
++    }
++}
+diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
+index 8ba60f0..80eb2f3 100644
+--- a/agent/GeckoDriveBrowser.kt
++++ b/agent/GeckoDriveBrowser.kt
+@@ -81,6 +81,8 @@ class GeckoDriveBrowser(
+ ) : DriveBrowser, AutoCloseable {
+     var onBlockedDestination: (URI) -> Unit = {}
+     var onOwnerOpen: ((OwnerOpen) -> Unit)? = null
++    /** Null in the standalone Kit, whose guard admits ordinary page reads. */
++    internal var authorizeStepOpen: StepOpenAuthorization? = null
+ 
+     class OwnerOpen internal constructor(
+         val address: URI,
+@@ -113,6 +115,8 @@ class GeckoDriveBrowser(
+         var location = 0L
+         var loading = false
+         var loaded = false
++        /** The extension's id for this tab. It outlives a page that failed to load and cannot answer. */
++        var extensionTab: Int? = null
+         var history: GeckoSession.HistoryDelegate.HistoryList? = null
+         var scrollX = 0
+         var scrollY = 0
+@@ -1519,7 +1523,7 @@ class GeckoDriveBrowser(
+             is DriveStep.Wait -> sleep(action.millis, stillAuthorized).also {
+                 runCatching { onTrustedDispatch?.invoke(action, null) }
+             }
+-            is DriveStep.Navigate -> load(tab, stillAuthorized, target = action.uri) { tab.session.loadUri(action.uri.toASCIIString()) }
++            is DriveStep.Navigate -> navigate(prepared, action.uri, beforeDispatch, stillAuthorized)
+             DriveStep.Back -> if (tab.historyTarget(-1) == destination) {
+                 load(tab, stillAuthorized, target = destination, historyOffset = -1) { tab.session.goBack() }
+             } else done(false)
+@@ -2088,6 +2092,32 @@ class GeckoDriveBrowser(
+             choice.items?.let(::flattenChoices) ?: listOf(choice)
+         }
+ 
++    private fun navigate(
++        prepared: Prepared, address: URI, ready: () -> Boolean, authorized: () -> Boolean,
++    ): CompletableFuture<Boolean> {
++        val tab = prepared.source
++        val page = prepared.context.page
++        val authorize = authorizeStepOpen
++        if (authorize == null || address.staysInDocument(page)) {
++            return load(tab, authorized, target = address) { tab.session.loadUri(address.toASCIIString()) }
++        }
++        fun current() = authorized() && isAvailable() && tabs[tab.id] === tab
++        val lookup = tab.mapper.ownerOpenTab().thenApply { found -> (found ?: tab.extensionTab).also { tab.extensionTab = it } }
++        return openApproved(lookup, { tabId ->
++            if (ownerNavigation == null && ready()) authorize(tabId, page, address, ::current) else null
++        }, {
++            load(tab, authorized, target = address) {
++                // A cached copy would not reach the guard, so the ticket could not be proved.
++                tab.session.load(GeckoSession.Loader().uri(address.toASCIIString()).flags(GeckoSession.LOAD_FLAGS_BYPASS_CACHE))
++            }
++        }, {
++            if (agentLoad === tab.session) {
++                agentLoad = null
++                tab.session.stop()
++            }
++        })
++    }
++
+     private fun load(
+         tab: Tab,
+         authorized: () -> Boolean,
+diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
+index 3d42470..9aa3b78 100644
+--- a/approvals-ui/GeckoDriveSeat.kt
++++ b/approvals-ui/GeckoDriveSeat.kt
+@@ -212,6 +212,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+     internal var hostResumeRequest: (() -> Unit)? = null
+     internal var hostStopRequest: (() -> Unit)? = null
+     internal var hostPaymentCurrent: () -> Boolean = { true }
++    internal var hostStepOpen by browser::authorizeStepOpen
+     internal val publishedPaymentOrigin get() = payment?.publishedOrigin
+     internal val hasOwnerPaymentPrompt: Boolean get() = payment?.prompt != null
+     internal val autofillView: DriveGeckoView get() = gecko
+diff --git a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
+index 1e883c0..ed375d7 100644
+--- a/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
++++ b/guard-extension/guard/src/main/kotlin/org/lemma/browser/guard/NetworkGuard.kt
+@@ -55,6 +55,7 @@ internal class DriveScope(
+     val safeRead: (String?, String?) -> Boolean = { _, _ -> false },
+     val allowsRelease: (String?, String?, String?) -> Boolean = { _, _, _ -> true },
+     val ownerOpen: (String, String) -> Boolean = { _, _ -> false },
++    val stepOpen: (String, String) -> Boolean = { _, _ -> false },
+     val evaluate: (String?, String?, String?) -> GeckoResult<Decision>,
+ )
+ 
+@@ -85,21 +86,7 @@ internal class NetworkGuard private constructor(
+     private var acknowledged = 0L
+     private var mode = "stopped"
+     private var driveScope: DriveScope? = null
+-    private class OwnerOpen(val scope: DriveScope, val tabId: Int, val address: String,
+-                            val from: String, val to: String, val current: () -> Boolean) {
+-        var request: String? = null
+-        var released = false
+-
+-        fun live() = runCatching { current() && scope.ownerOpen(from, to) }.getOrDefault(false)
+-
+-        fun matches(raw: JSONObject): Boolean {
+-            val proof = raw.optJSONObject("ownerOpen") ?: return false
+-            return raw.string("method") == "GET" && raw.string("source") == "tab" &&
+-                raw.isNull("initiator") && raw.string("destination") == to &&
+-                (proof.opt("tabId") as? Number)?.toDouble() == tabId.toDouble() && proof.string("address") == address
+-        }
+-    }
+-    private var ownerOpen: OwnerOpen? = null
++    private var directOpen: DirectOpen? = null
+     private var audit = initialAudit
+     private val auditCheckpoint = AuditCheckpoint(journal)
+     private val auditChannels = linkedMapOf(initialAudit.route to initialAudit)
+@@ -189,17 +176,27 @@ internal class NetworkGuard private constructor(
+     internal fun authorizeOwnerOpen(tabId: Int, source: URI, address: URI, current: () -> Boolean): GuardLease? {
+         uiThread()
+         val scope = driveScope ?: return null
+-        val exact = address.toASCIIString()
+-        val from = networkOrigin(source.toASCIIString().substringBefore('#'), setOf("https")) ?: return null
+-        val to = networkOrigin(exact, setOf("https")) ?: return null
+-        if (ownerOpen != null || tabId < 0 || from == to || mode != "drive" || acknowledged != epoch ||
+-            isPaymentGateway(exact)) return null
+-        val open = OwnerOpen(scope, tabId, exact, from, to, current)
+-        if (!open.live()) return null
+-        ownerOpen = open
++        return reserve(DirectOpen.owner(tabId, source, address) { from, to ->
++            current() && driveScope === scope && scope.ownerOpen(from, to)
++        })
++    }
++
++    /** A `go` step the rule engine approved reserves the same single load, also within one site. */
++    internal fun authorizeStepOpen(tabId: Int, source: URI, address: URI, current: () -> Boolean): GuardLease? {
++        uiThread()
++        val scope = driveScope ?: return null
++        return reserve(DirectOpen.step(tabId, source, address) { from, to ->
++            current() && driveScope === scope && scope.stepOpen(from, to)
++        })
++    }
++
++    private fun reserve(open: DirectOpen?): GuardLease? {
++        if (open == null || directOpen != null || mode != "drive" || acknowledged != epoch ||
++            isPaymentGateway(open.address) || !open.live()) return null
++        directOpen = open
+         return object : GuardLease {
+-            override fun finish() = CompletableFuture.completedFuture(ownerOpen === open && open.released && open.live())
+-            override fun cancel() { if (ownerOpen === open) ownerOpen = null }
++            override fun finish() = CompletableFuture.completedFuture(directOpen === open && open.released && open.live())
++            override fun cancel() { if (directOpen === open) directOpen = null }
+         }
+     }
+ 
+@@ -329,7 +326,7 @@ internal class NetworkGuard private constructor(
+         pending = result
+         mode = newMode
+         driveScope = scope
+-        ownerOpen = null
++        directOpen = null
+         audit = auditChannel
+         auditChannels[audit.route] = audit
+         epoch += 1
+@@ -419,7 +416,7 @@ internal class NetworkGuard private constructor(
+         acknowledged = 0L
+         mode = "stopped"
+         driveScope = null
+-        ownerOpen = null
++        directOpen = null
+         epoch += 1
+         val reading = documentAudit
+         documentAudit = null
+@@ -516,14 +513,11 @@ internal class NetworkGuard private constructor(
+                 }
+                 if (mode != "drive" && mode != "read-document") return null
+                 if (raw.string("reason") == "owner-open") {
+-                    val open = ownerOpen?.takeIf { mode == "drive" && !it.released && it.request == id && it.matches(raw) && it.live() }
+-                        ?: return null
+-                    raw.put("initiator", open.from)
++                    val open = directOpen?.takeIf { mode == "drive" && it.holds(id, raw) } ?: return null
++                    raw.put("initiator", open.from).put("reason", open.reason)
+                     return record(raw, revision, id, phase, audit) {
+-                        val allowed = acknowledged == epoch && revision == epoch.toString() && route == audit.route &&
+-                            ownerOpen === open && !open.released && driveScope === open.scope && open.live()
+-                        if (allowed) open.released = true
+-                        allowed
++                        acknowledged == epoch && revision == epoch.toString() && route == audit.route &&
++                            directOpen === open && open.release()
+                     }
+                 }
+             }
+@@ -540,11 +534,8 @@ internal class NetworkGuard private constructor(
+         if (!current || raw.opt("type") != "hold") return null
+         val decision = try {
+             when {
+-                mode == "drive" && raw.string("action") == "a20.owner-open" -> {
+-                    val open = ownerOpen?.takeIf { it.request == null && driveScope === it.scope && it.matches(raw) && it.live() }
+-                    if (open != null) open.request = id
+-                    GeckoResult.fromValue(if (open == null) Decision.BLOCKED else Decision.ALLOW)
+-                }
++                mode == "drive" && raw.string("action") == "a20.owner-open" ->
++                    GeckoResult.fromValue(if (directOpen?.take(id, raw) == true) Decision.ALLOW else Decision.BLOCKED)
+                 mode == "drive" && raw.string("action") == "a20.safe-read" ->
+                     GeckoResult.fromValue(if (raw.string("method") == "GET" && raw.string("source") == "tab" &&
+                         driveScope?.safeRead?.invoke(raw.string("initiator"), raw.string("destination")) == true)
+diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DirectOpen.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DirectOpen.kt
+new file mode 100644
+index 0000000..f63df35
+--- /dev/null
++++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DirectOpen.kt
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MPL-2.0
++package org.lemma.browser.guard
++
++import java.net.URI
++import java.util.Locale
++import org.json.JSONObject
++
++/**
++ * One direct main-frame load of one HTTPS address in one tab. The guard extension proves that the request
++ * came from native code. This ticket checks its tab, its exact address and the authority behind it.
++ */
++internal class DirectOpen private constructor(
++    val from: String,
++    val to: String,
++    val address: String,
++    /** Recorded in the audit in place of the extension's shared reason. */
++    val reason: String,
++    private val tabId: Int,
++    private val current: (String, String) -> Boolean,
++) {
++    private var request: String? = null
++    var released = false
++        private set
++
++    fun live() = runCatching { current(from, to) }.getOrDefault(false)
++
++    /** The first matching request takes the ticket. No later request can. */
++    fun take(id: String, raw: JSONObject): Boolean {
++        if (request != null || !matches(raw) || !live()) return false
++        request = id
++        return true
++    }
++
++    fun holds(id: String, raw: JSONObject) = !released && request == id && matches(raw) && live()
++
++    fun release(): Boolean {
++        if (released || !live()) return false
++        released = true
++        return true
++    }
++
++    private fun matches(raw: JSONObject): Boolean {
++        val proof = raw.optJSONObject("ownerOpen") ?: return false
++        return raw.opt("method") == "GET" && raw.opt("source") == "tab" && raw.isNull("initiator") &&
++            raw.opt("destination") == to && proof.opt("address") == address &&
++            (proof.opt("tabId") as? Number)?.toDouble() == tabId.toDouble()
++    }
++
++    companion object {
++        /** The owner opens a link to another site from the page. */
++        fun owner(tabId: Int, source: URI, address: URI, current: (String, String) -> Boolean): DirectOpen? {
++            val exact = address.toASCIIString()
++            val from = networkOrigin(source.toASCIIString().substringBefore('#'), setOf("https")) ?: return null
++            val to = networkOrigin(exact, setOf("https")) ?: return null
++            if (tabId < 0 || from == to) return null
++            return DirectOpen(from, to, exact, "owner-open", tabId, current)
++        }
++
++        /** The rule engine approved a `go` step to this address, on the same site or another. */
++        fun step(tabId: Int, source: URI, address: URI, current: (String, String) -> Boolean): DirectOpen? {
++            val from = origin(source) ?: return null
++            val to = origin(address) ?: return null
++            if (tabId < 0 || address.rawFragment != null) return null
++            // Match the extension's spelling of the address. A spelling this misses is refused there.
++            val query = address.rawQuery?.let { "?" + it.replace("'", "%27") }.orEmpty()
++            val exact = URI(to + address.rawPath.ifEmpty { "/" } + query).toASCIIString()
++            return DirectOpen(from, to, exact, "approved-step", tabId, current)
++        }
++
++        private fun origin(uri: URI): String? {
++            if (!uri.scheme.equals("https", ignoreCase = true) || uri.rawUserInfo != null) return null
++            val host = uri.host?.lowercase(Locale.ROOT) ?: return null
++            val port = if (uri.port == -1 || uri.port == 443) "" else ":${uri.port}"
++            return networkOrigin("https://$host$port", setOf("https"))
++        }
++    }
++}
+diff --git a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
+index cdee736..efba142 100644
+--- a/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
++++ b/guard-extension/guard/src/policy/kotlin/org/lemma/browser/guard/DrivePolicy.kt
+@@ -57,13 +57,19 @@ class DrivePolicy(
+             InstalledRuleEvaluation.allowsSetupRead(rules, to, session)
+     }
+ 
+-    internal fun allowsOwnerOpen(initiator: String, destination: String): Boolean {
++    internal fun allowsOwnerOpen(initiator: String, destination: String): Boolean =
++        allowsOpen(initiator, destination, setOf(Decision.ALLOW, Decision.SESSION_ONLY))
++
++    /** For an Ask rule, the step reserves its load only after the owner has approved it. */
++    internal fun allowsStepOpen(initiator: String, destination: String): Boolean =
++        allowsOpen(initiator, destination, setOf(Decision.ALLOW, Decision.SESSION_ONLY, Decision.ASK_EVERY_TIME))
++
++    private fun allowsOpen(initiator: String, destination: String, accepted: Set<Decision>): Boolean {
+         if (!allowsSafeRead(initiator, destination)) return false
+         val from = Origin.parse(initiator) ?: return false
+         val to = Origin.parse(destination) ?: return false
+         return listOf(from, to).all {
+-            InstalledRuleEvaluation.evaluateOrigin(rules, it, ActionClass.NAVIGATE, session) in
+-                setOf(Decision.ALLOW, Decision.SESSION_ONLY)
++            InstalledRuleEvaluation.evaluateOrigin(rules, it, ActionClass.NAVIGATE, session) in accepted
+         }
+     }
+ 

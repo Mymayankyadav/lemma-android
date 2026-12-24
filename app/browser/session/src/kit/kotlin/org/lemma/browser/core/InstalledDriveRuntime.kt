@@ -103,7 +103,7 @@ object InstalledDriveRuntime {
             .put("ownerBootstrap", ownerPage.toASCIIString())
         val scope = DriveScope(configuration, channel, ownerWatching = policy::ownerWatching,
             safeRead = policy::allowsSafeRead, allowsRelease = policy::allowsRelease,
-            ownerOpen = policy::allowsOwnerOpen) { from, to, action ->
+            ownerOpen = policy::allowsOwnerOpen, stepOpen = policy::allowsStepOpen) { from, to, action ->
             GeckoResult.fromValue(policy.evaluate(from, to, action))
         }
 
@@ -148,6 +148,12 @@ object InstalledDriveRuntime {
         seat.hostSiteAccessAuthenticating = siteAccessAuthenticating
     }
 
+    /** Let an approved `go` in this seat load its page through this runtime's guard. */
+    fun bindStepOpen(seat: GeckoDriveSeat, runtime: GeckoRuntime) {
+        mainThread()
+        seat.hostStepOpen = active?.takeIf { it.runtime === runtime }?.let { installed -> installed::openStep }
+    }
+
     fun pauseSeat(seat: GeckoDriveSeat) = seat.pauseFromHost()
     fun resumeSeat(seat: GeckoDriveSeat): Boolean = seat.resumeFromHost()
     fun paymentOrigin(seat: GeckoDriveSeat): String? = seat.publishedPaymentOrigin
@@ -182,6 +188,7 @@ object InstalledDriveRuntime {
         private var generation = 0L
         private var paymentParked = false
         private var watching = true
+        private var stepsOpened = 0L
         internal var ownerPaymentPrompt: () -> Boolean = { false }
 
         val driveGuard = DriveGuard { context ->
@@ -191,11 +198,14 @@ object InstalledDriveRuntime {
             else {
                 val revision = network.auditRevision
                 val rejected = denied.get()
+                val opened = stepsOpened
                 CompletableFuture.completedFuture(object : GuardLease {
                     private var canceled = false
 
+                    // Requests the new page makes stay blocked. They do not undo a `go` whose own load was proved.
                     override fun finish() = CompletableFuture.completedFuture(
-                        !canceled && !closed && !paused && revision == network.auditRevision && rejected == denied.get(),
+                        !canceled && !closed && !paused && revision == network.auditRevision &&
+                            (rejected == denied.get() || context.step is DriveStep.Navigate && opened != stepsOpened),
                     )
 
                     override fun cancel() { canceled = true }
@@ -225,6 +235,17 @@ object InstalledDriveRuntime {
             fun current() = !closed && !paused && generation == attempt && ownerPresent()
             return if (current()) offer.open(network::authorizeOwnerOpen, ::current)
                 else CompletableFuture.completedFuture(false)
+        }
+
+        /** The rule engine approved this `go`. It gets one load of its address, and nothing else is admitted. */
+        internal fun openStep(tabId: Int, page: URI, address: URI, authorized: () -> Boolean): GuardLease? {
+            mainThread()
+            val attempt = generation
+            fun current() = !closed && !paused && generation == attempt && authorized()
+            val ticket = (if (current()) network.authorizeStepOpen(tabId, page, address, ::current) else null) ?: return null
+            return object : GuardLease by ticket {
+                override fun finish() = ticket.finish().thenApply { opened -> opened.also { if (it) stepsOpened++ } }
+            }
         }
 
         /** Park authority and network holds while preserving the owner's live Gecko document. */
@@ -265,7 +286,8 @@ object InstalledDriveRuntime {
             val channel = AuditChannel(sink.endpoint(activity))
             val refreshed = DriveScope(policy.configuration().put("strictGet", true).put("siteAccess", policy.siteAccessEnabled()), channel,
                 ownerWatching = policy::ownerWatching, safeRead = policy::allowsSafeRead,
-                allowsRelease = policy::allowsRelease, ownerOpen = policy::allowsOwnerOpen) { from, to, action ->
+                allowsRelease = policy::allowsRelease, ownerOpen = policy::allowsOwnerOpen,
+                stepOpen = policy::allowsStepOpen) { from, to, action ->
                 GeckoResult.fromValue(policy.evaluate(from, to, action))
             }
             network.drive(refreshed).accept({

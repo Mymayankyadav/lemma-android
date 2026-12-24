@@ -1,3 +1,4 @@
+import {lineProblems} from './line.mjs';
 // Phone walk screens (VP00 round 2, Owner 12 Dec 2026: "Make the walk cover every screen and menu"): the screens
 // catalogue walk/screens.json checked; how a run splits into jobs by part, device and mode so each fits its time limit;
 // and how the jobs' results are counted and merged into one screens.json and summary. No device and no files here:
@@ -19,8 +20,8 @@ const nativeActions = ['tap', 'tapId', 'tapNamed', 'longPress', 'text', 'address
 export const actionKinds = [...webActions, 'route', 'wait', 'key', ...nativeActions];
 const modifiers = new Set(['in', 'from', 'nth', 'within', 'optional', 'args', 'nowait']);
 export const discoverKinds = ['menu', 'tab-menu', 'link-menu', 'image-menu', 'selection', 'media-menu', 'mini-menu', 'rows'];
-const entryFields = new Set(['id', 'area', 'name', 'family', 'frames', 'devices', 'note', 'kind', 'unreached', 'open',
-  'steps', 'after', 'ready', 'expect', 'settle', 'timeout', 'crawl', 'tabs', 'secure', 'discover', 'covers']);
+const entryFields = new Set(['line', 'id', 'area', 'name', 'family', 'frames', 'devices', 'note', 'kind', 'unreached', 'open',
+  'steps', 'after', 'ready', 'expect', 'settle', 'timeout', 'crawl', 'tabs', 'secure', 'discover', 'covers', 'nativeEvidence']);
 const uiFields = new Set(['all', 'any', 'none', 'exact', 'named', 'within', 'ids', 'noIds', 'web']);
 /** Minutes each part gets on one device in one mode (its job's timeout); the walk keeps 12 for its own wrap-up. */
 export const partMinutes = {checks: 100, web: 175, browser: 120, native: 90, frames: 150};
@@ -112,6 +113,27 @@ function uiProblems(where, name, ui) {
   return problems;
 }
 
+/** Control's registered-runner evidence descriptor. This metadata is never a passed result. */
+export function nativeEvidenceProblems(where, evidence) {
+  if (evidence === undefined) return [];
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) {
+    return [`${where}: nativeEvidence must be an object with runner and markers`];
+  }
+  const problems = Object.keys(evidence).filter(key => !['runner', 'markers'].includes(key))
+    .map(key => `${where}: nativeEvidence has an unknown field ${key}`);
+  if (typeof evidence.runner !== 'string' || !/^[a-z0-9-]+$/.test(evidence.runner)) {
+    problems.push(`${where}: nativeEvidence.runner must be a registered lower-case runner id`);
+  }
+  const markers = evidence.markers;
+  if (!Array.isArray(markers) || markers.length === 0 || !markers.every(marker =>
+    typeof marker === 'string' && marker === marker.trim() && /^[^\u0000-\u001f\u007f]+$/u.test(marker))) {
+    problems.push(`${where}: nativeEvidence.markers must be a non-empty list of exact single-line markers`);
+  } else if (new Set(markers).size !== markers.length) {
+    problems.push(`${where}: nativeEvidence.markers must not repeat a marker`);
+  }
+  return problems;
+}
+
 function openProblems(where, entry) {
   const open = entry.open;
   const kind = openKind(open);
@@ -137,7 +159,7 @@ function openProblems(where, entry) {
   if (kind === 'share' && (!text(open.as) || !['lemma', 'ask'].includes(open.to))) problems.push(`${where}: a share needs as (a type) and to (lemma or ask)`);
   if (open.session !== undefined && !['fake', 'clear'].includes(open.session)) problems.push(`${where}: open.session is fake or clear`);
   if (entry.area === 'web' && !['nav', 'route'].includes(kind)) problems.push(`${where}: a web screen opens with nav or route`);
-  if (entry.area === 'browser' && !['view', 'browser'].includes(kind)) problems.push(`${where}: a browser screen opens with view or browser`);
+  if (entry.area === 'browser' && !(entry.line && kind === 'peek') && !['view', 'browser'].includes(kind)) problems.push(`${where}: a browser screen opens with view or browser`);
   return problems;
 }
 
@@ -150,6 +172,8 @@ export function entryProblems(entry) {
   if (!areas.includes(entry?.area)) problems.push(`${where}: area is ${areas.join(', ')}`);
   if (!text(entry?.name)) problems.push(`${where}: no name`);
   for (const key of Object.keys(entry ?? {})) if (!entryFields.has(key)) problems.push(`${where}: unknown field ${key}`);
+  if (entry?.line !== undefined) problems.push(...lineProblems(entry).map(problem => where + ': ' + problem));
+  problems.push(...nativeEvidenceProblems(where, entry?.nativeEvidence));
   for (const [device, frame] of Object.entries(entry?.frames ?? {})) {
     if (!devices.includes(device)) problems.push(`${where}: frames names an unknown device ${device}`);
     else if (!new RegExp(`^[a-z0-9][a-z0-9-]*-${device === 'tablet' ? 'ipad' : 'phone'}$`).test(String(frame))) {
@@ -162,7 +186,7 @@ export function entryProblems(entry) {
   if (entry?.unreached !== undefined) {
     if (!text(entry.unreached)) problems.push(`${where}: unreached is the reason, in words`);
     if (!unreachedKinds.includes(entry.kind)) problems.push(`${where}: an unreached screen needs a kind (${unreachedKinds.join(', ')})`);
-    for (const key of ['open', 'steps', 'after', 'ready', 'expect', 'crawl', 'discover']) {
+    for (const key of ['open', 'steps', 'after', 'ready', 'expect', 'crawl', 'discover', 'nativeEvidence']) {
       if (entry[key] !== undefined) problems.push(`${where}: an unreached screen has no ${key}`);
     }
     return problems;

@@ -1,0 +1,220 @@
+diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt
+index e41b605f5243bc293dfb4cb5f28466aead0a6d2a..8134b3d74a577a85d89b4406800fd1c6d4552791 100644
+--- a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt
++++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsCatalog.kt
+@@ -84,6 +84,8 @@
+             ?: str(R.string.b32_settings_never)) }
+         if (TabSetting.INACTIVE in host.tabSettings) add(choice(R.string.b32_settings_inactive_tabs, BrowserPreferences.InactiveTabsDays, ages))
+         if (TabSetting.CLOSE_AFTER in host.tabSettings) add(choice(R.string.b32_settings_close_tabs, BrowserPreferences.CloseTabsAfter, ages))
++        privateByDefaultRow(host, BrowserChromePreferences(activity), Build.VERSION.SDK_INT,
++            str(R.string.b32_settings_private_by_default), ::onOff, editors::switchTo)?.let(::add)
+         if (TabSetting.PRIVATE_LOCK in host.tabSettings) {
+             val title = str(R.string.b32_settings_lock_private_tabs)
+             val key = BrowserPreferences.LockPrivateTabs
+diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt
+index 2264e53122fcabeed9ac517bda900f08f0620bc9..a118bd285cd621706aa90af495a2e8f0a4c0405f 100644
+--- a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt
++++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/BrowserSettingsHost.kt
+@@ -58,4 +58,6 @@
+     val backgroundPlayAvailable: Boolean = false,
+     val pictureInPictureAvailable: Boolean = false,
+     val privateMode: Boolean = false,
++    /** The host carries Private by default (B49), so the owner may turn it on. Android 10 and later only. */
++    val privateByDefaultAvailable: Boolean = false,
+ )
+diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/PrivateByDefaultRow.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/PrivateByDefaultRow.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..39c0ce223668f502b903f688a8b6fca79a85d383
+--- /dev/null
++++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/PrivateByDefaultRow.kt
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: MPL-2.0
++package org.lemma.browser.shell.settings
++
++import android.os.Build
++import org.lemma.browser.shell.omnibox.BrowserChromePreferences
++
++/** The owner's switch for Private by default (B49). It is offered only by a host that carries it, and only where
++ *  Private tabs have a process of their own. */
++internal fun privateByDefaultRow(
++    host: BrowserSettingsHost,
++    chrome: BrowserChromePreferences,
++    apiLevel: Int,
++    title: String,
++    onOff: (Boolean) -> String,
++    change: (title: String, value: Boolean, apply: (Boolean) -> Unit) -> Unit,
++): SettingRow? = if (!host.privateByDefaultAvailable || apiLevel < Build.VERSION_CODES.Q) null else SettingRow(
++    title,
++    summary = { onOff(chrome.privateByDefault) },
++    keywords = listOf("incognito", "private by default", onOff(true), onOff(false)),
++    checked = { chrome.privateByDefault },
++    open = { change(title, !chrome.privateByDefault) { chrome.privateByDefault = it } },
++)
+diff --git a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt
+index 12e7f9016f2f1781b471fd194fea769783442ca2..ab351778aeebdfb3cf9c39649efb13e0b6deeadf 100644
+--- a/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt
++++ b/browser-shell/settings/src/main/java/org/lemma/browser/shell/settings/SettingsEditors.kt
+@@ -81,6 +81,12 @@
+         } else commit()
+     }
+ 
++    /** A switch that the shared preference file does not hold, with the same notice and Undo. */
++    fun switchTo(title: String, value: Boolean, apply: (Boolean) -> Unit) {
++        apply(value)
++        showChange(title) { apply(!value) }
++    }
++
+     private fun confirmAutoplayReload(apply: () -> Unit) {
+         if (v12 && !line) {
+             close()
+diff --git a/browser-shell/src/main/res/values/b32_settings.xml b/browser-shell/src/main/res/values/b32_settings.xml
+index 7fdb65287874a9fdd217b603a7712df9b863fd0c..29136c2b6730bcf65766d3fda34b682c8ad26a3b 100644
+--- a/browser-shell/src/main/res/values/b32_settings.xml
++++ b/browser-shell/src/main/res/values/b32_settings.xml
+@@ -71,6 +71,7 @@
+     <string name="b32_settings_tab_groups">Tab groups</string>
+     <string name="b32_settings_inactive_tabs">Inactive tabs after</string>
+     <string name="b32_settings_close_tabs">Close tabs after</string>
++    <string name="b32_settings_private_by_default">Open new tabs in Private</string>
+     <string name="b32_settings_lock_private_tabs">Lock Private tabs when you leave Lemma</string>
+     <string name="b32_settings_days">%d days</string>
+     <string name="b32_settings_never">Never</string>
+diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+index da6f9946e1bfdac42be269f21f09a42d7dc6d8f2..3d6550d1f8054277403d292da928f089df311dd2 100644
+--- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
++++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/B29TabView.kt
+@@ -66,6 +66,7 @@
+ import org.lemma.browser.shell.profiles.PrivateContexts
+ import org.lemma.browser.shell.profiles.PrivateProfileRefs
+ import org.lemma.browser.shell.profiles.ProfileLinkActions
++import org.lemma.browser.shell.profiles.ProfileLinkRows
+ import org.lemma.browser.shell.profiles.ProfileLinkTarget
+ import org.lemma.browser.shell.profiles.ProfileOpenRequest
+ import org.lemma.browser.shell.profiles.ProfileResolution
+@@ -552,6 +553,7 @@
+     internal val acceptsCompanionHost get() = !closed && !privateMode
+     val menuHost = MenuHost()
+     val menuRegistry = MenuRegistry(menuHost)
++    private val linkRows = ProfileLinkRows(menuRegistry, { ProfileLinkActions.register(this, this) }, ::registerOrdinaryLinkRows)
+     private var menuSheet: BrowserMenuSheet? = null
+     private var selectionToolbar: HorizontalScrollView? = null
+     private var activeSelection: Selection? = null
+@@ -958,6 +960,14 @@
+             PrivateTabsActivity.open(activity, target)
+             return
+         }
++        openPersonalLink(target)
++    }
++
++    /** A link that the host app's own screens opened. It opens here, also while new tabs open in Private.
++     *  The caller must know that no other app supplied it. */
++    fun openPersonalLink(location: String) {
++        if (closed || privateMode || suspending || suspended) return
++        val target = webAddress(location)?.toASCIIString() ?: return
+         browserSettingsDialog?.dismiss()
+         siteInformationDialog?.dismiss()
+         navigationDialog?.dismiss()
+@@ -1133,7 +1143,11 @@
+         siteActivity?.sample()
+         if (closed) return
+         updatePlacement()
+-        preferenceObserver = chromePreferences.observeChromeChanges { updatePlacement() }
++        followLinkRows()
++        preferenceObserver = chromePreferences.observeChromeChanges {
++            updatePlacement()
++            followLinkRows()
++        }
+         if (!privateMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+             backRegistration = registerBack()
+         }
+@@ -2562,32 +2576,7 @@
+         }
+         memories?.let { controls -> registerMenuAction(MenuIds.BrowsingMemories) { _, _ -> controls.open() } }
+ 
+-        if (chromePreferences.profileRoutingEnabled()) {
+-            ProfileLinkActions.register(this, this)
+-        } else {
+-            // B47's existing link/image routes remain intact until the embedding host opts in.
+-            registerMenuAction(MenuIds.OpenLinkNewTab, { _, _ -> canOpenTab() }) { _, context ->
+-                context.linkUrl?.let { openBackgroundTab(it) }
+-            }
+-            registerMenuAction(MenuIds.OpenLinkInGroup, { _, _ -> canOpenTab() && preferences.tabGroupsEnabled }) { page, context ->
+-                val url = context.linkUrl ?: return@registerMenuAction
+-                val stamp = PageStamp(page)
+-                switcher.chooseLinkGroup({ stamp.isCurrent() && canOpenTab() }) { group ->
+-                    if (stamp.isCurrent()) openBackgroundTab(url, group)
+-                }
+-            }
+-            registerMenuAction(MenuIds.OpenLinkPrivateTab, { _, _ ->
+-                if (privateMode) canOpenTab() else Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+-            }) { _, context ->
+-                context.linkUrl?.let { url ->
+-                    if (privateMode) openNewTab(url, checkInitialAttachment = true)
+-                    else PrivateTabsActivity.open(activity, url)
+-                }
+-            }
+-            registerMenuAction(MenuIds.OpenImageNewTab, { _, _ -> canOpenTab() }) { _, context ->
+-                context.imageUrl?.let { openNewTab(it, checkInitialAttachment = true) }
+-            }
+-        }
++        followLinkRows()
+         registerMenuAction(MenuIds.CopyLink) { _, context -> context.linkUrl?.let(::copyText) }
+         registerMenuAction(MenuIds.CopyLinkText) { _, context -> context.linkText?.let(::copyText) }
+         registerMenuAction(MenuIds.ShareLink) { _, context -> context.linkUrl?.let(::share) }
+@@ -2675,6 +2664,33 @@
+             current = current.parent
+         }
+         return null
++    }
++
++    private fun followLinkRows() = linkRows.follow(chromePreferences.profileRoutingEnabled())
++
++    private fun registerOrdinaryLinkRows() {
++        // B47's existing link/image routes remain intact until the embedding host opts in.
++        registerMenuAction(MenuIds.OpenLinkNewTab, { _, _ -> canOpenTab() }) { _, context ->
++            context.linkUrl?.let { openBackgroundTab(it) }
++        }
++        registerMenuAction(MenuIds.OpenLinkInGroup, { _, _ -> canOpenTab() && preferences.tabGroupsEnabled }) { page, context ->
++            val url = context.linkUrl ?: return@registerMenuAction
++            val stamp = PageStamp(page)
++            switcher.chooseLinkGroup({ stamp.isCurrent() && canOpenTab() }) { group ->
++                if (stamp.isCurrent()) openBackgroundTab(url, group)
++            }
++        }
++        registerMenuAction(MenuIds.OpenLinkPrivateTab, { _, _ ->
++            if (privateMode) canOpenTab() else Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
++        }) { _, context ->
++            context.linkUrl?.let { url ->
++                if (privateMode) openNewTab(url, checkInitialAttachment = true)
++                else PrivateTabsActivity.open(activity, url)
++            }
++        }
++        registerMenuAction(MenuIds.OpenImageNewTab, { _, _ -> canOpenTab() }) { _, context ->
++            context.imageUrl?.let { openNewTab(it, checkInitialAttachment = true) }
++        }
+     }
+
+     private fun registerMenuAction(
+diff --git a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt
+index dfc176353e5cfecfd9a7643aef1c1712cb8ab1e5..e883355f78eb5df107367c4e39701d7c34f03550 100644
+--- a/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt
++++ b/browser-shell/tabs/src/main/java/org/lemma/browser/shell/profiles/ProfileLinkActions.kt
+@@ -23,3 +23,18 @@
+         bind(MenuIds.OpenImageNewTab, image = true)
+     }
+ }
++
++/** The link rows for the owner's current choice. A change replaces them in an open browser and leaves its pages alone. */
++internal class ProfileLinkRows(private val registry: MenuRegistry, private val profiles: () -> Unit, private val ordinary: () -> Unit) {
++    private var routed: Boolean? = null
++
++    fun follow(enabled: Boolean) {
++        if (routed == enabled) return
++        routed = enabled
++        if (enabled) profiles() else {
++            // Its presence also gives the Menu's rows their profile names and badges.
++            registry.unregister(MenuIds.OpenLinkPersonalTab)
++            ordinary()
++        }
++    }
++}

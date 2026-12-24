@@ -10,8 +10,13 @@ from xml.etree import ElementTree
 
 ANDROID = '{http://schemas.android.com/apk/res/android}'
 BROWSER = 'io.github.mymayankyadav.lemma.browser.BrowserActivity'
+# A54: links, the alias and the shortcut come in here. The window itself is one task with the Kit's Private window (B60).
+ENTRANCE = 'io.github.mymayankyadav.lemma.browser.BrowserEntrance'
+PRIVATE_WINDOW = 'org.lemma.browser.shell.PrivateWindowActivity'
 SOURCE = Path(__file__).resolve().parents[1] / 'src/main'
 APP_ID = 'io.github.mymayankyadav.lemma'
+MAIN = APP_ID + '.MainActivity'
+WORKSPACE_ENTRANCE = APP_ID + '.LemmaEntrance'
 # A24: the permission set on the task's base (ab4a68e). Mini browsing adds none.
 BASE_APP_PERMISSIONS = {
     'android.permission.INTERNET',
@@ -30,6 +35,11 @@ BASE_APP_PERMISSIONS = {
 # The only permission the browser host's own manifest may declare; it must already be one of the app's.
 BROWSER_HOST_PERMISSIONS = {'android.permission.USE_BIOMETRIC'}
 assert BROWSER_HOST_PERMISSIONS <= BASE_APP_PERMISSIONS
+# A46 (Owner, 21 Dec 2026): the Canary app may take one foreground location reading, approximate or precise.
+CANARY_APP_PERMISSIONS = {
+    'android.permission.ACCESS_COARSE_LOCATION',
+    'android.permission.ACCESS_FINE_LOCATION',
+}
 
 
 def attributes(element, child, attribute='name'):
@@ -109,23 +119,58 @@ def check_packaged_browser(apk: Path, expected_enabled=None):
     application = applications[0]
 
     alias_name = application_id + '.LemmaBrowserLauncher'
-    activity = next((item for item in application.named('activity') if item.attributes.get('name') == BROWSER), None)
+    def named_activity(name):
+        return next((item for item in application.named('activity') if item.attributes.get('name') == name), None)
+
+    activity, entrance, private = map(named_activity, (BROWSER, ENTRANCE, PRIVATE_WINDOW))
     alias = next((item for item in application.named('activity-alias') if item.attributes.get('name') == alias_name), None)
-    missing = [name for name, entry in [(BROWSER, activity), (alias_name, alias)] if entry is None]
+    missing = [name for name, entry in [(BROWSER, activity), (ENTRANCE, entrance), (alias_name, alias)] if entry is None]
     if missing:
         raise SystemExit(f'{apk.name} is missing packaged browser components {", ".join(missing)}')
-    if alias.attributes.get('targetActivity') != BROWSER:
+    if alias.attributes.get('targetActivity') != ENTRANCE:
         raise SystemExit(f'{apk.name} has a browser launcher alias with the wrong target')
     if any(activity.attributes.get(name) != value for name, value in {
-        'taskAffinity': application_id + '.browser', 'supportsPictureInPicture': 'true',
-        'resizeableActivity': 'true', 'launchMode': '2', 'documentLaunchMode': '3',
+        'supportsPictureInPicture': 'true',
+        'resizeableActivity': 'true', 'launchMode': '1', 'documentLaunchMode': '3',
     }.items()):
         raise SystemExit(f'{apk.name} did not package the browser task and picture-in-picture declaration')
     if activity.attributes.get('persistableMode') != '1':
         raise SystemExit(f'{apk.name} allows the browser task launch URL to persist')
+    if activity.attributes.get('permission') != 'android.permission.DUMP':
+        raise SystemExit(f'{apk.name} lets other apps start the browser window by name')
+    if activity.named('intent-filter'):
+        raise SystemExit(f'{apk.name} lets a link reach the browser window without its entrance')
+    # 0x01030055 is @android:style/Theme.NoDisplay.
+    if any(entrance.attributes.get(name) != value for name, value in {
+        'taskAffinity': '', 'noHistory': 'true', 'excludeFromRecents': 'true', 'persistableMode': '1', 'theme': '@0x01030055',
+    }.items()) or entrance.attributes.get('permission') is not None:
+        raise SystemExit(f'{apk.name} did not package the browser entrance without a screen, a task or a trace in Recents')
+    # The Kit supplies this window. It joins the browser only from the same task, and hiding it would hide the browser.
+    if private is not None and (any(private.attributes.get(name) != value for name, value in {
+        'exported': 'false', 'launchMode': '1', 'persistableMode': '1',
+        'process': ':lemma_private',
+    }.items()) or private.attributes.get('excludeFromRecents') == 'true' or private.named('intent-filter')):
+        raise SystemExit(f'{apk.name} did not package the Private window in the browser task')
+
+    main, door = map(named_activity, (MAIN, WORKSPACE_ENTRANCE))
+    if application.attributes.get('taskAffinity', application_id) != application_id:
+        raise SystemExit(f'{apk.name} does not have the application task')
+    for name, item in [('browser', activity), ('Private', private)]:
+        if item is not None and {'taskAffinity', 'label', 'icon', 'roundIcon'}.intersection(item.attributes):
+            raise SystemExit(f'{apk.name} {name} window overrides the app task, label or icon')
+    if application_id == APP_ID + '.canary' and private is None:
+        raise SystemExit(f'{apk.name} is missing the Private window')
+    if main is None or main.attributes.get('launchMode') != '1' or 'taskAffinity' in main.attributes or (
+            main.attributes.get('exported') != 'true' or main.attributes.get('excludeFromRecents') == 'true'):
+        raise SystemExit(f'{apk.name} MainActivity must be singleTop in the app task')
+    if door is None or any(door.attributes.get(name) != value for name, value in {
+        'taskAffinity': '', 'noHistory': 'true', 'excludeFromRecents': 'true', 'persistableMode': '1',
+        'theme': '@0x01030055', 'exported': 'true', 'permission': None,
+    }.items()):
+        raise SystemExit(f'{apk.name} has an unsafe LemmaEntrance')
 
     enabled = []
-    for component in (activity, alias):
+    for component in (activity, entrance, alias):
         if component.attributes.get('exported') != 'true':
             raise SystemExit(f'{apk.name} has a non-exported browser component')
         flag = resources.get(component.attributes.get('enabled'), {})
@@ -135,18 +180,28 @@ def check_packaged_browser(apk: Path, expected_enabled=None):
         if len(values) != 1 or not values <= {'true', 'false'}:
             raise SystemExit(f'{apk.name} has inconsistent browser enablement across resource configurations')
         enabled.append(values.pop() == 'true')
+        if component is activity:
+            continue
         if resources.get(component.attributes.get('label'), {}).get('values') != ['"Lemma Browser"']:
             raise SystemExit(f'{apk.name} does not label the browser as Lemma Browser')
         icon = resources.get(component.attributes.get('icon'), {})
         if icon.get('name') != 'mipmap/lemma_browser_launcher' or not icon.get('values'):
             raise SystemExit(f'{apk.name} is missing its browser launcher icon')
-    if enabled[0] != enabled[1] or (expected_enabled is not None and enabled[0] != expected_enabled):
+    if len(set(enabled)) != 1 or (expected_enabled is not None and enabled[0] != expected_enabled):
         raise SystemExit(f'{apk.name} browser enablement is {enabled}; expected {expected_enabled}')
 
     def values(node, tag, attribute='name'):
         return {child.attributes.get(attribute) for child in node.named(tag)}
 
-    browser_filters = activity.named('intent-filter')
+    main_filters = main.named('intent-filter')
+    if len(main_filters) != 1 or not (
+        values(main_filters[0], 'action') == {'android.intent.action.MAIN'}
+        and values(main_filters[0], 'category') == {'android.intent.category.LAUNCHER'}
+        and not main_filters[0].named('data')
+    ):
+        raise SystemExit(f'{apk.name} MainActivity needs the launcher filter only')
+
+    browser_filters = entrance.named('intent-filter')
     if len(browser_filters) != 1 or not (
         values(browser_filters[0], 'action') == {'android.intent.action.VIEW'}
         and values(browser_filters[0], 'category') == {'android.intent.category.DEFAULT', 'android.intent.category.BROWSABLE'}
@@ -172,6 +227,7 @@ class BrowserManifestTest(unittest.TestCase):
         self.manifest = ElementTree.parse(SOURCE / 'AndroidManifest.xml')
         self.application = self.manifest.find('application')
         self.activity = self.application.find(f'activity[@{ANDROID}name="{BROWSER}"]')
+        self.entrance = self.application.find(f'activity[@{ANDROID}name="{ENTRANCE}"]')
         self.launcher = self.application.find('activity-alias')
 
     def test_mini_browser_keeps_the_exact_existing_permission_list(self):
@@ -191,7 +247,9 @@ class BrowserManifestTest(unittest.TestCase):
                     # so the merged app keeps the exact same permission list; nothing else may appear here.
                     self.assertLessEqual(set(permissions), BROWSER_HOST_PERMISSIONS)
                 else:
-                    expected = BASE_APP_PERMISSIONS if file == checkout / 'android/app/src/main/AndroidManifest.xml' else set()
+                    app = checkout / 'android/app/src'
+                    expected = (BASE_APP_PERMISSIONS if file == app / 'main/AndroidManifest.xml'
+                                else CANARY_APP_PERMISSIONS if file == app / 'canary/AndroidManifest.xml' else set())
                     self.assertEqual(expected, set(permissions))
                 self.assertEqual(len(permissions), len(set(permissions)), 'Duplicate permission declaration')
                 self.assertNotIn('android.permission.SYSTEM_ALERT_WINDOW', permissions)
@@ -235,10 +293,29 @@ class BrowserManifestTest(unittest.TestCase):
                         declarations[file.parent.name] = value
         self.assertEqual({'canary': 'true'}, declarations)
 
-    def test_browser_retains_its_own_resizable_pip_task(self):
+    def test_workspace_is_single_top_and_launcher_only(self):
+        source = Path(__file__).resolve().parents[3] / 'android/app/src/main/AndroidManifest.xml'
+        app = ElementTree.parse(source).find('application')
+        main = app.find(f'activity[@{ANDROID}name=".MainActivity"]')
+        self.assertIsNone(app.get(ANDROID + 'taskAffinity'))
+        self.assertIsNone(main.get(ANDROID + 'taskAffinity'))
+        self.assertEqual('singleTop', main.get(ANDROID + 'launchMode'))
+        launcher, = main.findall('intent-filter')
+        self.assertEqual({'android.intent.action.MAIN'}, attributes(launcher, 'action'))
+        self.assertEqual({'android.intent.category.LAUNCHER'}, attributes(launcher, 'category'))
+        self.assertEqual([], launcher.findall('data'))
+        door = app.find(f'activity[@{ANDROID}name=".LemmaEntrance"]')
+        for key, value in {'taskAffinity': '', 'noHistory': 'true', 'excludeFromRecents': 'true',
+                           'persistableMode': 'persistNever', 'theme': '@android:style/Theme.NoDisplay',
+                           'exported': 'true', 'permission': None}.items():
+            self.assertEqual(value, door.get(ANDROID + key), key)
+        self.assertEqual(['VIEW', 'VIEW', 'SEND', 'SEND', 'SEND_MULTIPLE'],
+                         [node.get(ANDROID + 'name').split('.')[-1] for node in door.findall('intent-filter/action')])
+
+    def test_browser_shares_lemmas_task_and_keeps_pip(self):
         for attribute, value in {
-            'taskAffinity': '${applicationId}.browser',
-            'launchMode': 'singleTask',
+            'taskAffinity': None, 'icon': None, 'label': None,
+            'launchMode': 'singleTop',
             'documentLaunchMode': 'never',
             'resizeableActivity': 'true',
             'supportsPictureInPicture': 'true',
@@ -248,11 +325,36 @@ class BrowserManifestTest(unittest.TestCase):
         self.assertEqual('false', feature.get(ANDROID + 'required'))
 
     def test_browser_task_does_not_persist_the_launch_url(self):
-        self.assertEqual('persistNever', self.activity.get(ANDROID + 'persistableMode'))
+        for component in (self.activity, self.entrance):
+            self.assertEqual('persistNever', component.get(ANDROID + 'persistableMode'))
+
+    def test_only_android_adb_and_lemma_start_the_window_by_name(self):
+        self.assertEqual('android.permission.DUMP', self.activity.get(ANDROID + 'permission'))
+        self.assertEqual([], self.activity.findall('intent-filter'))
+
+    def test_entrance_has_no_screen_no_task_and_no_place_in_recents(self):
+        for attribute, value in {
+            'theme': '@android:style/Theme.NoDisplay',
+            'taskAffinity': '',
+            'noHistory': 'true',
+            'excludeFromRecents': 'true',
+            'launchMode': None,
+            'permission': None,
+        }.items():
+            self.assertEqual(value, self.entrance.get(ANDROID + attribute), attribute)
+
+    def test_private_window_joins_the_browser_task(self):
+        canary = ElementTree.parse(SOURCE.parent / 'canary/AndroidManifest.xml')
+        window = canary.find(f'application/activity[@{ANDROID}name="{PRIVATE_WINDOW}"]')
+        for attribute in ('taskAffinity', 'enabled', 'icon', 'label'):
+            self.assertEqual(self.activity.get(ANDROID + attribute), window.get(ANDROID + attribute), attribute)
+        for attribute in ('excludeFromRecents', 'exported', 'launchMode', 'process'):
+            self.assertIsNone(window.get(ANDROID + attribute), attribute + ' belongs to the Kit')
 
     def test_default_browser_handles_both_schemes_for_all_hosts(self):
         self.assertEqual('true', self.activity.get(ANDROID + 'exported'))
-        filters = self.activity.findall('intent-filter')
+        self.assertEqual('true', self.entrance.get(ANDROID + 'exported'))
+        filters = self.entrance.findall('intent-filter')
         self.assertEqual(1, len(filters))
         self.assertEqual({'android.intent.action.VIEW'}, attributes(filters[0], 'action'))
         self.assertEqual({'android.intent.category.BROWSABLE', 'android.intent.category.DEFAULT'},
@@ -262,7 +364,7 @@ class BrowserManifestTest(unittest.TestCase):
 
     def test_launcher_alias_and_browser_are_disabled_together(self):
         self.assertEqual('${applicationId}.LemmaBrowserLauncher', self.launcher.get(ANDROID + 'name'))
-        self.assertEqual(BROWSER, self.launcher.get(ANDROID + 'targetActivity'))
+        self.assertEqual(ENTRANCE, self.launcher.get(ANDROID + 'targetActivity'))
         self.assertEqual('true', self.launcher.get(ANDROID + 'exported'))
         filters = self.launcher.findall('intent-filter')
         self.assertEqual(1, len(filters))
@@ -270,9 +372,11 @@ class BrowserManifestTest(unittest.TestCase):
         # Owner, 11 Dec 2026 (#47): one Lemma icon; the alias is an explicit entry, never a second launcher icon.
         self.assertEqual(set(), attributes(filters[0], 'category'))
         self.assertEqual([], filters[0].findall('data'))
+        self.assertEqual('@mipmap/lemma_browser_launcher', self.entrance.get(ANDROID + 'icon'))
+        self.assertEqual('@string/lemma_browser_name', self.entrance.get(ANDROID + 'label'))
         self.assertEqual('@mipmap/lemma_browser_launcher', self.launcher.get(ANDROID + 'icon'))
         self.assertEqual('@string/lemma_browser_name', self.launcher.get(ANDROID + 'label'))
-        for component in (self.activity, self.launcher):
+        for component in (self.activity, self.entrance, self.launcher):
             self.assertEqual('@bool/lemma_browser_enabled', component.get(ANDROID + 'enabled'))
         resources = ElementTree.parse(SOURCE / 'res/values/browser.xml')
         self.assertEqual('false', resources.findtext('bool[@name="lemma_browser_enabled"]'))

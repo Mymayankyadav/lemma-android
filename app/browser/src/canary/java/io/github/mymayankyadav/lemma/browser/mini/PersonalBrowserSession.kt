@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import io.github.mymayankyadav.lemma.browser.BrowserActivity
+import io.github.mymayankyadav.lemma.browser.BrowserWindows
 import io.github.mymayankyadav.lemma.browser.R
 import org.lemma.browser.core.InstalledDriveRuntime
 import org.lemma.browser.shell.SharedPersonalTabs
@@ -27,6 +28,7 @@ internal object PersonalBrowserSession {
     ).also { registry = it }
 
     fun activeRegistry(): SharedPersonalTabs? = registry
+    fun fromButton(id: String) = mini?.fromButton(id) == true
 
     fun register(adapter: MiniBrowserKitAdapter, activity: Activity) {
         workspace = activity.componentName
@@ -46,9 +48,11 @@ internal object PersonalBrowserSession {
         val previous = launch
         launch = ticket
         val intent = Intent(activity, BrowserActivity::class.java).setAction(Intent.ACTION_MAIN).putExtra(HANDOFF, ticket.nonce)
-        if (adjacent) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+            .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return try {
-            activity.startActivity(intent)
+            // Only a start from this Activity can put the browser beside it.
+            if (adjacent) activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT))
+            else BrowserWindows.start(activity, intent)
             true
         } catch (_: RuntimeException) {
             if (launch === ticket) launch = previous
@@ -71,7 +75,7 @@ internal object PersonalBrowserSession {
         return try {
             val owner = workspace ?: ComponentName(activity.packageName, WORKSPACE)
             activity.startActivity(Intent(Intent.ACTION_MAIN).setComponent(owner)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             true
         } catch (_: RuntimeException) {
             returning = previous

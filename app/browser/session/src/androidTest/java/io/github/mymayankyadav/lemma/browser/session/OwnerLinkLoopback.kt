@@ -27,12 +27,16 @@ import javax.security.auth.x500.X500Principal
 /** Two isolated HTTPS origins with an ephemeral certificate for the device-only Gecko fixture. */
 internal class OwnerLinkLoopback(
     cache: File,
+    fixture: ((URI) -> String)? = null,
+    secondOrigin: String? = null,
     host: OwnerLinkHost = OwnerLinkHost.DEFAULT,
 ) : AutoCloseable {
     private val certificate = Certificate(host)
     private val start = Page(certificate.tls, host, "/source")
     private val catalogue = Page(certificate.tls, host, "/catalogue")
     val source = start.address
+    val encodedLeaf get() = certificate.encodedLeaf
+    val sourceRequests get() = start.requests.get()
     val destination = catalogue.address
     val destinationRequests = catalogue.requests
     val profile = File(cache, "a20-gecko-${UUID.randomUUID()}")
@@ -43,8 +47,8 @@ internal class OwnerLinkLoopback(
         File(profile, "cert_override.txt").writeText(listOf(source, destination).joinToString("\n", postfix = "\n") {
             "${it.host}:${it.port}\tOID.2.16.840.1.101.3.4.2.1\t${certificate.fingerprint}\tMU\t"
         })
-        start.serve("Public source", "Cross origin book", destination)
-        catalogue.serve("Approved catalogue", "Back to source", source)
+        start.serve("Public source", "Cross origin book", destination, fixture?.invoke(destination))
+        catalogue.serve("Approved catalogue", "Back to source", source, secondOrigin)
     }
 
     /** Prove that this device can serve the same TLS leaf Gecko will see, without issuing an HTTP request. */
@@ -76,16 +80,18 @@ internal class OwnerLinkLoopback(
         val address = host.address(server.localPort, path)
         val requests = AtomicInteger()
 
-        fun serve(heading: String, label: String, link: URI) {
+        fun serve(heading: String, label: String, link: URI, fixture: String?) {
             server.enabledProtocols = arrayOf("TLSv1.2")
-            val body = "<!doctype html><title>$heading</title><h1>$heading</h1><a href='$link'>$label</a>".toByteArray()
+            val body = (fixture ?: "<!doctype html><title>$heading</title><h1>$heading</h1><a href='$link'>$label</a>").toByteArray()
             Thread({
                 while (!server.isClosed) {
                     try {
                         server.accept().use { client ->
                             client.soTimeout = 3_000
                             val reader = client.getInputStream().bufferedReader()
-                            val requested = reader.readLine() == "GET $path HTTP/1.1"
+                            val request = reader.readLine()
+                            val requested = request == "GET $path HTTP/1.1" ||
+                                (fixture != null && request?.matches(Regex("GET $path[?]scene=[a-z]+ HTTP/1[.]1")) == true)
                             while (!reader.readLine().isNullOrEmpty()) { /* Consume the request headers. */ }
                             if (requested) requests.incrementAndGet()
                             val status = if (requested) "200 OK" else "404 Not Found"
@@ -112,6 +118,7 @@ internal class OwnerLinkLoopback(
         private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val leaf: X509Certificate
         val fingerprint: String
+        val encodedLeaf: String
         val tls: SSLContext
 
         init {
@@ -123,6 +130,7 @@ internal class OwnerLinkLoopback(
                 .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256).build())
             val key = generator.generateKeyPair().private
             leaf = store.getCertificate(alias) as X509Certificate
+            encodedLeaf = java.util.Base64.getEncoder().encodeToString(leaf.encoded)
             fingerprint = MessageDigest.getInstance("SHA-256").digest(leaf.encoded).joinToString(":") {
                 (it.toInt() and 255).toString(16).padStart(2, '0').uppercase()
             }
@@ -144,12 +152,4 @@ internal class OwnerLinkLoopback(
 
         override fun close() = store.deleteEntry(alias)
     }
-}
-
-/** Only the test page's advertised origin changes. Both listeners always bind IPv4 loopback. */
-internal enum class OwnerLinkHost(val hostname: String) {
-    DEFAULT("127.0.0.1"),
-    SITE_ACCESS("site-access.localhost");
-
-    fun address(port: Int, path: String): URI = URI("https", null, hostname, port, path, null, null)
 }

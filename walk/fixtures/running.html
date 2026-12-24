@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Field notes</title>
+<style>
+body{font:18px/1.5 system-ui;margin:16px;padding-top:148px}
+header{background:white;position:fixed;top:0;left:0;right:0;padding:8px}
+input{font:inherit;width:95%}
+body.probe,body.probe header{background:#fb17ed}
+</style>
+<header>
+<label>Field notes <input id="draft" autocomplete="off"></label>
+<div id="clock"></div>
+<div id="position"></div>
+</header>
+<main></main>
+<script>
+const load = Math.round(performance.timeOrigin);
+const clock = document.getElementById('clock');
+const position = document.getElementById('position');
+function update() {
+  clock.textContent = 'Started ' + load + ' · Seconds ' + Math.floor(performance.now() / 1000);
+  position.textContent = 'Scroll ' + Math.round(scrollY);
+}
+if (location.hash === '#probe') document.body.className = 'probe';
+for (let index = 1; index <= 80; index++) {
+  const row = document.createElement('p');
+  row.textContent = index + '. Wind speed and cloud cover recorded at the harbour.';
+  document.querySelector('main').append(row);
+}
+addEventListener('scroll', update, {passive:true});
+setInterval(update, 1000);
+update();
+</script>
+</html>

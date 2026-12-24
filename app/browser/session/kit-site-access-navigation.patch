@@ -1,17 +1,17 @@
 diff --git a/agent/GeckoDriveBrowser.kt b/agent/GeckoDriveBrowser.kt
-index b1e0d3db..717be2af 100644
+index 37a5cdb0..62341ea9 100644
 --- a/agent/GeckoDriveBrowser.kt
 +++ b/agent/GeckoDriveBrowser.kt
-@@ -53,6 +53,8 @@ class GeckoDriveBrowser(
-     private val allowOwnedPopups: Boolean,
+@@ -76,6 +76,8 @@ class GeckoDriveBrowser(
      private val onTabSession: (String, GeckoSession) -> Unit = { _, _ -> },
+     private val handoffPersonal: ((String, GeckoSession, URI?) -> Unit)? = null,
  ) : DriveBrowser, AutoCloseable {
 +    var onBlockedDestination: (URI) -> Unit = {}
 +
      constructor(
          view: DriveGeckoView,
          runtime: GeckoRuntime,
-@@ -492,7 +494,7 @@ class GeckoDriveBrowser(
+@@ -873,7 +875,7 @@ class GeckoDriveBrowser(
              DriveStep.Forward -> source.historyTarget(1) ?: return done(null)
              else -> null
          }
@@ -20,25 +20,27 @@ index b1e0d3db..717be2af 100644
          val target = when (step) {
              is DriveStep.Click -> step.target
              is DriveStep.Type -> step.target
-@@ -508,6 +510,10 @@ class GeckoDriveBrowser(
-             return source.mapper.input("origins", origins).handle { reply, _ ->
-                 if (source.navigation != revision || source.uri != page || initial.id != activeId) return@handle null
-                 val proof = reply?.optJSONObject("data")
+@@ -904,6 +906,10 @@ class GeckoDriveBrowser(
+                 } else StepContext(step, tabId, page, destination,
+                     displaySourceOrigin = page.screenedDriveOrigin(showSource),
+                     displayDestinationOrigin = destination?.screenedDriveOrigin(showDestination))
 +                if (destination != null && !allowsUri(destination)) {
-+                    if (proof?.optBoolean("destination") == true) onBlockedDestination(destination)
++                    if (showDestination) onBlockedDestination(destination)
 +                    return@handle null
 +                }
-                 val context = StepContext(step, tabId, page, destination,
-                     displaySourceOrigin = page.screenedDriveOrigin(proof?.optBoolean("source") == true),
-                     displayDestinationOrigin = destination?.screenedDriveOrigin(proof?.optBoolean("destination") == true))
-@@ -522,9 +528,12 @@ class GeckoDriveBrowser(
-         return source.mapper.input("prepare", options).thenCompose { answer ->
+                 Prepared(context, source, initial.id, revision)
+             }
+         }
+@@ -916,10 +922,14 @@ class GeckoDriveBrowser(
              val data = answer.optJSONObject("data") ?: return@thenCompose done(null)
+             if (data.optString("code") == "stale_ref") return@thenCompose refused("stale_ref")
              val metadata = parseTarget(target, data) ?: return@thenCompose done(null)
 -            if (source.navigation != revision || initial.id != activeId ||
+-                (requiresTabBinding && seatEpoch != initialEpoch) ||
 -                metadata.destination?.let { !allowsUri(it) } == true
--            ) return@thenCompose done(null)
-+            if (source.navigation != revision || source.uri != page || initial.id != activeId) return@thenCompose done(null)
++            if (source.navigation != revision || source.uri != page || initial.id != activeId ||
++                (requiresTabBinding && seatEpoch != initialEpoch)
+             ) return@thenCompose done(null)
 +            val denied = metadata.destination?.takeUnless(allowsUri)
 +            if (denied != null) {
 +                if (metadata.displayAddress?.driveOrigin() == denied.driveOrigin()) onBlockedDestination(denied)
@@ -48,23 +50,23 @@ index b1e0d3db..717be2af 100644
              val evidence = if (step is DriveStep.Download && uri != null && MediaSource.isDirectPath(uri)) {
                  source.mapper.mediaDownloadProof(uri)
 diff --git a/approvals-ui/GeckoDriveSeat.kt b/approvals-ui/GeckoDriveSeat.kt
-index 04a11243..4eb8208a 100644
+index b60caa2d..b74fa252 100644
 --- a/approvals-ui/GeckoDriveSeat.kt
 +++ b/approvals-ui/GeckoDriveSeat.kt
-@@ -87,6 +87,7 @@ class GeckoDriveSeat(
-     paymentHandover: PaymentHandover?,
+@@ -106,6 +106,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+     private val verifyPersonalScreenLock: ((String, () -> Unit) -> Unit)? = null,
      private val deferOwnerPage: Boolean = false,
      private val supervisedAutofill: Boolean = false,
 +    onBlockedDestination: (URI) -> Unit = {},
  ) : AutoCloseable {
      constructor(
          activity: Activity, runtime: GeckoRuntime, extension: WebExtension, initialPage: URI, theme: LemmaColors,
-@@ -146,7 +147,7 @@ class GeckoDriveSeat(
-         { uri -> allowsUri(uri) || payment?.permitsHostNavigation(uri) == true }, receiveDownload) { id, session ->
-         onTabSession(id, session)
-         payment?.bind(session)
--    }
-+    }.also { it.onBlockedDestination = onBlockedDestination }
+@@ -178,7 +179,7 @@ class GeckoDriveSeat @JvmOverloads constructor(
+         allowOwnedPopups = taskTabsEnabled, onTabSession = { id, session ->
+             onTabSession(id, session)
+             payment?.bind(session)
+-        }, handoffPersonal = personalHandoff)
++        }, handoffPersonal = personalHandoff).also { it.onBlockedDestination = onBlockedDestination }
      private var endAt = 0L
      private var started = false
      private var expiry: AutoCloseable? = null

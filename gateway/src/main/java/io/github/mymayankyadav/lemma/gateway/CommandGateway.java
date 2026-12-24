@@ -44,7 +44,7 @@ public final class CommandGateway implements AutoCloseable {
     }
 
     public enum Kind {
-        ATTACH, NEXT, SNAPSHOT, TABS, HISTORY, ACT, TAB, LOOKUP,
+        ATTACH, NEXT, SNAPSHOT, TABS, HISTORY, ACT, TAB, LOOKUP, SCREENSHOT,
         SITE_ACCESS_LIST, SITE_ACCESS_REVOKE, SITE_ACCESS_REQUEST;
 
         public boolean siteAccess() {
@@ -141,12 +141,18 @@ public final class CommandGateway implements AutoCloseable {
         private final JSONObject payload;
         private final Work completedFill;
         private final String frozenPayload;
+        private final String imageBase64;
 
         public Outcome(String status, JSONObject payload) {
             this(status, payload, null);
         }
 
         private Outcome(String status, JSONObject payload, Work completedFill) {
+            this(status, payload, completedFill, null);
+        }
+
+        private Outcome(String status, JSONObject payload, Work completedFill, String imageBase64) {
+            this.imageBase64 = imageBase64;
             this.status = status;
             this.completedFill = completedFill;
             this.frozenPayload = completedFill == null ? null : payload.toString();
@@ -172,6 +178,33 @@ public final class CommandGateway implements AutoCloseable {
         public static Outcome refused(String code) {
             return new Outcome("refused", json("code", code));
         }
+
+        /** A masked screenshot is bound to one active Drive read. Only ResultWire may emit the image. */
+        public static Outcome screenshot(Work work, JSONObject envelope) {
+            if (work.command().kind() != Kind.SCREENSHOT || work.command().protocol() != 3
+                    || work.permit().mode() != Mode.DRIVE || !work.active().getAsBoolean()) return refused("denied");
+            try {
+                JSONObject payload = envelope.getJSONObject("payload");
+                JSONObject image = payload.getJSONObject("image");
+                String data = WireValues.text(envelope, "image_base64");
+                long size = WireValues.integer(image, "bytes");
+                if (envelope.length() != 2 || !"screenshot".equals(payload.opt("kind"))
+                        || !"image/jpeg".equals(image.opt("mime")) || image.length() != 2
+                        || size < 4 || size > 1_000_000 || data.length() != 4 * ((size + 2) / 3)) {
+                    return refused("invalid_request");
+                }
+                byte[] jpeg = java.util.Base64.getDecoder().decode(data);
+                if (jpeg.length != size || jpeg[0] != (byte) 0xff || jpeg[1] != (byte) 0xd8
+                        || jpeg[jpeg.length - 2] != (byte) 0xff || jpeg[jpeg.length - 1] != (byte) 0xd9) {
+                    return refused("invalid_request");
+                }
+                return new Outcome("done", payload, null, data);
+            } catch (JSONException | IllegalArgumentException invalid) {
+                return refused("invalid_request");
+            }
+        }
+
+        String imageBase64() { return imageBase64; }
 
         public static Outcome done(JSONObject payload) {
             return new Outcome("done", payload);
@@ -1044,7 +1077,11 @@ public final class CommandGateway implements AutoCloseable {
             return Refusal.STOPPED;
         }
         boolean v2 = command.kind() == Kind.LOOKUP || command.kind() == Kind.TAB;
-        Refusal refusal = checkQueued(command, v2 ? 2 : 1, used);
+        boolean v3 = command.protocol() == 3 && (command.kind() == Kind.SNAPSHOT
+                || command.kind() == Kind.ACT || command.kind() == Kind.SCREENSHOT);
+        if (command.kind() == Kind.SCREENSHOT && !v3) return Refusal.VERSION;
+        if (v3 && window.permit.mode() != Mode.DRIVE) return Refusal.SESSION;
+        Refusal refusal = checkQueued(command, v3 ? 3 : v2 ? 2 : 1, used);
         if (refusal != null) return refusal;
         if (command.epoch() != window.permit.epoch()) return Refusal.POLICY;
         if (command.kind() == Kind.ATTACH ? command.session() != null : command.session() == null) {

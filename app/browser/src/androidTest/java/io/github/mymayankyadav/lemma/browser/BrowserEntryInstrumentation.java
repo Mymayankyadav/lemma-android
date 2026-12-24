@@ -4,10 +4,12 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.database.sqlite.SQLiteDatabase;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
@@ -15,6 +17,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.TextView;
+import io.github.mymayankyadav.lemma.browser.mini.A35MiniV12Instrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBlankPanelInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserHostInstrumentation;
 import io.github.mymayankyadav.lemma.browser.mini.MiniKitInstrumentation;
@@ -47,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import org.lemma.browser.core.InstalledDriveRuntime;
 import org.lemma.browser.shell.ManualTabView;
+import org.lemma.browser.shell.profiles.PersonalHandoff;
 import org.lemma.browser.shell.tabs.TabDatabase;
 import org.mozilla.geckoview.GeckoSession;
 import org.mozilla.geckoview.GeckoSessionSettings;
@@ -110,8 +114,12 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                         this::unavailableNativeGatewayCompletesWithoutMounting),
                 new Step("A32PaneLookInstrumentation", () -> A32PaneLookInstrumentation.run(this)),
                 new Step("A32BrowserLookInstrumentation", () -> A32BrowserLookInstrumentation.run(this)),
+                new Step("A37ProfilesInstrumentation", () -> A37ProfilesInstrumentation.run(this)),
                 new Step("MiniBrowserHostInstrumentation", () -> miniHostRan = MiniBrowserHostInstrumentation.run(this)),
                 new Step("MiniKitInstrumentation", () -> MiniKitInstrumentation.run(this)),
+                new Step("A35MiniV12Instrumentation", () -> A35MiniV12Instrumentation.run(this)),
+                new Step("sharedTabKeepsATypedDraft", () -> BrowserStateInstrumentation.runShared(this)),
+                new Step("A58BrowserStartInstrumentation", () -> A58BrowserStartInstrumentation.run(this)),
                 // Last, so that a kit regression here cannot hide the results above.
                 new Step("MiniBlankPanelInstrumentation",
                         () -> blankPanelRan = MiniBlankPanelInstrumentation.run(this)));
@@ -137,6 +145,9 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             // step left open is closed before the next step, so a later failure is that step's own.
             List<BrowserEntryShards.Failure> failures = new ArrayList<>();
             for (Step step : steps) {
+                // After a failure, record what Gecko state the next selected step inherits (classes and counts
+                // only). Kept above the selection guard: CI's device run adds its START/END lines at that guard.
+                if (!failures.isEmpty() && selected.contains(step.name())) BrowserIdle.census("before " + step.name());
                 if (!selected.contains(step.name())) continue;
                 long started = SystemClock.uptimeMillis();
                 try {
@@ -151,7 +162,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                         Log.e(BrowserEntryShards.TAG, "fail index=" + logIndex() + " step=" + step.name());
                         Log.e(BrowserEntryShards.TAG, BrowserEntryShards.reasonLine(logIndex(), step.name(), failure));
                     }
-                    String leftOpen = closeLeftoverActivities();
+                    String leftOpen = closeLeftoverActivities(step.name());
+                    BrowserIdle.census("after failed " + step.name());
                     if (leftOpen != null) {
                         // The device is in an unknown state: running more steps would only report this step again.
                         failures.add(new BrowserEntryShards.Failure("cleanup-after-" + step.name(), leftOpen));
@@ -182,6 +194,7 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                     + "A8_INSTALLED_PASS personal form/history restoration, session setup and closed Core update state\n"
                     + "A26_FEATURES_PASS Personal media, menu hooks and Companion host\n"
                     + "A23_SEARCH_PASS native Personal tabs and Room search, Private isolation and background selection\n"
+                    + "A35_V12_PASS no options button in the v12 look, the app rows at the end of the kit menu and the Owner gate\n"
                     + "A32_V12_PASS Menu rows for Picture-in-picture, Watch and Drive, the v12 session pane and the look switch\n"
                     + (blankPanelRan ? "AB58_PASS nothing native over the workspace on a cold start or after closing a restored "
                     + "tab, and only the restored bubble on a relaunch\n" : "")
@@ -233,14 +246,19 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
      * After a failed step: finish every activity it left open and wait until Android has destroyed them, within the
      * same 20 seconds that the suite's UI waits use. Returns null when nothing is left, or what is still open.
      */
-    private String closeLeftoverActivities() {
+    private String closeLeftoverActivities(String failedStep) {
         List<Activity> open;
         synchronized (liveActivities) { open = new ArrayList<>(liveActivities); }
         if (open.isEmpty()) return null;
         runOnMainSync(() -> { for (Activity activity : open) if (!activity.isFinishing()) activity.finish(); });
         long deadline = SystemClock.uptimeMillis() + 20_000;
+        boolean busy = false;
         while (SystemClock.uptimeMillis() < deadline) {
-            waitForIdleSync();
+            // Bounded: a main thread that never goes idle must not hold the suite until the job limit.
+            // Once it has missed the deadline (and been reported), keep checking without waiting for idle.
+            if (!busy) {
+                busy = !BrowserIdle.tryAwait(this, "cleanup after " + failedStep, deadline - SystemClock.uptimeMillis());
+            }
             synchronized (liveActivities) { if (liveActivities.isEmpty()) return null; }
             SystemClock.sleep(100);
         }
@@ -344,33 +362,8 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
                                 && label(content, "Watch and Drive need a Lemma update") == null,
                         "Blank-page Start reached Core or discarded the setup");
             });
-            // A failed DNS load has no actionable tab address. Learn the existing fixture's exact
-            // ephemeral leaf in a detached session. Only ACTION_VIEW can change the selected tab.
             String selected = fixture.getAddress();
-            var probe = new AtomicReference<GeckoSession>();
-            try {
-                runOnMainSync(() -> {
-                    var session = new GeckoSession(new GeckoSessionSettings.Builder().contextId("personal").build());
-                    probe.set(session);
-                    session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {});
-                    session.setContentDelegate(new GeckoSession.ContentDelegate() {
-                        @Override public void onTitleChange(GeckoSession source, String title) {
-                            if (!"A26 media ready".equals(title) || source != probe.get()) return;
-                            source.setContentDelegate(null);
-                            getTargetContext().startActivity(linkIntent(selected));
-                        }
-                    });
-                    session.open(InstalledDriveRuntime.INSTANCE.personalRuntime(activity));
-                    session.setActive(true);
-                    fixture.load(session);
-                });
-                awaitAddress(activity, selected);
-            } finally {
-                runOnMainSync(() -> {
-                    var session = probe.getAndSet(null);
-                    if (session != null && session.isOpen()) session.close();
-                });
-            }
+            openFixture(this, activity, fixture, linkIntent(selected), () -> awaitAddress(activity, selected));
             awaitUi(() -> {
                 View content = activity.findViewById(android.R.id.content);
                 var pane = find(content, BrowserSessionPane.class, view -> true);
@@ -402,23 +395,33 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         PackageManager packages = getTargetContext().getPackageManager();
         String appId = getTargetContext().getPackageName();
         // Owner, 11 Dec 2026 (lemma-android #47): one Lemma icon. The alias is no launcher entry, but it still opens
-        // the browser when started explicitly (the dock and the long-press shortcut open BrowserActivity).
+        // the browser when started explicitly (the dock and the long-press shortcut open BrowserEntrance).
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(appId);
         require(packages.queryIntentActivities(launcher, 0).stream().noneMatch(resolved ->
-            BrowserActivity.class.getName().equals(resolved.activityInfo.targetActivity)
-                || BrowserActivity.class.getName().equals(resolved.activityInfo.name)), "The browser has a launcher icon");
+            List.of(BrowserActivity.class.getName(), BrowserEntrance.class.getName()).stream().anyMatch(name ->
+                name.equals(resolved.activityInfo.targetActivity) || name.equals(resolved.activityInfo.name))),
+            "The browser has a launcher icon");
         Intent alias = new Intent(Intent.ACTION_MAIN).setClassName(appId, appId + ".LemmaBrowserLauncher");
         var aliasResolved = packages.resolveActivity(alias, 0);
-        require(aliasResolved != null && BrowserActivity.class.getName().equals(aliasResolved.activityInfo.targetActivity)
+        require(aliasResolved != null && BrowserEntrance.class.getName().equals(aliasResolved.activityInfo.targetActivity)
             && "Lemma Browser".contentEquals(aliasResolved.loadLabel(packages)), "Browser alias did not resolve");
 
         for (String scheme : new String[] {"http", "https"}) {
             Intent link = linkIntent(scheme + "://example.invalid/");
             var resolved = packages.resolveActivity(link, PackageManager.MATCH_DEFAULT_ONLY);
-            require(resolved != null && BrowserActivity.class.getName().equals(resolved.activityInfo.name),
-                scheme + " link did not resolve to BrowserActivity");
-            require((appId + ".browser").equals(resolved.activityInfo.taskAffinity), "Wrong browser task affinity");
+            require(resolved != null && BrowserEntrance.class.getName().equals(resolved.activityInfo.name),
+                scheme + " link did not resolve to BrowserEntrance");
+            // A54: the entrance has no task of its own. Both installed windows use the application task.
+            require(resolved.activityInfo.taskAffinity == null || resolved.activityInfo.taskAffinity.isEmpty(),
+                "The entrance has a task of its own");
         }
+        var window = packages.resolveActivity(new Intent().setClassName(appId, BrowserActivity.class.getName()), 0);
+        require(window != null && appId.equals(window.activityInfo.taskAffinity), "Wrong browser task affinity");
+        require(window.activityInfo.launchMode == ActivityInfo.LAUNCH_SINGLE_TOP, "The browser window is not singleTop");
+        var privateWindow = packages.resolveActivity(new Intent().setClassName(appId, "org.lemma.browser.shell.PrivateWindowActivity"), 0);
+        require(privateWindow != null && appId.equals(privateWindow.activityInfo.taskAffinity)
+                && privateWindow.activityInfo.launchMode == ActivityInfo.LAUNCH_SINGLE_TOP, "Private is outside the app task");
+        require("android.permission.DUMP".equals(window.activityInfo.permission), "Other apps can start the browser window");
     }
 
     private void linksPreservePersonalTabs() throws IOException {
@@ -442,15 +445,15 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
         String warm = origin + "/warm";
         String encoded = origin + "/encoded?query=one%20two#details";
 
-        BrowserActivity initial = (BrowserActivity) startActivitySync(linkIntent(original));
+        BrowserActivity initial = openLink(original);
         try {
             awaitAddress(initial, original);
         } finally {
             runOnMainSync(initial::finish);
-            waitForIdleSync();
+            BrowserIdle.await(this, "Personal links after first launch");
         }
 
-        BrowserActivity restored = (BrowserActivity) startActivitySync(linkIntent(cold));
+        BrowserActivity restored = openLink(cold);
         try {
             require(restored != initial, "Cold link reused the finished activity");
             awaitAddress(restored, cold);
@@ -465,9 +468,9 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             String privateSnapshot = new String(Files.readAllBytes(tabs), StandardCharsets.UTF_8);
             require(!privateSnapshot.contains("?query=") && !privateSnapshot.contains("#details"),
                 "The browser persisted a query or fragment from the external URL");
+            startsByNameReachTheWindow(restored, origin + "/named");
         } finally {
-            runOnMainSync(restored::finish);
-            waitForIdleSync();
+            closeBeforeReset(restored, "Personal links after cold and warm launches");
         }
     }
 
@@ -500,14 +503,88 @@ public final class BrowserEntryInstrumentation extends Instrumentation {
             rows.set(selectedIndex, selectedId + "\t" + incoming);
             require(rows.equals(saved.subList(1, saved.size())), "The browser changed other tabs at capacity");
         } finally {
-            runOnMainSync(activity::finish);
-            waitForIdleSync();
+            closeBeforeReset(activity, "Personal links after launch at capacity");
         }
+    }
+
+    /**
+     * An idle main thread does not mean that Android has destroyed the finished browser. Until then it can still open
+     * its tab database. After a reset that open creates an empty one, and the next launch skips the B7 file.
+     */
+    private void closeBeforeReset(BrowserActivity activity, String stage) {
+        runOnMainSync(activity::finish);
+        BrowserIdle.await(this, stage);
+        awaitUi(activity::isDestroyed, stage + ": the browser did not close");
     }
 
     private static void internationalLinksPreserveTheirOrigin() {
         String address = BrowserIntent.webAddress("https://faß.example/lesson");
         require("https://xn--fa-hia.example/lesson".equals(address), "The link changed to a different origin");
+    }
+
+    /** A failed DNS load has no actionable tab address. Learn the existing fixture's exact ephemeral leaf in a
+     * detached session, then send the link. Only ACTION_VIEW can change the selected tab. */
+    static void openFixture(Instrumentation instrumentation, Activity activity, A26MediaLoopback fixture, Intent link,
+            Runnable awaitSelected) {
+        var probe = new AtomicReference<GeckoSession>();
+        try {
+            instrumentation.runOnMainSync(() -> {
+                var session = new GeckoSession(new GeckoSessionSettings.Builder().contextId("personal").build());
+                probe.set(session);
+                session.setNavigationDelegate(new GeckoSession.NavigationDelegate() {});
+                session.setContentDelegate(new GeckoSession.ContentDelegate() {
+                    @Override public void onTitleChange(GeckoSession source, String title) {
+                        if (!"A26 media ready".equals(title) || source != probe.get()) return;
+                        source.setContentDelegate(null);
+                        instrumentation.getTargetContext().startActivity(link);
+                    }
+                });
+                session.open(InstalledDriveRuntime.INSTANCE.personalRuntime(activity));
+                session.setActive(true);
+                fixture.load(session);
+            });
+            awaitSelected.run();
+        } finally {
+            instrumentation.runOnMainSync(() -> {
+                var session = probe.getAndSet(null);
+                if (session != null && session.isOpen()) session.close();
+            });
+        }
+    }
+
+    /** Sends a link as another app does. The entrance passes it on, so the window that opens is awaited by its name. */
+    private BrowserActivity openLink(String address) {
+        ActivityMonitor window = addMonitor(BrowserActivity.class.getName(), null, false);
+        try {
+            getTargetContext().startActivity(linkIntent(address));
+            Activity opened = waitForMonitorWithTimeout(window, 20_000);
+            require(opened instanceof BrowserActivity, "The link did not open the browser window");
+            return (BrowserActivity) opened;
+        } finally {
+            removeMonitor(window);
+        }
+    }
+
+    /** A54: adb starts the window by name, as the phone walk does. It reaches the open window and hands it nothing else. */
+    private void startsByNameReachTheWindow(BrowserActivity open, String address) throws IOException {
+        String start = "am start -W -n " + getTargetContext().getPackageName() + "/" + BrowserActivity.class.getName();
+        shell(start + " -a " + Intent.ACTION_VIEW + " -d " + address);
+        awaitAddress(open, address);
+        for (String forged : new String[] {" -a " + PersonalHandoff.ACTION, " -a " + PersonalHandoff.ACTION + " --es org.lemma.browser.personalHandoff x",
+                " -a " + Intent.ACTION_VIEW + " -d content://example.invalid/x", " --es " + BrowserRequest.KEY + " x"}) {
+            shell(start + forged);
+            awaitAddress(open, address);
+            require(!open.isFinishing(), "A forged start closed the browser window");
+        }
+    }
+
+    private void shell(String command) throws IOException {
+        try (var output = new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(command))) {
+            var bytes = new ByteArrayOutputStream();
+            for (int next = output.read(); next != -1; next = output.read()) bytes.write(next);
+            String text = bytes.toString(StandardCharsets.UTF_8.name());
+            require(!text.contains("Exception") && !text.contains("Error"), "adb could not start the browser window");
+        }
     }
 
     private Intent linkIntent(String address) {

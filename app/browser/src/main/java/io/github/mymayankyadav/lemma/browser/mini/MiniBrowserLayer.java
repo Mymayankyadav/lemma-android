@@ -20,6 +20,8 @@ import io.github.mymayankyadav.lemma.browser.R;
 import java.lang.ref.WeakReference;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
@@ -74,6 +76,8 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     private Consumer<JSONObject> stateListener;
     private Consumer<String> contextReadyListener;
     private PopupMenu options;
+    private boolean kitMenuOpen;
+    private long kitMenuGeneration;
     private MenuContext optionsContext;
     private PendingAction pendingAction;
     private String lastEvent;
@@ -147,7 +151,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
             kit.setObscured(true);
             int index = originalParent.indexOfChild(webView);
             originalParent.removeViewAt(index);
-            workspace.mount(kit.view());
+            workspace.mount(kit);
             originalParent.addView(workspace, index, originalParams);
             workspace.getViewTreeObserver().addOnPreDrawListener(verifyDocument);
             workspace.options().setOnClickListener(ignored -> showOptions());
@@ -207,8 +211,8 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         if (closed) return;
         kit.setOwnerFocused(focused && hostState.isResumed() && !hostState.isLocked());
         if (!focused) {
-            // The Options popup can take window focus and hide Gecko's selection toolbar.
-            if (options == null) {
+            // Either native menu can take window focus and hide Gecko's selection toolbar.
+            if (options == null && !kitMenuOpen) {
                 clearContextConsent();
                 cancelPendingAction();
             } else hostState.clearConsent();
@@ -241,11 +245,24 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         return false;
     }
 
+    private RunningLayer running;
+
+    public void setRunningLayer(RunningLayer layer) {
+        if (running != null) running.close();
+        running = layer;
+        workspace.running(layer == null ? null : layer.view());
+    }
+
+    public void lineFrame(JSONObject frame) {
+        if (!closed && running != null && WorkspaceBrowserSafety.isWorkspaceUrl(webView.getUrl())) running.frame(frame);
+    }
+
     /**
      * lemma-android #46: Back minimises a floating or docked mini browser to its bubble before the app handles
      * Back, the same as Escape on a keyboard. Returns false when there is no window to minimise.
      */
     public boolean handleBack() {
+        if (running != null && running.back()) return true;
         if (closed || !backMinimises(snapshot, hostState.isResumed(), hostState.isLocked(),
                 hostState.isPictureInPicture())) return false;
         long now = android.os.SystemClock.uptimeMillis();
@@ -259,7 +276,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
 
     private void onOwnerInput() {
         if (kit == null || closed) return;
-        if (options == null && pendingAction != null && isWatchAction(pendingAction.action())) cancelPendingAction();
+        if (options == null && !kitMenuOpen && pendingAction != null && isWatchAction(pendingAction.action())) cancelPendingAction();
         kit.onOwnerInput();
     }
 
@@ -302,7 +319,8 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
 
     public void clearContextConsent() {
         hostState.clearConsent();
-        if (optionsContext != null) dismissOptions();
+        if (optionsContext != null || kitMenuOpen) dismissOptions();
+        else kitMenuGeneration++;
         if (pendingAction != null && pendingAction.context() != null) cancelPendingAction();
     }
 
@@ -368,7 +386,12 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     @Override
     public void onSnapshot(MiniBrowserKit.Snapshot next) {
         if (closed) return;
+        var previous = snapshot;
         snapshot = next;
+        if (kitMenuOpen && previous != null && (!Objects.equals(previous.tabId(), next.tabId())
+                || !Objects.equals(previous.url(), next.url()) || !previous.loading() && next.loading())) {
+            dismissOptions();
+        }
         var page = shareablePage();
         hostState.pageChanged(page);
         if (pendingAction != null) {
@@ -459,7 +482,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     }
 
     private void showOptions() {
-        if (!canUseWindowActions() || !activity.hasWindowFocus() || options != null) return;
+        if (MiniLook.enabled(activity) || !canUseWindowActions() || !activity.hasWindowFocus() || options != null) return;
         var page = shareablePage();
         // Read the current selection while Gecko still has the action toolbar. The popup takes focus.
         optionsContext = page == null ? null : new MenuContext(page, kit.selection(page.tabId()));
@@ -471,21 +494,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         menu.getMenu().add(0, R.string.mini_host_open_adjacent, 2, R.string.mini_host_open_adjacent);
         int watch = snapshot.watchAttached() ? R.string.mini_host_resume_watch : R.string.mini_host_start_watch;
         menu.getMenu().add(0, watch, 3, watch).setEnabled(actionTarget(watch) != null);
-        menu.setOnMenuItemClickListener(item -> {
-            int action = item.getItemId();
-            ActionTarget target = actionTarget(action);
-            if (target == null) return false;
-            MenuContext context = null;
-            if (action == R.string.mini_host_send_tutor || action == R.string.mini_host_send_notes) {
-                context = optionsContext;
-                if (context == null || !context.page().equals(shareablePage())) return false;
-            }
-            cancelPendingAction();
-            pendingAction = new PendingAction(action, target, context);
-            ownerAction.arm(target, SystemClock.elapsedRealtime(), OPTIONS_TAP_TIMEOUT_MS);
-            workspace.postDelayed(expirePendingAction, OPTIONS_TAP_TIMEOUT_MS);
-            return true;
-        });
+        menu.setOnMenuItemClickListener(item -> chooseOption(item.getItemId()));
         menu.setOnDismissListener(dismissed -> {
             if (options == dismissed) {
                 options = null;
@@ -495,6 +504,68 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         });
         options = menu;
         menu.show();
+    }
+
+    private boolean chooseOption(int action) {
+        return chooseOption(action, optionsContext);
+    }
+
+    private boolean chooseOption(int action, MenuContext menuContext) {
+        ActionTarget target = actionTarget(action);
+        if (target == null) return false;
+        MenuContext context = null;
+        if (action == R.string.mini_host_send_tutor || action == R.string.mini_host_send_notes) {
+            context = menuContext;
+            if (context == null || !context.page().equals(shareablePage())) return false;
+        }
+        cancelPendingAction();
+        pendingAction = new PendingAction(action, target, context);
+        ownerAction.arm(target, SystemClock.elapsedRealtime(), OPTIONS_TAP_TIMEOUT_MS);
+        workspace.postDelayed(expirePendingAction, OPTIONS_TAP_TIMEOUT_MS);
+        return true;
+    }
+
+    @Override
+    public List<MiniBrowserKit.HostRow> menuRows(String tabId) {
+        if (!MiniLook.enabled(activity) || !canUseWindowActions() || !activity.hasWindowFocus()
+                || !snapshot.tabId().equals(tabId)) return List.of();
+        var page = shareablePage();
+        // The kit dismisses its menu before running a row. Capture the selection here, not on the tap.
+        MenuContext context = page == null ? null : new MenuContext(page, kit.selection(page.tabId()));
+        optionsContext = context;
+        long generation = ++kitMenuGeneration;
+        String pageUrl = snapshot.url();
+        boolean loading = snapshot.loading();
+        List<MiniBrowserKit.HostRow> rows = new ArrayList<>();
+        for (int action : MiniHostRows.actions(context != null, snapshot.watchAttached())) {
+            ActionTarget target = actionTarget(action);
+            boolean enabled = MiniHostRows.enabled(action, target != null);
+            rows.add(new MiniBrowserKit.HostRow(activity.getString(action), enabled, () -> {
+                if (!enabled || generation != kitMenuGeneration || !MiniLook.enabled(activity)
+                        || target == null || !target.equals(actionTarget(action))
+                        || !Objects.equals(pageUrl, snapshot.url()) || loading != snapshot.loading()) return;
+                // Consume this menu's rows once. Both menu paths use the same pending-action machinery.
+                kitMenuGeneration++;
+                optionsContext = null;
+                if (chooseOption(action, context)) schedulePendingAction();
+            }));
+        }
+        return rows;
+    }
+
+    @Override
+    public void onMenuShown(boolean shown) {
+        kitMenuOpen = shown;
+        if (!shown) {
+            if (pendingAction == null) optionsContext = null;
+            schedulePendingAction();
+            // A selected row runs synchronously after the close callback; a dismissed menu's rows
+            // must not survive into a later UI event.
+            long generation = kitMenuGeneration;
+            workspace.post(() -> {
+                if (!kitMenuOpen && generation == kitMenuGeneration) kitMenuGeneration++;
+            });
+        }
     }
 
     private boolean canUseWindowActions() {
@@ -540,7 +611,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
         PendingAction pending = pendingAction;
         if (pending == null) return;
         int action = pending.action();
-        var decision = ownerAction.poll(actionTarget(action), options == null && activity.hasWindowFocus(),
+        var decision = ownerAction.poll(actionTarget(action), options == null && !kitMenuOpen && activity.hasWindowFocus(),
                 !isWatchAction(action) || kit.watchPageVisible(), SystemClock.elapsedRealtime());
         if (decision == MiniOwnerActionGate.Decision.WAIT) return;
         cancelPendingAction();
@@ -560,6 +631,8 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
     }
 
     private void dismissOptions() {
+        kitMenuOpen = false;
+        kitMenuGeneration++;
         optionsContext = null;
         if (options != null) options.dismiss();
     }
@@ -610,6 +683,7 @@ public final class MiniBrowserLayer implements AutoCloseable, MiniBrowserKit.Hos
 
     @Override
     public void close() {
+        setRunningLayer(null);
         if (closed) return;
         persistMembership();
         closed = true;

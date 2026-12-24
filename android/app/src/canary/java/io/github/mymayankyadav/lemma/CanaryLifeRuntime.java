@@ -10,8 +10,14 @@ import android.os.Build;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.FirebaseOptions;
 import com.google.firebase.messaging.FirebaseMessaging;
+import io.github.mymayankyadav.lemma.bridge.SearchRunAdapter;
 import io.github.mymayankyadav.lemma.browser.BrowserEntry;
+import io.github.mymayankyadav.lemma.browser.features.SearchRunHandoff;
+import io.github.mymayankyadav.lemma.browser.drive.WorkflowAlarms;
+import io.github.mymayankyadav.lemma.browser.drive.WorkflowPhone;
 import io.github.mymayankyadav.lemma.browser.features.CompanionCore;
+import io.github.mymayankyadav.lemma.browser.features.DriveTaskStop;
+import io.github.mymayankyadav.lemma.browser.journey.WorkflowRoute;
 import io.github.mymayankyadav.lemma.browser.mini.MiniBrowserKitAdapter;
 import io.github.mymayankyadav.lemma.browser.mini.MiniWatchNotice;
 import io.github.mymayankyadav.lemma.gateway.AndroidLifeGateway;
@@ -54,6 +60,36 @@ public final class CanaryLifeRuntime {
         CompanionCore.install(this::session);
         LemmaMessagingService.installLifeReceiver(AndroidLifeGateway::onMessage, this::refreshNotificationToken);
         LookupPhoneRuntime.install(gateway, io);
+        if (app instanceof android.app.Application application) {
+            SearchRunAdapter.install(new SearchRunAdapter.Host() {
+                @Override public boolean available() { return SearchRunHandoff.available(); }
+                @Override public boolean open(String owner, String task, String run) {
+                    return SearchRunHandoff.open(app, owner, task, run);
+                }
+            });
+            WorkflowAlarms.install(application, new WorkflowPhone() {
+                @Override public String owner() {
+                    var session = SessionStore.load(app);
+                    return session == null ? null : session.ownerId;
+                }
+                @Override public long version() { return SessionStore.version(); }
+                @Override public PendingIntent open(String route) {
+                    if (!WorkflowRoute.accepted(route)) {
+                        throw new IllegalArgumentException("Unknown workflow destination");
+                    }
+                    return Links.pending(app, route, 40917);
+                }
+                @Override public boolean publicRead(String grant, String recipe) {
+                    return LookupService.permitsWorkflowRead(grant, recipe);
+                }
+                @Override public boolean stopRun(String owner, String task, String run) {
+                    return CompanionCore.stopWorkflow(owner, task, run);
+                }
+                @Override public boolean stopTask(String owner, String task) {
+                    return DriveTaskStop.send(app, gateway, owner, task);
+                }
+            });
+        }
         if (gateway.notificationsConfigured()) tokens.start(Duration.ofMinutes(15));
     }
 
@@ -65,6 +101,7 @@ public final class CanaryLifeRuntime {
 
     public void sessionChanged() {
         if (gateway == null) return;
+        WorkflowAlarms.sessionChanged();
         io.execute(() -> {
             gateway.sessionChanged();
             refreshNotificationToken();
@@ -124,7 +161,7 @@ public final class CanaryLifeRuntime {
             if (manager == null || remaining <= 0 || !BrowserEntry.isAvailable(app)) return;
             boolean mini = request.mode() == Mode.WATCH && "attach".equals(request.flow())
                     && MiniBrowserKitAdapter.ownsWatchSession(request.session());
-            var target = mini ? MiniWatchNotice.intent(app, MainActivity.class, request.id())
+            var target = mini ? MiniWatchNotice.intent(app, LemmaEntrance.class, request.id())
                     : BrowserEntry.accessIntent(app, request.id());
             var review = PendingIntent.getActivity(app, 0, target, PendingIntent.FLAG_IMMUTABLE);
             try {
@@ -139,7 +176,7 @@ public final class CanaryLifeRuntime {
         @Override public void openLemma() {
             var manager = manager();
             if (manager == null) return;
-            var open = PendingIntent.getActivity(app, 0, new Intent(app, MainActivity.class).setAction(Intent.ACTION_MAIN),
+            var open = PendingIntent.getActivity(app, 0, new Intent(app, LemmaEntrance.class).setAction(Intent.ACTION_MAIN),
                     PendingIntent.FLAG_IMMUTABLE);
             try {
                 manager.notify(COMMAND_WAKE, notice("Open Lemma to continue").setContentIntent(open).build());

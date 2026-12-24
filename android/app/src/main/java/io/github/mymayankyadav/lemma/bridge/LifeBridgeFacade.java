@@ -83,13 +83,14 @@ public class LifeBridgeFacade extends Plugin {
             case "confirmAppLock" -> AppSecurityBridge.confirmAppLock(bridge, call);
             case "lifeCapabilities" -> resolveCapabilities(bridge, call);
             case "browserOpen" -> resolveBrowserOpen(bridge, call);
+            case "browserDrive" -> resolveSearchRun(bridge, call);
             case "browserPeek", "browserPeekSet", "browserPeekClose", "browserPeekContext" ->
                     resolveMiniBrowser(bridge, method, call);
             case "browserSearchLocal", "browserSuggest", "browserSettingsOpen", "browserOpenTab" ->
                 resolveBrowserSearch(bridge, method, call);
             case SITE_ACCESS_LIST, SITE_ACCESS_REVOKE -> resolveSiteAccess(bridge, method, call);
             case "healthStatus", "healthRequest", "usageStatus", "openUsageAccess", "usageSet",
-                    "mailImapStatus", "mailImapConnect" -> resolvePhoneData(bridge, method, call);
+                    "mailImapStatus", "mailImapConnect", "localMeasure" -> resolvePhoneData(bridge, method, call);
             case "phoneDataOpen" -> resolvePhoneDataOpen(bridge, call);
             default -> call.resolve(failure("unsupported"));
         }
@@ -259,6 +260,22 @@ public class LifeBridgeFacade extends Plugin {
                 }
             }
             reply.accept(result);
+        });
+    }
+
+    private void resolveSearchRun(Bridge bridge, PluginCall call) {
+        JSONObject request = call.getData();
+        if (!SearchRunAdapter.valid(request)) {
+            call.resolve(failure("invalid_request"));
+            return;
+        }
+        resolveInWorkspace(bridge, call, (activity, current) -> {
+            if (!AndroidAppSecurity.featureEnabled(activity) || !BrowserEntry.isAvailable(activity)
+                    || !SearchRunAdapter.available()) return failure("unsupported");
+            var session = SessionStore.load(activity);
+            if (session == null || !current.getAsBoolean() || !activity.hasWindowFocus()) return failure("state_changed");
+            return SearchRunAdapter.open(session.ownerId, request)
+                ? new JSObject().put("ok", true) : failure("unavailable");
         });
     }
 
@@ -576,7 +593,8 @@ public class LifeBridgeFacade extends Plugin {
     private static JSObject capabilities(int version, boolean lifeEnabled, boolean browserEnabled, boolean miniBrowserEnabled) {
         JSObject capabilities = new JSObject();
         for (String name : CAPABILITIES) {
-            boolean available = (browserEnabled && name.equals("browser")) || (miniBrowserEnabled && name.equals("miniBrowser"));
+            boolean available = (browserEnabled && name.equals("browser")) || (miniBrowserEnabled && name.equals("miniBrowser"))
+                || (lifeEnabled && browserEnabled && name.equals("browserDrive") && SearchRunAdapter.available());
             capabilities.put(name, new JSObject().put("available", available).put("permission", "not-needed"));
         }
         return new JSObject().put("ok", true).put("bridgeVersion", version)
@@ -815,6 +833,11 @@ public class LifeBridgeFacade extends Plugin {
     @PluginMethod
     public void mailImapConnect(PluginCall call) {
         invoke("mailImapConnect", call);
+    }
+
+    @PluginMethod
+    public void localMeasure(PluginCall call) {
+        invoke("localMeasure", call);
     }
 
     @PluginMethod

@@ -54,7 +54,15 @@ final class V12PaneLook {
     private static final float PLAIN_HEADING_SP = 18;
 
     private final Context context;
+    private boolean line;
+
+    void setLine(boolean enabled) { line = enabled; }
+
+    private Palette colours() {
+        return line ? LineNative.palette(context) : palette(context);
+    }
     private final Map<View, Role> roles = new WeakHashMap<>();
+    private final Map<TextView, Float> beforeLine = new WeakHashMap<>();
     private final Map<View, ViewGroup.LayoutParams> plainParams = new WeakHashMap<>();
 
     V12PaneLook(Context context) {
@@ -80,8 +88,18 @@ final class V12PaneLook {
     void apply(View root, boolean v12) {
         Role role = roles.get(root);
         if (role != null) {
-            if (v12) v12(root, role, palette(context));
+            if (v12 && line && root instanceof TextView text) {
+                beforeLine.putIfAbsent(text, text.getLetterSpacing());
+            }
+            if (v12) v12(root, role, colours());
             else plain(root, role);
+            if (root instanceof TextView text) {
+                if (v12 && line) LineNative.type(text, role);
+                else {
+                    Float spacing = beforeLine.remove(text);
+                    if (spacing != null) text.setLetterSpacing(spacing);
+                }
+            }
         }
         if (root instanceof ViewGroup group) {
             for (int index = 0; index < group.getChildCount(); index++) apply(group.getChildAt(index), v12);
@@ -96,7 +114,7 @@ final class V12PaneLook {
             pane.setElevation(0);
             return;
         }
-        Palette colors = palette(context);
+        Palette colors = colours();
         var sheet = new GradientDrawable();
         sheet.setColor(colors.surface());
         float radius = dp(SHEET_RADIUS_DP);
@@ -132,7 +150,7 @@ final class V12PaneLook {
 
     private void button(Button view, int fill, int stroke, int ink) {
         var shape = new GradientDrawable();
-        shape.setCornerRadius(dp(CONTROL_RADIUS_DP));
+        shape.setCornerRadius(dp(line ? 28 : CONTROL_RADIUS_DP));
         shape.setColor(fill);
         if (stroke != 0) shape.setStroke(dp(1), stroke);
         int ripple = (ink & 0x00FFFFFF) | 0x29000000;

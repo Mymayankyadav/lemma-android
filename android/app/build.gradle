@@ -200,6 +200,9 @@ androidComponents {
                 def activity = application.activity.find {
                     it.'@android:name'.text() == 'io.github.mymayankyadav.lemma.MainActivity'
                 }
+                def entrance = application.activity.find {
+                    it.'@android:name'.text() == 'io.github.mymayankyadav.lemma.LemmaEntrance'
+                }
                 def applicationId = canary ? 'io.github.mymayankyadav.lemma.canary' : 'io.github.mymayankyadav.lemma'
                 def label = canary ? 'Lemma Canary' : 'Lemma'
                 def stringValues = new XmlSlurper().parse(strings).string
@@ -306,8 +309,8 @@ androidComponents {
                 }
                 assert !shortcutIntents.isEmpty()
                 // lemma-android #47: the Canary menu also opens the Browser and Phone data, which have no launcher icons.
-                def shortcutTargets = [activity.'@android:name'.text()] + (canary
-                    ? ['io.github.mymayankyadav.lemma.browser.BrowserActivity',
+                def shortcutTargets = [entrance.'@android:name'.text()] + (canary
+                    ? ['io.github.mymayankyadav.lemma.browser.BrowserEntrance',
                        'io.github.mymayankyadav.lemma.lifedata.CanaryPhoneDataActivity']
                     : [])
                 // lemma-android #57: the shortcut service reads android:enabled and the intent with the system's
@@ -317,6 +320,11 @@ androidComponents {
                     intent.'@android:targetPackage'.text() == applicationId &&
                         shortcutTargets.contains(intent.'@android:targetClass'.text())
                 }
+                assert !entrance.isEmpty() && entrance.'@android:exported'.text() == 'true'
+                assert activity.'intent-filter'.size() == 1 && !mainLauncher.isEmpty()
+                assert entrance.'intent-filter'.findAll { filter ->
+                    filter.data.any { it.'@android:host'.text() == 'auth' }
+                }.size() == 1
                 assert callbacks.size() == 1
                 assert callbacks[0].data.size() == 1
                 assert callbacks[0].data.'@android:scheme'.text() == applicationId

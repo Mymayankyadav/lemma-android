@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import java.io.IOException;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -103,12 +104,28 @@ final class UsageConsent {
         }
     }
 
+    /** Read one atomic, owner-bound snapshot. An unsent correction supersedes its acknowledgement. */
+    AppTotals totals(String app, LocalDate start, LocalDate end, ZoneId zone) {
+        synchronized (CONSENT_LOCK) {
+            String epoch = epoch();
+            if (epoch == null || !owner.equals(prefs.getString(COLLECTION_OWNER, null)) ||
+                    !apps().contains(app) || end.isAfter(LocalDate.now(zone))) return null;
+            return AppTotals.read(epoch, app, start, end, day -> {
+                String key = epoch + "." + day;
+                if (!zone.getId().equals(prefs.getString("zone." + key, null))) return null;
+                String pending = prefs.getString("pending." + key, null);
+                return pending != null ? pending : prefs.getString("acknowledged." + key, null);
+            });
+        }
+    }
+
     private Set<String> pendingKeys(String epoch) {
         String prefix = "pending." + epoch + ".";
         String acknowledged = "acknowledged." + epoch + ".";
         String history = "history." + epoch + ".";
         return prefs.getAll().keySet().stream()
-            .filter(key -> key.startsWith(prefix) || key.startsWith(acknowledged) || key.startsWith(history))
+            .filter(key -> key.startsWith(prefix) || key.startsWith(acknowledged) || key.startsWith(history)
+                || key.startsWith("zone." + epoch + "."))
             .collect(Collectors.toSet());
     }
 
@@ -167,6 +184,10 @@ final class UsageConsent {
         }
 
         @Override public boolean save(LocalDate day, List<UsageHost.Row> rows, String historyFingerprint) {
+            return save(day, rows, historyFingerprint, ZoneId.systemDefault());
+        }
+
+        @Override public boolean save(LocalDate day, List<UsageHost.Row> rows, String historyFingerprint, ZoneId zone) {
             String encoded = encode(rows);
             synchronized (CONSENT_LOCK) {
                 LocalDate first = firstDay();
@@ -183,9 +204,13 @@ final class UsageConsent {
                         && !historyFingerprint.equals(prefs.getString(historyPrefix + day, null))) return true;
                 // An existing pending row may have reached Core without an acknowledgement. Retry it
                 // even if a refresh returns to the last acknowledged value; Core's state is uncertain.
-                if (pending == null && encoded.equals(acknowledged)) return true;
+                String zoneKey = "zone." + epoch + "." + day;
+                if (pending == null && encoded.equals(acknowledged)) {
+                    return zone.getId().equals(prefs.getString(zoneKey, null)) ||
+                        prefs.edit().putString(zoneKey, zone.getId()).commit();
+                }
                 return prefs.edit().putString(prefix + day, encoded)
-                    .putString(historyPrefix + day, historyFingerprint).commit();
+                    .putString(historyPrefix + day, historyFingerprint).putString(zoneKey, zone.getId()).commit();
             }
         }
 

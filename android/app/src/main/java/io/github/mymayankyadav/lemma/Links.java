@@ -49,7 +49,7 @@ public final class Links {
 
     public static Intent intent(Context context, String route) {
         return new Intent(Intent.ACTION_VIEW, Uri.parse(url(route)))
-            .setClass(context, MainActivity.class)
+            .setClass(context, LemmaEntrance.class)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
     }
 

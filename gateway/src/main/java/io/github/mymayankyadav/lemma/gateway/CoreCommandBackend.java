@@ -88,6 +88,7 @@ final class CoreCommandBackend implements Backend {
         var rows = core.array(binding, REST + "life_device_commands?select=id,user_id,device_id,device_key_id,"
                 + "session_id,grant_id,generation,version,protocol_version,kind,issued_at,expires_at,correlation_id,"
                 + "site_request:args-%3E%3Erequest_id,site_operation:args-%3E%3Eoperation_id"
+                + ",drive_protocol:args-%3Edrive_protocol,drive_kind:args-%3E%3Edrive_kind"
                 + "&user_id=eq." + phone.owner() + "&device_id=eq." + phone.device()
                 + "&device_key_id=eq." + phone.key() + "&status=eq.queued" + filter
                 + "&order=issued_at.asc,id.asc&limit=" + limit);
@@ -97,9 +98,21 @@ final class CoreCommandBackend implements Backend {
                 var session = optionalUuid(row, "session_id");
                 var grant = optionalUuid(row, "grant_id");
                 int protocol = Math.toIntExact(integer(row, "protocol_version"));
+                Kind projected = carrierKind(row, protocol, session, grant);
+                // OS-L62 keeps a v1 carrier in the immutable table. Resolve its two
+                // non-sensitive markers before claim, preserving every other binding.
+                if (!row.isNull("drive_protocol") || !row.isNull("drive_kind")) {
+                    if (protocol != 1 || session == null || grant == null || integer(row, "drive_protocol") != 3 ||
+                            !row.isNull("site_request") || !row.isNull("site_operation")) continue;
+                    String kind = text(row, "drive_kind");
+                    if (projected == Kind.SNAPSHOT && kind.equals("screenshot")) projected = Kind.SCREENSHOT;
+                    else if (!(projected == Kind.SNAPSHOT && kind.equals("snapshot")) &&
+                            !(projected == Kind.ACT && kind.equals("act"))) continue;
+                    protocol = 3;
+                }
                 result.add(new Queued(uuid(row, "id"), uuid(row, "user_id"), uuid(row, "device_id"),
                         uuid(row, "device_key_id"), session, grant, integer(row, "generation"), integer(row, "version"),
-                        protocol, carrierKind(row, protocol, session, grant), time(row, "issued_at"),
+                        protocol, projected, time(row, "issued_at"),
                         time(row, "expires_at"), text(row, "correlation_id")));
             } catch (JSONException | RuntimeException malformed) {
                 // One unusable row cannot suppress work for the rest of the current window.

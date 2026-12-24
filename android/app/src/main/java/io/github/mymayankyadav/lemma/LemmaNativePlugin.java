@@ -1,6 +1,7 @@
 package io.github.mymayankyadav.lemma;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.AlarmManager;
 import android.app.KeyguardManager;
 import android.content.ComponentName;
@@ -29,6 +30,7 @@ import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import io.github.mymayankyadav.lemma.bridge.ShareIntakeAdapter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -36,11 +38,11 @@ import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import io.github.mymayankyadav.lemma.browser.mini.LineFrame;
 
 /**
  * N123 · the app's own Capacitor plugin: the bridge between the web layer (src/platform/bridge.ts) and Android's system
@@ -73,6 +75,34 @@ public class LemmaNativePlugin extends Plugin {
     static void signal(String event) {
         LemmaNativePlugin plugin = instance.get();
         if (plugin != null) plugin.notifyListeners(event, new JSObject());
+    }
+
+    /** Geometry only. The browser never receives text from the bar or chat. */
+    @PluginMethod
+    public void lineFrame(PluginCall call) {
+        if (!LineFrame.valid(call.getData())) {
+            call.reject("Invalid window geometry");
+            return;
+        }
+        if (!(getActivity() instanceof MainActivity activity)) {
+            call.unavailable();
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            activity.lineFrame(call.getData());
+            call.resolve();
+        });
+    }
+
+    static void lineSeat(org.json.JSONObject bounds) {
+        LemmaNativePlugin plugin = instance.get();
+        if (plugin == null) return;
+        JSObject data = new JSObject();
+        data.put("side", bounds.optString("side"));
+        data.put("size", bounds.optString("size"));
+        data.put("pages", bounds.optInt("pages"));
+        data.put("putAway", bounds.optBoolean("putAway"));
+        plugin.notifyListeners("lineSeat", data, true);
     }
 
     // ---- keyboard ------------------------------------------------------------------------------------------------
@@ -121,7 +151,12 @@ public class LemmaNativePlugin extends Plugin {
             if(!clearAccountSurfaces()){call.reject("Could not clear the previous account's export");return;}
         }
         else PendingActions.adoptUnowned(getContext(),owner,call.getString("device",""));
-        SessionStore.save(getContext(), new SessionStore.Session(url, key, token, expiresAt == null ? 0 : expiresAt,owner,call.getString("device","")));
+        SessionStore.Session next = new SessionStore.Session(url, key, token, expiresAt == null ? 0 : expiresAt,
+            owner, call.getString("device",""));
+        SessionStore.save(getContext(), next);
+        if (previous == null || !owner.equals(previous.ownerId) || !previous.authSessionId().equals(next.authSessionId())) {
+            ShareIntake.signedIn(getContext());
+        }
         call.resolve();
     }
 
@@ -133,6 +168,7 @@ public class LemmaNativePlugin extends Plugin {
     }
 
     private boolean clearAccountSurfaces(){
+        ShareIntake.signedOut();
         TimerController.clear(getContext());Reminders.reset(getContext());clearMoneyUnlock();MoneyIntake.clear(getContext());
         boolean exportsCleared = clearExportCache();
         getContext().getSharedPreferences("lemma.push.order",android.content.Context.MODE_PRIVATE).edit().clear().apply();
@@ -673,11 +709,87 @@ public class LemmaNativePlugin extends Plugin {
 
     @PluginMethod
     public void shareTake(PluginCall call) {
-        call.resolve(result("items", ShareIntake.take()));
+        boolean intake = ShareIntakeAdapter.enabled(call.getData());
+        if (!intake && !call.getData().has("picker")) {
+            // An older core still asks for text and temporary cache descriptors.
+            deliverShares(call, false, false, null);
+            return;
+        }
+        if (!intake) { emptyShare(call); return; }
+        WorkspaceBridgeAccess.withCurrentSession(getBridge(), (activity, current) -> {
+            String owner = ShareIntake.owner(activity);
+            if (!ShareIntakeAdapter.permitted(call.getData(), owner) || !ShareIntake.unlocked(activity)) {
+                emptyShare(call);
+                return;
+            }
+            if (ShareIntakeAdapter.picker(call.getData())) {
+                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try { startActivityForResult(call, picker, "sharePicked"); }
+                catch (ActivityNotFoundException unavailable) { emptyShare(call); }
+            } else deliverShares(call, true, false, current);
+        }, ignored -> emptyShare(call));
+    }
+
+    @ActivityCallback
+    private void sharePicked(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            emptyShare(call);
+            return;
+        }
+        WorkspaceBridgeAccess.withCurrentSession(getBridge(), (activity, current) -> {
+            String owner = ShareIntake.owner(activity);
+            if (!ShareIntakeAdapter.permitted(call.getData(), owner) || !ShareIntake.unlocked(activity)) {
+                emptyShare(call);
+                return;
+            }
+            ShareIntake.picked(activity, result.getData(), owner);
+            deliverShares(call, true, true, current);
+        }, ignored -> emptyShare(call));
+    }
+
+    private static void emptyShare(PluginCall call) { call.resolve(result("items", new JSONArray())); }
+
+    private void deliverShares(PluginCall call, boolean intake, boolean picker,
+                               java.util.function.BooleanSupplier current) {
+        String owner = ShareIntake.owner(getContext());
+        if ((intake || !owner.isEmpty() && call.getData().has("session"))
+                && !ShareIntakeAdapter.permitted(call.getData(), owner)) { emptyShare(call); return; }
+        // Keep provider queries and legacy cache copies off the UI thread.
+        getBridge().execute(() -> {
+            try {
+                var answer = intake ? ShareIntake.take(getContext(), owner, picker) : ShareIntake.takeCopies(getContext(), owner);
+                getBridge().executeOnMainThread(() -> {
+                    boolean allowed = owner.equals(ShareIntake.owner(getContext()))
+                        && (!intake || current.getAsBoolean() && ShareIntake.unlocked(getActivity()));
+                    // A selection that cannot be handed over now, for example after a lock, stays in the queue.
+                    JSONArray items = intake ? ShareIntake.deliver(answer, allowed) : ShareIntake.deliverCopies(answer, allowed);
+                    if (intake && items.length() > 0 && getActivity() instanceof MainActivity host) {
+                        host.protectSharePreview();
+                    }
+                    call.resolve(result("items", items));
+                });
+            } catch (JSONException | RuntimeException unavailable) { emptyShare(call); }
+        });
     }
 
     @PluginMethod
-    public void shareAck(PluginCall call){ShareIntake.ack(getContext(),call.getArray("paths",new JSArray()));call.resolve();}
+    public void shareAck(PluginCall call) {
+        if (!call.getData().has("references")) {
+            ShareIntake.ack(getContext(), call.getArray("paths", new JSArray()));
+            call.resolve();
+            return;
+        }
+        WorkspaceBridgeAccess.withCurrentSession(getBridge(), (activity, current) -> {
+            String owner = ShareIntake.owner(activity);
+            if (ShareIntakeAdapter.permitted(call.getData(), owner)) {
+                ShareIntake.discard(owner, call.getString("id", ""), ShareIntakeAdapter.acknowledged(call.getData()));
+            }
+            call.resolve();
+        }, ignored -> call.resolve());
+    }
 
     private Intent recogniser(String prompt) {
         return new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
