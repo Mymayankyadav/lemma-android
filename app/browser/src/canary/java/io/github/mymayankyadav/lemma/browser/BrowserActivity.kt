@@ -7,7 +7,6 @@ import io.github.mymayankyadav.lemma.browser.activity.SiteWindow
 import io.github.mymayankyadav.lemma.browser.activity.ledger.WindowState
 import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -88,7 +87,6 @@ import org.lemma.browser.shell.ManualTabView
 import org.lemma.browser.shell.MenuContext
 import org.lemma.browser.shell.MenuHost
 import org.lemma.browser.shell.MenuIds
-import org.lemma.browser.shell.PrivateWindowActivity
 import org.lemma.browser.shell.SharedPersonalTabs
 import org.lemma.browser.shell.companion.CompanionFilePicker
 import org.lemma.browser.shell.history.HistoryStore
@@ -494,15 +492,13 @@ class BrowserActivity : Activity(), BrowserSurfaceHost {
         super.finish()
     }
 
-    /** Any of the three windows can be the first one in Lemma’s task. */
+    /** Lemma’s own task begins with a window of this package. In the task of another app, that app’s window comes first. */
     private fun inBrowserTask(): Boolean {
         if (isTaskRoot) return true
         @Suppress("DEPRECATION") // Android 10 renamed it to taskId.
         val task = getSystemService(ActivityManager::class.java)?.appTasks.orEmpty()
             .mapNotNull { runCatching { it.taskInfo }.getOrNull() }.firstOrNull { it.id == taskId }
-        return task?.baseActivity in setOf(ComponentName(packageName, LemmaCaptures.WORKSPACE_ACTIVITY),
-            ComponentName(this, BrowserActivity::class.java),
-            ComponentName(this, PrivateWindowActivity::class.java))
+        return task?.baseActivity?.packageName == packageName
     }
 
     private fun handleBrowserBack(): Boolean {
@@ -1514,7 +1510,8 @@ class BrowserActivity : Activity(), BrowserSurfaceHost {
         driveController?.dismiss()
         sessionName?.cancel()
         sessionName = null
-        pane.sessionSurface(false)
+        // A second window closes before it has a pane.
+        if (::pane.isInitialized) pane.sessionSurface(false)
         guarded = null
         guardMode = DriveMode.STOPPED
         pending?.completeExceptionally(IllegalStateException("Session canceled"))
