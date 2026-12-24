@@ -1514,7 +1514,8 @@ class BrowserActivity : Activity(), BrowserSurfaceHost {
         driveController?.dismiss()
         sessionName?.cancel()
         sessionName = null
-        pane.sessionSurface(false)
+        // A second window closes before it has a pane.
+        if (::pane.isInitialized) pane.sessionSurface(false)
         guarded = null
         guardMode = DriveMode.STOPPED
         pending?.completeExceptionally(IllegalStateException("Session canceled"))
